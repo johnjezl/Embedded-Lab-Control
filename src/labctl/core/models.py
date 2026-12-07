@@ -6,10 +6,11 @@ Defines dataclasses for SBCs, serial ports, network addresses, and power plugs.
 
 import json
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from labctl.core import timeutil
 
@@ -154,6 +155,226 @@ class SessionKind(str, Enum):
     MCP_HTTP = "mcp-http"
     CLI = "cli"
     WEB = "web"
+
+
+# ---------------------------------------------------------------------------
+# Device custody (#84, #85; schema v16)
+# ---------------------------------------------------------------------------
+
+#: Longest custody_id accepted, in characters after stripping.
+CUSTODY_ID_MAX_CHARS = 128
+
+
+class InvalidCustodyIdError(ValueError):
+    """A ``custody_id`` that is not a string, too long, or holds control
+    characters. Raised before anything is claimed."""
+
+
+def validate_custody_id(value: Any) -> Optional[str]:
+    """Check a caller's ``custody_id`` (#84 §1).
+
+    Args:
+        value: What the caller passed.
+
+    Returns:
+        The id with surrounding whitespace removed, or None when ``value``
+        is None or blank (the caller then gets the default identity).
+
+    Raises:
+        InvalidCustodyIdError: not a string, longer than
+            :data:`CUSTODY_ID_MAX_CHARS` characters, or containing a
+            control, format or other non-printing character (Unicode
+            category ``C*``): it is shown to other agents and people, and
+            an invisible character would make two ids look alike.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidCustodyIdError(
+            f"custody_id must be a string, not {type(value).__name__}"
+        )
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > CUSTODY_ID_MAX_CHARS:
+        raise InvalidCustodyIdError(
+            f"custody_id is {len(text)} characters; the limit is "
+            f"{CUSTODY_ID_MAX_CHARS}"
+        )
+    for ch in text:
+        if unicodedata.category(ch)[0] == "C":
+            raise InvalidCustodyIdError(
+                f"custody_id contains a control or invisible character "
+                f"(U+{ord(ch):04X})"
+            )
+    return text
+
+
+def derived_custody_id(session_id: str, session_kind: str, owner: Optional[str]) -> str:
+    """The custody identity the default rule (#84 §1) gives a claim, worked
+    out from the claim alone: its session ID for MCP claims, otherwise the
+    activity-log actor of the surface that made it (``cli:<user>`` from a
+    CLI session ``cli-<user>@<host>``, ``api:<owner>`` for a REST claim,
+    ``api:anonymous`` without auth). Schema v16 backfills existing claims
+    with it, and :meth:`ResourceManager.claim_sbc` falls back to it when
+    no front end set the actor, so history keeps its continuity."""
+    if session_kind == SessionKind.CLI.value and session_id.startswith("cli-"):
+        user, at, _host = session_id[len("cli-") :].rpartition("@")
+        if at and user:
+            return f"cli:{user}"
+    if session_kind == SessionKind.WEB.value:
+        return f"api:{owner or 'anonymous'}"
+    return session_id
+
+
+#: Release statement limits (#84 §2), in UTF-8 bytes (1 KiB = 1024).
+SUMMARY_MAX_BYTES = 2048
+FUNCTIONAL_STATE_MAX_BYTES = 1024
+FINGERPRINT_MAX_KEYS = 32
+FINGERPRINT_MAX_BYTES = 2048
+
+
+class Functional(str, Enum):
+    """What a releasing holder says about the board it leaves (#84 §2):
+    ``no`` means it knows it left the board broken."""
+
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+
+class InvalidReleaseStatementError(ValueError):
+    """A release statement over a limit or of the wrong type. ``field``
+    names the offending field. Nothing is released: the caller fixes the
+    statement and releases again."""
+
+    def __init__(self, field: str, message: str):
+        super().__init__(message)
+        self.field = field
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InvalidReleaseStatementError(
+            name, f"{name} must be a string, not {type(value).__name__}"
+        )
+    text = value.strip()
+    if not text:
+        return None
+    size = _utf8_len(text)
+    if size > limit:
+        raise InvalidReleaseStatementError(
+            name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"
+        )
+    return text
+
+
+def fingerprint_json(fingerprint: dict) -> str:
+    """A fingerprint as stored and as its size is measured: compact JSON,
+    non-ASCII kept as UTF-8."""
+    return json.dumps(fingerprint, separators=(",", ":"), ensure_ascii=False)
+
+
+@dataclass(frozen=True)
+class ReleaseStatement:
+    """What a holder says about a board when it releases it (#84 §2).
+
+    Constructing one validates and normalizes it (an instance is always
+    within the limits): text is stripped and blank text is None;
+    ``functional`` is ``yes``/``no``/``unknown`` in any case, with
+    surrounding whitespace ignored, None meaning ``unknown``; an empty
+    fingerprint is None. Raises :class:`InvalidReleaseStatementError`.
+
+    Attributes:
+        summary: What was done (at most 2048 UTF-8 bytes).
+        functional_state: What the board does at power-on now (at most
+            1024 bytes).
+        functional: A :class:`Functional` value.
+        fingerprint: String pairs the next holder can compare with the
+            board: at most 32 keys, keys non-empty, values strings (numbers,
+            booleans and None are refused, not converted), at most 2048
+            bytes as compact JSON.
+    """
+
+    summary: Optional[str] = None
+    functional_state: Optional[str] = None
+    functional: Optional[str] = Functional.UNKNOWN.value
+    fingerprint: Optional[dict] = None
+
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__  # frozen: normalize in place once
+        set_(
+            self, "summary", _statement_text("summary", self.summary, SUMMARY_MAX_BYTES)
+        )
+        set_(
+            self,
+            "functional_state",
+            _statement_text(
+                "functional_state", self.functional_state, FUNCTIONAL_STATE_MAX_BYTES
+            ),
+        )
+        set_(self, "functional", self._check_functional(self.functional))
+        set_(self, "fingerprint", self._check_fingerprint(self.fingerprint))
+
+    @staticmethod
+    def _check_functional(value: Any) -> str:
+        if value is None:
+            return Functional.UNKNOWN.value
+        if isinstance(value, str):
+            try:
+                return Functional(value.strip().lower()).value
+            except ValueError:
+                pass
+        raise InvalidReleaseStatementError(
+            "functional",
+            f"functional must be one of yes, no, unknown; got {value!r}",
+        )
+
+    @staticmethod
+    def _check_fingerprint(value: Any) -> Optional[dict]:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise InvalidReleaseStatementError(
+                "fingerprint",
+                "fingerprint must be an object of string keys to string "
+                f"values, not {type(value).__name__}",
+            )
+        if not value:
+            return None
+        if len(value) > FINGERPRINT_MAX_KEYS:
+            raise InvalidReleaseStatementError(
+                "fingerprint",
+                f"fingerprint has {len(value)} keys; the limit is "
+                f"{FINGERPRINT_MAX_KEYS}",
+            )
+        for key, item in value.items():
+            if not isinstance(key, str) or not key.strip():
+                raise InvalidReleaseStatementError(
+                    "fingerprint",
+                    f"fingerprint keys must be non-empty strings: {key!r}",
+                )
+            if not isinstance(item, str):
+                raise InvalidReleaseStatementError(
+                    "fingerprint",
+                    f"fingerprint value of {key!r} must be a string, not "
+                    f"{type(item).__name__}",
+                )
+        copy = dict(value)  # later changes to the caller's dict don't count
+        size = _utf8_len(fingerprint_json(copy))
+        if size > FINGERPRINT_MAX_BYTES:
+            raise InvalidReleaseStatementError(
+                "fingerprint",
+                f"fingerprint is {size} bytes as compact JSON; the limit is "
+                f"{FINGERPRINT_MAX_BYTES} bytes",
+            )
+        return copy
 
 
 @dataclass
@@ -432,6 +653,17 @@ def _parse_timestamp(value) -> Optional[datetime]:
     return timeutil.from_db(value)
 
 
+def _json_object(text) -> Optional[dict]:
+    """A stored JSON object, or None (NULL, unparseable, not an object)."""
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 @dataclass
 class ClaimRequest:
     """A polite release request recorded against an active claim."""
@@ -493,6 +725,16 @@ class Claim:
     release_reason: Optional[ReleaseReason] = None
     released_by: Optional[str] = None
     pending_requests: list[ClaimRequest] = field(default_factory=list)
+    # Custody (schema v16, #84): who the holder says it is, for custody
+    # only (never read by ClaimActor or any claim check), and what it said
+    # and labctl knew when it released the claim (release_reason
+    # 'released' only; NULL for claims that ended any other way).
+    custody_id: Optional[str] = None
+    release_summary: Optional[str] = None
+    release_functional_state: Optional[str] = None
+    release_functional: Optional[str] = None
+    release_fingerprint: Optional[dict] = None
+    release_observed: Optional[dict] = None
 
     # Populated by manager when loading relations
     sbc_name: Optional[str] = None
@@ -531,7 +773,47 @@ class Claim:
             release_reason=release_reason,
             released_by=row["released_by"],
             sbc_name=row["sbc_name"] if "sbc_name" in keys else None,
+            custody_id=row["custody_id"] if "custody_id" in keys else None,
+            release_summary=(
+                row["release_summary"] if "release_summary" in keys else None
+            ),
+            release_functional_state=(
+                row["release_functional_state"]
+                if "release_functional_state" in keys
+                else None
+            ),
+            release_functional=(
+                row["release_functional"] if "release_functional" in keys else None
+            ),
+            release_fingerprint=_json_object(
+                row["release_fingerprint"] if "release_fingerprint" in keys else None
+            ),
+            release_observed=_json_object(
+                row["release_observed"] if "release_observed" in keys else None
+            ),
         )
+
+    @property
+    def has_statement(self) -> bool:
+        """Whether its holder released it, which is what carries a release
+        statement (#84 §2): a plain release by a client that passed none is
+        a statement with functional ``unknown`` and no text. Claims that
+        expired, lost their session or were force-released have none."""
+        return self.release_reason == ReleaseReason.RELEASED
+
+    def statement_dict(self, include_fingerprint: bool = True) -> Optional[dict]:
+        """The release statement as shown (None without one)."""
+        if not self.has_statement:
+            return None
+        data = {
+            "summary": self.release_summary,
+            "functional_state": self.release_functional_state,
+            # A row released before v16 recorded none: unknown.
+            "functional": self.release_functional or Functional.UNKNOWN.value,
+        }
+        if include_fingerprint:
+            data["fingerprint"] = self.release_fingerprint
+        return data
 
     @property
     def is_active(self) -> bool:
@@ -600,6 +882,7 @@ class Claim:
         if self.owner:
             data["owner"] = self.owner
         data["hold"] = self.hold
+        data["custody_id"] = self.custody_id
         remaining = self.time_remaining
         if remaining is not None:
             data["time_remaining_seconds"] = max(0, int(remaining.total_seconds()))
@@ -613,6 +896,9 @@ class Claim:
                 self.release_reason.value if self.release_reason else None
             )
             data["released_by"] = self.released_by
+        if self.has_statement:
+            data["statement"] = self.statement_dict()
+            data["observed"] = self.release_observed
         if self.pending_requests:
             data["pending_requests"] = [r.to_dict() for r in self.pending_requests]
         if include_ids:
