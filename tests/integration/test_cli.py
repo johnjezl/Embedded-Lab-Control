@@ -1,6 +1,7 @@
 """Integration tests for labctl CLI."""
 
 import errno
+import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -3192,10 +3193,11 @@ class TestClaimHeldBoard:
         assert "Custody: activity recorded" in result.output
         assert "[T]" in result.output
 
-    def test_other_custody_id_noted_and_reported_for_caller(self, claim_runner):
-        """Re-claiming with another --custody-id: the claim keeps its own,
-        the note says so (as MCP and REST do), and the notice is for the
-        identity the caller asked about."""
+    def test_other_custody_id_noted_and_reported_for_own_claim(self, claim_runner):
+        """Re-claiming your own claim with another --custody-id: the claim
+        keeps its own, the note says so (as MCP and REST do), and the
+        notice is for the claim's custody_id: your own claim is never
+        another holder to you."""
         runner, config, manager = claim_runner
         _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2")
         _cli(runner, config, "release", "pi-5-1")
@@ -3203,15 +3205,74 @@ class TestClaimHeldBoard:
         result = _cli(
             runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2"
         )
+        bare = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
         assert result.exit_code == 1
         assert (
             "Note: custody_id 'T2' was not applied: your claim keeps its "
             "custody_id 'T1'." in result.output
         )
-        # T2 released, then T1 has held it since: activity for T2.
+        assert "[T1]" not in result.output
+        assert "since your release" not in result.output
+        notice = [ln for ln in result.output.splitlines() if "Custody:" in ln]
+        assert notice == [ln for ln in bare.output.splitlines() if "Custody:" in ln]
+        assert manager.get_active_claim("pi-5-1").custody_id == "T1"
+
+    def test_other_sessions_claim_with_custody_id_reported_for_it(self, claim_runner):
+        """Another session's claim (not this user's CLI session) with an
+        explicit --custody-id: reported for that id, as before."""
+        from labctl.core.models import ClaimActor
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2")
+        _cli(runner, config, "release", "pi-5-1")
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T1")
+        claim = manager.get_active_claim("pi-5-1")
+        with (
+            patch(
+                "labctl.cli._cli_claim_actor",
+                return_value=ClaimActor(session_id=claim.session_id, operator=True),
+            ),
+            patch("labctl.cli._cli_session_id", return_value="cli:someone@else"),
+        ):
+            result = _cli(
+                runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2"
+            )
+        assert result.exit_code == 1
         assert "Custody: activity recorded since your release at" in result.output
         assert "[T1]" in result.output
-        assert manager.get_active_claim("pi-5-1").custody_id == "T1"
+
+    def test_custody_failure_after_claim_is_a_notice(self, claim_runner):
+        """The claim is made: a failing custody lookup is a one-line
+        notice, and the command still succeeds (and the held-claim
+        refusal is unchanged)."""
+        from labctl.core.manager import ResourceManager
+
+        runner, config, manager = claim_runner
+        with patch.object(
+            ResourceManager,
+            "get_custody",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            made = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+            again = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert made.exit_code == 0, made.output
+        assert "Custody unavailable: database is locked" in made.output
+        assert manager.get_active_claim("pi-5-1") is not None
+        assert again.exit_code == 1
+        assert "Custody unavailable: database is locked" in again.output
+        assert "Error: you already hold the claim on 'pi-5-1'" in again.output
+
+
+class TestCustodyBlankSince:
+    @pytest.mark.parametrize("since", ["", "  "])
+    def test_blank_since_is_no_since(self, claim_runner, since):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        blank = _cli(runner, config, "custody", "pi-5-1", "--since", since, "--json")
+        plain = _cli(runner, config, "custody", "pi-5-1", "--json")
+        assert blank.exit_code == 0, blank.output
+        assert json.loads(blank.output) == json.loads(plain.output)
 
 
 class TestCliAuditContextScoped:

@@ -2,6 +2,7 @@
 REST API endpoints for lab controller.
 """
 
+import logging
 import threading
 import time
 from urllib.parse import parse_qs
@@ -24,6 +25,7 @@ from labctl.power import PowerController
 from labctl.web import claims
 
 api_bp = Blueprint("api", __name__)
+logger = logging.getLogger(__name__)
 
 # Rate limiting and overlap: keyed by plug outlet (type, address, index),
 # not board name, since a cycle switches every board on the outlet. A
@@ -716,7 +718,7 @@ def get_custody(sbc_name: str):
       custody_id=X  Whose custody (default: the caller's, ``api:<user>``,
                     as a claim over REST records it).
       since=TS      ISO-8601 timestamp (with an offset, or UTC) to report
-                    from instead of the last release.
+                    from instead of the last release (blank: none).
 
     Only activity recorded through labctl is reported, not changes over
     SSH to the board's OS, direct ser2net connections, or at the bench.
@@ -726,11 +728,14 @@ def get_custody(sbc_name: str):
     custody_id = request.args.get("custody_id")
     if custody_id is None or not custody_id.strip():
         custody_id = audit.current_actor()
+    since = request.args.get("since")
+    if since is not None and not since.strip():
+        since = None  # blank means none, as a blank custody_id does
     try:
         block = g.manager.get_custody(
             sbc_name,
             custody_id,
-            since=request.args.get("since"),
+            since=since,
             full=True,
             retention_days=g.config.claims.auto_prune_released_after_days,
         )
@@ -747,12 +752,24 @@ def _claim_custody(sbc_name: str, custody_id: str | None) -> dict:
     """The compact custody block a claim response carries (#84 §3), for
     the caller's custody identity: ``custody_id``, else its default (the
     activity actor, ``api:<user>``). On already_claimed that can differ
-    from the held claim's own custody_id, which is kept."""
-    return g.manager.get_custody(
-        sbc_name,
-        custody_id or audit.current_actor(),
-        retention_days=g.config.claims.auto_prune_released_after_days,
-    )
+    from the held claim's own custody_id, which is kept.
+
+    The claim is already made (or held): if the custody lookup fails, the
+    block says why (``error``, ``message``) instead of failing the
+    request."""
+    from labctl.core.models import UnknownSBCError
+
+    try:
+        return g.manager.get_custody(
+            sbc_name,
+            custody_id or audit.current_actor(),
+            retention_days=g.config.claims.auto_prune_released_after_days,
+        )
+    except UnknownSBCError as exc:
+        return {"error": "unknown_sbc", "message": str(exc)}
+    except Exception as exc:  # the claim stands; say why custody is missing
+        logger.warning("Custody of '%s' unavailable", sbc_name, exc_info=True)
+        return {"error": "custody_unavailable", "message": str(exc)}
 
 
 def _duration_seconds(value):
@@ -935,14 +952,18 @@ def create_claim(sbc_name: str):
                 f"with POST /api/claims/{sbc_name}/renew"
             ),
             "claim": claim.to_dict(),
-            # A bare re-claim of the caller's own claim (the same claim
-            # session) reports for the claim's custody_id, so the caller's
-            # own claim isn't another holder to it; another session of the
-            # same user (D015) gets its own default identity.
+            # The caller's own claim (the same claim session) is reported
+            # for its custody_id, whatever custody_id was asked for: your
+            # own claim is never another holder to you. Another session's
+            # claim of the same user (D015) is reported for the given
+            # custody_id, else the caller's default.
             "custody": _claim_custody(
                 sbc_name,
-                custody_id
-                or (claim.custody_id if claim.session_id == actor.session_id else None),
+                (
+                    claim.custody_id
+                    if claim.session_id == actor.session_id and claim.custody_id
+                    else custody_id
+                ),
             ),
         }
         if custody_id is not None and custody_id != claim.custody_id:

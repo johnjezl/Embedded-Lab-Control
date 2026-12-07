@@ -531,7 +531,7 @@ def _default_custody_id(ctx: Context | None = None) -> str:
     claim_sbc and get_custody both use it, so a bare get_custody reports
     for the identity a bare claim_sbc records (and, after a claim_sbc on
     the board that named one, for that custody_id: see
-    _caller_custody_id).
+    _custody_identity).
     """
     session_id = _get_session_id()
     transport = _transport_session_id(ctx)
@@ -594,18 +594,57 @@ def _given_custody_id(ctx: Context | None, sbc_name: str) -> str | None:
         return _GIVEN_CUSTODY_IDS.get(key)
 
 
-def _caller_custody_id(sbc_name: str, ctx: Context | None = None) -> str:
-    """get_custody's default identity on ``sbc_name``: the custody_id of
-    the board's open claim when it is the caller's own; else the one kept
-    from the caller's last claim_sbc on the board; else
-    _default_custody_id."""
-    try:
-        claim = _get_manager().get_open_claim(sbc_name)
-    except Exception:  # an unknown board: get_custody reports it
-        claim = None
+_NOT_LOOKED_UP = object()
+
+
+def _custody_identity(
+    sbc_name: str,
+    ctx: Context | None = None,
+    *,
+    custody_id: str | None = None,
+    claim=_NOT_LOOKED_UP,
+) -> str:
+    """The caller's custody identity on ``sbc_name`` (#84 §1, §5): the one
+    rule claim_sbc's custody block and get_custody's default both follow.
+
+    1. The board's open claim, when it is the caller's own
+       (_is_callers_own_claim): that claim's custody_id. Your own claim
+       is never another holder to you, whatever custody_id you pass.
+    2. Else the ``custody_id`` given in this call (claim_sbc only).
+    3. Else the identity kept for (caller, board) from the caller's last
+       successful claim_sbc on the board (_remember_custody_id).
+    4. Else _default_custody_id.
+
+    ``claim`` is the board's open claim when the caller has it (claim_sbc
+    does); otherwise it is looked up.
+    """
+    if claim is _NOT_LOOKED_UP:
+        try:
+            claim = _get_manager().get_open_claim(sbc_name)
+        except Exception:  # an unknown board: get_custody reports it
+            claim = None
     if claim is not None and _is_callers_own_claim(claim, ctx):
         return claim.custody_id
+    if custody_id:
+        return custody_id
     return _given_custody_id(ctx, sbc_name) or _default_custody_id(ctx)
+
+
+def _custody_block(sbc_name: str, identity: str, **kwargs) -> dict:
+    """get_custody for a claim result. The claim is already made: if the
+    custody lookup fails, the result still reports it, with ``custody``
+    saying why there is no block instead of failing the call."""
+    from labctl.core.models import UnknownSBCError
+
+    try:
+        return _get_manager().get_custody(
+            sbc_name, identity, retention_days=_custody_retention_days(), **kwargs
+        )
+    except UnknownSBCError as exc:
+        return {"error": "unknown_sbc", "message": str(exc)}
+    except Exception as exc:  # the claim stands; say why custody is missing
+        logger.warning("Custody of '%s' unavailable", sbc_name, exc_info=True)
+        return {"error": "custody_unavailable", "message": str(exc)}
 
 
 def _is_callers_own_claim(claim, ctx: Context | None) -> bool:
@@ -4465,10 +4504,11 @@ def claim_sbc(
             (over HTTP, this client connection), so after a reconnect your
             own earlier work shows as activity. Pass the same value each
             time to keep one identity across sessions. Claiming a board you
-            already hold keeps the claim's custody_id (and re-claiming it
-            without one reports for that custody_id). A later get_custody
-            on this board without a custody_id reports for the identity
-            this claim_sbc reported for, when it claimed or found the claim
+            already hold keeps the claim's custody_id, and the result
+            reports for it (with a note if you passed another): your own
+            claim is never another holder to you. A later get_custody on
+            this board without a custody_id reports for the identity this
+            claim_sbc reported for, when it claimed or found the claim
             already yours (a refused claim, or a claim on another board,
             changes nothing).
     """
@@ -4574,29 +4614,20 @@ def claim_sbc(
         """The success result: the claim, the caller's custody block, and
         for a session claim how it is kept.
 
-        The block is the caller's identity: ``custody_id`` when given;
-        else the claim's own custody_id when the claim is new or this
-        caller's own (a bare re-claim of your claim, which keeps the
-        custody_id it was made with); else, for another session's claim
-        of the same user (D015), the caller's default, so it still gets
-        what happened since *its* last release. That identity is kept for
-        a bare get_custody; only a claim that succeeds changes it."""
+        The block is for the caller's identity on the board
+        (_custody_identity): the claim's custody_id when the claim is the
+        caller's own; else, for another session's claim of the same user
+        (D015), the given custody_id, the one kept for the board, or the
+        default, so it still gets what happened since *its* last release.
+        That identity is kept for a bare get_custody on the board; only a
+        claim that succeeds changes it. If the custody lookup fails, the
+        claim still stands: ``custody`` says why it is missing."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
-        if custody_id is not None:
-            identity = custody_id
-        elif status == "claimed" or _is_callers_own_claim(claim, ctx):
-            identity = claim.custody_id or claim_args["default_custody_id"]
-        else:
-            identity = claim_args["default_custody_id"]
-        _remember_custody_id(
-            ctx,
-            sbc_name,
-            None if identity == claim_args["default_custody_id"] else identity,
-        )
-        payload["custody"] = manager.get_custody(
-            sbc_name, identity, retention_days=_custody_retention_days()
-        )
+        identity = _custody_identity(sbc_name, ctx, custody_id=custody_id, claim=claim)
+        default = claim_args["default_custody_id"]
+        _remember_custody_id(ctx, sbc_name, None if identity == default else identity)
+        payload["custody"] = _custody_block(sbc_name, identity)
         if claim.session_held:
             payload["session_hold"] = _session_hold_text()
         kept = []
@@ -4969,17 +5000,20 @@ def get_custody(
     Args:
         sbc_name: Name of the SBC
         custody_id: Whose custody to report (default: yours on this
-            board: your open claim's custody_id when you hold it, else the
-            identity your last successful claim_sbc on the board reported
-            for, else the identity claim_sbc records without one)
+            board, as claim_sbc reports it: your open claim's custody_id
+            when you hold it, else the identity your last successful
+            claim_sbc on the board reported for, else the identity
+            claim_sbc records without one)
         since: ISO-8601 timestamp (with an offset, or UTC) to report from
-            instead of your last release
+            instead of your last release (blank: none)
     """
     from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
 
     _note_claim_board(sbc_name)
     if custody_id is None or (isinstance(custody_id, str) and not custody_id.strip()):
-        custody_id = _caller_custody_id(sbc_name, ctx)
+        custody_id = _custody_identity(sbc_name, ctx)
+    if isinstance(since, str) and not since.strip():
+        since = None  # blank means none, as a blank custody_id does
     try:
         block = _get_manager().get_custody(
             sbc_name,

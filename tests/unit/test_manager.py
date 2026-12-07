@@ -2408,6 +2408,19 @@ class TestEndSessionClaims:
     """ResourceManager.end_session_claims: an exiting MCP server's open
     claims end as session-lost, with no release statement."""
 
+    def test_numeric_prefix_is_not_the_session(self, tmp_path):
+        """mcp-http:12-3 ends its own claims and its users' (12-3:alice),
+        not mcp-http:12-34's."""
+        manager = get_manager(tmp_path / "lab.db")
+        for name in ("a", "b", "c"):
+            manager.create_sbc(name=name)
+        self._claim(manager, "mcp-http:12-3", "a", "mcp-http")
+        self._claim(manager, "mcp-http:12-34", "b", "mcp-http")
+        self._claim(manager, "mcp-http:12-3:alice", "c", "mcp-http", "alice")
+        ended = manager.end_session_claims("mcp-http:12-3")
+        assert sorted(c.sbc_name for c in ended) == ["a", "c"]
+        assert manager.get_active_claim("b") is not None
+
     @staticmethod
     def _claim(manager, session, sbc="pi", kind="mcp-stdio", owner=None):
         return manager.claim_sbc(

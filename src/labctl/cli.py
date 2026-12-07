@@ -5583,18 +5583,16 @@ def _refuse_own_claim(
     """Exit 1: the caller already holds ``claim`` on ``sbc_name``.
 
     First the custody notice, as after a claim, for the caller's custody
-    identity: ``custody_id`` when given; else the claim's own custody_id,
+    identity, by the rule MCP and REST follow: the claim's own custody_id
     when the claim is this caller's (made from the CLI by the same user:
-    the same claim session), so its own claim isn't reported to it as
-    another holder; else ``cli:<user>``. The claim keeps its own
-    custody_id; if the caller asked for another, a note says so (as MCP
-    and REST do)."""
-    if custody_id is not None:
-        identity = custody_id
-    elif claim.session_id == _cli_session_id() and claim.custody_id:
+    the same claim session), so its own claim is never another holder to
+    it, whatever ``custody_id`` was asked for; else ``custody_id`` when
+    given; else ``cli:<user>``. The claim keeps its own custody_id; if
+    the caller asked for another, a note says so (as MCP and REST do)."""
+    if claim.session_id == _cli_session_id() and claim.custody_id:
         identity = claim.custody_id
     else:
-        identity = _cli_custody_id()
+        identity = custody_id or _cli_custody_id()
     _show_claim_custody(manager, config, sbc_name, identity)
     if custody_id is not None and custody_id != claim.custody_id:
         click.echo(
@@ -5816,13 +5814,19 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
 def _show_claim_custody(
     manager: ResourceManager, config: Config, sbc_name: str, custody_id: str
 ) -> None:
-    """The custody notice after a claim, for ``custody_id``."""
-    block = manager.get_custody(
-        sbc_name,
-        custody_id,
-        full=True,
-        retention_days=config.claims.auto_prune_released_after_days,
-    )
+    """The custody notice after a claim, for ``custody_id``. The claim
+    is already made (or held): a failed custody lookup is a one-line
+    notice, not a failed command."""
+    try:
+        block = manager.get_custody(
+            sbc_name,
+            custody_id,
+            full=True,
+            retention_days=config.claims.auto_prune_released_after_days,
+        )
+    except Exception as exc:  # the claim stands; say why custody is missing
+        click.echo(f"Custody unavailable: {exc}")
+        return
     _print_claim_custody(sbc_name, block)
 
 
@@ -5934,6 +5938,8 @@ def custody_cmd(
     config: Config = ctx.obj["config"]
     if custody_id is None or not custody_id.strip():
         custody_id = _cli_custody_id()
+    if since is not None and not since.strip():
+        since = None  # blank means none, as a blank --custody-id does
     manager = _get_manager(ctx)
     try:
         block = manager.get_custody(

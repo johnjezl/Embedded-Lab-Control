@@ -337,16 +337,20 @@ renew) must be whole minutes within the configured bounds.
 `custody_id` (default the caller's activity actor, `api:<user>`; a bad
 one is `400 "invalid_custody_id"` and nothing is claimed) and answers
 with `custody`, what labctl recorded about the board since that
-identity's last release (also on `409 "already_claimed"`, where it is
-the caller's identity even if the held claim keeps another; without a
-`custody_id`, a re-claim of the caller's own claim from the same claim
-session reports for that claim's `custody_id`). `POST
+identity's last release (also on `409 "already_claimed"`: a re-claim
+of the caller's own claim, from the same claim session, reports for
+that claim's `custody_id` even when another `custody_id` is given (a
+`note` says it was not applied), so the caller's own claim is never
+another holder; another session's claim reports for the given
+`custody_id`, else the default). If the custody lookup fails after the
+claim, the claim stands and `custody` is `{"error", "message"}`. `POST
 /api/claims/<name>/release` takes an optional release statement
 (`summary`, `functional_state`, `functional`, `fingerprint`; a bad one
 is `400 "invalid_release_statement"` with `field`, and nothing is
 released) and answers with `statement` and `observed`. `GET
 /api/claims/<name>/custody?custody_id=&since=` is the full record
-(`404` unknown board, `400` `invalid_since`/`invalid_custody_id`).
+(`404` unknown board, `400` `invalid_since`/`invalid_custody_id`; a
+blank `custody_id` or `since` is none).
 Custody shows only activity recorded through labctl. Both `POST`s read
 the body as JSON whatever its content type (so `curl -d '{...}'`
 works); an empty body, `null` or `{}` means no fields. A form body
