@@ -3197,6 +3197,37 @@ class TestMcpAtexitAndSweep:
         assert elsewhere == {}  # reported once outside its board
         mcp_server._REPORTED_LAPSES.clear()
 
+    def test_exit_with_database_gone_is_silent(self):
+        from labctl import mcp_server
+
+        with patch.object(mcp_server, "_get_manager", side_effect=RuntimeError("x")):
+            mcp_server._release_session_claims()  # must not raise
+
+    def test_exit_restores_audit_context(self, claims_env):
+        from labctl.core import audit
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="will exit")
+        _release_session_claims()
+        assert audit.current_actor() == "internal"
+
+    def test_exit_end_no_lapse_notice_for_next_stdio_session(self, claims_env):
+        """A new stdio process is a new identity (no owner): it is not told
+        about the old process's claims."""
+        from labctl import mcp_server
+        from labctl.mcp_server import _claim_notices, _release_session_claims
+
+        mcp_server._REPORTED_LAPSES.clear()
+        with patch("labctl.mcp_server._SESSION_ID", "mcp-stdio:1-1"):
+            mcp_server.claim_sbc(sbc_name="test-sbc-1", reason="old", hold="session")
+            _release_session_claims()
+        with patch("labctl.mcp_server._SESSION_ID", "mcp-stdio:2-2"):
+            assert _claim_notices(["test-sbc-1"]) == {}
+            assert _claim_notices([]) == {}
+        [ended] = claims_env.list_claim_history("test-sbc-1")
+        assert ended.release_reason.value == "session-lost"
+        mcp_server._REPORTED_LAPSES.clear()
+
     def test_exit_end_no_lapse_notice_for_other_users(self, claims_env):
         from labctl import mcp_server
         from labctl.mcp_server import _claim_notices, _release_session_claims
@@ -6941,6 +6972,98 @@ class TestMcpGetCustody:
         assert "yesterday" in bad_since["message"]
         bad_id = json.loads(get_custody("test-sbc-1", custody_id=5))
         assert bad_id["error"] == "invalid_custody_id"
+
+    def test_default_follows_claims_custody_id(self, claims_env):
+        """After claim_sbc(custody_id=...), a bare get_custody reports for
+        that identity: its own claim is no other holder."""
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42")
+        release_sbc(sbc_name="test-sbc-1", functional="yes")
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42")
+        result = json.loads(get_custody(sbc_name="test-sbc-1"))
+        assert [h["custody_id"] for h in result["holders_since"]] == []
+        assert result["activity_since_your_release"] is False
+        assert result == {
+            "sbc_name": "test-sbc-1",
+            **claims_env.get_custody("test-sbc-1", "task-42", full=True),
+        }
+
+    def test_bare_claim_goes_back_to_the_default(self, claims_env):
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42")
+        release_sbc(sbc_name="test-sbc-1")
+        claim_sbc(sbc_name="test-sbc-2", reason="r")  # gives none
+        result = json.loads(get_custody(sbc_name="test-sbc-1"))
+        assert result == {
+            "sbc_name": "test-sbc-1",
+            **claims_env.get_custody("test-sbc-1", "test-session-1", full=True),
+        }
+
+    def test_invalid_custody_id_is_not_remembered(self, claims_env):
+        from labctl import mcp_server
+        from labctl.mcp_server import claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42")
+        claim_sbc(sbc_name="test-sbc-2", reason="r", custody_id="x" * 129)
+        assert mcp_server._caller_custody_id() == "task-42"
+
+    def test_given_custody_id_is_per_http_connection(self, claims_env):
+        """Over HTTP it is kept per transport session: another connection
+        of the same user still gets its own default."""
+        from starlette.datastructures import Headers
+
+        from labctl import mcp_server
+        from labctl.mcp_server import claim_sbc, get_custody
+
+        a = _FakeContext(Headers({"Mcp-Session-Id": "conn-a"}))
+        b = _FakeContext(Headers({"Mcp-Session-Id": "conn-b"}))
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42", ctx=a)
+            mine = json.loads(get_custody(sbc_name="test-sbc-1", ctx=a))
+            other = json.loads(get_custody(sbc_name="test-sbc-1", ctx=b))
+            assert mcp_server._caller_custody_id(b) == "mcp-http:1-1:alice#conn-b"
+        assert mine["holders_since"] == []
+        assert [h["custody_id"] for h in other["holders_since"]] == ["task-42"]
+        assert other["activity_since_your_release"] is True
+
+    def test_not_remembered_for_unidentifiable_http_caller(self, claims_env):
+        """Unauthenticated HTTP without a transport session: the callers
+        can't be told apart, so nothing is kept (as with agent_name)."""
+        from labctl import mcp_server
+        from labctl.mcp_server import claim_sbc
+
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+        ):
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42")
+            assert mcp_server._GIVEN_CUSTODY_IDS == {}
+            assert mcp_server._caller_custody_id() == "mcp-http:1-1"
+
+    def test_given_custody_ids_are_capped(self, claims_env):
+        from starlette.datastructures import Headers
+
+        from labctl import mcp_server
+
+        with (
+            patch("labctl.mcp_server._GIVEN_CUSTODY_IDS_MAX", 3),
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+        ):
+            for n in range(5):
+                ctx = _FakeContext(Headers({"Mcp-Session-Id": f"c{n}"}))
+                mcp_server._remember_custody_id(ctx, f"id-{n}")
+            assert list(mcp_server._GIVEN_CUSTODY_IDS.values()) == [
+                "id-2",
+                "id-3",
+                "id-4",
+            ]
 
     def test_long_custody_id_is_a_lookup_key(self, claims_env):
         """get_custody looks up any stored id, even one longer than a

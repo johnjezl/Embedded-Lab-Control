@@ -677,13 +677,26 @@ class TestSessionExitEnd:
 
 
 class TestRestReleaseBody:
-    def test_statement_not_sent_as_json_is_refused(self, env):
+    def test_statement_not_sent_as_json_is_not_dropped(self, env):
+        """A JSON statement sent with a form content type is applied."""
         manager, cfg = env
         client = _rest_client(cfg)
         assert client.post("/api/claims/c", json={"reason": "r"}).status_code == 201
         resp = client.post(
             "/api/claims/c/release",
             data=json.dumps({"functional": "no", "summary": "broke it"}),
+            content_type="application/x-www-form-urlencoded",
+        )
+        assert resp.status_code == 200, resp.data
+        assert resp.get_json()["statement"]["functional"] == "no"
+
+    def test_form_body_is_refused(self, env):
+        manager, cfg = env
+        client = _rest_client(cfg)
+        assert client.post("/api/claims/c", json={"reason": "r"}).status_code == 201
+        resp = client.post(
+            "/api/claims/c/release",
+            data="functional=no",
             content_type="application/x-www-form-urlencoded",
         )
         assert resp.status_code == 400, resp.data

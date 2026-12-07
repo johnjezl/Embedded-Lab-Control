@@ -642,8 +642,8 @@ long as the MCP session lasts, however far apart its calls are:
   killed, closing the server's stdin), the server exits and ends
   them as `session-lost`: the holder made no release statement, so the
   next claimant's custody says the board's state is unknown
-  ([below](#custody)), and the holder's next session (the same user
-  over HTTP) gets a lapse warning. If the server itself dies without releasing them (killed, or
+  ([below](#custody)). A new stdio session is a new identity: it gets no
+  lapse warning about them. If the server itself dies without releasing them (killed, or
   crashed), they expire `claims.session_timeout_minutes` after its last
   heartbeat, like any claim whose session is gone: a process that looks
   gone may only be in another PID namespace (a container sharing the
@@ -655,10 +655,13 @@ long as the MCP session lasts, however far apart its calls are:
   every tool call by the claim's user, of any kind (`get_claim`,
   `list_claims` included), heartbeats it. It expires
   `claims.session_timeout_minutes` (default 30) after the user's last
-  call. Like every claim made through it, the server ends it (as
-  `session-lost`, as above) when it shuts down cleanly (a restart, e.g.
-  by `update.sh`, ends the session); the user's next session is told the
-  claim lapsed.
+  call. A server restart doesn't end it: stopped with SIGTERM (systemd,
+  `update.sh`), the server leaves its claims open, and they stay the
+  user's (the user's next session holds them, as the same owner), or
+  expire after the heartbeat window if the user doesn't come back. An
+  interactive stop (SIGINT, Ctrl-C) or a normal exit ends the claims of
+  this server process as `session-lost` (as above); the same user's next
+  session is then told the claim lapsed.
 
 A session claim's `duration_seconds` is that heartbeat window, so
 `lab://claims`, `labctl claims list`, the dashboard and the SBC page show
@@ -748,7 +751,11 @@ and actions on it (or on hardware it shares) outside their claims.
   2048 bytes). labctl adds the state it recorded (power, relays, SD card
   position, image flashed; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
-- **`get_custody`** returns the full record, plus `sbc_name`. Errors:
+- **`get_custody`** returns the full record, plus `sbc_name`. Without a
+  `custody_id` it reports for the one your last `claim_sbc` gave (in
+  this stdio session, or this HTTP client connection), else for the
+  default identity; an unauthenticated HTTP request without an MCP
+  session header always gets the default. Errors:
   `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
   (`labctl custody <sbc> [--json]`) and REST (`GET
   /api/claims/<sbc>/custody`) show the same record.

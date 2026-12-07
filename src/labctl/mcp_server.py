@@ -523,11 +523,61 @@ def _default_custody_id(ctx: Context | None = None) -> str:
     same ``custody_id`` each time.
 
     claim_sbc and get_custody both use it, so a bare get_custody reports
-    for the identity a bare claim_sbc records.
+    for the identity a bare claim_sbc records (and, after a claim_sbc that
+    named one, for that custody_id: see _caller_custody_id).
     """
     session_id = _get_session_id()
     transport = _transport_session_id(ctx)
     return f"{session_id}#{transport}" if transport else session_id
+
+
+# The custody_id each caller last gave claim_sbc, so that a bare
+# get_custody reports for the identity its claim recorded (#84 §5). Keyed
+# by the caller's default custody identity (stdio: the process; HTTP: the
+# session ID and the client's transport session). Not kept for a caller
+# that can't be told apart from others (unauthenticated HTTP without a
+# transport session), as _AGENT_NAME isn't. Tool calls run on worker
+# threads, hence the lock; the oldest entries go past the cap.
+_GIVEN_CUSTODY_IDS: dict[str, str] = {}
+_GIVEN_CUSTODY_IDS_LOCK = threading.Lock()
+_GIVEN_CUSTODY_IDS_MAX = 1024
+
+
+def _custody_memory_key(ctx: Context | None) -> str | None:
+    """Where the caller's given custody_id is kept, or None (not kept)."""
+    if (
+        _SESSION_KIND == "mcp-http"
+        and _transport_session_id(ctx) is None
+        and not _authenticated_user()
+    ):
+        return None
+    return _default_custody_id(ctx)
+
+
+def _remember_custody_id(ctx: Context | None, custody_id: str | None) -> None:
+    """Keep the custody_id claim_sbc was given (None: it was given none,
+    so a bare get_custody goes back to the default)."""
+    key = _custody_memory_key(ctx)
+    if key is None:
+        return
+    with _GIVEN_CUSTODY_IDS_LOCK:
+        _GIVEN_CUSTODY_IDS.pop(key, None)
+        if custody_id:
+            _GIVEN_CUSTODY_IDS[key] = custody_id
+            while len(_GIVEN_CUSTODY_IDS) > _GIVEN_CUSTODY_IDS_MAX:
+                del _GIVEN_CUSTODY_IDS[next(iter(_GIVEN_CUSTODY_IDS))]
+
+
+def _caller_custody_id(ctx: Context | None = None) -> str:
+    """get_custody's default identity: the custody_id the caller's last
+    claim_sbc gave, else _default_custody_id."""
+    key = _custody_memory_key(ctx)
+    if key is not None:
+        with _GIVEN_CUSTODY_IDS_LOCK:
+            given = _GIVEN_CUSTODY_IDS.get(key)
+        if given:
+            return given
+    return _default_custody_id(ctx)
 
 
 def _custody_retention_days() -> int:
@@ -574,11 +624,6 @@ def _set_agent_name(name: str) -> None:
         _USER_AGENT_NAMES[user] = name
     elif _SESSION_KIND == "mcp-stdio":
         _AGENT_NAME = name
-
-
-def _is_process_session(session_id: str) -> bool:
-    """True for this process's session IDs (any user)."""
-    return session_id == _SESSION_ID or session_id.startswith(_SESSION_ID + ":")
 
 
 # --- Claim enforcement helper ---
@@ -4377,7 +4422,9 @@ def claim_sbc(
             (over HTTP, this client connection), so after a reconnect your
             own earlier work shows as activity. Pass the same value each
             time to keep one identity across sessions. Claiming a board you
-            already hold keeps the claim's custody_id.
+            already hold keeps the claim's custody_id. A later get_custody
+            without a custody_id reports for the one given here (until a
+            claim_sbc gives none).
     """
     from labctl.core.models import (
         ClaimConflict,
@@ -4461,6 +4508,7 @@ def claim_sbc(
             }
         )
 
+    _remember_custody_id(ctx, custody_id)
     manager = _get_manager()
     claim_args = dict(
         sbc_name=sbc_name,
@@ -4600,8 +4648,9 @@ def _session_hold_text() -> str:
     if _SESSION_KIND == "mcp-http":
         return (
             "Held while you keep using this server: each tool call you make "
-            f"keeps it, and it expires after {window} min without one. "
-            "Release it with release_sbc when done."
+            f"keeps it, and it expires after {window} min without one. A "
+            "server restart doesn't end it: it stays yours. Release it with "
+            "release_sbc when done."
         )
     return (
         "Held while this MCP session lasts: the server keeps it alive and "
@@ -4863,8 +4912,9 @@ def get_custody(
 
     Args:
         sbc_name: Name of the SBC
-        custody_id: Whose custody to report (default: yours, as claim_sbc
-            records it without a custody_id)
+        custody_id: Whose custody to report (default: yours: the
+            custody_id your last claim_sbc gave, else the identity claim_sbc
+            records without one)
         since: ISO-8601 timestamp (with an offset, or UTC) to report from
             instead of your last release
     """
@@ -4872,7 +4922,7 @@ def get_custody(
 
     _note_claim_board(sbc_name)
     if custody_id is None or (isinstance(custody_id, str) and not custody_id.strip()):
-        custody_id = _default_custody_id(ctx)
+        custody_id = _caller_custody_id(ctx)
     try:
         block = _get_manager().get_custody(
             sbc_name,
@@ -5670,11 +5720,24 @@ def _release_session_claims():
     The holder never released them, so they end as ``session-lost``, as
     the dead-session sweep ends a dead process's claims: no release
     statement, and the next claimant's custody says the board's state is
-    unknown (#84 §2). The holder's next session is told its claim lapsed
-    (the claim notices, #73). It runs at exit (atexit), after the CLI
-    invocation's audit context has ended, so it names its own:
-    ``daemon:mcp``, as the claim sweep does. Best effort: the database
-    may be gone or locked; the claims then expire after their window."""
+    unknown (#84 §2).
+
+    It runs from atexit, so only on an exit that runs it: a stdio server's
+    (its client went away, or an interactive stop), and an HTTP server
+    stopped interactively (SIGINT) or exiting normally. An HTTP server
+    stopped with SIGTERM (systemd, update.sh) never gets here (uvicorn
+    re-raises the signal), and that is intended: its users' claims survive
+    the restart and stay theirs (the user's next session holds them by
+    owner, D013), or expire after their heartbeat window if the user
+    doesn't come back. Ending every agent's claims on a deploy restart
+    would be worse. When it does end them, the same user's next session
+    over authenticated HTTP is told the claim lapsed (#73); a new stdio
+    process is a new identity and is told nothing.
+
+    It runs after the CLI invocation's audit context has ended, so it
+    names its own: ``daemon:mcp``, as the claim sweep does. Best effort:
+    the database may be gone or locked; the claims then expire after their
+    window."""
     with audit.activity_context("daemon:mcp", "daemon"):
         try:
             _get_manager().end_session_claims(_SESSION_ID)
