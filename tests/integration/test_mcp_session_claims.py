@@ -114,14 +114,16 @@ def _claim_session(server, manager):
 
 def test_agent_gone_releases_the_board(lab, server):
     """The agent exits (or is killed): its end of the pipe closes, the
-    server ends the session and releases the claim."""
+    server ends the session and the claim with it, as session-lost: the
+    holder never released it, so there is no release statement."""
     manager, _ = lab
     _claim_session(server, manager)
     server.proc.stdin.close()
     assert server.proc.wait(timeout=30) == 0
     assert manager.get_open_claim("pi-1") is None
     [released] = manager.list_claim_history("pi-1")
-    assert released.release_reason.value == "released"
+    assert released.release_reason.value == "session-lost"
+    assert not released.has_statement
 
 
 def test_killed_server_is_released_after_its_window(lab, server):
@@ -189,7 +191,7 @@ def test_stdio_custody_id_is_the_session(lab, server):
 
 
 # The probe: `labctl -c CFG mcp` in a fresh interpreter, whose fake
-# transport claims a board; the server's exit releases it (atexit).
+# transport claims a board; the server's exit ends the claim (atexit).
 _ATEXIT_PROBE = """
 import sys
 from pathlib import Path
@@ -210,8 +212,11 @@ with patch.object(mcp_server.mcp, "run", fake_run), \\
 
 
 def test_session_exit_release_recorded_as_daemon_mcp(tmp_path):
-    """The release at server exit runs after the CLI invocation's audit
-    context has ended: it is recorded as daemon:mcp, like the sweep."""
+    """The claim's end at server exit runs after the CLI invocation's
+    audit context has ended: it is recorded as daemon:mcp, like the
+    sweep, and as session-lost (no statement), not as a release. The
+    next claimant's custody names the holder and says the state is
+    unknown."""
     import sqlite3
     from pathlib import Path
 
@@ -232,9 +237,40 @@ def test_session_exit_release_recorded_as_daemon_mcp(tmp_path):
         timeout=60,
     )
     assert proc.returncode == 0, proc.stderr
-    rows = (
-        sqlite3.connect(db)
-        .execute("SELECT actor, source FROM audit_log WHERE action = 'release'")
-        .fetchall()
+    conn = sqlite3.connect(db)
+    rows = conn.execute(
+        "SELECT action, actor, source FROM audit_log"
+        " WHERE action IN ('release', 'session_lost')"
+    ).fetchall()
+    assert rows == [("session_lost", "daemon:mcp", "daemon")]
+    [(reason, released_by, summary, functional)] = conn.execute(
+        "SELECT release_reason, released_by, release_summary,"
+        " release_functional FROM claims"
+    ).fetchall()
+    assert (reason, released_by, summary, functional) == (
+        "session-lost",
+        "system",
+        None,
+        None,
     )
-    assert rows == [("daemon:mcp", "daemon")]
+    conn.close()
+
+    from labctl.core.manager import get_manager
+
+    manager = get_manager(db)
+    claim = manager.claim_sbc(
+        sbc_name="a",
+        agent_name="next",
+        session_id="next-session",
+        session_kind="cli",
+        duration_seconds=300,
+        reason="next",
+    )
+    custody = manager.get_custody("a", claim.custody_id)
+    [holder] = custody["holders_since"]
+    assert holder["agent_name"] == "t"
+    assert holder["statement"] is None
+    assert holder["ended"] == "session-lost"
+    assert custody["warning"] == (
+        "last holder t ended without a statement (session-lost); state unknown"
+    )

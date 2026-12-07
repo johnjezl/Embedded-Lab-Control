@@ -5834,7 +5834,7 @@ def _print_claim_custody(sbc_name: str, block: dict) -> None:
         click.echo(f"  Warning: {block['warning']}")
 
 
-def _observed_text(observed) -> str:
+def _observed_text(observed: object) -> str:
     """The state labctl recorded at a release, on one line."""
     if not isinstance(observed, dict):
         return "nothing"
@@ -6040,7 +6040,7 @@ def release_cmd(
     click.echo(_recorded_line(released))
 
 
-def _recorded_line(claim) -> str:
+def _recorded_line(claim: Claim) -> str:
     """What a release recorded, on one line: the statement, then the state
     labctl knew (only the parts there are)."""
     parts = [f"functional={claim.release_functional or 'unknown'}"]

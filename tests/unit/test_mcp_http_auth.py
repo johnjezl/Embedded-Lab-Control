@@ -1193,6 +1193,10 @@ def _call(url, token, session, tool, **arguments) -> dict:
 
 
 class TestLiveHttpCustody:
+    """Custody over real HTTP: holders and identities across sessions and
+    reconnects, explicit ids, claim enforcement (unchanged), errors, a
+    client-sent ctx, the session header, the session's end."""
+
     def test_two_sessions_one_key_are_two_custody_holders(self, custody_server):
         from labctl import mcp_server
 
@@ -1274,31 +1278,6 @@ class TestLiveHttpCustody:
         refused = _call(url, BOB_KEY, session_bob, "claim_sbc", sbc_name="pi")
         assert refused["error"] == "sbc_claimed"
 
-
-class TestLiveHttpCustodyHolders:
-    """Custody holders, identities and errors over real HTTP: reconnects,
-    explicit ids across sessions, a client-sent ctx, the session header."""
-
-    def test_two_sessions_no_custody_id_are_two_holders_one_owner(self, custody_server):
-        url, manager = custody_server
-        a = _open_session(url, ALICE_KEY)
-        b = _open_session(url, ALICE_KEY)
-        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
-        claim_a = manager.get_active_claim("pi")
-        # B (same key) may release A's claim: one owner for enforcement.
-        r = _call(url, ALICE_KEY, b, "release_sbc", sbc_name="pi", functional="yes")
-        assert r["status"] == "released"
-        # B now claims: A's claim is another holder for B.
-        c = _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
-        assert c["custody"]["activity_since_your_release"] is True
-        full = _call(url, ALICE_KEY, b, "get_custody", sbc_name="pi")
-        assert full["holders_since"][-1]["custody_id"] == claim_a.custody_id
-        _call(url, ALICE_KEY, b, "release_sbc", sbc_name="pi")
-        # A reclaims: B's claim is activity for A.
-        d = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
-        assert d["custody"]["activity_since_your_release"] is True
-        assert [h["agent_name"] for h in d["custody"]["holders_since"]] == ["b"]
-
     def test_reconnect_sees_own_earlier_work_as_activity(self, custody_server):
         url, manager = custody_server
         a = _open_session(url, ALICE_KEY)
@@ -1307,6 +1286,8 @@ class TestLiveHttpCustodyHolders:
         # Same session reclaims: no activity.
         same = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
         assert same["custody"]["activity_since_your_release"] is False
+        # Small, even with the long HTTP default custody_id.
+        assert len(json.dumps(same["custody"])) < 200
         _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi")
         a2 = _open_session(url, ALICE_KEY)
         again = _call(url, ALICE_KEY, a2, "claim_sbc", sbc_name="pi", agent_name="a")
@@ -1442,3 +1423,82 @@ class TestLiveHttpCustodyHolders:
         mine = _call(url, ALICE_KEY, a, "get_custody", sbc_name="pi")
         assert mine["activity_since_your_release"] is True
         assert manager.get_active_claim("pi").custody_id == held.custody_id
+
+    def test_other_session_while_held_gets_its_own_custody(self, custody_server):
+        """A holds; B (same key) is already_claimed and sees A's claim as an
+        active holder. A's own view has no other holder."""
+        from labctl import mcp_server
+
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        b = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        result = _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
+        assert result["status"] == "already_claimed"
+        b_id = f"{mcp_server._SESSION_ID}:alice#{b}"
+        assert result["custody"] == manager.get_custody("pi", b_id)
+        assert result["custody"]["activity_since_your_release"] is True
+        assert result["custody"]["holders_since"][0]["agent_name"] == "a"
+        full = _call(url, ALICE_KEY, b, "get_custody", sbc_name="pi")
+        assert full == {"sbc_name": "pi", **manager.get_custody("pi", b_id, full=True)}
+        mine = _call(url, ALICE_KEY, a, "get_custody", sbc_name="pi")
+        assert mine["holders_since"] == []
+
+    def test_explicit_id_on_already_claimed_gets_note(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        b = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        result = _call(
+            url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", custody_id="job-b"
+        )
+        assert "not applied" in result["note"]
+        assert result["custody"] == manager.get_custody("pi", "job-b")
+
+    def test_other_user_sees_not_functional_release(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        bob = _open_session(url, BOB_KEY)
+        _call(url, BOB_KEY, bob, "claim_sbc", sbc_name="pi", agent_name="bob")
+        _call(url, BOB_KEY, bob, "release_sbc", sbc_name="pi")
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi", functional="no")
+        result = _call(url, BOB_KEY, bob, "claim_sbc", sbc_name="pi", agent_name="bob")
+        custody = result["custody"]
+        assert custody["activity_since_your_release"] is True
+        assert custody["warning"] == "last holder a released it as not functional"
+        assert len(json.dumps(custody)) <= 1536
+
+    def test_server_restart_ends_session_claims_as_session_lost(self, custody_server):
+        """The server exits with alice's claim held: it ends as session-lost.
+        After the restart (a new process session), alice's next session is
+        told her claim lapsed when its session ended, and claiming again
+        reports the old holder as ended without a statement."""
+        from labctl import mcp_server
+
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        old = manager.get_active_claim("pi")
+        mcp_server._release_session_claims()  # what atexit runs
+        assert manager.get_active_claim("pi") is None
+        mcp_server._REPORTED_LAPSES.clear()
+        with patch.object(mcp_server, "_SESSION_ID", "mcp-http:1-1"):
+            a2 = _open_session(url, ALICE_KEY)
+            status, body = _raw_call(url, ALICE_KEY, a2, "get_claim", sbc_name="pi")
+            assert status == 200, body
+            content = _rpc_result(body)["content"]
+            notices = json.loads(content[1]["text"])
+            entry = notices["claim_status"]["pi"]
+            assert entry["lapsed"] is True
+            assert "because its session ended" in entry["warning"]
+            again = _call(url, ALICE_KEY, a2, "claim_sbc", sbc_name="pi")
+        mcp_server._REPORTED_LAPSES.clear()
+        assert again["status"] == "claimed"
+        [holder] = again["custody"]["holders_since"]
+        assert holder["custody_id"].startswith(old.custody_id[:8])
+        assert holder["statement"] is None
+        assert holder["ended"] == "session-lost"
+        assert again["custody"]["warning"] == (
+            "last holder a ended without a statement (session-lost); state unknown"
+        )

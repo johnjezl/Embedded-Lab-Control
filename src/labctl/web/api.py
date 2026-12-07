@@ -798,6 +798,16 @@ def _json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _release_body() -> dict | None:
+    """The release request's body as a dict: ``{}`` when it is empty,
+    None when it is something else than a JSON object sent as JSON (a
+    form, a JSON array): a release statement there would be lost."""
+    if not request.get_data(cache=True).strip():
+        return {}
+    data = request.get_json(silent=True) if request.is_json else None
+    return data if isinstance(data, dict) else None
+
+
 @api_bp.route("/claims/<sbc_name>", methods=["POST"])
 def create_claim(sbc_name: str):
     """Claim exclusive access to an SBC.
@@ -946,7 +956,9 @@ def release_claim(sbc_name: str):
     (1024), ``functional`` (``yes``/``no``/``unknown``, the default) and
     ``fingerprint`` (an object of string values: at most 32 keys and 2048
     bytes as compact JSON). An invalid one is ``400
-    invalid_release_statement`` (with ``field``) and nothing is released.
+    invalid_release_statement`` (with ``field``) and nothing is released;
+    so is a body that isn't a JSON object sent as ``application/json``
+    (``field`` ``body``). An empty body releases with no statement.
     """
     from labctl.core.models import (
         ClaimNotFoundError,
@@ -956,7 +968,19 @@ def release_claim(sbc_name: str):
         UnknownSBCError,
     )
 
-    data = _json_body()
+    data = _release_body()
+    if data is None:
+        return (
+            jsonify(
+                {
+                    "error": "invalid_release_statement",
+                    "field": "body",
+                    "message": "The body must be a JSON object sent as "
+                    "application/json (or empty). Nothing was released.",
+                }
+            ),
+            400,
+        )
     try:
         statement = ReleaseStatement(
             summary=data.get("summary"),

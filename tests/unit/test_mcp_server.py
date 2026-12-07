@@ -3093,6 +3093,128 @@ class TestMcpAtexitAndSweep:
         assert claims_env.get_active_claim("test-sbc-1") is None
         assert claims_env.get_active_claim("test-sbc-2") is not None
 
+    def test_exit_ends_claims_as_session_lost_without_statement(self, claims_env):
+        """The holder never released it: session-lost, no statement, as the
+        dead-session sweep ends a dead process's claim (#84 §2)."""
+        from labctl.core.models import ReleaseReason
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="will exit", hold="session")
+        _release_session_claims()
+        [ended] = claims_env.list_claim_history("test-sbc-1")
+        assert ended.release_reason == ReleaseReason.SESSION_LOST
+        assert ended.has_statement is False
+        assert ended.statement_dict() is None
+        assert ended.released_by == "system"
+        assert ended.lapsed
+
+    def test_next_claimant_custody_says_state_unknown(self, claims_env):
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="will exit", hold="session")
+        _release_session_claims()
+        with patch("labctl.mcp_server._SESSION_ID", "mcp-stdio:next"):
+            nxt = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="next"))
+        custody = nxt["custody"]
+        [holder] = custody["holders_since"]
+        assert holder["custody_id"] == "test-session-1"
+        assert holder["statement"] is None
+        assert holder["ended"] == "session-lost"
+        assert holder["note"] == (
+            "ended without a statement (session-lost); state unknown"
+        )
+        assert custody["warning"] == (
+            "last holder test-agent ended without a statement "
+            "(session-lost); state unknown"
+        )
+
+    def test_exit_end_is_recorded_as_session_lost_by_daemon_mcp(self, claims_env):
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="will exit")
+        _release_session_claims()
+        rows = claims_env.db.execute(
+            "SELECT action, actor, source FROM audit_log"
+            " WHERE action IN ('release', 'session_lost')"
+        )
+        assert [(r["action"], r["actor"], r["source"]) for r in rows] == [
+            ("session_lost", "daemon:mcp", "daemon")
+        ]
+
+    def test_exit_end_counts_as_session_lost_in_metrics(self, claims_env):
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="will exit")
+        _release_session_claims()
+        metrics = claims_env.get_claim_metrics()
+        assert metrics["session_lost"] == 1
+        assert metrics["released"] == 0
+
+    def test_exit_leaves_a_claim_past_its_deadline_to_the_sweep(self, claims_env):
+        """A claim already past its deadline expired: the sweep records it
+        as expired, not as session-lost."""
+        from labctl.core import timeutil
+        from labctl.core.models import ReleaseReason
+        from labctl.mcp_server import _release_session_claims, claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="ran out")
+        claims_env.db.execute_modify(
+            "UPDATE claims SET expires_at = ?",
+            (timeutil.to_db(timeutil.now() - timedelta(minutes=1)),),
+        )
+        _release_session_claims()
+        claims_env.expire_stale_claims(grace_seconds=0)
+        [ended] = claims_env.list_claim_history("test-sbc-1")
+        assert ended.release_reason == ReleaseReason.EXPIRED
+
+    def test_exit_end_lapse_notice_for_the_users_next_session(self, claims_env):
+        """Over HTTP the user's claims count as theirs from any session
+        (D015): after a restart, the user's next session is told the claim
+        ended with the old session (a lapse), not that they released it."""
+        from labctl import mcp_server
+        from labctl.mcp_server import _claim_notices, _release_session_claims
+
+        mcp_server._REPORTED_LAPSES.clear()
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            mcp_server.claim_sbc(sbc_name="test-sbc-1", reason="alice")
+            _release_session_claims()
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:2-2"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            notices = _claim_notices(["test-sbc-1"])
+            elsewhere = _claim_notices([])
+        entry = notices["claim_status"]["test-sbc-1"]
+        assert entry["held"] is False and entry["lapsed"] is True
+        assert "because its session ended" in entry["warning"]
+        assert "no longer protected" in entry["warning"]
+        assert notices["claim_warnings"] == [entry["warning"]]
+        assert elsewhere == {}  # reported once outside its board
+        mcp_server._REPORTED_LAPSES.clear()
+
+    def test_exit_end_no_lapse_notice_for_other_users(self, claims_env):
+        from labctl import mcp_server
+        from labctl.mcp_server import _claim_notices, _release_session_claims
+
+        mcp_server._REPORTED_LAPSES.clear()
+        with (
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            mcp_server.claim_sbc(sbc_name="test-sbc-1", reason="alice")
+            _release_session_claims()
+        with (
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:2-2"),
+            patch("labctl.mcp_server._authenticated_user", return_value="bob"),
+        ):
+            assert _claim_notices(["test-sbc-1"]) == {}
+        mcp_server._REPORTED_LAPSES.clear()
+
 
 class TestMcpClaimMetricsResource:
     """Tests for lab://claims/metrics MCP resource."""
