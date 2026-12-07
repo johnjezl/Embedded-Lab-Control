@@ -32,6 +32,11 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional
 
 from labctl.core import timeutil
 
+#: How long activity events are kept, in days. prune_old_events deletes
+#: older ones; the claim sweep runs it with this default. Custody
+#: (labctl.core.custody) can't see past it.
+ACTIVITY_RETENTION_DAYS = 30
+
 if TYPE_CHECKING:
     from labctl.core.database import Database
 
@@ -222,7 +227,9 @@ def query_events(
     return [row_to_event_dict(r) for r in db.execute(sql, tuple(params))]
 
 
-def prune_old_events(db: "Database", *, older_than_days: int = 30) -> int:
+def prune_old_events(
+    db: "Database", *, older_than_days: int = ACTIVITY_RETENTION_DAYS
+) -> int:
     """Delete audit events older than the given retention window."""
     cutoff = timeutil.to_db_ms(timeutil.now() - timedelta(days=int(older_than_days)))
     return db.execute_modify(
