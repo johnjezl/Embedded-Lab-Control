@@ -345,7 +345,12 @@ is `400 "invalid_release_statement"` with `field`, and nothing is
 released) and answers with `statement` and `observed`. `GET
 /api/claims/<name>/custody?custody_id=&since=` is the full record
 (`404` unknown board, `400` `invalid_since`/`invalid_custody_id`).
-Custody shows only activity recorded through labctl.
+Custody shows only activity recorded through labctl. Both `POST`s read
+the body as JSON whatever its content type (so `curl -d '{...}'`
+works); an empty body, `null` or `{}` means no fields, and a body that
+isn't a JSON object is `400` (`"invalid_request"` on a claim,
+`"invalid_release_statement"` on a release, both with `field: "body"`)
+and changes nothing.
 
 Not checked: reading (every `GET`), the web serial console, health
 checks, and the claims endpoints themselves.

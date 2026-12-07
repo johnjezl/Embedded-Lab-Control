@@ -798,14 +798,36 @@ def _json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _release_body() -> dict | None:
-    """The release request's body as a dict: ``{}`` when it is empty,
-    None when it is something else than a JSON object sent as JSON (a
-    form, a JSON array): a release statement there would be lost."""
-    if not request.get_data(cache=True).strip():
+def _claim_request_body() -> dict | None:
+    """The body of a claim or release request (#85), one rule for both.
+
+    It is parsed as JSON whatever its content type (curl's ``-d`` sends
+    JSON as a form). An empty body, ``null`` or ``{}`` gives ``{}``: no
+    fields. Anything else that isn't a JSON object (a form, a JSON array,
+    text) gives None: the caller refuses it, so the fields in it (a
+    custody_id, a release statement) are never silently dropped."""
+    raw = request.get_data(cache=True).strip()
+    if not raw:
         return {}
-    data = request.get_json(silent=True) if request.is_json else None
+    data = request.get_json(force=True, silent=True)
+    if data is None:
+        return {} if raw == b"null" else None
     return data if isinstance(data, dict) else None
+
+
+def _body_not_an_object(error: str, nothing_done: str):
+    """The 400 for a body _claim_request_body refuses."""
+    return (
+        jsonify(
+            {
+                "error": error,
+                "field": "body",
+                "message": "The body must be a JSON object (or empty). "
+                f"{nothing_done}",
+            }
+        ),
+        400,
+    )
 
 
 @api_bp.route("/claims/<sbc_name>", methods=["POST"])
@@ -819,6 +841,10 @@ def create_claim(sbc_name: str):
     default: its activity-log actor, ``api:<user>``). It grants no claim
     rights. The response's ``custody`` says what labctl recorded about
     the board since that identity's last claim on it ended.
+
+    The body is read as JSON whatever its content type; empty, ``null``
+    or ``{}`` means the defaults. A body that isn't a JSON object is
+    ``400 invalid_request`` (``field`` ``body``) and nothing is claimed.
     """
     from labctl.actuators.runtime import ChannelBusyError
     from labctl.core.models import (
@@ -828,7 +854,9 @@ def create_claim(sbc_name: str):
         validate_custody_id,
     )
 
-    data = _json_body()
+    data = _claim_request_body()
+    if data is None:
+        return _body_not_an_object("invalid_request", "Nothing was claimed.")
     # Checked first: an invalid custody_id claims nothing.
     try:
         custody_id = validate_custody_id(data.get("custody_id"))
@@ -957,8 +985,9 @@ def release_claim(sbc_name: str):
     ``fingerprint`` (an object of string values: at most 32 keys and 2048
     bytes as compact JSON). An invalid one is ``400
     invalid_release_statement`` (with ``field``) and nothing is released;
-    so is a body that isn't a JSON object sent as ``application/json``
-    (``field`` ``body``). An empty body releases with no statement.
+    so is a body that isn't a JSON object (``field`` ``body``). The body
+    is read as JSON whatever its content type; empty, ``null`` or ``{}``
+    releases with no statement.
     """
     from labctl.core.models import (
         ClaimNotFoundError,
@@ -968,19 +997,9 @@ def release_claim(sbc_name: str):
         UnknownSBCError,
     )
 
-    data = _release_body()
+    data = _claim_request_body()
     if data is None:
-        return (
-            jsonify(
-                {
-                    "error": "invalid_release_statement",
-                    "field": "body",
-                    "message": "The body must be a JSON object sent as "
-                    "application/json (or empty). Nothing was released.",
-                }
-            ),
-            400,
-        )
+        return _body_not_an_object("invalid_release_statement", "Nothing was released.")
     try:
         statement = ReleaseStatement(
             summary=data.get("summary"),

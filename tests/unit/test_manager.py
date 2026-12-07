@@ -2402,3 +2402,188 @@ class TestOneLinkParser:
             "a",
             "b",
         ]
+
+
+class TestEndSessionClaims:
+    """ResourceManager.end_session_claims: an exiting MCP server's open
+    claims end as session-lost, with no release statement."""
+
+    @staticmethod
+    def _claim(manager, session, sbc="pi", kind="mcp-stdio", owner=None):
+        return manager.claim_sbc(
+            sbc_name=sbc,
+            agent_name="t",
+            session_id=session,
+            session_kind=kind,
+            duration_seconds=600,
+            reason="r",
+            owner=owner,
+        )
+
+    @staticmethod
+    def _past_deadline(manager, claim, seconds):
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        manager.db.execute_modify(
+            "UPDATE claims SET expires_at = ? WHERE id = ?",
+            (
+                manager._fmt_ts(timeutil.now() - timedelta(seconds=seconds)),
+                claim.id,
+            ),
+        )
+
+    def test_returns_the_ended_claims_as_stored(self, manager):
+        from labctl.core.models import Claim
+
+        manager.create_sbc(name="pi")
+        claim = self._claim(manager, "mcp-stdio:1-1")
+        [ended] = manager.end_session_claims("mcp-stdio:1-1")
+        assert isinstance(ended, Claim)
+        assert ended.id == claim.id
+        assert ended.sbc_name == "pi"
+        assert ended.release_reason == ReleaseReason.SESSION_LOST
+        assert ended.released_by == "system"
+        assert ended.released_at is not None
+        assert not ended.has_statement
+        assert ended.statement_dict() is None
+        assert manager.get_open_claim("pi") is None
+        rows = manager.db.execute(
+            "SELECT action, entity_name FROM audit_log"
+            " WHERE action IN ('release', 'session_lost')"
+        )
+        assert [(r["action"], r["entity_name"]) for r in rows] == [
+            ("session_lost", "pi")
+        ]
+
+    def test_nothing_open_returns_empty(self, manager):
+        manager.create_sbc(name="pi")
+        assert manager.end_session_claims("mcp-stdio:1-1") == []
+
+    def test_per_user_sessions_included(self, manager):
+        manager.create_sbc(name="pi")
+        manager.create_sbc(name="pj")
+        self._claim(manager, "mcp-http:1-1:alice", kind="mcp-http", owner="alice")
+        self._claim(manager, "mcp-http:1-1:bob", "pj", kind="mcp-http", owner="bob")
+        ended = manager.end_session_claims("mcp-http:1-1")
+        assert sorted(c.sbc_name for c in ended) == ["pi", "pj"]
+        assert {c.release_reason for c in ended} == {ReleaseReason.SESSION_LOST}
+
+    def test_other_sessions_sharing_a_prefix_untouched(self, manager):
+        manager.create_sbc(name="pi")
+        manager.create_sbc(name="pj")
+        manager.create_sbc(name="pk")
+        self._claim(manager, "mcp-stdio:1-10", "pi")  # another epoch
+        self._claim(manager, "mcp-http:1-1x:alice", "pj", kind="mcp-http")
+        self._claim(manager, "mcp-stdio:1-1", "pk")
+        ended = manager.end_session_claims("mcp-stdio:1-1")
+        assert [c.sbc_name for c in ended] == ["pk"]
+        assert manager.end_session_claims("mcp-http:1-1") == []
+        assert manager.get_active_claim("pi") is not None
+        assert manager.get_active_claim("pj") is not None
+
+    def test_like_wildcards_are_literal(self, manager):
+        manager.create_sbc(name="pi")
+        manager.create_sbc(name="pj")
+        self._claim(manager, "mcp-http:1-1x:alice", kind="mcp-http", owner="alice")
+        assert manager.end_session_claims("mcp-http:1-1_") == []
+        assert manager.end_session_claims("mcp-http:1-1%") == []
+        assert manager.end_session_claims("mcp-http:%") == []
+        assert manager.get_active_claim("pi") is not None
+        # A session ID that really has them is matched as written.
+        self._claim(manager, "mcp-stdio:a_b%c", "pj")
+        assert manager.end_session_claims("mcp-stdio:a_b%c")[0].sbc_name == "pj"
+        assert manager.get_active_claim("pi") is not None
+
+    def test_claim_past_its_deadline_is_left_to_the_sweep(self, manager):
+        """Even inside the grace period: it expired, and is recorded so."""
+        manager.create_sbc(name="pi")
+        claim = self._claim(manager, "mcp-stdio:5-5")
+        self._past_deadline(manager, claim, 5)
+        assert manager.end_session_claims("mcp-stdio:5-5") == []
+        assert manager.expire_stale_claims(grace_seconds=60) == 0
+        assert manager.expire_stale_claims(grace_seconds=0) == 1
+        [ended] = manager.list_claim_history("pi")
+        assert ended.release_reason == ReleaseReason.EXPIRED
+
+    def test_race_with_release_claim_one_outcome(self, manager):
+        """The holder's release and the exit's end race: exactly one wins,
+        and exactly one event records it."""
+        import threading
+
+        from labctl.core.models import ReleaseStatement
+
+        manager.create_sbc(name="pi")
+        rounds = 15
+        for _ in range(rounds):
+            self._claim(manager, "mcp-stdio:5-5")
+            results = {}
+            barrier = threading.Barrier(2)
+
+            def release():
+                barrier.wait()
+                try:
+                    manager.release_claim(
+                        "pi",
+                        "mcp-stdio:5-5",
+                        statement=ReleaseStatement(summary="s", functional="yes"),
+                    )
+                    results["release"] = True
+                except ClaimNotFoundError:
+                    results["release"] = False
+
+            def end():
+                barrier.wait()
+                results["end"] = manager.end_session_claims("mcp-stdio:5-5")
+
+            threads = [threading.Thread(target=release), threading.Thread(target=end)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            assert manager.get_open_claim("pi") is None
+            last = manager.list_claim_history("pi")[0]
+            if results["release"]:
+                assert results["end"] == []
+                assert last.release_reason == ReleaseReason.RELEASED
+                assert last.has_statement
+            else:
+                assert [c.id for c in results["end"]] == [last.id]
+                assert last.release_reason == ReleaseReason.SESSION_LOST
+        rows = manager.db.execute(
+            "SELECT COUNT(*) AS n FROM audit_log"
+            " WHERE action IN ('release', 'session_lost')"
+        )
+        assert rows[0]["n"] == rounds
+
+    def test_race_with_expiry_sweep_disjoint(self, manager):
+        import threading
+
+        manager.create_sbc(name="pi")
+        manager.create_sbc(name="pj")
+        self._claim(manager, "mcp-stdio:5-5", "pi")
+        stale = self._claim(manager, "mcp-stdio:5-5", "pj")
+        self._past_deadline(manager, stale, 600)
+        barrier = threading.Barrier(2)
+        out = {}
+
+        def sweep():
+            barrier.wait()
+            out["sweep"] = manager.expire_stale_claims(grace_seconds=0)
+
+        def end():
+            barrier.wait()
+            out["end"] = manager.end_session_claims("mcp-stdio:5-5")
+
+        threads = [threading.Thread(target=sweep), threading.Thread(target=end)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        assert out["sweep"] == 1
+        assert [c.sbc_name for c in out["end"]] == ["pi"]
+        [pj] = manager.list_claim_history("pj")
+        assert pj.release_reason == ReleaseReason.EXPIRED
+        [pi] = manager.list_claim_history("pi")
+        assert pi.release_reason == ReleaseReason.SESSION_LOST

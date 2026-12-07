@@ -1469,11 +1469,32 @@ class TestLiveHttpCustody:
         assert custody["warning"] == "last holder a released it as not functional"
         assert len(json.dumps(custody)) <= 1536
 
-    def test_server_restart_ends_session_claims_as_session_lost(self, custody_server):
-        """The server exits with alice's claim held: it ends as session-lost.
-        After the restart (a new process session), alice's next session is
-        told her claim lapsed when its session ended, and claiming again
-        reports the old holder as ended without a statement."""
+    def test_restart_without_exit_hook_keeps_the_users_claim(self, custody_server):
+        """A SIGTERM restart runs no exit hook: alice's claim stays open,
+        and her session on the restarted server (a new process session)
+        holds it as its owner (D013): already_claimed, and she releases
+        it."""
+        from labctl import mcp_server
+
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        old = manager.get_active_claim("pi")
+        with patch.object(mcp_server, "_SESSION_ID", "mcp-http:1-1"):
+            a2 = _open_session(url, ALICE_KEY)
+            again = _call(url, ALICE_KEY, a2, "claim_sbc", sbc_name="pi")
+            assert again["status"] == "already_claimed"
+            assert manager.get_active_claim("pi").id == old.id
+            released = _call(url, ALICE_KEY, a2, "release_sbc", sbc_name="pi")
+        assert released["status"] == "released"
+        assert manager.get_active_claim("pi") is None
+
+    def test_interactive_stop_ends_session_claims_as_session_lost(self, custody_server):
+        """The server exits through its exit hook (SIGINT, a normal exit)
+        with alice's claim held: it ends as session-lost. On the next
+        server (a new process session), alice's next session is told her
+        claim lapsed when its session ended, and claiming again reports
+        the old holder as ended without a statement."""
         from labctl import mcp_server
 
         url, manager = custody_server

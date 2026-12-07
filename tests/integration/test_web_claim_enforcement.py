@@ -1117,26 +1117,45 @@ class TestRestCustody:
         assert data["field"] == field
         assert manager.get_active_claim("c") is not None
 
-    @pytest.mark.parametrize(
+    # One body rule for POST /api/claims/<sbc> and its /release: read as
+    # JSON whatever the content type; empty, null or {} means no fields;
+    # anything else that isn't a JSON object is refused.
+    _NOT_AN_OBJECT = pytest.mark.parametrize(
         "data,content_type",
         [
-            ("functional=no&summary=broke+it", "application/x-www-form-urlencoded"),
-            (json.dumps({"functional": "no"}), "application/x-www-form-urlencoded"),
-            (json.dumps({"functional": "no"}), "text/plain"),
+            ("functional=no&custody_id=x", "application/x-www-form-urlencoded"),
             (json.dumps([{"functional": "no"}]), "application/json"),
             ('"no"', "application/json"),
+            ("5", "text/plain"),
             ("not json", "application/json"),
         ],
-        ids=["form", "json-as-form", "json-as-text", "array", "string", "garbage"],
+        ids=["form", "array", "string", "number", "garbage"],
     )
-    def test_body_not_a_json_object_releases_nothing(self, lab, data, content_type):
-        """A statement in a body that isn't a JSON object sent as JSON would
-        be lost: refused, not released as functional unknown."""
+    _NO_FIELDS = pytest.mark.parametrize(
+        "data,content_type",
+        [
+            ("", None),
+            ("", "application/json"),
+            ("  ", "text/plain"),
+            ("null", "application/json"),
+            ("{}", "application/x-www-form-urlencoded"),
+            ("{}", "application/json"),
+        ],
+        ids=["empty", "empty-json", "blank-text", "null", "{}-as-form", "{}"],
+    )
+
+    @staticmethod
+    def _post(client, url, data, content_type):
+        kwargs = {"content_type": content_type} if content_type else {}
+        return client.post(url, data=data, headers=BOT, **kwargs)
+
+    @_NOT_AN_OBJECT
+    def test_release_body_not_an_object_releases_nothing(self, lab, data, content_type):
+        """A statement in it would be lost: refused, not released as
+        functional unknown."""
         client, manager = lab
         client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
-        resp = client.post(
-            "/api/claims/c/release", data=data, content_type=content_type, headers=BOT
-        )
+        resp = self._post(client, "/api/claims/c/release", data, content_type)
         assert resp.status_code == 400, resp.data
         body = resp.get_json()
         assert body["error"] == "invalid_release_statement"
@@ -1144,15 +1163,61 @@ class TestRestCustody:
         assert body["message"].endswith("Nothing was released.")
         assert manager.get_active_claim("c") is not None
 
-    @pytest.mark.parametrize("content_type", [None, "application/json", "text/plain"])
-    def test_empty_body_still_releases(self, lab, content_type):
+    @_NOT_AN_OBJECT
+    def test_claim_body_not_an_object_claims_nothing(self, lab, data, content_type):
+        client, manager = lab
+        resp = self._post(client, "/api/claims/c", data, content_type)
+        assert resp.status_code == 400, resp.data
+        body = resp.get_json()
+        assert body["error"] == "invalid_request"
+        assert body["field"] == "body"
+        assert body["message"].endswith("Nothing was claimed.")
+        assert manager.get_active_claim("c") is None
+
+    @_NO_FIELDS
+    def test_release_body_without_fields_releases(self, lab, data, content_type):
+        """As before #85 (curl -d '{}' sends a form content type)."""
         client, manager = lab
         client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
-        kwargs = {"content_type": content_type} if content_type else {}
-        resp = client.post("/api/claims/c/release", data="", headers=BOT, **kwargs)
+        resp = self._post(client, "/api/claims/c/release", data, content_type)
         assert resp.status_code == 200, resp.data
         assert resp.get_json()["statement"]["functional"] == "unknown"
         assert manager.get_active_claim("c") is None
+
+    @_NO_FIELDS
+    def test_claim_body_without_fields_uses_defaults(self, lab, data, content_type):
+        client, manager = lab
+        resp = self._post(client, "/api/claims/c", data, content_type)
+        assert resp.status_code == 201, resp.data
+        claim = manager.get_active_claim("c")
+        assert claim.custody_id == "api:bot"
+        assert claim.reason == "web claim"
+
+    @pytest.mark.parametrize(
+        "content_type", ["application/x-www-form-urlencoded", "text/plain"]
+    )
+    def test_json_object_with_other_content_type_is_applied(self, lab, content_type):
+        """curl -d '{"custody_id": ...}' without a JSON content type: the
+        fields are applied on both routes, never silently dropped."""
+        client, manager = lab
+        resp = self._post(
+            client,
+            "/api/claims/c",
+            json.dumps({"reason": "r", "custody_id": "X"}),
+            content_type,
+        )
+        assert resp.status_code == 201, resp.data
+        assert manager.get_active_claim("c").custody_id == "X"
+        resp = self._post(
+            client,
+            "/api/claims/c/release",
+            json.dumps({"functional": "no", "summary": "broke it"}),
+            content_type,
+        )
+        assert resp.status_code == 200, resp.data
+        assert resp.get_json()["statement"]["functional"] == "no"
+        [released] = manager.list_claim_history("c")
+        assert released.release_summary == "broke it"
 
     def test_get_custody_defaults_to_caller(self, lab):
         client, manager = lab

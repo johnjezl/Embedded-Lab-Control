@@ -416,3 +416,19 @@ def absent_packages(monkeypatch):
         )
 
     return block
+
+
+@pytest.fixture(autouse=True)
+def _fresh_given_custody_ids():
+    """Start and end every test with no remembered claim_sbc custody_id
+    (labctl.mcp_server._GIVEN_CUSTODY_IDS): tests share session IDs, so
+    one test's custody_id would become another's get_custody default."""
+
+    def clear():
+        mcp_server = sys.modules.get("labctl.mcp_server")
+        if mcp_server is not None:
+            mcp_server._GIVEN_CUSTODY_IDS.clear()
+
+    clear()
+    yield
+    clear()
