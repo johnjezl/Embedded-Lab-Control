@@ -1117,6 +1117,43 @@ class TestRestCustody:
         assert data["field"] == field
         assert manager.get_active_claim("c") is not None
 
+    @pytest.mark.parametrize(
+        "data,content_type",
+        [
+            ("functional=no&summary=broke+it", "application/x-www-form-urlencoded"),
+            (json.dumps({"functional": "no"}), "application/x-www-form-urlencoded"),
+            (json.dumps({"functional": "no"}), "text/plain"),
+            (json.dumps([{"functional": "no"}]), "application/json"),
+            ('"no"', "application/json"),
+            ("not json", "application/json"),
+        ],
+        ids=["form", "json-as-form", "json-as-text", "array", "string", "garbage"],
+    )
+    def test_body_not_a_json_object_releases_nothing(self, lab, data, content_type):
+        """A statement in a body that isn't a JSON object sent as JSON would
+        be lost: refused, not released as functional unknown."""
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = client.post(
+            "/api/claims/c/release", data=data, content_type=content_type, headers=BOT
+        )
+        assert resp.status_code == 400, resp.data
+        body = resp.get_json()
+        assert body["error"] == "invalid_release_statement"
+        assert body["field"] == "body"
+        assert body["message"].endswith("Nothing was released.")
+        assert manager.get_active_claim("c") is not None
+
+    @pytest.mark.parametrize("content_type", [None, "application/json", "text/plain"])
+    def test_empty_body_still_releases(self, lab, content_type):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        kwargs = {"content_type": content_type} if content_type else {}
+        resp = client.post("/api/claims/c/release", data="", headers=BOT, **kwargs)
+        assert resp.status_code == 200, resp.data
+        assert resp.get_json()["statement"]["functional"] == "unknown"
+        assert manager.get_active_claim("c") is None
+
     def test_get_custody_defaults_to_caller(self, lab):
         client, manager = lab
         client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)

@@ -4605,9 +4605,9 @@ def _session_hold_text() -> str:
         )
     return (
         "Held while this MCP session lasts: the server keeps it alive and "
-        "releases it when the session ends (if the server stops without "
-        f"releasing it, it expires {window} min later). Release it with "
-        "release_sbc when done."
+        "ends it when the session ends, with no release statement (if the "
+        f"server stops without ending it, it expires {window} min later). "
+        "Release it with release_sbc when done."
     )
 
 
@@ -5665,26 +5665,21 @@ Compile a report with:
 
 
 def _release_session_claims():
-    """Best-effort release of claims held by this MCP session on exit.
+    """End the claims this MCP process's sessions still hold, at exit.
 
-    It runs at exit (atexit), after the CLI invocation's audit context
-    has ended, so it names its own: ``daemon:mcp``, as the claim sweep
-    does."""
+    The holder never released them, so they end as ``session-lost``, as
+    the dead-session sweep ends a dead process's claims: no release
+    statement, and the next claimant's custody says the board's state is
+    unknown (#84 §2). The holder's next session is told its claim lapsed
+    (the claim notices, #73). It runs at exit (atexit), after the CLI
+    invocation's audit context has ended, so it names its own:
+    ``daemon:mcp``, as the claim sweep does. Best effort: the database
+    may be gone or locked; the claims then expire after their window."""
     with audit.activity_context("daemon:mcp", "daemon"):
         try:
-            manager = _get_manager()
-            for claim in manager.list_active_claims():
-                if _is_process_session(claim.session_id):
-                    try:
-                        manager.release_claim(claim.sbc_name, claim.session_id)
-                        logger.info(
-                            "Released claim on '%s' (session exit)",
-                            claim.sbc_name,
-                        )
-                    except Exception:
-                        pass
+            _get_manager().end_session_claims(_SESSION_ID)
         except Exception:
-            pass
+            logger.debug("Ending session claims at exit failed", exc_info=True)
 
 
 def _sweep_claims_once() -> None:

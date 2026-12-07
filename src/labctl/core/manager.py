@@ -1944,6 +1944,66 @@ class ResourceManager:
             released += 1
         return released
 
+    def end_session_claims(self, session_id: str) -> list[Claim]:
+        """End the open claims of ``session_id`` as ``session-lost``.
+
+        For an MCP server that is exiting: its session ends without the
+        holder having released its claims, so they end as
+        :meth:`release_dead_sessions` ends a dead process's claims: no
+        release statement (#84 §2: the next claimant is told the state is
+        unknown), ``released_by`` ``system``, and one ``session_lost``
+        event each, recorded under the current audit actor. The session's
+        per-user sessions (``<session_id>:<user>``, authenticated HTTP)
+        are included. A claim already past its deadline is left for the
+        sweep: it expired, and is recorded so.
+
+        Returns the claims ended, as stored now.
+        """
+        now = timeutil.now()
+        ended_at = self._fmt_ts(now)  # microseconds (#84)
+        with self.db.connect() as conn:
+            self._begin_write(conn)
+            rows = conn.execute(
+                """
+                SELECT c.id, c.sbc_id, c.agent_name, s.name AS sbc_name
+                FROM claims c JOIN sbcs s ON s.id = c.sbc_id
+                WHERE c.released_at IS NULL
+                  AND c.expires_at >= ?
+                  AND (c.session_id = ?
+                       OR substr(c.session_id, 1, length(?) + 1) = ? || ':')
+                """,
+                (ended_at, session_id, session_id, session_id),
+            ).fetchall()
+            ended = []
+            for row in rows:
+                cursor = conn.execute(
+                    """
+                    UPDATE claims
+                    SET released_at = ?,
+                        release_reason = ?,
+                        released_by = 'system'
+                    WHERE id = ? AND released_at IS NULL
+                    """,
+                    (ended_at, ReleaseReason.SESSION_LOST.value, row["id"]),
+                )
+                if cursor.rowcount:
+                    ended.append(row)
+        for row in ended:
+            logger.info(
+                "Released claim on '%s' (session %s ended)",
+                row["sbc_name"],
+                session_id,
+            )
+            self._audit_log(
+                "session_lost",
+                "sbc",
+                row["sbc_id"],
+                row["sbc_name"],
+                f"Session {session_id} ended, claim released "
+                f"(was held by {row['agent_name']})",
+            )
+        return [self._get_claim_by_id(row["id"]) for row in ended]
+
     def prune_released_claims(self, older_than_days: int = 30) -> int:
         """Delete released claim rows older than the retention threshold.
 

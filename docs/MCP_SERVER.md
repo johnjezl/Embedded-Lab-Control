@@ -542,7 +542,7 @@ it has none. The result names the board it came from.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)) |
+| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)) |
 | `release_sbc` | `sbc_name`, `summary`, `functional_state`, `functional` (`yes`/`no`/`unknown`), `fingerprint` (all optional) | Release your claim (this session, or your user over authenticated HTTP), with a release statement for the next holder ([below](#custody)). The result adds `statement` and `observed` |
 | `renew_sbc_claim` | `sbc_name`, `duration_minutes` | Extend an active claim's deadline. A session claim is only heartbeated: `duration_minutes` is not applied (the result's `note` says so) |
 | `list_claims` | — | List all active claims across the lab |
@@ -639,8 +639,11 @@ long as the MCP session lasts, however far apart its calls are:
 
 - **stdio**: the server heartbeats the session's claims every 30 s while
   it serves its client. When the client goes away (the agent exits or is
-  killed, closing the server's stdin), the server exits and releases
-  them. If the server itself dies without releasing them (killed, or
+  killed, closing the server's stdin), the server exits and ends
+  them as `session-lost`: the holder made no release statement, so the
+  next claimant's custody says the board's state is unknown
+  ([below](#custody)), and the holder's next session (the same user
+  over HTTP) gets a lapse warning. If the server itself dies without releasing them (killed, or
   crashed), they expire `claims.session_timeout_minutes` after its last
   heartbeat, like any claim whose session is gone: a process that looks
   gone may only be in another PID namespace (a container sharing the
@@ -652,8 +655,10 @@ long as the MCP session lasts, however far apart its calls are:
   every tool call by the claim's user, of any kind (`get_claim`,
   `list_claims` included), heartbeats it. It expires
   `claims.session_timeout_minutes` (default 30) after the user's last
-  call. Like every claim made through it, the server releases it when it
-  shuts down cleanly (a restart, e.g. by `update.sh`, ends the session).
+  call. Like every claim made through it, the server ends it (as
+  `session-lost`, as above) when it shuts down cleanly (a restart, e.g.
+  by `update.sh`, ends the session); the user's next session is told the
+  claim lapsed.
 
 A session claim's `duration_seconds` is that heartbeat window, so
 `lab://claims`, `labctl claims list`, the dashboard and the SBC page show
@@ -730,8 +735,12 @@ and actions on it (or on hardware it shares) outside their claims.
   without such a claim, or when it is older than the history kept:
   assume anything happened); with activity also `holders_since` (at
   most 5), `actions_since`, `last_fingerprint` and a `warning` when the
-  last holder left the board broken or ended without a statement. It is
-  kept under 1.5 KB; `get_custody` has everything.
+  last holder left the board broken or ended without a statement
+  (expired, force-released, or `session-lost`: its server exited or died
+  with the claim held). It is kept under 1.5 KB: a long holder
+  `custody_id` is shortened there, keeping its start and its last 16
+  bytes with a "…" between; `get_custody` has everything, ids in
+  full.
 - **Release statement.** `release_sbc` takes `summary` (at most 2048
   bytes), `functional_state` (what the board does at power-on, 1024),
   `functional` (`yes`, `no` or `unknown`, the default) and `fingerprint`

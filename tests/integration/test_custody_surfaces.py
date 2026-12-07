@@ -19,7 +19,7 @@ from labctl.core.config import load_config
 from labctl.core.manager import get_manager
 from labctl.core.models import PlugType, ReleaseStatement
 from labctl.web.app import create_app
-from tests.integration.test_web_claim_enforcement import BOT, OP, _make
+from tests.integration.test_web_claim_enforcement import BOT, BOT2, OP, _make
 
 pytest.importorskip("mcp")
 
@@ -366,18 +366,18 @@ class TestExpiredSeenEverywhere:
 # ---------------------------------------------------------- agreement
 
 
-def _three_surfaces(manager, cfg, custody_id, since=None):
+def _three_surfaces(manager, cfg, custody_id, since=None, sbc="a"):
     kw = {"custody_id": custody_id}
     if since:
         kw["since"] = since
-    via_mcp = _call_mcp(manager, cfg, "get_custody", sbc_name="a", **kw)
-    args = ["custody", "a", "--json", "--custody-id", custody_id]
+    via_mcp = _call_mcp(manager, cfg, "get_custody", sbc_name=sbc, **kw)
+    args = ["custody", sbc, "--json", "--custody-id", custody_id]
     if since:
         args += ["--since", since]
     res = _run_cli(cfg, *args)
     assert res.exit_code == 0, res.output
     via_cli = json.loads(res.output)
-    resp = _rest_client(cfg).get("/api/claims/a/custody", query_string=kw)
+    resp = _rest_client(cfg).get(f"/api/claims/{sbc}/custody", query_string=kw)
     assert resp.status_code == 200
     via_rest = resp.get_json()
     return via_mcp, via_cli, via_rest
@@ -609,3 +609,188 @@ class TestSizeOnClaimSurfaces:
         res = _run_cli(cfg, "claim", "c", "-r", "x", "--custody-id", "T")
         assert res.exit_code == 0, res.output
         assert "+3 more holder(s)" in res.output
+
+
+class TestSessionExitEnd:
+    """An MCP server's exit ends its session's claims as session-lost: the
+    holder made no statement, so every surface tells the next claimant
+    the state is unknown."""
+
+    def _exit_with_claim(self, manager, cfg):
+        from labctl import mcp_server
+
+        session = "mcp-stdio:exiting"
+        r = _call_mcp(
+            manager,
+            cfg,
+            "claim_sbc",
+            session=session,
+            sbc_name="c",
+            agent_name="exiting",
+            hold="session",
+        )
+        assert r["status"] == "claimed", r
+        p = _mcp_patches(manager, cfg, session)
+        with p[0], p[1], p[2], p[3], p[4]:
+            mcp_server._release_session_claims()
+        assert manager.get_active_claim("c") is None
+        return session
+
+    def test_next_claimant_is_warned_on_every_surface(self, env):
+        manager, cfg = env
+        session = self._exit_with_claim(manager, cfg)
+        expected = "ended without a statement (session-lost); state unknown"
+        nxt = _call_mcp(
+            manager, cfg, "claim_sbc", session="mcp-stdio:next", sbc_name="c"
+        )
+        [holder] = nxt["custody"]["holders_since"]
+        assert holder["custody_id"] == session
+        assert holder["statement"] is None
+        assert holder["ended"] == "session-lost"
+        assert nxt["custody"]["warning"] == f"last holder exiting {expected}"
+        _call_mcp(manager, cfg, "release_sbc", session="mcp-stdio:next", sbc_name="c")
+        m, c, r = _three_surfaces(manager, cfg, "someone-else", sbc="c")
+        assert m == c == r
+        assert [h["ended"] for h in m["holders_since"]] == ["released", "session-lost"]
+        assert m["holders_since"][1]["note"] == expected
+
+    def test_recorded_as_session_lost_by_daemon_mcp(self, env):
+        manager, cfg = env
+        self._exit_with_claim(manager, cfg)
+        rows = manager.db.execute(
+            "SELECT action, actor, source FROM audit_log"
+            " WHERE action IN ('release', 'session_lost')"
+        )
+        assert [(r["action"], r["actor"], r["source"]) for r in rows] == [
+            ("session_lost", "daemon:mcp", "daemon")
+        ]
+        # The claim's end is not an action on the board.
+        full = manager.get_custody("c", "someone-else", full=True)
+        assert all(a["actor"] != "daemon:mcp" for a in full["actions_since"])
+
+    def test_cli_claims_stats_count_session_lost(self, env):
+        manager, cfg = env
+        self._exit_with_claim(manager, cfg)
+        res = _run_cli(cfg, "claims", "stats")
+        assert res.exit_code == 0, res.output
+        assert "Session-lost:   1" in res.output
+
+
+class TestRestReleaseBody:
+    def test_statement_not_sent_as_json_is_refused(self, env):
+        manager, cfg = env
+        client = _rest_client(cfg)
+        assert client.post("/api/claims/c", json={"reason": "r"}).status_code == 201
+        resp = client.post(
+            "/api/claims/c/release",
+            data=json.dumps({"functional": "no", "summary": "broke it"}),
+            content_type="application/x-www-form-urlencoded",
+        )
+        assert resp.status_code == 400, resp.data
+        assert resp.get_json()["error"] == "invalid_release_statement"
+        assert manager.get_active_claim("c") is not None
+
+
+class TestMoreInputs:
+    @pytest.mark.parametrize("bad", [5, ["x"], {"a": 1}, True])
+    def test_mcp_get_custody_non_string_custody_id(self, env, bad):
+        manager, cfg = env
+        r = _call_mcp(manager, cfg, "get_custody", sbc_name="c", custody_id=bad)
+        assert r.get("error") == "invalid_custody_id", r
+
+    def test_functional_is_case_insensitive_everywhere(self, env):
+        manager, cfg = env
+        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
+        rel = _call_mcp(manager, cfg, "release_sbc", sbc_name="c", functional="YES")
+        assert rel["statement"]["functional"] == "yes", rel
+        client = _rest_client(cfg)
+        client.post("/api/claims/c", json={"reason": "r"})
+        resp = client.post("/api/claims/c/release", json={"functional": "No"})
+        assert resp.get_json()["statement"]["functional"] == "no", resp.data
+        assert _run_cli(cfg, "claim", "c", "-r", "x").exit_code == 0
+        res = _run_cli(cfg, "release", "c", "--functional", "UNKNOWN")
+        assert res.exit_code == 0, res.output
+        assert "functional=unknown" in res.output
+
+    @pytest.mark.parametrize("since", ["yesterday", "2026-13-01T00:00:00Z", ""])
+    def test_invalid_since_every_surface(self, env, since):
+        manager, cfg = env
+        r = _call_mcp(manager, cfg, "get_custody", sbc_name="c", since=since)
+        rest = _rest_client(cfg).get(
+            "/api/claims/c/custody", query_string={"since": since}
+        )
+        res = _run_cli(cfg, "custody", "c", "--since", since)
+        if since == "":
+            # A blank since means the same on every surface.
+            ok = ("error" not in r, rest.status_code == 200, res.exit_code == 0)
+            assert len(set(ok)) == 1, (r, rest.data, res.output)
+            return
+        assert r["error"] == "invalid_since"
+        assert rest.status_code == 400
+        assert rest.get_json()["error"] == "invalid_since"
+        assert res.exit_code == 2
+
+
+class TestIdentityAgreement:
+    def test_padded_custody_id_is_one_identity_everywhere(self, env):
+        manager, cfg = env
+        r = _call_mcp(
+            manager,
+            cfg,
+            "claim_sbc",
+            sbc_name="c",
+            duration_minutes=5,
+            custody_id="  task-7  ",
+        )
+        assert r["claim"]["custody_id"] == "task-7"
+        _call_mcp(manager, cfg, "release_sbc", sbc_name="c", functional="yes")
+        m, c, rr = _three_surfaces(manager, cfg, "  task-7  ", sbc="c")
+        assert m == c == rr
+        assert m["activity_since_your_release"] is False, m
+
+    def test_zero_width_custody_id_lookup_agrees(self, env):
+        manager, cfg = env
+        m, c, rr = _three_surfaces(manager, cfg, "a\u200bb", sbc="c")
+        assert m == c == rr
+
+    def test_agree_with_active_foreign_claim_and_cli_action(self, env):
+        manager, cfg = env
+        _call_mcp(
+            manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5, custody_id="T"
+        )
+        _call_mcp(manager, cfg, "release_sbc", sbc_name="c", summary="done")
+        with audit.activity_context("cli:bob", "cli"):
+            manager.update_sbc(manager.get_sbc_by_name("c").id, description="moved")
+        _call_mcp(
+            manager,
+            cfg,
+            "claim_sbc",
+            session="mcp-stdio:other",
+            sbc_name="c",
+            duration_minutes=5,
+        )
+        m, c, rr = _three_surfaces(manager, cfg, "T", sbc="c")
+        assert m == c == rr
+        assert m["activity_since_your_release"] is True
+        assert m["holders_since"][0]["ended"] == "active"
+
+
+class TestRestReleaseRoles:
+    def test_other_agent_cannot_release_with_statement(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post("/api/claims/d", json={"reason": "r"}, headers=BOT)
+        assert resp.status_code == 201
+        for headers in (BOT2, OP):  # release is the claimant's alone
+            resp = client.post(
+                "/api/claims/d/release", json={"functional": "no"}, headers=headers
+            )
+            assert resp.status_code == 403
+            assert manager.get_active_claim("d") is not None
+
+    def test_custody_command_records_nothing(self, env):
+        manager, cfg = env
+        before = manager.db.execute_one("SELECT COUNT(*) AS n FROM audit_log")["n"]
+        assert _run_cli(cfg, "custody", "c").exit_code == 0
+        after = manager.db.execute_one("SELECT COUNT(*) AS n FROM audit_log")["n"]
+        assert before == after
