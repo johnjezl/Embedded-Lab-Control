@@ -2509,12 +2509,15 @@ def sdwire_cat_cmd(
     host_switched = False
     cleanup_error: RuntimeError | None = None
     output: str
+    # A large file can take long enough to outlast the user's claim: keep
+    # it alive until the card is back (#79 review 6).
+    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
     try:
         if needs_switch:
             ctrl.switch_to_host()
             host_switched = True
-            time.sleep(2)
+            ctrl.wait_for_host()
         result = ctrl.read_file(
             partition=partition,
             path=target_path,
@@ -2547,8 +2550,15 @@ def sdwire_cat_cmd(
     except ValueError as e:
         if str(e) == "binary_content":
             click.echo(
-                f"Error: File is not valid UTF-8: {target_path}. "
-                "Retry with --encoding base64.",
+                (
+                    f"Error: File is not valid UTF-8: {target_path}. "
+                    "Retry with --encoding base64."
+                    if offset == 0 and length is None
+                    else f"Error: Range is not valid UTF-8: {target_path}. "
+                    "The file may be text: a range that starts or ends inside "
+                    "a UTF-8 character fails this way. Read it in parts with "
+                    "--encoding base64."
+                ),
                 err=True,
             )
         else:
@@ -2567,11 +2577,14 @@ def sdwire_cat_cmd(
         click.echo(f"Error: Read failed: {target_path}: {e}", err=True)
         sys.exit(1)
     finally:
-        if host_switched:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
+        try:
+            if host_switched:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            keepalive.stop()
 
     if cleanup_error:
         click.echo(
@@ -2580,6 +2593,20 @@ def sdwire_cat_cmd(
         )
         sys.exit(1)
     click.echo(output)
+
+
+def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
+    """A started ClaimKeepalive for the user's claim on ``sbc_name``, for
+    an SD card read (sdwire cat/hash) that holds the card on the host."""
+    from labctl.core.claim_keepalive import ClaimKeepalive
+
+    return ClaimKeepalive(
+        manager,
+        sbc_name,
+        _cli_claim_actor(),
+        enabled=ctx.obj["config"].claims.enabled,
+        allowed_claim_ids=ctx.obj.get("overridden_claims", ()),
+    ).start()
 
 
 @sdwire_group.command("hash")
@@ -2664,12 +2691,15 @@ def sdwire_hash_cmd(
     host_switched = False
     cleanup_error: RuntimeError | None = None
     output: str
+    # A large file can take long enough to outlast the user's claim: keep
+    # it alive until the card is back (#79 review 6).
+    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
     try:
         if needs_switch:
             ctrl.switch_to_host()
             host_switched = True
-            time.sleep(2)
+            ctrl.wait_for_host()
         result = ctrl.hash_file(
             partition=partition,
             path=target_path,
@@ -2711,11 +2741,14 @@ def sdwire_hash_cmd(
         click.echo(f"Error: Read failed: {target_path}: {e}", err=True)
         sys.exit(1)
     finally:
-        if host_switched:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
+        try:
+            if host_switched:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            keepalive.stop()
 
     if cleanup_error:
         click.echo(

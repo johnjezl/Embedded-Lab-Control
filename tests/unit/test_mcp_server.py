@@ -3650,6 +3650,47 @@ class TestMcpSdkRegistration:
             "lab_report",
         }
 
+    def test_sdwire_cat_result_sent_once(self):
+        """sdwire_cat has no output schema, so the SDK doesn't repeat its
+        result as structured content: mcp.max_read_mb is what goes on the
+        wire (#79 review 7). Other tools keep theirs."""
+        from labctl.mcp_server import mcp
+
+        schemas = {t.name: t.output_schema for t in self._run(mcp.list_tools)}
+        assert schemas["sdwire_cat"] is None
+        assert schemas["sdwire_hash"] is not None
+
+    def test_sdwire_cat_call_has_no_structured_copy(self):
+        """Through the SDK, with claim notices: one copy of the result (the
+        first block), the notices as the second, nothing structured."""
+        from labctl.mcp_server import mcp
+
+        notices = {"claim_status": {"test-sbc-1": {"held": True}}}
+        with (
+            patch("labctl.mcp_server._claim_notices", return_value=notices),
+            patch("labctl.mcp_server._check_claim", return_value=None),
+            patch("labctl.mcp_server._get_manager"),
+            patch("labctl.mcp_server._sdwire_read_access", return_value=(False, None)),
+            patch("labctl.mcp_server._claim_keepalive"),
+            patch("labctl.mcp_server._structured_claim_advisory", return_value=[]),
+            patch("labctl.sdwire.SDWireController") as ctrl_cls,
+        ):
+            ctrl_cls.return_value.read_file.return_value = {
+                "content": "x" * 1000,
+                "encoding": "text",
+            }
+            result = self._run(
+                mcp.call_tool,
+                "sdwire_cat",
+                {"sbc_name": "test-sbc-1", "partition": 1, "path": "/f"},
+            )
+
+        assert not result.is_error, result
+        assert result.structured_content is None
+        assert len(result.content) == 2
+        assert json.loads(result.content[0].text)["content"] == "x" * 1000
+        assert json.loads(result.content[1].text) == notices
+
     def test_every_tool_has_complete_annotations(self):
         """New tools cannot skip annotations: every hint must be explicit.
 
@@ -6181,6 +6222,65 @@ class TestSdwireLargeFiles:
 
         assert result["error"] == "path_not_found"
         self.keepalive.return_value.start.return_value.stop.assert_called_once()
+
+    @pytest.mark.parametrize("tool", ["cat", "hash"])
+    def test_keepalive_stopped_when_restore_raises_non_runtime_error(self, env, tool):
+        # A USBError (an OSError) from the switch back must not leave the
+        # keepalive renewing the claim (#79 review 6).
+        ctrl, _, _ = env
+        ctrl.read_file.return_value = {"content": "x", "encoding": "text"}
+        ctrl.hash_file.return_value = {"digest": "00"}
+        ctrl.switch_to_dut.side_effect = OSError(19, "No such device")
+
+        with pytest.raises(OSError):
+            getattr(self, f"_{tool}")(path="/f")
+
+        self.keepalive.return_value.start.return_value.stop.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "kwargs, expected",
+        [
+            ({}, "File is not valid UTF-8: /f"),
+            ({"offset": 1000, "length": 4096}, "starts or ends inside a UTF-8"),
+            ({"offset": 7}, "starts or ends inside a UTF-8"),
+        ],
+    )
+    def test_binary_content_names_a_cut_range(self, env, kwargs, expected):
+        ctrl, _, _ = env
+        ctrl.read_file.side_effect = ValueError("binary_content")
+
+        result = self._cat(path="/f", **kwargs)
+
+        assert result["error"] == "binary_content"
+        assert expected in result["message"]
+        assert "base64" in result["suggestion"]
+
+    def test_lowered_max_bytes_named_in_refusal(self, env):
+        # The refusal names the caller's max_bytes, not only the lowered one.
+        from labctl.sdwire.controller import SDWireArgumentError
+
+        ctrl, _, _ = env
+        ctrl.read_file.side_effect = SDWireArgumentError(
+            "size_limit_exceeded", "File exceeds max_bytes (5242880 > 3145728)"
+        )
+
+        result = self._cat(path="/f", max_bytes=10485760)
+
+        assert result["error"] == "size_limit_exceeded"
+        assert "max_bytes 10485760 was lowered" in result["message"]
+        assert "3145728" in result["message"]
+
+    def test_max_bytes_within_limit_not_called_lowered(self, env):
+        from labctl.sdwire.controller import SDWireArgumentError
+
+        ctrl, _, _ = env
+        ctrl.read_file.side_effect = SDWireArgumentError(
+            "size_limit_exceeded", "File exceeds max_bytes (5242880 > 1024)"
+        )
+
+        result = self._cat(path="/f", max_bytes=1024)
+
+        assert "lowered" not in result["message"]
 
     def test_hash_algorithm_unavailable_refused_before_switching(self, env):
         ctrl, _, _ = env

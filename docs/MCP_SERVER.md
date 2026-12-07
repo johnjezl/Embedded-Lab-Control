@@ -449,10 +449,11 @@ JSON-RPC message), so a newline or tab costs 3 bytes, a quote 4 and a
 non-ASCII or control character up to 7; text dense in those can be
 refused below `max_bytes`. An I/O error from the card reader is `read_failed`.
 
-The limit counts one copy of the result. The SDK sends a tool result as
-text and again as structured content, so a message on the wire can be
-about twice `mcp.max_read_mb`: still well under the 8 MiB read that
-dropped the connection, which went out at over 20 MB.
+`sdwire_cat` is registered without structured output, so its result
+goes out once, as text, and the limit is what goes on the wire (other
+tools also repeat their result as structured content). The 8 MiB read
+that dropped the connection went out at over 20 MB, as text and again
+as structured content.
 
 - To read a larger file, read it in parts: `offset` and `length` (at most
   `max_bytes`, which follows `length` when left out). The result's `size` is the whole file's, `bytes_read` is
@@ -469,7 +470,10 @@ dropped the connection, which went out at over 20 MB.
   after hashing). It takes the same `offset` and `length`, handles the
   card exactly as the other read tools do, and keeps the caller's claim
   alive from the switch to the host until the card is back (as
-  `sdwire_cat` does). md5 and sha1 are computed as non-security hashes,
+  `sdwire_cat` does). Like every tool it runs under the server's
+  hardware lock, so other tool calls wait while it hashes: a multi-GB
+  file through a slow reader takes minutes, so hash a range when that
+  matters. md5 and sha1 are computed as non-security hashes,
   so they work on FIPS-mode hosts whose Python allows that; where it
   doesn't, the error is `algorithm_unavailable`.
 
@@ -664,6 +668,8 @@ The first block (and the structured `result`) is the tool's own output,
 unchanged, so JSON stays parseable and a console capture or a file read
 off the card is never mixed with it. Clients that read only the
 structured result find the same object there as `claim_notices`.
+`sdwire_cat` has no structured result (so a large read isn't sent
+twice): its notices are only in the second block.
 
 - `claim_status`, for each board the call was about where the caller
   holds the claim or held the latest one: `held`, `hold`,

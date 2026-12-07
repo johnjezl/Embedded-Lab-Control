@@ -38,13 +38,20 @@ labctl that shares it together, and reconnect stdio MCP agents.
   an SD card partition, or a byte range of it, on the lab host (sha256,
   sha1, sha512, md5 or crc32), reading it in chunks, so a file of any size
   can be compared without reading it through `sdwire_cat`. Same card
-  handling and claim rules as the other read tools. `changed` in the
-  result is true when the file's size or mtime moved while it was hashed.
+  handling and claim rules as the other read tools; the CLI and MCP both
+  keep the caller's claim alive while it runs. `changed` in the result is
+  true when the file's size or mtime moved while it was hashed. Over MCP
+  it holds the server's hardware lock for the whole hash, as `flash_image`
+  does, so other tool calls wait for a large file.
 - `offset` / `length` on `sdwire_cat` (`--offset` / `--length` on `labctl
   sdwire cat`) read part of a file (#78). Results also carry `offset` and
   `bytes_read`; `truncated` is now true when the file goes on past what
-  was returned. Bad ranges are refused before the card is switched.
-  Over MCP, a `length` above 1 MiB needs no matching `max_bytes`.
+  was returned. A negative `offset` or `length` is refused before the
+  card is switched; an offset past the end of the file is
+  `offset_out_of_range`, found once the card is on the host. Over MCP, a
+  `length` above 1 MiB needs no matching `max_bytes`, and a text range
+  that cuts a UTF-8 character says so. A range of a file that grew since
+  it was opened reads up to `length`, not the old end.
 
 ### Changed
 
@@ -60,8 +67,10 @@ labctl that shares it together, and reconnect stdio MCP agents.
   failed` (CLI) instead of an unhandled exception. Raising `max_bytes`
   to read an 8 MiB file whole returned one ~11 MB tool result (sent
   twice, as text and structured content), which dropped Claude Code's
-  MCP connection until it was reconnected by hand. The limit counts one
-  copy as sent, escapes included. `size_limit_exceeded` now suggests
+  MCP connection until it was reconnected by hand. The limit counts the
+  result as sent, escapes included, and `sdwire_cat` no longer has
+  structured output, so the result goes out once (its claim notices are
+  only the second content block). `size_limit_exceeded` now suggests
   ranges (with base64 for text, which a part can split mid-character) or
   `sdwire_hash`. The CLI has no such limit, and reads only what the file
   holds whatever `--max-bytes` says.

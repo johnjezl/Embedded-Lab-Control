@@ -758,8 +758,10 @@ class TestSdwireReadSafety:
                     )
 
         assert result.exit_code == 0, result.output
-        # 1 s: second look for a card on the host; 2 s: settle after switching.
-        assert [c.args for c in mock_sleep.call_args_list] == [(1.0,), (2,)]
+        # 1 s: second look for a card on the host. After switching it waits
+        # for the card to be readable, not a fixed 2 s (#79 review 7).
+        assert [c.args for c in mock_sleep.call_args_list] == [(1.0,)]
+        mock_ctrl.wait_for_host.assert_called_once()
 
     @pytest.mark.parametrize(
         "block_dev,expected",
@@ -2742,6 +2744,53 @@ class TestSdwireLargeFiles:
         assert result.exit_code == 1
         assert "Error: Read failed: /f" in result.output
         ctrl.switch_to_dut.assert_called_once()
+
+    @pytest.mark.parametrize("command", ["cat", "hash"])
+    def test_claim_kept_alive_until_card_restored(self, runner, ctrl, command):
+        # A long CLI read can outlast the claim (#79 review 6).
+        keepalive = MagicMock()
+        ctrl.read_file.return_value = {"content": "x"}
+        ctrl.hash_file.return_value = {"digest": "00"}
+        seen = []
+        ctrl.switch_to_dut.side_effect = lambda: seen.append(
+            keepalive.return_value.stop.called
+        )
+
+        with patch("labctl.cli._sdwire_read_keepalive", keepalive):
+            result = self._run(runner, command)
+
+        assert result.exit_code == 0, result.output
+        keepalive.assert_called_once()
+        assert seen == [False]
+        keepalive.return_value.stop.assert_called_once()
+
+    @pytest.mark.parametrize("command", ["cat", "hash"])
+    def test_keepalive_stopped_when_restore_raises(self, runner, ctrl, command):
+        keepalive = MagicMock()
+        ctrl.read_file.return_value = {"content": "x"}
+        ctrl.hash_file.return_value = {"digest": "00"}
+        ctrl.switch_to_dut.side_effect = OSError(19, "No such device")
+
+        with patch("labctl.cli._sdwire_read_keepalive", keepalive):
+            result = self._run(runner, command)
+
+        assert result.exit_code != 0
+        keepalive.return_value.stop.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            ((), "File is not valid UTF-8: /f"),
+            (("--offset", "3"), "starts or ends inside"),
+        ],
+    )
+    def test_cat_binary_content_names_a_cut_range(self, runner, ctrl, args, expected):
+        ctrl.read_file.side_effect = ValueError("binary_content")
+
+        result = self._run(runner, "cat", *args)
+
+        assert result.exit_code == 1
+        assert expected in result.output
 
     def test_hash_refuses_powered_on_board(self, runner, ctrl, power):
         from labctl.power.base import PowerState
