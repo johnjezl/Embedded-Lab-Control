@@ -50,9 +50,9 @@ For each numbered sub-milestone item:
 │  5. Run tests - ALL must pass                               │
 │  6. Update documentation                                    │
 │  7. Update TODO status in IMPLEMENTATION.md                 │
-│  8. Report completion to user                               │
-│  9. Await user approval before staging/committing           │
-│  10. Stage and commit (only after approval)                 │
+│  8. Commit and push to the feature branch                   │
+│  9. Open (or update) the PR and report completion to user   │
+│  10. User reviews and merges                                │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -66,7 +66,7 @@ A task is NOT complete until:
 - ☐ Inline code comments added for non-obvious logic
 - ☐ IMPLEMENTATION.md TODO item marked with ✅
 - ☐ CHANGELOG.md updated with change summary
-- ☐ User has approved the changes
+- ☐ PR open with CI passing (the user approves by merging)
 
 ---
 
@@ -104,7 +104,7 @@ pytest tests/ --cov=labctl --cov-report=term-missing
 
 **Tests MUST pass before:**
 - Marking a TODO as ✅
-- Requesting commit approval
+- Pushing for review
 - Moving to next sub-milestone
 
 ### 2.4 Test File Organization
@@ -132,19 +132,16 @@ tests/
 
 ## 3. Version Control Practices
 
-### 3.1 Commit Approval Gate
+### 3.1 Commits, Pushes and Merges
 
-**CRITICAL: The agent MUST NOT stage or commit without explicit user approval.**
+The agent commits and pushes on a feature branch without asking. Merging is the user's call.
 
 Workflow:
-1. Agent completes sub-milestone
-2. Agent reports to user:
-   - Summary of changes
-   - Files modified
-   - Test results
-   - Proposed commit message
-3. Agent WAITS for user approval
-4. Only after approval: `git add -A && git commit -m "..."`
+1. Agent works on a feature branch (never directly on `main`)
+2. Agent commits as work completes, with tests, black/isort/flake8 passing
+3. Agent pushes the branch and opens (or updates) a PR
+4. Agent reports to the user: summary, files changed, test results, PR link
+5. The user reviews and merges; the agent does not merge its own PR
 
 ### 3.2 Commit Granularity
 
@@ -190,25 +187,17 @@ Milestone: M1.4
 
 ### 3.4 Branch Strategy
 
-- `main` - stable, tested code only
-- `dev` - active development (agent works here)
-- Feature branches optional for complex features
+- `main` - stable, tested code only; changes arrive through PRs
+- Feature branches - one per issue or change (agent works here)
 
 ```bash
-# Agent typically works on dev branch
-git checkout dev
-
-# Merge to main only with user approval after milestone completion
+git switch -c <type>/<short-name> origin/main
 ```
 
 ### 3.5 Push Policy
 
-**Do NOT push without user approval.**
-
-After commit approval, user will decide when to push:
-```bash
-git push origin dev
-```
+Push feature branches freely; CI must pass on the PR before it is merged.
+Never push directly to `main` unless the user asks for it.
 
 ---
 
@@ -367,7 +356,7 @@ If a bug is introduced or wrong approach taken:
 - Use `flake8` for linting
 
 ```bash
-# Before requesting commit approval
+# Before committing
 black src/ tests/
 isort src/ tests/
 flake8 src/ tests/
@@ -408,12 +397,12 @@ At natural checkpoints, report:
 - Next planned action
 - Any concerns or questions
 
-### 7.2 Requesting Approval
+### 7.2 Reporting a PR
 
-When requesting commit approval, provide:
+When a PR is ready for review, provide:
 
 ```
-## Commit Approval Request
+## Ready for review: <PR link>
 
 **Sub-milestone**: 1.4 - Basic CLI Structure
 
@@ -435,12 +424,10 @@ When requesting commit approval, provide:
 - All 12 tests passing
 - Coverage: 87%
 
-**Proposed Commit Message**:
+**Commit**:
 feat(cli): implement basic CLI structure with ports and connect commands
 
-Milestone: M1.4
-
-**Ready to commit?** Awaiting your approval.
+**CI**: passing
 ```
 
 ### 7.3 Asking Questions
@@ -455,11 +442,10 @@ When clarification is needed:
 
 At end of session or when stopping:
 
-1. Ensure working tree is clean (committed or stashed)
-2. Update `STATUS.md` with current state
-3. Note any in-progress work
-4. List next steps
-5. Push if approved
+1. Update `STATUS.md` with current state
+2. Note any in-progress work
+3. List next steps
+4. Commit and push the feature branch so the working tree is clean
 
 ---
 
@@ -472,7 +458,7 @@ Before declaring a milestone COMPLETE:
 - ☐ Documentation updated
 - ☐ CHANGELOG updated
 - ☐ Code reviewed with user
-- ☐ All commits pushed (with approval)
+- ☐ All PRs merged
 - ☐ User confirms milestone acceptance
 - ☐ Create git tag: `git tag -a vM<n>.0 -m "Milestone <n> complete"`
 
@@ -538,7 +524,7 @@ flake8 src/ tests/
 git status
 git diff --stat
 
-# Stage and commit (ONLY after approval)
+# Stage and commit (on a feature branch)
 git add -A
 git commit -m "message"
 ```
@@ -608,7 +594,7 @@ tool call.
 
 1. **Test before you commit** - All tests must pass
 2. **Document as you go** - Don't defer documentation
-3. **Never commit without approval** - Always check in first
+3. **Branch, push, PR** - Never merge your own PR; the user merges
 4. **Update TODOs immediately** - Keep IMPLEMENTATION.md current
 5. **Report blockers fast** - Don't spin on problems
 6. **Small, focused commits** - One sub-milestone per commit

@@ -16,7 +16,7 @@ Centralized management system for embedded development lab resources. Provides d
 2. Follow the TODO list in `docs/IMPLEMENTATION.md`
 3. Update TODO icons: ☐ → ✅ when complete, ⏸️ if deferred
 4. Write tests for all code
-5. **NEVER commit without user approval** - report changes and wait
+5. Work on a feature branch: commit and push freely, open a PR, and leave merging to the user
 6. Update `CHANGELOG.md` after each sub-milestone
 7. Update `STATUS.md` at session start/end
 
