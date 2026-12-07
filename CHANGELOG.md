@@ -82,6 +82,13 @@ labctl that shares it together, and reconnect stdio MCP agents.
 
 ### Fixed
 
+- `sdwire_cat` / `sdwire_hash` and `labctl sdwire cat` / `hash`: a USB
+  error (an OSError such as `usb.core.USBError`) while switching the card
+  back to the DUT is reported as `cleanup_failed` / "Failed to restore SD
+  card to DUT mode" instead of an unhandled error, so the caller learns
+  the card is still on the host (#79). The CLI `cat` / `hash` now wait
+  for the card to become readable after switching (up to 10 s, warning
+  when it doesn't) instead of a fixed 2 s.
 - Kasa on Python 3.10: the `kasa` extra now installs `tzdata`. python-kasa
   0.7.7 (the release 3.10 gets) looks up the device's time zone by a
   legacy name such as `PST8PDT`; on hosts whose system time zone database

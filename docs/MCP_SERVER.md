@@ -830,9 +830,10 @@ system-write / hardware / destructive) in
   counterparts use it to decide whether to read the card in place or
   borrow it; when the first probe finds no card they probe again 1 s
   later, since a card switched moments ago may still be initialising.
-  After switching a card to the host, the MCP tools and `sdwire host` wait
-  for it to become readable, probing every 0.5 s for up to 10 s; the CLI
-  `ls`/`cat`/`hash`/`info` wait a fixed 2 s. When a probe can't tell (no sudo
+  After switching a card to the host, the MCP tools, `sdwire host` and
+  the CLI `cat`/`hash` wait for it to become readable, probing every
+  0.5 s for up to 10 s (the CLI warns when it doesn't show up, then reads
+  anyway); the CLI `ls`/`info` wait a fixed 2 s. When a probe can't tell (no sudo
   rule for `dd`, a timeout), labctl falls back to the kernel's cached
   size, which is only refreshed when the kernel next checks the reader:
   every couple of seconds if removable-disk polling is on, otherwise not

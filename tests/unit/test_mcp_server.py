@@ -6226,16 +6226,33 @@ class TestSdwireLargeFiles:
     @pytest.mark.parametrize("tool", ["cat", "hash"])
     def test_keepalive_stopped_when_restore_raises_non_runtime_error(self, env, tool):
         # A USBError (an OSError) from the switch back must not leave the
-        # keepalive renewing the claim (#79 review 6).
+        # keepalive renewing the claim (#79 review 6), and is reported as
+        # a failed restore: the card is still on the host (#79 review 8).
         ctrl, _, _ = env
         ctrl.read_file.return_value = {"content": "x", "encoding": "text"}
         ctrl.hash_file.return_value = {"digest": "00"}
         ctrl.switch_to_dut.side_effect = OSError(19, "No such device")
 
-        with pytest.raises(OSError):
-            getattr(self, f"_{tool}")(path="/f")
+        result = getattr(self, f"_{tool}")(path="/f")
 
+        assert result["error"] == "cleanup_failed"
+        assert "No such device" in result["message"]
+        assert "prior_response" in result
         self.keepalive.return_value.start.return_value.stop.assert_called_once()
+
+    def test_length_over_limit_without_max_bytes_names_the_limit(self, env):
+        # max_bytes was never sent: the refusal doesn't quote it (#79
+        # review 8).
+        ctrl, _, _ = env
+
+        result = self._cat(path="/f", encoding="base64", length=5 * 1024 * 1024)
+
+        assert result["error"] == "size_limit_exceeded"
+        assert result["message"].startswith(
+            "length 5242880 is over this server's per-call limit (3145728"
+        )
+        assert "max_bytes" not in result["message"]
+        ctrl.switch_to_host.assert_not_called()
 
     @pytest.mark.parametrize(
         "kwargs, expected",

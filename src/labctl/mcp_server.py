@@ -1352,7 +1352,13 @@ def _sdwire_size_error(
     max_bytes when it was lowered to the limit, so the message doesn't
     quote a value the caller never sent."""
     cap = _sdwire_max_read_bytes(encoding, result_limit)
-    if requested_max_bytes is not None and requested_max_bytes != max_bytes:
+    if requested_max_bytes is None and length is not None and length > cap:
+        # max_bytes was never sent: don't quote it (#79 review 8).
+        message = (
+            f"length {length} is over this server's per-call limit ({cap} "
+            f"bytes with encoding='{encoding}')"
+        )
+    elif requested_max_bytes is not None and requested_max_bytes != max_bytes:
         message += (
             f" (max_bytes {requested_max_bytes} was lowered to this server's "
             f"limit, {max_bytes} with encoding='{encoding}')"
@@ -2875,7 +2881,7 @@ def sdwire_cat(
     if refusal:
         return refusal
     host_switched = False
-    cleanup_error: RuntimeError | None = None
+    cleanup_error: Exception | None = None
     response: str
     # Waiting for the card can take long: keep the caller's claim alive
     # from the switch until the card is back, as sdwire_hash does.
@@ -2960,15 +2966,16 @@ def sdwire_cat(
     except OSError as e:  # e.g. EIO from the card reader
         response = _sdwire_read_error("read_failed", f"Read failed: {path}: {e}")
     finally:
-        # stop() runs even when the switch back raises something other
-        # than RuntimeError (a USBError from the sdwire library): left
-        # running, the keepalive would renew the claim until the server
-        # stopped (#79 review 6).
+        # stop() runs whatever the switch back raises: left running, the
+        # keepalive would renew the claim until the server stopped (#79
+        # review 6). A USBError from the sdwire library (an OSError) is a
+        # failed restore like a RuntimeError, so the caller hears that the
+        # card is still on the host (#79 review 8).
         try:
             if host_switched:
                 try:
                     ctrl.switch_to_dut()
-                except RuntimeError as e:
+                except (RuntimeError, OSError) as e:
                     cleanup_error = e
         finally:
             keepalive.stop()
@@ -3051,7 +3058,7 @@ def sdwire_hash(
     if refusal:
         return refusal
     host_switched = False
-    cleanup_error: RuntimeError | None = None
+    cleanup_error: Exception | None = None
     response: str
     # A large file can take minutes, and the wait for the card more: keep
     # the caller's claim alive from the switch until the card is back. A
@@ -3103,15 +3110,16 @@ def sdwire_hash(
     except OSError as e:  # e.g. EIO from the card reader
         response = _sdwire_read_error("read_failed", f"Read failed: {path}: {e}")
     finally:
-        # stop() runs even when the switch back raises something other
-        # than RuntimeError (a USBError from the sdwire library): left
-        # running, the keepalive would renew the claim until the server
-        # stopped (#79 review 6).
+        # stop() runs whatever the switch back raises: left running, the
+        # keepalive would renew the claim until the server stopped (#79
+        # review 6). A USBError from the sdwire library (an OSError) is a
+        # failed restore like a RuntimeError, so the caller hears that the
+        # card is still on the host (#79 review 8).
         try:
             if host_switched:
                 try:
                     ctrl.switch_to_dut()
-                except RuntimeError as e:
+                except (RuntimeError, OSError) as e:
                     cleanup_error = e
         finally:
             keepalive.stop()

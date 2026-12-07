@@ -2507,7 +2507,7 @@ def sdwire_cat_cmd(
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
     needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
     host_switched = False
-    cleanup_error: RuntimeError | None = None
+    cleanup_error: Exception | None = None
     output: str
     # A large file can take long enough to outlast the user's claim: keep
     # it alive until the card is back (#79 review 6).
@@ -2517,7 +2517,7 @@ def sdwire_cat_cmd(
         if needs_switch:
             ctrl.switch_to_host()
             host_switched = True
-            ctrl.wait_for_host()
+            _sdwire_cli_wait_for_host(ctrl)
         result = ctrl.read_file(
             partition=partition,
             path=target_path,
@@ -2581,7 +2581,7 @@ def sdwire_cat_cmd(
             if host_switched:
                 try:
                     ctrl.switch_to_dut()
-                except RuntimeError as e:
+                except (RuntimeError, OSError) as e:  # OSError: a USBError
                     cleanup_error = e
         finally:
             keepalive.stop()
@@ -2593,6 +2593,19 @@ def sdwire_cat_cmd(
         )
         sys.exit(1)
     click.echo(output)
+
+
+def _sdwire_cli_wait_for_host(ctrl) -> None:
+    """Wait for a card just switched to the host. When it doesn't show up
+    in time, warn and read anyway: without the sudo dd rule the probe can
+    miss a card that reads fine, and a failure that follows then points
+    at the switch (#79 review 8)."""
+    if ctrl.wait_for_host() is None:
+        click.echo(
+            "Warning: SD card not readable on the host within 10 s of "
+            "switching; trying anyway",
+            err=True,
+        )
 
 
 def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
@@ -2689,7 +2702,7 @@ def sdwire_hash_cmd(
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
     needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
     host_switched = False
-    cleanup_error: RuntimeError | None = None
+    cleanup_error: Exception | None = None
     output: str
     # A large file can take long enough to outlast the user's claim: keep
     # it alive until the card is back (#79 review 6).
@@ -2699,7 +2712,7 @@ def sdwire_hash_cmd(
         if needs_switch:
             ctrl.switch_to_host()
             host_switched = True
-            ctrl.wait_for_host()
+            _sdwire_cli_wait_for_host(ctrl)
         result = ctrl.hash_file(
             partition=partition,
             path=target_path,
@@ -2745,7 +2758,7 @@ def sdwire_hash_cmd(
             if host_switched:
                 try:
                     ctrl.switch_to_dut()
-                except RuntimeError as e:
+                except (RuntimeError, OSError) as e:  # OSError: a USBError
                     cleanup_error = e
         finally:
             keepalive.stop()
