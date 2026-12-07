@@ -1066,7 +1066,8 @@ def _migrate_v16_custody(conn: sqlite3.Connection) -> None:
     have just migrated, or a pre-release build added some) and backfills
     so existing history keeps its continuity under the default rule:
     ``custody_id`` as :func:`labctl.core.models.derived_custody_id` gives
-    it, and ``release_functional = 'unknown'`` on claims their holder
+    it (``web`` claims were made by the REST API, whose actor is
+    ``api:<user>``), and ``release_functional = 'unknown'`` on claims their holder
     released (a release by a client that passed no statement says
     "unknown"). Only NULLs are filled, so running it twice changes nothing.
     A database without a claims table has nothing to migrate; a hand-made

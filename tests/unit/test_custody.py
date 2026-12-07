@@ -16,7 +16,9 @@ from labctl.core.database import get_database
 from labctl.core.manager import (
     CUSTODY_ACTIONS,
     CUSTODY_COMPACT_MAX_BYTES,
+    CUSTODY_CONFIG_ACTIONS,
     CUSTODY_IGNORED_ACTIONS,
+    CUSTODY_UNCHANGED_MAX_CHARS,
     ResourceManager,
     actor_holds_claim,
 )
@@ -1092,7 +1094,13 @@ class TestHolders:
         manager.expire_stale_claims(grace_seconds=60)
         block = _custody(manager, "me")
         assert block["activity_since_your_release"] is False
+        # Without activity the last ended claim is the caller's own: said
+        # so, which keeps the block short.
         assert block["warning"] == (
+            "your last claim ended without a statement (expired); state unknown"
+        )
+        full = _custody(manager, "me", full=True)
+        assert full["warning"] == (
             "last holder me-bot ended without a statement (expired); state unknown"
         )
 
@@ -1536,13 +1544,16 @@ class TestCompactSize:
         assert holder["custody_id"] == "bob"
 
     def test_long_agent_name_capped_in_compact_warning(self, manager, clock):
-        _claim(manager, custody="me", agent="a" * 500, seconds=60)
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        _claim(manager, session=MCP_B, custody="bob", agent="a" * 500, seconds=60)
         clock.advance(200)
         manager.expire_stale_claims(grace_seconds=60)
         compact = _custody(manager, "me")
-        assert compact["activity_since_your_release"] is False
-        assert len(compact["warning"]) < 200
-        assert ("a" * 79 + "…") in compact["warning"]
+        assert compact["activity_since_your_release"] is True
+        assert ("last holder " + "a" * 79 + "…") in compact["warning"]
         assert ("a" * 500) in _custody(manager, "me", full=True)["warning"]
 
     def test_five_holders_at_most(self, manager, clock):
@@ -1778,3 +1789,480 @@ def test_check_constraint_on_release_functional(manager):
             "UPDATE claims SET release_functional = 'maybe' WHERE id = ?",
             (claim.id,),
         )
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 (#85): fixes and the reviewer's cases
+# ---------------------------------------------------------------------------
+
+
+class TestUnchangedBlockSize:
+    """#84 §3: with no activity the compact block stays under ~200
+    characters, warning included, whatever the texts."""
+
+    def _assert_short(self, block):
+        assert block["activity_since_your_release"] is False
+        assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS, block
+
+    def test_own_non_functional_release_max_lengths(self, manager, clock):
+        _claim(manager, custody="me", agent="a" * 128)
+        clock.advance(5)
+        _release(manager, functional="no", functional_state="x" * 1024)
+        clock.advance(5)
+        block = _custody(manager, "me")
+        self._assert_short(block)
+        assert block["warning"].startswith("you released it as not functional: xx")
+
+    def test_own_non_functional_release_multibyte_state(self, manager, clock):
+        _claim(manager, custody="me", agent="😀" * 128)
+        clock.advance(5)
+        _release(manager, functional="no", functional_state="😀" * 256)
+        clock.advance(5)
+        block = _custody(manager, "me")
+        self._assert_short(block)
+        assert block["warning"].startswith("you released it as not functional")
+
+    @pytest.mark.parametrize("how", ["expired", "force-released", "session-lost"])
+    def test_own_end_without_statement(self, manager, clock, how):
+        session = "mcp-stdio:999999999-1" if how == "session-lost" else MCP_A
+        _claim(manager, session=session, custody="me", agent="a" * 128, seconds=60)
+        if how == "force-released":
+            manager.force_release_claim("pi-1", "x" * 500, released_by="b" * 200)
+        else:
+            clock.advance(500)
+            if how == "expired":
+                manager.expire_stale_claims(grace_seconds=60)
+            else:
+                assert manager.release_dead_sessions(grace_seconds=60) == 1
+        block = _custody(manager, "me")
+        self._assert_short(block)
+        assert block["warning"] == (
+            f"your last claim ended without a statement ({how}); state unknown"
+        )
+
+    def test_full_mode_keeps_the_long_text(self, manager, clock):
+        _claim(manager, custody="me", agent="a" * 128)
+        clock.advance(5)
+        _release(manager, functional="no", functional_state="x" * 1024)
+        warning = _custody(manager, "me", full=True)["warning"]
+        assert warning.startswith("last holder " + "a" * 128)
+        assert warning.endswith("x" * 119 + "…")
+
+    def test_someone_elses_claim_at_the_baseline_fits(self):
+        """A tie at the baseline can leave another holder's claim as the
+        board's last ended one: named, shortened until the block fits."""
+        from labctl.core.custody import unchanged_block
+
+        claim = Claim(
+            id=1,
+            agent_name="😀" * 128,
+            release_reason=None,
+            released_at=timeutil.now(),
+            expires_at=timeutil.now(),
+        )
+        head = {
+            "activity_since_your_release": False,
+            "baseline": timeutil.iso(timeutil.now()),
+            "history_complete": True,
+        }
+        block = unchanged_block(head, claim, timeutil.now(), yours=False)
+        assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS
+        assert block["warning"].startswith("last holder")
+
+
+class TestCascadedConfiguration:
+    """A deletion that cascades a board's configuration away records it
+    against the board, so custody sees it."""
+
+    def _bound_relay(self, m, boards=("pi-1",)):
+        a = m.create_actuator("relay", DriverName.LCUS1_SERIAL, device_path="/dev/r")
+        for i, name in enumerate(boards, start=1):
+            ch = m.add_actuator_channel(a.id, i)
+            m.create_binding(
+                m.get_sbc_by_name(name).id,
+                "reset",
+                ch.id,
+                shape_mode=ShapeMode.MOMENTARY,
+                shape_active=ChannelState.CLOSED,
+            )
+        return a
+
+    def test_deleting_an_actuator_records_each_binding_removed(self, manager):
+        a = self._bound_relay(manager, ("pi-1", "pi-2"))
+        with audit.activity_context("cli:john", "cli"):
+            assert manager.delete_actuator(a.id)
+        rows = manager.db.execute(
+            "SELECT action, entity_type, entity_name, actor FROM audit_log"
+            " WHERE action = 'delete' ORDER BY id"
+        )
+        assert [tuple(r) for r in rows] == [
+            ("delete", "binding", "pi-1:reset", "cli:john"),
+            ("delete", "binding", "pi-2:reset", "cli:john"),
+            ("delete", "actuator", "relay", "cli:john"),
+        ]
+
+    def test_deleting_the_actuator_of_a_binding_counts(self, manager, clock):
+        a = self._bound_relay(manager)
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(5)
+        with audit.activity_context("cli:john", "cli"):
+            assert manager.delete_actuator(a.id)
+        assert manager.list_bindings(sbc_id=manager.get_sbc_by_name("pi-1").id) == []
+        block = _custody(manager, "me")
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:john", "counts": {"unbind": 1}}
+        ]
+
+    def test_deleting_an_unbound_actuator_records_no_binding(self, manager):
+        a = manager.create_actuator("spare", DriverName.LCUS1_SERIAL)
+        manager.add_actuator_channel(a.id, 1)
+        assert manager.delete_actuator(a.id)
+        rows = manager.db.execute(
+            "SELECT entity_type FROM audit_log WHERE action = 'delete'"
+        )
+        assert [r[0] for r in rows] == ["actuator"]
+
+    def test_deleting_an_assigned_serial_device_is_refused(self, manager):
+        """No silent cascade: a board's port keeps its adapter."""
+        dev = manager.create_serial_device("adapter", "1-1.2")
+        sbc = manager.get_sbc_by_name("pi-1")
+        manager.assign_serial_port(
+            sbc.id, PortType.CONSOLE, "/dev/lab/adapter", serial_device_id=dev.id
+        )
+        with pytest.raises(ValueError):
+            manager.delete_serial_device(dev.id)
+        port = manager.get_serial_port(sbc.id, PortType.CONSOLE)
+        assert port is not None and port.serial_device_id == dev.id
+
+    def test_deleting_an_assigned_sdwire_device_is_refused(self, manager):
+        """No silent cascade: the board keeps its SDWire assignment."""
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
+        with pytest.raises(ValueError):
+            manager.delete_sdwire_device(sw.id)
+        assert manager.get_sbc_by_name("pi-1").sdwire.id == sw.id
+
+
+class TestConfigurationOfASharingBoard:
+    """#84 §3 counts a change to *the board's* configuration and actions
+    on hardware it shares: a sharing board's own configuration is
+    neither."""
+
+    @pytest.fixture
+    def shared(self, manager, clock):
+        for name in ("pi-1", "pi-2"):
+            sbc = manager.get_sbc_by_name(name)
+            manager.assign_power_plug(sbc.id, PlugType.KASA, "10.0.0.5", 3)
+        a = manager.create_actuator("relay", DriverName.LCUS1_SERIAL)
+        manager.add_actuator_channel(a.id, 1)
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(5)
+        return manager
+
+    def _change(self, m, name):
+        from labctl.core.models import AddressType
+
+        sbc = m.get_sbc_by_name(name)
+        ch = m.get_actuator_by_name("relay").channels[0]
+        with audit.activity_context("cli:john", "cli"):
+            m.set_network_address(sbc.id, AddressType.ETHERNET, "10.1.1.2")
+            m.update_sbc(sbc.id, description="moved")
+            b = m.create_binding(
+                sbc.id,
+                "reset",
+                ch.id,
+                shape_mode=ShapeMode.MOMENTARY,
+                shape_active=ChannelState.CLOSED,
+            )
+            m.delete_binding(b.id)
+
+    def test_sharers_configuration_not_counted(self, shared):
+        self._change(shared, "pi-2")
+        block = _custody(shared, "me", full=True)
+        assert block["actions_since"] == []
+        assert block["activity_since_your_release"] is False
+
+    def test_own_configuration_counted(self, shared):
+        self._change(shared, "pi-1")
+        assert _custody(shared, "me", full=True)["actions_since"] == [
+            {
+                "actor": "cli:john",
+                "counts": {
+                    "bind": 1,
+                    "set_network_address": 1,
+                    "unbind": 1,
+                    "update_sbc": 1,
+                },
+            }
+        ]
+
+    def test_sharers_hardware_still_counted(self, shared):
+        _act(shared, "pi-2", "cli:john", "power_off")
+        assert _custody(shared, "me")["actions_since"] == [
+            {"actor": "cli:john", "counts": {"power_off": 1}, "via": "pi-2"}
+        ]
+
+    def test_config_actions_are_a_subset(self):
+        assert CUSTODY_CONFIG_ACTIONS <= set(CUSTODY_ACTIONS)
+
+
+class TestOrderingAtTheBaseline:
+    def test_action_after_release_in_the_same_millisecond_counts(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(10)
+        clock.now = clock.now.replace(microsecond=100)
+        _release(manager)
+        clock.advance(0.0005)  # .000600: after the release, same millisecond
+        _act(manager, "pi-1", "cli:carol")
+        block = _custody(manager, "me")
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:carol", "counts": {"power_cycle": 1}}
+        ]
+
+    def test_own_action_in_the_releases_millisecond_is_dropped(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(10)
+        clock.now = clock.now.replace(microsecond=600)
+        _act(manager, "pi-1", MCP_A)  # under the claim, logged at .000
+        _release(manager)  # .000600
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+
+    def test_holders_with_identical_timestamps_newest_first(self, manager, clock):
+        """Frozen clock: the baseline release and both later claims have
+        the same timestamps; claim order on the board decides."""
+        _claim(manager, custody="me")
+        _release(manager)
+        for cid in ("x", "y"):
+            _claim(manager, session=MCP_B, custody=cid, agent=cid)
+            _release(manager, session=MCP_B)
+        clock.advance(1)
+        holders = _custody(manager, "me", full=True)["holders_since"]
+        assert [h["custody_id"] for h in holders] == ["y", "x"]
+
+    def test_claim_before_the_baseline_claim_not_listed(self, manager, clock):
+        _claim(manager, session=MCP_B, custody="early")
+        _release(manager, session=MCP_B)
+        _claim(manager, custody="me")
+        _release(manager)
+        clock.advance(1)
+        assert _custody(manager, "me", full=True)["holders_since"] == []
+
+
+class TestReviewerCases:
+    """Cases from the round 1 review, adapted."""
+
+    HTTP_ALICE = "mcp-http:1-1:alice"
+
+    def test_explicit_custody_ids_are_different_holders_same_owner(
+        self, manager, clock
+    ):
+        """Two MCP HTTP connections of one user share a claim session; with
+        the per-connection custody_id the MCP surface passes, they are two
+        holders while claim enforcement sees one owner."""
+        http = dict(session=self.HTTP_ALICE, kind="mcp-http", owner="alice")
+        _claim(manager, custody="A", **http)
+        clock.advance(5)
+        _release(manager, session=self.HTTP_ALICE, owner="alice")
+        clock.advance(5)
+        b = _claim(manager, custody="B", agent="agent-b", **http)
+        assert ClaimActor(self.HTTP_ALICE, owner="alice").holds(b)
+        assert ClaimActor("mcp-http:9-9:alice", owner="alice").holds(b)
+        _act(manager, "pi-1", self.HTTP_ALICE, "power_cycle")
+        clock.advance(5)
+        _release(manager, session=self.HTTP_ALICE, owner="alice")
+        clock.advance(5)
+        block = _custody(manager, "A")
+        assert [h["custody_id"] for h in block["holders_since"]] == ["B"]
+        assert block["actions_since"] == []  # B's cycle is B's
+
+    def test_baseline_pruned_by_the_real_sweep(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(31 * 86400)
+        manager.sweep_claims(grace_seconds=60, prune_after_days=30)
+        block = _custody(manager, "me")
+        assert block["baseline"] is None
+        assert block["history_complete"] is False
+        assert block["activity_since_your_release"] is True
+
+    def test_baseline_just_inside_the_horizon(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(30 * 86400 - 10)
+        block = _custody(manager, "me")
+        assert block["history_complete"] is True
+        assert block["activity_since_your_release"] is False
+
+    def test_outlet_echo_survives_the_sharer_moving_away(self, manager, clock):
+        for name in ("pi-1", "pi-2"):
+            sbc = manager.get_sbc_by_name(name)
+            manager.assign_power_plug(sbc.id, PlugType.KASA, "10.0.0.5", 3)
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(5)
+        _cycle(manager, "pi-2", "cli:john")
+        with audit.activity_context("cli:john", "cli"):
+            manager.assign_power_plug(
+                manager.get_sbc_by_name("pi-2").id, PlugType.KASA, "10.0.0.9", 1
+            )
+        block = _custody(manager, "me", full=True)
+        assert block["actions_since"] == [
+            {"actor": "cli:john", "counts": {"power_cycle": 1}, "via": "pi-2"}
+        ]
+
+    def test_late_sweep_then_self_reclaim(self, manager, clock):
+        c = _claim(manager, custody="me", seconds=60, agent="me-bot")
+        clock.advance(1000)
+        manager.expire_stale_claims(grace_seconds=60)
+        clock.advance(100)
+        _claim(manager, session=MCP_B, custody="me")
+        block = _custody(manager, "me")
+        assert block["baseline"] == timeutil.iso(c.expires_at)
+        assert block["activity_since_your_release"] is False
+        assert "ended without a statement (expired)" in block["warning"]
+
+    def test_reclaim_sweeps_inline(self, manager, clock):
+        c = _claim(manager, custody="me", seconds=60)
+        clock.advance(500)
+        _claim(manager, session=MCP_B, custody="me")  # replaces the expired one
+        full = _custody(manager, "me", full=True)
+        assert full["baseline"] == timeutil.iso(c.expires_at)
+        assert full["holders_since"] == []
+
+    def test_holder_action_after_its_deadline_counts(self, manager, clock):
+        _claim(manager, custody="me", seconds=60)
+        clock.advance(120)  # past the deadline, inside the grace, not swept
+        _act(manager, "pi-1", MCP_A, "power_off")
+        clock.advance(500)
+        manager.expire_stale_claims(grace_seconds=60)
+        assert _custody(manager, "me")["actions_since"] == [
+            {"actor": MCP_A, "counts": {"power_off": 1}}
+        ]
+
+    @pytest.mark.parametrize(
+        "field, limit", [("summary", 2048), ("functional_state", 1024)]
+    )
+    def test_three_byte_characters(self, field, limit):
+        ReleaseStatement(**{field: "€" * (limit // 3)})
+        with pytest.raises(InvalidReleaseStatementError):
+            ReleaseStatement(**{field: "€" * (limit // 3 + 1)})
+
+    def test_whitespace_stripped_before_measuring(self):
+        statement = ReleaseStatement(summary="   " + "a" * 2048 + "\n\n")
+        assert len(statement.summary) == 2048
+
+    def test_positional_calls_unchanged(self, manager):
+        c = manager.claim_sbc("pi-1", "bot", "mcp-stdio:5-5", "mcp-stdio", 600, "w")
+        assert c.custody_id == "mcp-stdio:5-5"
+        manager.release_claim("pi-1", "mcp-stdio:5-5")
+        manager.claim_sbc(
+            "pi-1",
+            "bot",
+            "mcp-stdio:5-5",
+            "mcp-stdio",
+            600,
+            "w",
+            None,
+            60,
+            None,
+            "fixed",
+        )
+        forced = manager.force_release_claim("pi-1", "because")
+        assert forced.release_functional is None
+        assert "statement" not in forced.to_dict()
+
+    def test_third_party_during_another_holders_claim(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(5)
+        _claim(manager, session="cli-bob@lab", kind="cli", custody="bob")
+        _act(manager, "pi-1", "cli:bob", "power_on")
+        _act(manager, "pi-1", "cli:carol", "power_off")
+        _act(manager, "pi-1", "api:dave", "power_off", result="forbidden")
+        clock.advance(5)
+        manager.release_claim("pi-1", "cli-bob@lab")
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:carol", "counts": {"power_off": 1}}
+        ]
+
+    def test_since_now_is_unchanged(self, manager, clock):
+        _act(manager, "pi-1", "cli:john", "power_on")
+        clock.advance(1)
+        block = _custody(manager, "anyone", since=timeutil.iso(timeutil.now()))
+        assert block["activity_since_your_release"] is False
+
+    def test_claims_off_actions_only(self, manager, clock):
+        t0 = timeutil.now()
+        clock.advance(10)
+        _act(manager, "pi-1", "cli:john", "power_cycle")
+        block = _custody(manager, "cli:john", since=t0)
+        assert block["holders_since"] == []
+        assert block["actions_since"] == [
+            {"actor": "cli:john", "counts": {"power_cycle": 1}}
+        ]
+
+    def test_real_v15_database_upgrades(self, tmp_path, clock):
+        """A database made by the v15 code itself (from git), with a
+        second-precision release, upgrades and reports custody."""
+        import importlib.util
+        import subprocess
+
+        repo = Path(__file__).resolve().parents[2]
+        try:
+            src = subprocess.run(
+                ["git", "-C", str(repo), "show", "033ecfc:src/labctl/core/database.py"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        except (OSError, subprocess.CalledProcessError):
+            pytest.skip("the v15 code isn't in this checkout's history")
+        module_path = tmp_path / "old_database.py"
+        module_path.write_text(src)
+        spec = importlib.util.spec_from_file_location("old_database", module_path)
+        old = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(old)
+        assert old.SCHEMA_VERSION == 15
+        path = tmp_path / "v15.db"
+        old.Database(path).initialize()
+        now = timeutil.now()
+        released = timeutil.to_db_s(now - timedelta(days=1))
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        conn.execute(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " reason, duration_seconds, acquired_at, expires_at, released_at,"
+            " release_reason, released_by)"
+            " VALUES (1, 'john', 'cli-john@lab', 'cli', 'r', 3600, ?, ?, ?,"
+            " 'released', 'john')",
+            (
+                timeutil.to_db(now - timedelta(days=1, hours=1)),
+                timeutil.to_db(now + timedelta(days=1)),
+                released,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO audit_log (action, entity_type, entity_id, entity_name,"
+            " logged_at, actor, source)"
+            " VALUES ('power_cycle', 'sbc', 1, 'pi', ?, 'web:bob', 'web')",
+            (timeutil.to_db_ms(now - timedelta(hours=2)),),
+        )
+        conn.commit()
+        conn.close()
+        m = ResourceManager(get_database(path))
+        block = m.get_custody("pi", "cli:john", full=True)
+        assert block["baseline"] == timeutil.iso(timeutil.from_db(released))
+        assert block["history_complete"] is True
+        assert block["actions_since"] == [
+            {"actor": "web:bob", "counts": {"power_cycle": 1}}
+        ]
