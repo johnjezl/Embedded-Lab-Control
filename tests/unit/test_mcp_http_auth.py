@@ -1167,8 +1167,8 @@ def _rpc_result(body: str) -> dict:
     raise AssertionError(f"no JSON-RPC result in {body!r}")
 
 
-def _call(url, token, session, tool, **arguments) -> dict:
-    """Call ``tool`` in MCP session ``session``; its JSON result."""
+def _raw_call(url, token, session, tool, **arguments):
+    """Call ``tool`` in MCP session ``session``: (HTTP status, body)."""
     status, _, body = _post(
         url,
         {
@@ -1180,6 +1180,12 @@ def _call(url, token, session, tool, **arguments) -> dict:
         token,
         session,
     )
+    return status, body
+
+
+def _call(url, token, session, tool, **arguments) -> dict:
+    """Call ``tool`` in MCP session ``session``; its JSON result."""
+    status, body = _raw_call(url, token, session, tool, **arguments)
     assert status == 200, body
     result = _rpc_result(body)
     assert not result.get("isError"), result
@@ -1267,3 +1273,143 @@ class TestLiveHttpCustody:
         _call(url, ALICE_KEY, session_a, "claim_sbc", sbc_name="pi", agent_name="a")
         refused = _call(url, BOB_KEY, session_bob, "claim_sbc", sbc_name="pi")
         assert refused["error"] == "sbc_claimed"
+
+
+class TestLiveHttpCustodyEdges:
+    """Review round 1 of #85 surfaces: more of custody over real HTTP."""
+
+    def test_two_sessions_no_custody_id_are_two_holders_one_owner(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        b = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        claim_a = manager.get_active_claim("pi")
+        # B (same key) may release A's claim: one owner for enforcement.
+        r = _call(url, ALICE_KEY, b, "release_sbc", sbc_name="pi", functional="yes")
+        assert r["status"] == "released"
+        # B now claims: A's claim is another holder for B.
+        c = _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
+        assert c["custody"]["activity_since_your_release"] is True
+        full = _call(url, ALICE_KEY, b, "get_custody", sbc_name="pi")
+        assert full["holders_since"][-1]["custody_id"] == claim_a.custody_id
+        _call(url, ALICE_KEY, b, "release_sbc", sbc_name="pi")
+        # A reclaims: B's claim is activity for A.
+        d = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        assert d["custody"]["activity_since_your_release"] is True
+        assert [h["agent_name"] for h in d["custody"]["holders_since"]] == ["b"]
+
+    def test_reconnect_sees_own_earlier_work_as_activity(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi", summary="x")
+        # Same session reclaims: no activity.
+        same = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        assert same["custody"]["activity_since_your_release"] is False
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi")
+        a2 = _open_session(url, ALICE_KEY)
+        again = _call(url, ALICE_KEY, a2, "claim_sbc", sbc_name="pi", agent_name="a")
+        assert again["custody"]["activity_since_your_release"] is True
+        assert again["custody"]["baseline"] is None
+
+    def test_explicit_custody_id_carried_across_sessions(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(
+            url,
+            ALICE_KEY,
+            a,
+            "claim_sbc",
+            sbc_name="pi",
+            agent_name="a",
+            custody_id="task-42",
+        )
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi", functional="yes")
+        a2 = _open_session(url, ALICE_KEY)
+        again = _call(
+            url,
+            ALICE_KEY,
+            a2,
+            "claim_sbc",
+            sbc_name="pi",
+            agent_name="a",
+            custody_id="task-42",
+        )
+        assert again["custody"]["activity_since_your_release"] is False
+        assert len(json.dumps(again["custody"])) < 200
+        # get_custody with the same explicit id from yet another session.
+        a3 = _open_session(url, BOB_KEY)
+        full = _call(
+            url, BOB_KEY, a3, "get_custody", sbc_name="pi", custody_id="task-42"
+        )
+        assert full["activity_since_your_release"] is False
+
+    def test_invalid_custody_id_over_http_claims_nothing(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        r = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", custody_id="x" * 129)
+        assert r["error"] == "invalid_custody_id"
+        assert manager.get_active_claim("pi") is None
+
+    def test_invalid_statement_over_http_releases_nothing(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        r = _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi", fingerprint={"k": 1})
+        assert r["error"] == "invalid_release_statement"
+        assert manager.get_active_claim("pi") is not None
+
+    def test_client_cannot_inject_ctx_argument(self, custody_server):
+        """A client passing 'ctx' must not override the injected Context."""
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        status, body = _raw_call(
+            url,
+            ALICE_KEY,
+            a,
+            "claim_sbc",
+            sbc_name="pi",
+            agent_name="a",
+            ctx="evil",
+        )
+        assert status == 200, body
+        claim = manager.get_active_claim("pi")
+        assert claim is not None
+        assert claim.custody_id.endswith(f"#{a}")
+
+    def test_tool_call_without_session_header_refused(self, custody_server):
+        url, manager = custody_server
+        _open_session(url, ALICE_KEY)
+        status, body = _raw_call(url, ALICE_KEY, None, "claim_sbc", sbc_name="pi")
+        assert status >= 400
+        assert manager.get_active_claim("pi") is None
+
+    def test_get_custody_errors_over_http(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        assert _call(url, ALICE_KEY, a, "get_custody", sbc_name="nope")["error"] == (
+            "unknown_sbc"
+        )
+        assert (
+            _call(url, ALICE_KEY, a, "get_custody", sbc_name="pi", since="yesterday")[
+                "error"
+            ]
+            == "invalid_since"
+        )
+
+    def test_audit_actor_is_session_not_custody_id(self, custody_server):
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        _call(
+            url,
+            ALICE_KEY,
+            a,
+            "claim_sbc",
+            sbc_name="pi",
+            agent_name="a",
+            custody_id="task-zz",
+        )
+        rows = manager.db.execute("SELECT actor FROM audit_log WHERE action = 'claim'")
+        actors = [r["actor"] for r in rows]
+        assert actors and all("task-zz" not in x for x in actors)
+        assert all(x.startswith("mcp-http:") for x in actors)

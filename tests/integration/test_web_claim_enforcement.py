@@ -976,17 +976,16 @@ class TestRestCustody:
         assert body["claim"]["custody_id"] == "api:bot"
         assert manager.get_active_claim("c").custody_id == "api:bot"
         # The compact block: no earlier claim, and the fixture's plug
-        # assignment (no claim) is recorded configuration activity. Its
-        # actor is whatever audit context the test process has, so only
-        # the counts are pinned.
-        custody = body["custody"]
-        [action] = custody.pop("actions_since")
-        assert action["counts"] == {"assign_power_plug": 1}
-        assert custody == {
+        # assignment (no claim, no front end: actor "internal") is
+        # recorded configuration activity.
+        assert body["custody"] == {
             "activity_since_your_release": True,
             "baseline": None,
             "history_complete": False,
             "holders_since": [],
+            "actions_since": [
+                {"actor": "internal", "counts": {"assign_power_plug": 1}}
+            ],
             "last_fingerprint": None,
         }
 

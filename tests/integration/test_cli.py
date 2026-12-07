@@ -2972,7 +2972,11 @@ class TestReleaseStatementOptions:
             "cmdline=console=ttyS0 root=/dev/mmcblk0p2",
         )
         assert result.exit_code == 0, result.output
-        assert "Released claim on 'pi-5-1'" in result.output
+        lines = result.output.splitlines()
+        assert lines == [
+            "Released claim on 'pi-5-1'",
+            "Recorded: functional=yes, summary: reflashed, fingerprint: 2 keys",
+        ]
         released = manager.list_claim_history("pi-5-1")[0]
         assert released.statement_dict() == {
             "summary": "reflashed",
@@ -3019,8 +3023,8 @@ class TestReleaseStatementOptions:
         runner, config, manager = claim_runner
         _cli(runner, config, "claim", "pi-5-1", "-r", "r")
         result = _cli(runner, config, "release", "pi-5-1", *args)
-        assert result.exit_code == 1
-        assert f"Error: {option}:" in result.output
+        assert result.exit_code == 2
+        assert f"Invalid value for '{option}'" in result.output
         assert "Nothing was released" in result.output
         assert manager.get_active_claim("pi-5-1") is not None
 
@@ -3112,3 +3116,70 @@ class TestCustodyCommand:
         bad_since = _cli(runner, config, "custody", "pi-5-1", "--since", "soon")
         assert bad_since.exit_code == 2
         assert "--since" in bad_since.output
+
+
+class TestReleaseRecordedLine:
+    def test_plain_release(self, claim_runner):
+        runner, config, _ = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        result = _cli(runner, config, "release", "pi-5-1")
+        assert result.output.splitlines() == [
+            "Released claim on 'pi-5-1'",
+            "Recorded: functional=unknown",
+        ]
+
+    def test_long_summary_and_observed_state(self, claim_runner):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        with audit.activity_context(f"cli:{_me()}", "cli"):
+            audit.Target(manager.db, manager.get_sbc_by_name("pi-5-1")).record(
+                "power_on", "ok"
+            )
+        result = _cli(runner, config, "release", "pi-5-1", "--summary", "s" * 61)
+        assert result.exit_code == 0, result.output
+        assert result.output.splitlines()[1] == (
+            f"Recorded: functional=unknown, summary: {'s' * 60}…; " "observed: power=on"
+        )
+
+
+class TestClaimHeldBoard:
+    def test_refusal_shows_custody_first(self, claim_runner):
+        """Re-claiming a board you hold: the custody notice for the held
+        claim, then the unchanged refusal (exit 1)."""
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "held")
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "again")
+        assert result.exit_code == 1
+        assert (
+            "Custody: activity recorded (no earlier claim of yours on record)"
+            in result.output
+        )
+        assert "Error: you already hold the claim on 'pi-5-1'" in result.output
+        assert result.output.index("Custody:") < result.output.index("Error:")
+        assert manager.get_active_claim("pi-5-1").custody_id == "held"
+
+
+class TestCliAuditContextScoped:
+    def test_actor_reset_after_invocation(self, claim_runner):
+        """labctl.cli.main's cli:<user> lasts for the invocation only: a
+        direct claim afterwards in the same process derives its own
+        custody identity (#85 review)."""
+        runner, config, manager = claim_runner
+        assert _cli(runner, config, "custody", "pi-5-1").exit_code == 0
+        assert audit.current_actor() == "internal"
+        claim = manager.claim_sbc(
+            sbc_name="pi-5-2",
+            agent_name="w",
+            session_id="web:zed",
+            session_kind="web",
+            duration_seconds=60,
+            reason="r",
+            owner="zed",
+        )
+        assert claim.custody_id == "api:zed"
+
+    def test_actions_inside_invocation_are_the_cli_users(self, claim_runner):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        [row] = manager.db.execute("SELECT actor FROM audit_log WHERE action = 'claim'")
+        assert row["actor"] == f"cli:{_me()}"

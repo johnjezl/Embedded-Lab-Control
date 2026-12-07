@@ -817,7 +817,11 @@ def main(
     """
     from labctl.core import audit
 
-    audit.set_context(actor=f"cli:{_cli_user()}", source="cli")
+    # For the whole invocation, and undone when it ends (click closes the
+    # context): a caller that runs labctl in-process (CliRunner, a test)
+    # doesn't go on acting as cli:<user>, which would also become the
+    # custody identity of its later claims (ResourceManager.claim_sbc).
+    ctx.with_resource(audit.activity_context(f"cli:{_cli_user()}", "cli"))
 
     ctx.obj = _CliState(ctx.obj or {})
     ctx.obj["verbose"] = verbose
@@ -5567,7 +5571,12 @@ def _print_claim_row(claim) -> None:
             click.echo(f"      ⚠ release request from {req.requested_by}: {req.reason}")
 
 
-def _refuse_own_claim(sbc_name: str, claim) -> None:
+def _refuse_own_claim(sbc_name: str, claim, manager=None, config=None) -> None:
+    """Exit 1: the caller already holds ``claim`` on ``sbc_name``. With
+    ``manager`` and ``config``, first the custody notice for that claim's
+    custody identity (as after a claim)."""
+    if manager is not None and config is not None:
+        _show_claim_custody(manager, config, sbc_name, claim)
     remaining = (
         int(claim.time_remaining.total_seconds())
         if claim.time_remaining is not None
@@ -5652,7 +5661,7 @@ def claim_cmd(
         except UnknownSBCError:
             own = None  # claim_sbc reports it
         if own is not None and own.is_active and actor.holds(own):
-            _refuse_own_claim(sbc_name, own)
+            _refuse_own_claim(sbc_name, own, manager, config)
         try:
             # An expired claim in its grace period still blocks everyone
             # but its holder from claiming this board (not from claiming
@@ -5682,7 +5691,7 @@ def claim_cmd(
         sys.exit(1)
     except ClaimConflict as exc:
         if actor.holds(exc.claim):
-            _refuse_own_claim(sbc_name, exc.claim)
+            _refuse_own_claim(sbc_name, exc.claim, manager, config)
         _refuse_claimed(sbc_name, exc.claim, override_hint=False)
     except _channel_busy_error() as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -5693,13 +5702,7 @@ def claim_cmd(
         f"Claimed '{sbc_name}' as '{claim.agent_name}' until {expires} "
         f"({_format_remaining(int(claim.time_remaining.total_seconds()))} from now)"
     )
-    block = manager.get_custody(
-        sbc_name,
-        claim.custody_id,
-        full=True,
-        retention_days=config.claims.auto_prune_released_after_days,
-    )
-    _print_claim_custody(sbc_name, block)
+    _show_claim_custody(manager, config, sbc_name, claim)
 
 
 # --- Custody (#84) ---
@@ -5775,6 +5778,17 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
         click.echo(f"  outside those claims, {_custody_actions_line(entry)}")
     if limit is not None and len(actions) > limit:
         click.echo(f"  +{len(actions) - limit} more actor(s)")
+
+
+def _show_claim_custody(manager, config: Config, sbc_name: str, claim) -> None:
+    """The custody notice for ``claim``'s custody identity."""
+    block = manager.get_custody(
+        sbc_name,
+        claim.custody_id,
+        full=True,
+        retention_days=config.claims.auto_prune_released_after_days,
+    )
+    _print_claim_custody(sbc_name, block)
 
 
 def _print_claim_custody(sbc_name: str, block: dict) -> None:
@@ -5982,18 +5996,50 @@ def release_cmd(
         )
     except InvalidReleaseStatementError as exc:
         option = "--" + exc.field.replace("_", "-")
-        click.echo(f"Error: {option}: {exc}. Nothing was released.", err=True)
-        sys.exit(1)
+        raise click.BadParameter(
+            f"{exc}. Nothing was released.", param_hint=f"'{option}'"
+        )
 
     manager = _get_manager(ctx)
     try:
-        manager.release_claim(sbc_name, _cli_session_id(), statement=statement)
+        released = manager.release_claim(
+            sbc_name, _cli_session_id(), statement=statement
+        )
     except (ClaimNotFoundError, NotClaimantError, UnknownSBCError) as exc:
         if isinstance(exc, NotClaimantError):
             manager.record_not_claimant(sbc_name, _labctl_command(ctx))
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
     click.echo(f"Released claim on '{sbc_name}'")
+    click.echo(_recorded_line(released))
+
+
+def _recorded_line(claim) -> str:
+    """What a release recorded, on one line: the statement, then the state
+    labctl knew (only the parts there are)."""
+    parts = [f"functional={claim.release_functional or 'unknown'}"]
+    if claim.release_summary:
+        summary = claim.release_summary
+        if len(summary) > 60:
+            summary = summary[:60] + "…"
+        parts.append(f"summary: {summary}")
+    if claim.release_fingerprint:
+        parts.append(f"fingerprint: {len(claim.release_fingerprint)} keys")
+    line = "Recorded: " + ", ".join(parts)
+    observed = claim.release_observed or {}
+    seen = []
+    power = observed.get("power")
+    if isinstance(power, dict) and power.get("state"):
+        seen.append(f"power={power['state']}")
+    sdwire = observed.get("sdwire")
+    if isinstance(sdwire, dict):
+        seen.append(f"sdwire={sdwire.get('position') or 'unknown'}")
+    image = observed.get("image_flashed")
+    if isinstance(image, dict) and image.get("image"):
+        seen.append(f"image={image['image']}")
+    if seen:
+        line += "; observed: " + ", ".join(seen)
+    return line
 
 
 @main.command("renew")
