@@ -1085,8 +1085,8 @@ class TestHolders:
             "last holder bob released it as not functional: hangs in UEFI x"
         )
         quoted = block["warning"].split(": ", 1)[1]
-        # COMPACT_CAPS.warning_state: 48 bytes of JSON, "…" (\u2026) 6.
-        assert quoted == "hangs in UEFI " + "x" * 28 + "…"
+        # COMPACT_CAPS.warning_state: 40 bytes of JSON, "…" (\u2026) 6.
+        assert quoted == "hangs in UEFI " + "x" * 20 + "…"
         full = _custody(manager, "me", full=True)["warning"]
         assert full.split(": ", 1)[1] == "hangs in UEFI " + "x" * 100 + "…"
 
@@ -1119,9 +1119,7 @@ class TestHolders:
             "your last claim ended without a statement (expired); state unknown"
         )
         full = _custody(manager, "me", full=True)
-        assert full["warning"] == (
-            "last holder me-bot ended without a statement (expired); state unknown"
-        )
+        assert full["warning"] == block["warning"]  # own, in every mode
 
     def test_board_held_by_someone_else_now(self, manager, clock):
         self._baseline(manager, clock)
@@ -1869,8 +1867,7 @@ class TestUnchangedBlockSize:
         clock.advance(5)
         _release(manager, functional="no", functional_state="x" * 1024)
         warning = _custody(manager, "me", full=True)["warning"]
-        assert warning.startswith("last holder " + "a" * 128)
-        assert warning.endswith(": " + "x" * 114 + "…")
+        assert warning == "you released it as not functional: " + "x" * 114 + "…"
 
     def test_someone_elses_claim_at_the_baseline_fits(self):
         """A tie at the baseline can leave another holder's claim as the
@@ -2612,16 +2609,35 @@ class TestClaimActorForActivity:
 
 class TestCompactWorstCase:
     """COMPACT_CAPS and UNCHANGED_CAPS are fixed: the worst case fits by
-    construction (the arithmetic is in labctl.core.custody)."""
+    construction. The arithmetic is in the comment on COMPACT_CAPS; these
+    tests measure each part again."""
 
     T = timeutil.from_db("2026-12-06 12:00:00.123456")
     # ASCII fills every cap exactly: the worst case. A four-byte character
-    # is 12 bytes escaped, a quote 2: caps can't be overrun either way.
-    FILLS = ["a", "😀", '"']
+    # is 12 bytes escaped, a quote or backslash 2, a control character 6:
+    # caps can't be overrun either way.
+    FILLS = ["a", "😀", '"', "\\", "\x01"]
+    # Relay purposes that differ only at the end, as real ones do.
+    PURPOSES = ["usb_power_break_hub", "usb_power_break_dut"] + [
+        f"usb_power_break_{j}" for j in range(7)
+    ]
+    # The comment on COMPACT_CAPS, part by part (bytes of "key":value).
+    BUDGET = {
+        "head": 98,
+        "warning": 120,
+        "holders_since": 891,
+        "holders_more + actions_more": 92,
+        "actions_since": 262,
+        "last_fingerprint": 41,
+        "braces and commas": 10,
+    }
 
     def _claim(self, fill="a", **kw):
         big = fill * 300
-        relay = {"purpose": big, "actuator": big, "channel": 1, "state": big}
+        relays = [
+            {"purpose": p, "actuator": big, "channel": 1, "state": big}
+            for p in self.PURPOSES
+        ]
         fields = dict(
             id=7,
             agent_name=big,
@@ -2637,7 +2653,7 @@ class TestCompactWorstCase:
             release_fingerprint={str(i): "x" for i in range(32)},
             release_observed={
                 "power": {"state": big, "at": big, "source": big},
-                "relays": [relay] * 9,
+                "relays": relays,
                 "sdwire": {"device": big, "position": big, "at": big},
                 "image_flashed": {"image": big, "sha256": big, "at": big},
             },
@@ -2645,34 +2661,87 @@ class TestCompactWorstCase:
         fields.update(kw)
         return Claim(**fields)
 
-    @pytest.mark.parametrize("fill", FILLS)
-    def test_compact_worst_case_fits(self, fill):
-        claim = self._claim(fill)
+    def _action(self, fill="a", digits=10):
         labels = sorted(set(CUSTODY_ACTIONS.values()), key=len, reverse=True)
-        counts = {label: 9999999999 - i for i, label in enumerate(labels)}
-        big = fill * 300
-        actions = [{"actor": big, "counts": counts, "via": big}] * 3
-        head = {
+        top = 10**digits - 1
+        counts = {label: top - i for i, label in enumerate(labels)}
+        return {"actor": fill * 300, "counts": counts, "via": fill * 300}
+
+    def _head(self):
+        return {
             "activity_since_your_release": True,
             "baseline": timeutil.iso(self.T),
             "history_complete": False,
         }
+
+    @staticmethod
+    def _kv(key, value):
+        return _size({key: value}) - 2
+
+    def test_parts_fit_the_budget(self):
+        """Each part of the worst case, measured, is within its line of
+        the comment on COMPACT_CAPS, and the lines add up to at most
+        CUSTODY_COMPACT_MAX_BYTES."""
+        claim = self._claim()
         block = compact_block(
-            head, claim, {7: self.T}, [claim] * 9, actions, claim.release_fingerprint
+            self._head(),
+            claim,
+            {7: self.T},
+            [claim] * 9,
+            [self._action()] * 3,
+            claim.release_fingerprint,
+        )
+        holder = block["holders_since"][0]
+        holder["observed"]["relays_more"] = 10**10 - 1  # ten digits
+        more = "+9999999999 more: get_custody"
+        measured = {
+            "head": sum(self._kv(k, v) for k, v in self._head().items()),
+            "warning": self._kv("warning", block["warning"]),
+            "holders_since": self._kv("holders_since", [holder]),
+            "holders_more + actions_more": 2 * self._kv("holders_more", more),
+            "actions_since": self._kv("actions_since", block["actions_since"]),
+            "last_fingerprint": self._kv("last_fingerprint", block["last_fingerprint"]),
+            "braces and commas": _size(block)
+            - sum(self._kv(k, v) for k, v in block.items()),
+        }
+        over = {
+            k: (v, self.BUDGET[k]) for k, v in measured.items() if v > self.BUDGET[k]
+        }
+        assert not over, (
+            f"(measured, budget) over budget: {over}. A cap changed: redo the "
+            "arithmetic in the comment on COMPACT_CAPS and BUDGET here."
+        )
+        assert sum(self.BUDGET.values()) <= CUSTODY_COMPACT_MAX_BYTES, (
+            f"the budget adds up to {sum(self.BUDGET.values())}, over "
+            f"{CUSTODY_COMPACT_MAX_BYTES}: lower a cap in COMPACT_CAPS"
+        )
+
+    @pytest.mark.parametrize("digits", [10, 13])
+    @pytest.mark.parametrize("fill", FILLS)
+    def test_compact_worst_case_fits(self, fill, digits):
+        claim = self._claim(fill)
+        block = compact_block(
+            self._head(),
+            claim,
+            {7: self.T},
+            [claim] * 9,
+            [self._action(fill, digits)] * 3,
+            claim.release_fingerprint,
         )
         assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
-        if fill == "a":
-            # The figure COMPACT_CAPS' arithmetic adds up to.
-            assert _size(block) == 1469
-        # It took every step: one holder (with observed), one actor, the
+        # Every step ran: one holder (with observed), one actor, the
         # fingerprint as its key count.
         assert len(block["holders_since"]) == 1
-        assert block["holders_since"][0]["observed"]["relays_more"] == 7
+        assert block["holders_more"] == "+8 more: get_custody"
         assert len(block["actions_since"]) == 1
+        assert block["actions_more"] == "+2 more: get_custody"
         assert len(block["actions_since"][0]["counts"]) == 5  # 4 + other
         assert block["last_fingerprint"] == "32 keys: get_custody"
-        assert block["holders_more"] == "+8 more: get_custody"
-        assert block["actions_more"] == "+2 more: get_custody"
+        observed = block["holders_since"][0]["observed"]
+        assert observed["relays_more"] == 7
+        # The two purposes stay apart: cut in the middle, the tail kept.
+        (hub, _), (dut, _) = observed["relays"]
+        assert hub != dut and hub.endswith("_hub") and dut.endswith("_dut")
 
     @pytest.mark.parametrize("yours", [True, False])
     @pytest.mark.parametrize(
@@ -2702,9 +2771,17 @@ class TestCompactWorstCase:
         assert truncate("a" * 11, 10) == "aaaa…"  # "…" is 6 bytes escaped
         assert truncate("😀" * 3, 12) == "…"  # 12 bytes each
         assert truncate("é" * 3, 18) == "é" * 3
-        assert truncate('"' * 9, 10) == '""…'  # each \" is 2
+        assert truncate('"' * 9, 10) == '""…'  # each \\" is 2
         assert truncate("abc", 3) == "abc" and truncate("abcd", 3) == ""
         assert truncate(None, 5) is None and truncate("x" * 99, None) == "x" * 99
+
+    def test_truncate_in_the_middle(self):
+        text = "mcp-http:123456-1765000000:alice#" + "0" * 31 + "7"
+        cut = truncate(text, 34, 16)
+        assert cut == "mcp-http:123…" + "0" * 15 + "7"
+        assert len(json.dumps(cut)) - 2 == 34
+        assert truncate("a" * 40, 10, 16) == "…aaaa"  # the tail fits the budget
+        assert truncate("short", 34, 16) == "short"
 
 
 class TestCriticRound2:

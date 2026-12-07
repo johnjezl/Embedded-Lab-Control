@@ -2043,16 +2043,22 @@ class ResourceManager:
         :class:`ClaimActor`). ``hold`` is a :class:`ClaimHold` value; for
         a session claim, ``duration_seconds`` is its heartbeat window.
 
-        ``custody_id`` (#84 §1) is the holder's self-asserted identity for
-        custody (:meth:`get_custody`) only: it grants no claim rights and no
-        claim check reads it. It is what the caller supplied, checked first
-        (InvalidCustodyIdError before anything is claimed: at most
-        CUSTODY_ID_MAX_CHARS). None or blank gives ``default_custody_id``,
-        the identity the surface derives for its caller (the MCP server's
-        ``<session_id>#<mcp-session-id>``): not length-limited, as it holds
-        a session ID or username of any length, but non-blank and without
-        control characters (:func:`custody_key`). Without either, the
-        core's fallback (:meth:`_default_custody_id`).
+        Custody identity (#84 §1). It is used by custody
+        (:meth:`get_custody`) only. It grants no claim rights, and no claim
+        check reads it. It is chosen in this order:
+
+        1. ``custody_id``: what the caller supplied. It is checked first,
+           before anything is claimed (InvalidCustodyIdError): at most
+           CUSTODY_ID_MAX_CHARS, no refused characters. Blank counts as
+           not given.
+        2. ``default_custody_id``: the identity the surface derives for its
+           caller, such as the MCP server's
+           ``<session_id>#<mcp-session-id>``. Surfaces should always pass
+           it. It has no length limit (it holds a session ID or username
+           of any length), but must be non-blank, with no refused
+           characters (:func:`custody_key`).
+        3. Otherwise the core's fallback (:meth:`_default_custody_id`), for
+           direct callers.
 
         Runs an expire-stale sweep inside the acquisition transaction so
         the partial unique index can't block a legitimate caller behind a
@@ -2164,19 +2170,23 @@ class ResourceManager:
     def _default_custody_id(
         session_id: str, session_kind: str, owner: Optional[str]
     ) -> str:
-        """The custody identity of a claim made without one (#84 §1), the
-        core's fallback.
+        """The custody identity of a claim made with neither a custody_id
+        nor a default_custody_id (#84 §1). The last resort.
 
-        MCP claims get their session ID. Over MCP HTTP that ID is per
-        server process and user (D015), so two connections under one API
-        key share it; #84 wants them to be different custody holders, so
-        the MCP surface passes
-        ``default_custody_id=f"{session_id}#<mcp-session-id>"`` itself and
-        this fallback only applies when it can't (no transport session).
-        Other claims get the activity-log actor of the calling front end
-        (``cli:<user>``, ``api:<user>``); with no front end's actor set (a
-        direct call), the identity worked out from the claim
-        (:func:`derived_custody_id`).
+        Surfaces should pass ``default_custody_id`` instead, so that the
+        identity doesn't depend on ambient state. This fallback is for
+        direct callers, and for a surface that can't derive one.
+
+        - MCP claims get their session ID. Over MCP HTTP that ID is per
+          server process and user (D015), so two connections under one API
+          key share it. #84 wants them to be different holders, so the MCP
+          surface passes ``default_custody_id=f"{session_id}#<mcp-session-
+          id>"``.
+        - Other claims get the activity-log actor of the calling front end
+          (``cli:<user>``, ``api:<user>``), read from the audit context.
+        - With no front end's actor set (a direct call), the identity is
+          worked out from the claim (:func:`derived_custody_id`). For CLI
+          and REST claims that is the same as the actor.
         """
         if session_kind in (SessionKind.MCP_STDIO.value, SessionKind.MCP_HTTP.value):
             return session_id
@@ -2259,8 +2269,9 @@ class ResourceManager:
             owner: The caller's authenticated username, if any.
             released_by: Who released it (default: the claim's agent name).
             statement: What the holder says about the board it leaves
-                (#84 §2); None is a statement with functional ``unknown``
-                and no text, as an older client's plain release is.
+                (#84 §2), as a ReleaseStatement. None means functional
+                ``unknown`` and no text, as an older client's plain
+                release is.
 
         Returns:
             The claim as stored now: released, with the statement and the
@@ -2271,11 +2282,19 @@ class ResourceManager:
         Raises:
             ClaimNotFoundError: no active claim (or it ended meanwhile).
             NotClaimantError: someone else holds it.
+            TypeError: ``statement`` is not a ReleaseStatement (a dict,
+                say); nothing is released. Build one: its constructor
+                checks the limits.
             InvalidReleaseStatementError: ``statement`` was changed after
                 it was built and is no longer valid; nothing is released.
         """
-        # Re-run the checks: a ReleaseStatement is validated when built, but
-        # its fingerprint dict could have been changed since.
+        if statement is not None and not isinstance(statement, ReleaseStatement):
+            raise TypeError(
+                "statement must be a ReleaseStatement or None, not "
+                f"{type(statement).__name__}"
+            )
+        # Check it again: a ReleaseStatement is checked when built, but its
+        # fingerprint dict could have been changed since.
         statement = replace(statement) if statement is not None else ReleaseStatement()
         claim = self.get_active_claim(sbc_name)
         if claim is None:
@@ -3020,11 +3039,32 @@ class ResourceManager:
         if row is None:
             return None
         details = _json_details(row["details"])
+        image = details.get("image")
         return {
-            "image": details.get("image"),
-            "sha256": details.get("sha256"),
+            "image": image,
+            "sha256": details.get("sha256")
+            or self._uploaded_sha256(image, row["logged_at"]),
             "at": timeutil.db_iso(row["logged_at"]),
         }
+
+    def _uploaded_sha256(self, image: object, flashed_at: str) -> Optional[str]:
+        """The sha256 of an uploaded image (D014) of this name, if it was
+        uploaded before the flash; else None.
+
+        The flash records the image's file name only. A file of that name
+        from elsewhere (a host path over stdio) would match too. An upload
+        that replaced the file after the flash is newer than the flash, so
+        it isn't used: the flashed file's hash is then unknown.
+        """
+        if not isinstance(image, str) or not image:
+            return None
+        # uploaded_at is to the second, logged_at to the millisecond: as
+        # text, an upload in the flash's second sorts before it.
+        row = self.db.execute_one(
+            "SELECT sha256 FROM images WHERE name = ? AND uploaded_at <= ?",
+            (image, flashed_at),
+        )
+        return row["sha256"] if row else None
 
     @staticmethod
     def _parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
@@ -3041,10 +3081,13 @@ class ResourceManager:
         raise ValueError(f"since: not a timestamp: {since!r}")
 
     def _board_claims(self, sbc_id: int) -> tuple[list[Claim], set[tuple[int, str]]]:
-        """Every claim on record for a board, oldest first, and the (claim
-        id, column) of each ``released_at`` / ``expires_at`` stored to the
-        second: written before schema v16 by CURRENT_TIMESTAMP, which drops
-        the fraction (``_fmt_ts`` always writes one)."""
+        """Every claim on record for a board, oldest first.
+
+        Also returns the ends stored to the second, as (claim id, column)
+        for ``released_at`` and ``expires_at``. Before schema v16 these
+        were written by CURRENT_TIMESTAMP, which has no fraction.
+        ``_fmt_ts`` always writes one.
+        """
         rows = self.db.execute(
             """
             SELECT c.*, s.name AS sbc_name
@@ -3063,9 +3106,9 @@ class ResourceManager:
         return [Claim.from_row(r) for r in rows], to_the_second
 
     def _custody_board_map(self, sbc: SBC) -> _BoardMap:
-        """How to place an activity row on ``sbc`` or a board sharing its
-        hardware, from the current configuration (a row about a plug or
-        binding since moved is placed where it is now)."""
+        """How to place an activity row on ``sbc`` or on a board sharing
+        its hardware. It uses the current configuration: a row about a plug
+        or binding that has since moved is placed where it is now."""
         sharers = self.sbcs_sharing_hardware_with(sbc.name)
         ids: dict[int, str] = {sbc.id: sbc.name}
         for name in sharers:
@@ -3126,19 +3169,22 @@ class ResourceManager:
     def _custody_rows(
         self, sbc: SBC, start: datetime
     ) -> list[tuple[str, datetime, str, Optional[str]]]:
-        """Counted activity on ``sbc`` or hardware it shares, logged in or
-        after the millisecond of ``start`` (#84 §3): (actor, logged at,
-        label, via) per row, oldest first, ``via`` naming the board it went
-        through when not ``sbc``.
+        """The counted activity on ``sbc`` or on hardware it shares
+        (#84 §3), logged in or after ``start``'s millisecond.
 
-        A row in the same millisecond as ``start`` (a release) counts: it
-        may be after it, and the caller's own rows there fall under its own
-        claim and are dropped later. Configuration changes count only on
-        ``sbc`` itself (CUSTODY_CONFIG_ACTIONS). A row with ``details.via``
-        naming one of these boards is the echo of a shared-outlet action
-        recorded on each board on the outlet (_run_on_outlet): its origin
-        row is counted, so the echo is dropped, or one physical action
-        would count twice.
+        Each row is (actor, logged at, label, via), oldest first. ``via``
+        names the board the action went through, when it isn't ``sbc``.
+
+        - A row in ``start``'s millisecond counts. ``start`` is usually a
+          release, and the row may come after it. The caller's own rows
+          there are under its own claim, and get_custody drops them.
+        - Configuration changes count on ``sbc`` itself only
+          (CUSTODY_CONFIG_ACTIONS).
+        - A shared-outlet action is recorded on every board on the outlet
+          (_run_on_outlet). The copies carry ``details.via``, naming the
+          board it was done on. The original row counts, so a copy whose
+          ``via`` is one of these boards is dropped. Otherwise one action
+          would count twice.
         """
         board_map = self._custody_board_map(sbc)
         pairs = list(CUSTODY_ACTIONS)
@@ -3184,83 +3230,96 @@ class ResourceManager:
         retention_days: int = ACTIVITY_RETENTION_DAYS,
     ) -> dict:
         """What labctl recorded about ``sbc_name`` since ``custody_id``'s
-        last claim on it ended (#84 §3, §5): the custody block that
-        ``claim_sbc`` returns and ``get_custody`` / ``labctl custody`` /
-        ``GET /api/claims/<sbc>/custody`` show.
+        last claim on it ended (#84 §3, §5).
 
-        Only activity that went through labctl is recorded: not changes
-        over SSH to the board's own OS, direct connections to ser2net, or
-        anything done at the bench. So "no activity" means none on record,
-        never that the board is unchanged: compare the last fingerprint
-        with the board before relying on what you remember.
+        This is the custody block. ``claim_sbc``'s callers return it, and
+        ``get_custody``, ``labctl custody`` and
+        ``GET /api/claims/<sbc>/custody`` show it.
+
+        Only activity that went through labctl is recorded. Changes over
+        SSH to the board's own OS, direct ser2net connections and work at
+        the bench are not. So "no activity" means none on record. It never
+        means the board is unchanged: compare the last fingerprint with
+        the board before relying on what you remember.
 
         Definitions:
-            - own claims: this board's claims with this ``custody_id``.
-            - baseline claim: the latest ended own claim; baseline: when it
-              ended (a claim that ran out ended at its deadline), or
-              ``since`` instead.
-            - horizon: now - min(``retention_days``,
-              ACTIVITY_RETENTION_DAYS) days; older history may be pruned.
-              ``history_complete`` = a baseline at or after it.
-            - ``holders_since``: other custody ids' claims made after the
-              baseline claim (claims on one board are exclusive, so claim
-              order is time order there, ties included); with ``since`` or
-              no baseline, those holding the board after it (or the
-              horizon). Includes a claim holding the board now; newest
-              first.
-            - ``actions_since``: CUSTODY_ACTIONS rows (not refused) from the
-              baseline's millisecond on, on the board, or (hardware actions
-              only) on boards sharing its hardware; not made under an own
-              claim (the caller's own work: dropped) or a listed holder's
-              claim (that holder's); counted per (actor, via). An action by
-              the caller between claims counts: labctl can't tie an
-              unclaimed action to a custody id. An action is tied to a
-              claim by its actor, with the claim checks' rule
-              (ClaimActor.for_activity), not by custody id: two MCP HTTP
-              sessions under one user share one session ID (D015), so
-              while session A holds a claim, session B's action on the
-              board is credited to A's claim, and isn't activity for A
-              (nor for B, if B's custody id is A's).
-            - ``activity_since_your_release`` = any holder, any action, or
+            - Own claims: this board's claims with this ``custody_id``.
+            - Baseline claim: the latest own claim that has ended.
+            - Baseline: when the baseline claim ended (a claim that ran out
+              ended at its deadline). ``since`` replaces it.
+            - Horizon: now minus min(``retention_days``,
+              ACTIVITY_RETENTION_DAYS) days. Older history may be pruned.
+            - ``history_complete``: there is a baseline, at or after the
+              horizon.
+            - ``holders_since``: claims by other custody ids made after the
+              baseline claim. Claims on one board are exclusive, so claim
+              order is time order, ties included. With ``since``, or with
+              no baseline, they are the claims that held the board after
+              that point (or after the horizon). A claim holding the board
+              now is included. Newest first.
+            - ``actions_since``: CUSTODY_ACTIONS rows from the baseline's
+              millisecond on, on the board, or (hardware actions only) on
+              a board sharing its hardware. Refused rows don't count. A
+              row made under an own claim is the caller's own work, and is
+              dropped. A row made under a listed holder's claim is that
+              holder's, and is dropped too. The rest are counted per
+              (actor, via).
+            - ``activity_since_your_release``: any holder, any action, or
               incomplete history.
-            - ``last_fingerprint``: of the board's most recent release.
-            - ``warning``: when the board's most recent ended claim (anyone's)
-              ended without a statement or was released as not functional.
+            - ``last_fingerprint``: from the board's most recent release.
+            - ``warning``: the board's most recent ended claim (anyone's)
+              ended without a statement, or was released as not
+              functional. If that claim is the caller's own, the warning
+              says "your last claim" or "you released it".
+
+        Tying an action to a claim:
+            - An action is tied to a claim by its actor, using the claim
+              checks' rule (ClaimActor.for_activity). It is not tied by
+              custody id: the activity log doesn't record one.
+            - So an action by the caller between its claims counts.
+              labctl can't tell it was the caller's.
+            - Two MCP HTTP sessions under one user share one session ID
+              (D015). While session A holds a claim, session B's action on
+              the board is credited to A's claim. It isn't activity for A,
+              nor for B if B's custody id is A's.
 
         Args:
             sbc_name: The board.
-            custody_id: The custody identity to report for: a lookup key,
-                any non-blank string without control characters (a
-                derived default may be longer than an id a caller
-                supplies).
+            custody_id: The custody identity to report for. It is a lookup
+                key: any non-blank string without control, separator or
+                invisible characters. No length limit: a derived default
+                may be longer than an id a caller may supply.
             since: An ISO-8601 timestamp (with an offset, or UTC) or a
-                datetime to use as the baseline instead.
-            full: Everything, untruncated (False: the compact block).
-            retention_days: ``claims.auto_prune_released_after_days``:
-                released claims older than this are gone.
+                datetime, used as the baseline instead.
+            full: Everything, untruncated. False gives the compact block.
+            retention_days: ``claims.auto_prune_released_after_days``.
+                Released claims older than this are gone.
 
         Returns:
-            The block. Compact without activity:
-            ``{"activity_since_your_release": false, "baseline",
-            "history_complete": true}`` (+ a short ``warning``), under
-            CUSTODY_UNCHANGED_MAX_CHARS. Compact with activity adds
-            ``holders_since`` (at most 5; ``holders_more``),
-            ``actions_since`` (``actions_more``) and ``last_fingerprint``,
-            texts shortened, within CUSTODY_COMPACT_MAX_BYTES. Full has
-            every key (``warning`` when it applies), all holders (each
-            released one with its ``observed`` state) and all actions.
+            The block.
+
+            - Compact without activity: ``{"activity_since_your_release":
+              false, "baseline", "history_complete": true}``, plus a short
+              ``warning``. Under CUSTODY_UNCHANGED_MAX_CHARS.
+            - Compact with activity: adds ``holders_since`` (at most 5;
+              ``holders_more``), ``actions_since`` (``actions_more``) and
+              ``last_fingerprint``. Texts are shortened. Within
+              CUSTODY_COMPACT_MAX_BYTES.
+            - Full: every key (``warning`` when it applies), all holders
+              (each released one with its ``observed`` state) and all
+              actions.
 
         Raises:
-            UnknownSBCError: no such board.
-            InvalidCustodyIdError: ``custody_id`` not a string, blank, or
-                with a control character.
+            UnknownSBCError: No such board.
+            InvalidCustodyIdError: ``custody_id`` is not a string, is
+                blank, or has a refused character.
             ValueError: ``since`` is not a timestamp.
         """
         custody = custody_key(custody_id)
         since_at = self._parse_since(since)
         # One read transaction: the claims, the board's hardware and the
-        # activity rows are one consistent picture (a claim or action
-        # recorded meanwhile is either wholly in it or not at all).
+        # activity rows come from one view of the database. A claim or
+        # action recorded meanwhile is either all in it or not at all.
         with self.db.snapshot():
             sbc = self.get_sbc_by_name(sbc_name)
             if sbc is None:
@@ -3293,9 +3352,10 @@ class ResourceManager:
             rows = self._custody_rows(sbc, start)
 
         def until(claim: Claim) -> datetime:
-            # Up to when the holder's own actions were under ``claim``: its
-            # end, or now while held; an end stored to the second (before
-            # v16) was somewhere in that second, so its whole second.
+            # Up to when the holder's actions were under ``claim``: its end,
+            # or now while it holds the board. An end stored to the second
+            # (before v16) was somewhere in that second, so the whole
+            # second counts.
             end = ends[claim.id]
             if end is None:
                 return now
@@ -3324,6 +3384,7 @@ class ResourceManager:
         )
         fingerprint = last_released.release_fingerprint if last_released else None
         last_end = ends[last_ended.id] if last_ended else None
+        yours = last_ended is not None and last_ended.custody_id == custody
 
         head = {
             "activity_since_your_release": activity,
@@ -3332,7 +3393,7 @@ class ResourceManager:
         }
         if full:
             block = dict(head)
-            warning = warning_text(last_ended, last_end, FULL_CAPS)
+            warning = warning_text(last_ended, last_end, FULL_CAPS, yours=yours)
             if warning:
                 block["warning"] = warning
             block["holders_since"] = [
@@ -3342,9 +3403,10 @@ class ResourceManager:
             block["last_fingerprint"] = fingerprint
             return block
         if not activity:
-            yours = last_ended is not None and last_ended.custody_id == custody
             return unchanged_block(head, last_ended, last_end, yours)
-        return compact_block(head, last_ended, ends, holders, actions, fingerprint)
+        return compact_block(
+            head, last_ended, ends, holders, actions, fingerprint, yours=yours
+        )
 
     # --- Actuator Operations ---
 
