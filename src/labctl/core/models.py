@@ -134,20 +134,22 @@ class ClaimActor:
 
     @classmethod
     def for_activity(cls, actor: Optional[str]) -> "ClaimActor":
-        """The ClaimActor the front end that recorded activity-log
-        ``actor`` uses for its claim checks, so custody ties an action to
-        a claim by the same rule (``for_activity(actor).holds(claim)``).
-        The log has no claim column; see labctl.core.audit.
+        """The ClaimActor for an activity-log ``actor``.
+
+        It is the ClaimActor that the front end which recorded ``actor``
+        uses for its claim checks. Custody ties an action to a claim with
+        ``for_activity(actor).holds(claim)``, the same rule. (The activity
+        log has no claim column; see labctl.core.audit.)
 
         - MCP (``mcp-stdio:...``, ``mcp-http:<pid>-<epoch>[:<user>]``): the
-          actor is the session ID; over authenticated HTTP the third field
-          is the user (mcp_server._caller_actor).
+          actor is the session ID. Over authenticated HTTP its third field
+          is the user, the owner (mcp_server._caller_actor).
         - REST and web UI (``api:<u>``, ``web:<u>``): session ``web:<u>``,
-          owner ``u`` (``anonymous``: none, auth off), as
+          owner ``u``. ``anonymous`` (auth off) has no owner. This is how
           web.claims.web_actor builds it.
         - CLI (``cli:<u>``): session :func:`cli_session_id` of ``u`` on
-          this host, as the CLI builds it (the actor doesn't carry the
-          host; the CLI runs where the database is).
+          this host, as the CLI builds it. The actor doesn't carry the
+          host; the CLI runs where the database is.
         - Anything else (``internal``, a daemon): a session of that name,
           which holds no claim.
         """
@@ -167,9 +169,11 @@ class ClaimActor:
 
 
 def cli_session_id(user: str, host: Optional[str] = None) -> str:
-    """The claim session ID of CLI user ``user`` on ``host`` (default: this
-    machine): ``cli-<user>@<host>``, scoped to user and host so a release
-    by the claimant works across invocations (labctl.cli._cli_session_id).
+    """The claim session ID of CLI user ``user`` on ``host`` (default:
+    this machine): ``cli-<user>@<host>``.
+
+    It is scoped to user and host, so a release by the claimant works
+    across invocations (labctl.cli._cli_session_id).
     """
     if host is None:
         import socket
@@ -215,20 +219,41 @@ class InvalidCustodyIdError(ValueError):
     characters. Raised before anything is claimed."""
 
 
+# Letters that render as blank space (Hangul fillers). Their Unicode
+# category is Lo, so the category check below doesn't catch them.
+_BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0")
+
+
+def _custody_char_refused(ch: str) -> bool:
+    """Whether ``ch`` may not appear in a custody id.
+
+    Refused: control, format and other non-printing characters (category
+    ``C*``); line and paragraph separators (``Zl``, ``Zp``); spaces other
+    than U+0020 (``Zs``, such as a no-break space); and blank letters.
+    A custody id is shown to other agents and to people. An invisible or
+    look-alike character would make two different ids look the same.
+    """
+    category = unicodedata.category(ch)
+    if category[0] == "C" or category in ("Zl", "Zp"):
+        return True
+    if category == "Zs" and ch != " ":
+        return True
+    return ch in _BLANK_LETTERS
+
+
 def _check_custody_text(value: Any, what: str) -> str:
-    """``value`` stripped: a string without control, format or other
-    non-printing characters (Unicode category ``C*``; it is shown to other
-    agents and people, and an invisible character would make two ids look
-    alike). May be blank."""
+    """``value`` stripped of surrounding whitespace. It must be a string
+    without refused characters (see :func:`_custody_char_refused`). It may
+    be blank."""
     if not isinstance(value, str):
         raise InvalidCustodyIdError(
             f"{what} must be a string, not {type(value).__name__}"
         )
     text = value.strip()
     for ch in text:
-        if unicodedata.category(ch)[0] == "C":
+        if _custody_char_refused(ch):
             raise InvalidCustodyIdError(
-                f"{what} contains a control or invisible character "
+                f"{what} contains an invisible, control or separator character "
                 f"(U+{ord(ch):04X})"
             )
     return text
@@ -247,7 +272,7 @@ def validate_custody_id(value: Any) -> Optional[str]:
     Raises:
         InvalidCustodyIdError: not a string, longer than
             :data:`CUSTODY_ID_MAX_CHARS` characters, or containing a
-            non-printing character (see :func:`custody_key`).
+            refused character (see :func:`_custody_char_refused`).
     """
     if value is None:
         return None
@@ -261,15 +286,18 @@ def validate_custody_id(value: Any) -> Optional[str]:
 
 
 def custody_key(value: Any, what: str = "custody_id") -> str:
-    """A custody identity labctl derived (a default custody id) or one
-    looked up (get_custody): a non-blank string without non-printing
-    characters, stripped. No length limit: that applies only to an id a
-    caller supplies (:func:`validate_custody_id`); a derived one holds a
-    session ID or username of any length.
+    """Check a custody identity that labctl derived (a default custody id)
+    or that is looked up (get_custody).
+
+    It must be a non-blank string with no refused characters (see
+    :func:`_custody_char_refused`); it is returned stripped. It has no
+    length limit. The limit applies only to an id a caller supplies
+    (:func:`validate_custody_id`). A derived one holds a session ID or a
+    username of any length.
 
     Raises:
-        InvalidCustodyIdError: not a string, blank, or containing a
-            control, format or other non-printing character.
+        InvalidCustodyIdError: not a string, blank, or containing a refused
+            character.
     """
     text = _check_custody_text(value, what)
     if not text:

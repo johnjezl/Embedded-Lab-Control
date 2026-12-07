@@ -2,13 +2,14 @@
 Device custody (#84, #85): what labctl recorded about a board since a
 holder's last claim on it.
 
-The pure part: which activity counts, how an action is tied to a claim,
-and how the custody block is laid out and kept small.
-:meth:`labctl.core.manager.ResourceManager.get_custody` reads claims and
-the activity log and builds the block with these.
+This module is the pure part. It says which activity counts, how an
+action is tied to a claim, and how the custody block is laid out and kept
+small. :meth:`labctl.core.manager.ResourceManager.get_custody` reads the
+claims and the activity log, then builds the block with these functions.
 
-Custody reports *recorded* activity only: labctl doesn't see changes made
-over SSH to a board's own OS, direct ser2net connections, or the bench.
+Custody reports *recorded* activity only. labctl doesn't see changes made
+over SSH to a board's own OS, direct ser2net connections, or work at the
+bench.
 """
 
 from __future__ import annotations
@@ -21,23 +22,25 @@ from typing import Optional
 from labctl.core import timeutil
 from labctl.core.models import Claim, ClaimActor, ReleaseReason
 
-#: How long activity events are kept: the claim sweep prunes older ones
-#: (sweep_claims' default, not configurable). Custody can't see past it.
+#: How long activity events are kept, in days. The claim sweep prunes older
+#: ones (sweep_claims' default; not configurable). Custody can't see past it.
 ACTIVITY_RETENTION_DAYS = 30
 
-#: Activity that counts for custody (#84 §3), keyed on (action,
-#: entity_type) because one name can mean two things (``release`` is both
-#: a claim release and a binding release). The value is the label the
-#: counts in ``actions_since`` use. Rows whose result is ``forbidden`` never
-#: count (refused: nothing happened); ``ok``, ``error`` and ``interrupted``
-#: do (the hardware may have changed part way). A test checks every action
-#: the code records is here or in CUSTODY_IGNORED_ACTIONS, not both.
-#:
-#: Hardware actions count on the board and on boards sharing its
-#: hardware; configuration changes (CUSTODY_CONFIG_ACTIONS) on the board
-#: itself only: #84 §3 counts "a change to the board's labctl
-#: configuration" and actions "on hardware it shares", and another board's
-#: address or name is neither.
+# Activity that counts for custody (#84 §3).
+#
+# - The key is (action, entity_type), because one action name can mean two
+#   things: ``release`` is both a claim release and a binding release.
+# - The value is the label used in the counts of ``actions_since``.
+# - A row whose result is ``forbidden`` never counts: it was refused, so
+#   nothing happened. ``ok``, ``error`` and ``interrupted`` rows count: the
+#   hardware may have changed part way.
+# - Hardware actions count on the board and on boards sharing its hardware.
+# - Configuration changes count on the board itself only. #84 §3 counts "a
+#   change to the board's labctl configuration" and actions "on hardware it
+#   shares". Another board's address or name is neither.
+#
+# A test checks that every action the code records is in CUSTODY_ACTIONS or
+# in CUSTODY_IGNORED_ACTIONS, and never in both.
 _HARDWARE_ACTIONS = {
     ("power_on", "sbc"): "power_on",
     ("power_off", "sbc"): "power_off",
@@ -73,14 +76,20 @@ _CONFIG_ACTIONS = {
 CUSTODY_ACTIONS: dict[tuple[str, str], str] = {**_HARDWARE_ACTIONS, **_CONFIG_ACTIONS}
 CUSTODY_CONFIG_ACTIONS: frozenset[tuple[str, str]] = frozenset(_CONFIG_ACTIONS)
 
-#: Actions the code records that deliberately don't count: the claim
-#: lifecycle (claims are reported as holders); ``pre_power_apply`` (a side
-#: effect of the power action already counted); ``safe_drive`` (daemon
-#: start-up, no board); image files on the host; serial-adapter, SDWire and
-#: actuator inventory; creating or deleting a board; adding a relay channel
-#: (an unbound channel is on no board: binding it is ``create binding``);
-#: deleting an actuator (each binding it removes is recorded as its
-#: board's ``delete binding``). Reads and health probes record nothing.
+#: Actions the code records that deliberately don't count:
+#:
+#: - the claim lifecycle: claims are reported as holders instead;
+#: - ``pre_power_apply``: a side effect of a power action, which counts;
+#: - ``safe_drive``: daemon start-up, on no board;
+#: - image uploads and deletions: files on the host, not a board;
+#: - serial-adapter, SDWire and actuator inventory;
+#: - creating or deleting a board;
+#: - adding a relay channel: an unbound channel is on no board, and binding
+#:   it is recorded as ``create binding``;
+#: - deleting an actuator: each binding it removes is recorded as that
+#:   board's ``delete binding``.
+#:
+#: Reads and health probes record nothing.
 CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
     {
         ("claim", "sbc"),
@@ -109,14 +118,16 @@ CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-#: Ceiling of a compact block with activity (#84 §3: ~1.5 KB), in bytes of
-#: ``json.dumps(block, separators=(",", ":"))``. That escapes non-ASCII
-#: (up to 12 bytes a character), so it bounds any encoding of the block.
+#: The most a compact block with activity may take (#84 §3: ~1.5 KB). It
+#: is measured in bytes of ``json.dumps(block, separators=(",", ":"))``.
+#: That form escapes non-ASCII (up to 12 bytes a character), so it bounds
+#: any encoding of the block.
 CUSTODY_COMPACT_MAX_BYTES = 1536
-#: Holders a compact block lists at most; the rest are "+N more".
+#: The most holders a compact block lists. The rest are "+N more".
 CUSTODY_COMPACT_MAX_HOLDERS = 5
-#: A compact block without activity is shorter than this, warning included:
-#: ``len(json.dumps(block))`` (#84 §3: "under ~200 characters").
+#: A compact block without activity, warning included, is shorter than
+#: this, measured as ``len(json.dumps(block))`` (#84 §3: "under ~200
+#: characters").
 CUSTODY_UNCHANGED_MAX_CHARS = 200
 #: How a claim that ended without a statement reads (#84 §2).
 CUSTODY_NO_STATEMENT_NOTE = "ended without a statement ({reason}); state unknown"
@@ -124,10 +135,13 @@ CUSTODY_NO_STATEMENT_NOTE = "ended without a statement ({reason}); state unknown
 
 @dataclass(frozen=True)
 class Caps:
-    """Caps on a custody block's texts, in bytes of their JSON form
-    (:func:`truncate`; None: as is). ``warning_agent`` 0 leaves the agent
-    name out of the warning; ``counts_kept`` is how many count labels each
-    actor keeps (the rest summed as ``other``)."""
+    """The caps on a custody block's texts.
+
+    Each cap is in bytes of the text's JSON form (see :func:`truncate`).
+    None leaves the text as it is. ``warning_agent`` 0 leaves the agent
+    name out of the warning. ``counts_kept`` is how many count labels each
+    actor keeps; the rest are summed as ``other``.
+    """
 
     agent_name: Optional[int] = None
     custody_id: Optional[int] = None
@@ -141,62 +155,69 @@ class Caps:
     counts_kept: Optional[int] = None
 
 
-#: Full mode: everything as recorded; the warning quotes at most 120 bytes
-#: of the state (#84 §3), the holder's statement has it whole.
+#: Full mode shows everything as recorded. Only the warning's quote of the
+#: state is cut, to 120 bytes (#84 §3); the holder's statement has it all.
 FULL_CAPS = Caps(warning_state=120)
 
-#: Compact. Every text is capped, so a block of one holder (with its
-#: compact observed state), one actor and the fingerprint as its key count
-#: always fits CUSTODY_COMPACT_MAX_BYTES: each step of compact_block can
-#: then stop at that minimum. Worst case, in bytes of each ``"key":value``
-#: (every text filling its cap exactly, as ASCII does; timestamps 27
-#: characters; counts 10 digits, ``other`` 12). TestCompactWorstCase in
-#: tests/unit/test_custody.py builds it: 1469 with one-digit "+N more"
-#: and ``relays_more``, made up of:
+#: Compact mode. Every text is capped. So a block of one holder (with its
+#: compact observed state), one actor and the fingerprint's key count
+#: always fits CUSTODY_COMPACT_MAX_BYTES. Each step of compact_block can
+#: stop there.
 #:
-#: - head: ``activity_since_your_release`` 34, ``baseline`` 40,
-#:   ``history_complete`` 24:                                         98
-#: - ``warning``: key 12 + "last holder " 12 + agent 24 + " released
-#:   it as not functional: " 32 + state 48:                          128
-#: - ``holders_since`` with one holder: agent_name 47, custody_id 47,
-#:   reason 91 (key + cap), acquired_at 43, ended_at 40, ended 18,
-#:   statement 386 (summary 200, functional_state 120, keys),
-#:   observed 159, key and punctuation 27:                           858
-#: - ``holders_more``, ``actions_more`` ("+8 more: get_custody"):  2 x 37
-#: - one actor: actor 32 + via 24 + the 4 longest labels and
-#:   ``other``, with their counts, + keys:                           260
-#: - ``last_fingerprint`` "32 keys: get_custody":                     41
+#: The worst case, in bytes. Every text fills its cap exactly, as ASCII
+#: does. Timestamps are 27 characters. Counts have 10 digits, ``other``
+#: 12, and "+N more" 10. TestCompactWorstCase in tests/unit/test_custody.py
+#: measures each part again and fails if they no longer add up.
+#:
+#: - head: ``activity_since_your_release``, ``baseline``,
+#:   ``history_complete``:                                            98
+#: - ``warning``: "last holder " + agent 24 + " released it as not
+#:   functional: " + state 40, with its key:                         120
+#: - ``holders_since`` with one holder, observed state included:     891
+#: - ``holders_more`` and ``actions_more``:                       2 x 46
+#: - one actor: actor 34, via 24, 4 labels and ``other``:            262
+#: - ``last_fingerprint``, as "32 keys: get_custody":                 41
 #: - braces and commas:                                               10
 #:
-#: Ten-digit "+N more" and ``relays_more`` add 3 x 9: 1496 of 1536.
-#: #84 §3 lists summary 200, functional_state 120 and reason 80
-#: (characters: here bytes, the same for ASCII text).
+#: Total 1514 of 1536. #84 §3 lists summary 200,
+#: functional_state 120 and reason 80. It says characters; these are
+#: bytes, which is the same for ASCII text.
 COMPACT_CAPS = Caps(
-    agent_name=32,
-    custody_id=32,
+    agent_name=28,
+    custody_id=34,
     reason=80,
     summary=200,
     functional_state=120,
     warning_agent=24,
-    warning_state=48,
-    actor=32,
+    warning_state=40,
+    actor=34,
     via=24,
     counts_kept=4,
 )
 
-#: The block without activity (head 107 characters with
-#: ``json.dumps``' spaces, plus ``, "warning": ""`` 15): the warning text
-#: gets 77. The longest: "last holder released it as not functional: "
-#: (43) + the state at 32 = 75, or "your last claim ended without a
-#: statement (force-released); state unknown" (73): at most 197 < 200.
-#: Someone else's agent name is left out: get_custody names it.
+#: The block without activity. Its head takes 107 characters (with the
+#: spaces ``json.dumps`` adds), and ``, "warning": ""`` 15 more. That
+#: leaves 77 for the warning text. The longest warnings:
+#:
+#: - "last holder released it as not functional: " (43) + state 32 = 75;
+#: - "your last claim ended without a statement (force-released); state
+#:   unknown" (73).
+#:
+#: So the block is at most 197 characters. Someone else's agent name is
+#: left out; get_custody names it.
 UNCHANGED_CAPS = Caps(warning_agent=0, warning_state=32)
 
-# The compact observed state: power, SD card position, the image flashed
-# and the first relays, each text capped (bytes).
+# A custody id or actor is cut in the middle: its start and its last 16
+# bytes are kept. The tail is what tells ids apart: the MCP connection
+# (``...#<mcp-session-id>``) or the user (``mcp-http:<pid>-<epoch>:<user>``).
+_ID_TAIL_BYTES = 16
+# The compact observed state: the power state, the SD card's position, the
+# image flashed and the first two relays, each text capped (bytes). A relay
+# purpose keeps its last 8 bytes: purposes often share a long prefix.
 _OBSERVED_STATE_BYTES = 8
-_OBSERVED_IMAGE_BYTES = 32
+_OBSERVED_IMAGE_BYTES = 24
 _OBSERVED_PURPOSE_BYTES = 16
+_OBSERVED_PURPOSE_TAIL_BYTES = 8
 _OBSERVED_RELAYS = 2
 _ELLIPSIS = "…"
 
@@ -205,22 +226,33 @@ def _json_len(text: str) -> int:
     return len(json.dumps(text)) - 2
 
 
-def truncate(text: Optional[str], cap: Optional[int]) -> Optional[str]:
-    """``text`` cut so its JSON form (non-ASCII escaped, quotes not
-    counted) is at most ``cap`` bytes, ending in "…" when cut (6 bytes
-    escaped; a cap under that gives ""). None: as is."""
+def _fit(chars, budget: int) -> list[str]:
+    """The leading characters of ``chars`` whose JSON form fits ``budget``."""
+    kept = []
+    for ch in chars:
+        budget -= _json_len(ch)
+        if budget < 0:
+            break
+        kept.append(ch)
+    return kept
+
+
+def truncate(text: Optional[str], cap: Optional[int], tail: int = 0) -> Optional[str]:
+    """``text`` cut so that its JSON form is at most ``cap`` bytes.
+
+    The JSON form escapes non-ASCII; the quotes don't count. A cut text has
+    "…" in it, which takes 6 bytes escaped. With ``tail``, the cut is in the
+    middle: the last ``tail`` bytes are kept after the "…". A cap too small
+    for the "…" gives "". None (text or cap) leaves the text as it is.
+    """
     if text is None or cap is None or _json_len(text) <= cap:
         return text
     budget = cap - _json_len(_ELLIPSIS)
     if budget < 0:
         return ""
-    kept = []
-    for ch in text:
-        budget -= _json_len(ch)
-        if budget < 0:
-            break
-        kept.append(ch)
-    return "".join(kept) + _ELLIPSIS
+    end = _fit(reversed(text), min(tail, budget))[::-1]
+    budget -= sum(_json_len(ch) for ch in end)
+    return "".join(_fit(text, budget)) + _ELLIPSIS + "".join(end)
 
 
 def floor_ms(dt: datetime) -> datetime:
@@ -229,7 +261,7 @@ def floor_ms(dt: datetime) -> datetime:
 
 
 def compact_size(block: dict) -> int:
-    """A block's size as CUSTODY_COMPACT_MAX_BYTES measures it."""
+    """A block's size, as CUSTODY_COMPACT_MAX_BYTES measures it."""
     return len(json.dumps(block, separators=(",", ":")).encode("utf-8"))
 
 
@@ -241,11 +273,11 @@ def compact_size(block: dict) -> int:
 def claim_end(claim: Claim, now: datetime) -> Optional[datetime]:
     """When ``claim`` stopped holding its board; None while it holds it.
 
-    A claim that ran out ended at its deadline, not when a sweep got to it
-    (``released_at`` of an expired or session-lost claim is the sweep's
-    time, which may be much later, and claim_sbc sweeps the caller's own
-    expired claim at the moment it claims again): activity in between was
-    not under it. One past its deadline but not swept yet has ended too.
+    A claim that ran out ended at its deadline. That is earlier than its
+    ``released_at``, which is when a sweep got to it, maybe much later.
+    (claim_sbc also sweeps the caller's own expired claim when it claims
+    again.) Activity after the deadline was not under the claim. A claim
+    past its deadline that no sweep has reached has ended too.
     """
     ends = []
     if claim.released_at is not None:
@@ -261,27 +293,30 @@ def claim_ended(claim: Claim, end: Optional[datetime]) -> str:
     """How ``claim`` ended: a ReleaseReason value, ``expired`` (past its
     deadline, not swept yet) or ``active``."""
     if claim.released_at is not None:
-        # An unrecognized stored reason reads as an end without a statement.
+        # An unknown stored reason reads as an end without a statement.
         return (claim.release_reason or ReleaseReason.EXPIRED).value
     return "active" if end is None else ReleaseReason.EXPIRED.value
 
 
 def actor_holds_claim(actor: Optional[str], claim: Claim) -> bool:
     """Whether activity recorded as ``actor`` was made by ``claim``'s
-    holder, by the claim checks' own rule (:meth:`ClaimActor.for_activity`
-    and :meth:`ClaimActor.holds`)."""
+    holder. This is the claim checks' own rule
+    (:meth:`ClaimActor.for_activity`, then :meth:`ClaimActor.holds`)."""
     return bool(actor) and ClaimActor.for_activity(actor).holds(claim)
 
 
 def under_claim(actor: str, at: datetime, claim: Claim, until: datetime) -> bool:
-    """Whether an action by ``actor`` logged at ``at`` (to the millisecond)
-    was made under ``claim``: by its holder, from its start (at that
-    precision) to ``until`` (its end, or now while it holds the board)."""
+    """Whether an action was made under ``claim``.
+
+    It was if ``claim``'s holder made it (``actor``), from the claim's
+    start up to ``until``. ``until`` is the claim's end, or now while it
+    holds the board. ``at`` is to the millisecond, so the start is compared
+    at that precision.
+    """
     if claim.acquired_at is None:
         return False
-    return floor_ms(claim.acquired_at) <= at <= until and actor_holds_claim(
-        actor, claim
-    )
+    in_window = floor_ms(claim.acquired_at) <= at <= until
+    return in_window and actor_holds_claim(actor, claim)
 
 
 # ---------------------------------------------------------------------------
@@ -290,9 +325,11 @@ def under_claim(actor: str, at: datetime, claim: Claim, until: datetime) -> bool
 
 
 def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
-    """``actions_since`` from counted rows of (actor, via, label): one entry
-    per (actor, via), sorted by actor then via (None first), count labels
-    sorted."""
+    """``actions_since`` from counted rows of (actor, via, label).
+
+    There is one entry per (actor, via). Entries are sorted by actor, then
+    by via (None first). Count labels are sorted.
+    """
     groups: dict[tuple[str, Optional[str]], dict[str, int]] = {}
     for actor, via, label in rows:
         counts = groups.setdefault((actor, via), {})
@@ -314,14 +351,17 @@ def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
 def holder_entry(
     claim: Claim, end: Optional[datetime], caps: Caps, *, observed: bool
 ) -> dict:
-    """One ``holders_since`` entry: ``{agent_name, custody_id, reason,
-    acquired_at, ended_at, ended, statement, note?, observed?}``, texts cut
-    to ``caps``; ``observed`` adds the state recorded at its release (only
-    a released claim has one)."""
+    """One ``holders_since`` entry, its texts cut to ``caps``.
+
+    The keys: agent_name, custody_id, reason, acquired_at, ended_at, ended,
+    statement, and ``note`` when it ended without a statement. With
+    ``observed``, a released claim also has the state recorded at its
+    release.
+    """
     ended = claim_ended(claim, end)
     entry = {
         "agent_name": truncate(claim.agent_name, caps.agent_name),
-        "custody_id": truncate(claim.custody_id, caps.custody_id),
+        "custody_id": truncate(claim.custody_id, caps.custody_id, _ID_TAIL_BYTES),
         "reason": truncate(claim.reason, caps.reason),
         "acquired_at": timeutil.iso(claim.acquired_at),
         "ended_at": timeutil.iso(end),
@@ -341,16 +381,19 @@ def holder_entry(
     return entry
 
 
-def _observed_text(part: object, key: str, cap: int) -> Optional[str]:
+def _observed_text(part: object, key: str, cap: int, tail: int = 0) -> Optional[str]:
     value = part.get(key) if isinstance(part, dict) else None
-    return truncate(value, cap) if isinstance(value, str) else None
+    return truncate(value, cap, tail) if isinstance(value, str) else None
 
 
 def compact_observed(observed: Optional[dict]) -> Optional[dict]:
-    """A holder's observed state (ResourceManager.observed_state), compact:
-    ``{power, sdwire, image_flashed, relays, relays_more?}`` with the power
-    state, the SD card's position, the image's name and up to two relays
-    as ``{purpose: state}`` (get_custody full has the rest)."""
+    """A holder's observed state (ResourceManager.observed_state), compact.
+
+    The keys: ``power`` (its state), ``sdwire`` (the card's position),
+    ``image_flashed`` (the image's name), ``relays`` (up to two
+    ``[purpose, state]`` pairs) and ``relays_more`` (how many more).
+    get_custody full has the rest.
+    """
     if not isinstance(observed, dict):
         return None
     relays = observed.get("relays")
@@ -363,11 +406,18 @@ def compact_observed(observed: Optional[dict]) -> Optional[dict]:
         "image_flashed": _observed_text(
             observed.get("image_flashed"), "image", _OBSERVED_IMAGE_BYTES
         ),
-        "relays": {
-            _observed_text(r, "purpose", _OBSERVED_PURPOSE_BYTES)
-            or "?": _observed_text(r, "state", _OBSERVED_STATE_BYTES)
+        "relays": [
+            [
+                _observed_text(
+                    r,
+                    "purpose",
+                    _OBSERVED_PURPOSE_BYTES,
+                    _OBSERVED_PURPOSE_TAIL_BYTES,
+                ),
+                _observed_text(r, "state", _OBSERVED_STATE_BYTES),
+            ]
             for r in relays[:_OBSERVED_RELAYS]
-        },
+        ],
     }
     if len(relays) > _OBSERVED_RELAYS:
         out["relays_more"] = len(relays) - _OBSERVED_RELAYS
@@ -381,10 +431,13 @@ def warning_text(
     *,
     yours: bool = False,
 ) -> Optional[str]:
-    """The warning about a board's most recent ended claim (#84 §3), or
-    None: it ended without a statement, or was released as not functional.
-    ``yours``: it was the caller's own (said so instead of naming its
-    agent); ``caps.warning_agent`` 0 leaves the agent name out."""
+    """The warning about the board's most recent ended claim (#84 §3).
+
+    There is one when that claim ended without a statement, or was released
+    as not functional; otherwise None. With ``yours``, the claim was the
+    caller's own, and the warning says so instead of naming its agent.
+    ``caps.warning_agent`` 0 leaves the agent name out.
+    """
     if claim is None:
         return None
     if yours:
@@ -409,22 +462,30 @@ def warning_text(
 def unchanged_block(
     head: dict, last_ended: Optional[Claim], end: Optional[datetime], yours: bool
 ) -> dict:
-    """The compact block without activity: ``head`` (+ ``warning``, cut to
-    UNCHANGED_CAPS), shorter than CUSTODY_UNCHANGED_MAX_CHARS whatever the
-    texts. ``yours``: the last ended claim was the caller's (with no
-    activity it always is, short of a tie at the baseline)."""
+    """The compact block without activity.
+
+    It is ``head``, plus a ``warning`` cut to UNCHANGED_CAPS when there is
+    one. It is shorter than CUSTODY_UNCHANGED_MAX_CHARS whatever the texts.
+    ``yours``: the last ended claim was the caller's. Without activity it
+    always is, except for a tie at the baseline.
+    """
     warning = warning_text(last_ended, end, UNCHANGED_CAPS, yours=yours)
     return {**head, "warning": warning} if warning else head
 
 
-def _compact_action(entry: dict) -> dict:
+def compact_action(entry: dict) -> dict:
+    """An ``actions_since`` entry cut to COMPACT_CAPS. The actor keeps its
+    most frequent labels; the rest are summed as ``other``."""
     counts = entry["counts"]
     kept = COMPACT_CAPS.counts_kept
     if len(counts) > kept:
         top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         counts = dict(sorted(top[:kept]))
         counts["other"] = sum(n for _, n in top[kept:])
-    out = {"actor": truncate(entry["actor"], COMPACT_CAPS.actor), "counts": counts}
+    out = {
+        "actor": truncate(entry["actor"], COMPACT_CAPS.actor, _ID_TAIL_BYTES),
+        "counts": counts,
+    }
     if "via" in entry:
         out["via"] = truncate(entry["via"], COMPACT_CAPS.via)
     return out
@@ -437,40 +498,43 @@ def compact_block(
     holders: list[Claim],
     actions: list[dict],
     fingerprint: Optional[dict],
+    *,
+    yours: bool = False,
 ) -> dict:
-    """The compact block with activity (#84 §3), at most
+    """The compact block with activity (#84 §3). It is at most
     CUSTODY_COMPACT_MAX_BYTES.
 
-    Texts are cut to COMPACT_CAPS, at most 5 holders (newest first) are
-    listed, the newest with its compact observed state. While the block is
-    still too big:
+    Texts are cut to COMPACT_CAPS. At most 5 holders are listed, newest
+    first. The newest has its compact observed state. While the block is
+    still too big, these steps run in order:
 
-    1. holders are dropped from the oldest end (one is kept): the newest
-       holder matters most, and each one is the largest part;
-    2. actors are dropped from the end of ``actions_since`` (one is kept):
-       a count is less than a holder's statement, and ``actions_more``
-       still says there was more;
-    3. the fingerprint becomes its key count (``get_custody`` has it).
+    1. Drop holders from the oldest end, keeping one. The newest holder
+       matters most, and holders are the largest parts.
+    2. Drop actors from the end of ``actions_since``, keeping one. A count
+       says less than a holder's statement, and ``actions_more`` still
+       says there was more.
+    3. Replace the fingerprint by its key count. ``get_custody`` has it.
 
     What is left then fits (see COMPACT_CAPS).
 
     Args:
         head: activity_since_your_release, baseline, history_complete.
-        last_ended: The board's most recent ended claim (for ``warning``).
+        last_ended: The board's most recent ended claim, for ``warning``.
         ends: Each claim's end by id (:func:`claim_end`).
         holders: ``holders_since``, newest first.
         actions: ``actions_since`` (:func:`group_actions`).
         fingerprint: The last release's fingerprint.
+        yours: ``last_ended`` is the caller's own claim.
     """
     last_end = ends.get(last_ended.id) if last_ended else None
-    warning = warning_text(last_ended, last_end, COMPACT_CAPS)
+    warning = warning_text(last_ended, last_end, COMPACT_CAPS, yours=yours)
     entries = [
         holder_entry(c, ends[c.id], COMPACT_CAPS, observed=False)
         for c in holders[:CUSTODY_COMPACT_MAX_HOLDERS]
     ]
     if entries and holders[0].has_statement:
         entries[0]["observed"] = compact_observed(holders[0].release_observed)
-    shown_actions = [_compact_action(a) for a in actions]
+    shown_actions = [compact_action(a) for a in actions]
     shown_fingerprint: object = fingerprint
 
     def render() -> dict:

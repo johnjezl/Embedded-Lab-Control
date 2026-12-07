@@ -23,6 +23,7 @@ writers from blocking each other:
   invocations don't repeatedly re-probe ``sqlite_master``.
 """
 
+import contextvars
 import logging
 import sqlite3
 import threading
@@ -356,8 +357,13 @@ class Database:
         # doesn't self-deadlock. Nothing in the current codebase does
         # this, but Lock made it a sharp edge.
         self._init_lock = threading.RLock()
-        # The connection of a read snapshot open in this thread (snapshot()).
-        self._local = threading.local()
+        # The connection of the read snapshot open in the current context
+        # (snapshot()). A ContextVar, not a thread-local: each thread, and
+        # each asyncio task, has its own context, so a snapshot held across
+        # an await doesn't capture another task's queries.
+        self._snapshot: contextvars.ContextVar[Optional[sqlite3.Connection]] = (
+            contextvars.ContextVar(f"labctl_db_snapshot_{id(self)}", default=None)
+        )
 
     def initialize(self) -> None:
         """Initialize database schema if needed.
@@ -851,13 +857,14 @@ class Database:
         is a belt-and-suspenders for sqlite3 stdlib versions where the
         ``timeout=`` plumbing has historically been buggy.
 
-        Inside :meth:`snapshot` in the same thread, it yields the
-        snapshot's connection instead (left open, its transaction kept).
+        Inside :meth:`snapshot`, in the same thread or asyncio task, it
+        yields the snapshot's connection instead. That connection is left
+        open, and its transaction kept.
 
         Yields:
             SQLite connection with row factory set to sqlite3.Row.
         """
-        pinned = getattr(self._local, "conn", None)
+        pinned = self._snapshot.get()
         if pinned is not None:
             yield pinned
             return
@@ -906,18 +913,25 @@ class Database:
 
     @contextmanager
     def snapshot(self) -> Generator[sqlite3.Connection, None, None]:
-        """Read in one transaction: every query this thread makes through
-        this Database inside the block (execute, execute_one, connect, so
-        any manager method) uses one connection whose ``BEGIN`` and first
-        read fix the view, so all of them see the database as it was at
-        that moment (under WAL, writers carry on; they aren't seen). Reads
-        only: the connection is ``query_only``, so a write inside fails
-        instead of being lost. Nested calls join the open snapshot.
+        """Read in one transaction, from one consistent view.
+
+        Inside the block, every query made through this Database (execute,
+        execute_one, connect, and so any manager method) uses one
+        connection. Its ``BEGIN`` and first read fix the view, so all the
+        queries see the database as it was at that moment. Under WAL,
+        writers carry on meanwhile; the snapshot doesn't see their writes.
+
+        The pin is per context (a ContextVar): per thread, and per asyncio
+        task. A task started inside the block inherits it, as contexts
+        are copied; one started before doesn't.
+
+        The connection is ``query_only``: a write inside the block fails
+        instead of being lost. A nested call joins the open snapshot.
 
         Yields:
             The snapshot's connection.
         """
-        pinned = getattr(self._local, "conn", None)
+        pinned = self._snapshot.get()
         if pinned is not None:
             yield pinned
             return
@@ -927,11 +941,11 @@ class Database:
             # A deferred transaction takes its read snapshot at its first
             # read, not at BEGIN.
             conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
-            self._local.conn = conn
+            token = self._snapshot.set(conn)
             try:
                 yield conn
             finally:
-                self._local.conn = None
+                self._snapshot.reset(token)
                 conn.rollback()
 
     def execute(
