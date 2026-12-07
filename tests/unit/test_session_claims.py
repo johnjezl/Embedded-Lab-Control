@@ -814,9 +814,7 @@ class TestMcpLapseWarning:
         clock.advance(11 * 60)
         if swept:
             manager.expire_stale_claims(grace_seconds=0)
-        # A swept claim lapsed when the sweep released it (released_at is
-        # on labctl's clock since v16): a day and a second after that.
-        clock.advance(mcp.LAPSE_NOTICE_SECONDS + 1)
+        clock.advance(mcp.LAPSE_NOTICE_SECONDS)
         assert _call(mcp, "list_claims")[1] == {}
         assert _call(mcp, "get_claim", sbc_name="pi-1")[1] == {}
 

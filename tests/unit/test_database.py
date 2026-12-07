@@ -1473,20 +1473,33 @@ class TestMigrationV16:
                 (claim_id,),
             )
 
-    def test_audit_entity_time_index(self, tmp_path):
-        """A fresh database has idx_audit_log_entity_time, and the v16
-        upgrade adds it to a v15 one."""
+    @pytest.mark.parametrize(
+        "index, columns",
+        [
+            ("idx_audit_log_entity_time", ["entity_type", "entity_id", "logged_at"]),
+            (
+                "idx_audit_log_entity_name_time",
+                ["entity_type", "entity_name", "logged_at"],
+            ),
+        ],
+    )
+    def test_audit_custody_indexes(self, tmp_path, index, columns):
+        """A fresh database has the audit indexes custody reads through,
+        and the v16 upgrade adds them to a v15 one, on the same columns."""
         indexes = "SELECT name FROM sqlite_master WHERE type = 'index'"
         fresh = Database(tmp_path / "fresh.db")
         fresh.initialize()
-        assert "idx_audit_log_entity_time" in {r[0] for r in fresh.execute(indexes)}
+        assert index in {r[0] for r in fresh.execute(indexes)}
         path = _v15_database(tmp_path / "v15.db")
         conn = sqlite3.connect(path)
         before = {r[0] for r in conn.execute(indexes)}
         conn.close()
-        assert "idx_audit_log_entity_time" not in before
+        assert index not in before
         upgraded = get_database(path)
-        assert "idx_audit_log_entity_time" in {r[0] for r in upgraded.execute(indexes)}
+        assert index in {r[0] for r in upgraded.execute(indexes)}
+        for db in (fresh, upgraded):
+            info = db.execute(f"PRAGMA index_info({index})")
+            assert [r["name"] for r in info] == columns
 
 
 class TestSnapshot:

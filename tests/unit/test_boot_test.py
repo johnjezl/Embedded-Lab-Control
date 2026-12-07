@@ -534,3 +534,81 @@ class TestBeforeRunCheck:
         assert "test-sbc was powered off for the deploy and is left off." in (
             result.format_summary()
         )
+
+
+class TestSharedBootTestEchoes:
+    """A boot test is also recorded on the boards sharing its plug outlet
+    or SDWire, once it first power-cycles or deploys. It only reads the
+    console, so a board sharing just the serial device is not."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.database import get_database
+        from labctl.core.manager import ResourceManager
+
+        m = ResourceManager(get_database(tmp_path / "lab.db"))
+        for name in ("pi-1", "pi-2"):
+            m.create_sbc(name=name)
+        return m
+
+    def _run(self, manager, power_cycles=True):
+        from labctl.core import audit
+
+        def fake(**kwargs):
+            if not power_cycles:
+                raise RuntimeError("no console")
+            kwargs["power_cycle_fn"]()
+            return BootTestResult(
+                sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
+            )
+
+        with patch("labctl.serial.boot_test._run_boot_test", side_effect=fake):
+            run_boot_test(
+                "pi-2",
+                "x",
+                "localhost",
+                4101,
+                lambda: True,
+                runs=1,
+                target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
+            )
+
+    @staticmethod
+    def _rows(manager):
+        import json
+
+        rows = manager.db.execute(
+            "SELECT entity_name, details FROM audit_log"
+            " WHERE action = 'boot_test' ORDER BY id"
+        )
+        return [(r["entity_name"], json.loads(r["details"] or "{}")) for r in rows]
+
+    def test_recorded_on_a_plug_sharer_once_it_power_cycles(self, manager):
+        from labctl.core.models import PlugType
+
+        for name in ("pi-1", "pi-2"):
+            manager.assign_power_plug(
+                manager.get_sbc_by_name(name).id, PlugType.KASA, "10.0.0.5", 3
+            )
+        with pytest.raises(RuntimeError):
+            self._run(manager, power_cycles=False)
+        assert [name for name, _ in self._rows(manager)] == ["pi-2"]
+        self._run(manager)
+        pi2 = manager.get_sbc_by_name("pi-2")
+        assert self._rows(manager)[-1] == (
+            "pi-1",
+            {"via": "pi-2", "via_id": pi2.id, "runs": 1},
+        )
+
+    def test_not_recorded_on_a_serial_only_sharer(self, manager):
+        from labctl.core.models import PortType
+
+        for name, port in (("pi-1", 4100), ("pi-2", 4101)):
+            manager.assign_serial_port(
+                manager.get_sbc_by_name(name).id,
+                PortType.CONSOLE,
+                "/dev/lab/shared",
+                tcp_port=port,
+            )
+        self._run(manager)
+        assert [name for name, _ in self._rows(manager)] == ["pi-2"]

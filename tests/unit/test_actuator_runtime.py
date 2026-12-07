@@ -1490,3 +1490,118 @@ class TestOutletCycleDelay:
             outlet.manager, self._sbc(outlet), controller, 3.0, sleep_fn=slept.append
         )
         assert slept == [7.0]
+
+
+# ---------------------------------------------------------------------------
+# Echoes on the other boards bound to a channel (#57)
+# ---------------------------------------------------------------------------
+
+
+class TestSharedRelayEchoes:
+    """A binding verb (or a raw channel write) is also recorded on the
+    other boards bound to that relay channel, once the channel was driven
+    (or a drive attempted); a verb refused before that records nothing on
+    them."""
+
+    @pytest.fixture
+    def shared(self, lab):
+        """lab's board and pi-2, bound to one channel through two records
+        for the same relay board (same device path)."""
+        other = lab.manager.create_sbc(name="pi-2")
+        record = lab.manager.create_actuator(
+            "relay-1b", DriverName.LCUS1_SERIAL, device_path="/dev/ttyUSB-relay-1"
+        )
+        channel = lab.manager.add_actuator_channel(record.id, 1)
+        lab.manager.create_binding(
+            other.id,
+            "reset",
+            channel.id,
+            shape_mode=ShapeMode.MOMENTARY,
+            shape_active=ChannelState.CLOSED,
+            momentary_pulse_ms=1,
+        )
+        _make_binding(lab)  # lab's board: a latch on the lab channel
+        lab.other = other
+        return lab
+
+    @staticmethod
+    def _rows(lab, action):
+        import json
+
+        rows = lab.manager.db.execute(
+            "SELECT entity_type, entity_name, result, details FROM audit_log"
+            " WHERE action = ? ORDER BY id",
+            (action,),
+        )
+        return [
+            (r["entity_type"], r["entity_name"], r["result"], json.loads(r["details"]))
+            for r in rows
+        ]
+
+    def test_real_press_recorded_on_the_other_board(self, shared):
+        binding = shared.manager.get_binding_by_target(shared.other.id, "reset")
+        runtime.press_binding(shared.manager, binding, sleep_fn=lambda s: None)
+        rows = self._rows(shared, "press")
+        assert [r[:3] for r in rows] == [
+            ("binding", "pi-2:reset", "ok"),
+            ("sbc", "jetson-nano-2", "ok"),
+        ]
+        assert rows[1][3]["via"] == "pi-2"
+        assert rows[1][3]["via_id"] == shared.other.id
+        assert rows[1][3]["pulse_ms"] == 1
+
+    def test_actuate_and_release_recorded_on_the_other_board(self, shared):
+        binding = shared.manager.get_binding_by_target(shared.sbc.id, "recovery_mode")
+        runtime.actuate_binding(shared.manager, binding)
+        runtime.release_binding(shared.manager, binding)
+        assert [r[:2] for r in self._rows(shared, "actuate")] == [
+            ("binding", "jetson-nano-2:recovery_mode"),
+            ("sbc", "pi-2"),
+        ]
+        # Recorded as release_binding there: "release" on an SBC is a
+        # claim release.
+        assert [r[:2] for r in self._rows(shared, "release_binding")] == [
+            ("sbc", "pi-2")
+        ]
+        assert [r[1] for r in self._rows(shared, "release")] == [
+            "jetson-nano-2:recovery_mode"
+        ]
+
+    def test_driver_open_failure_records_nothing_on_the_other_board(
+        self, shared, monkeypatch
+    ):
+        from labctl.actuators.base import DriverError
+
+        def refuse(transport):
+            raise DriverError("no such device")
+
+        monkeypatch.setattr(shared.driver, "open", refuse)
+        binding = shared.manager.get_binding_by_target(shared.other.id, "reset")
+        with pytest.raises(runtime.ActuationError):
+            runtime.press_binding(shared.manager, binding, sleep_fn=lambda s: None)
+        assert self._rows(shared, "press") == []
+
+    def test_shape_refusal_records_nothing_on_the_other_board(self, shared):
+        binding = shared.manager.get_binding_by_target(shared.other.id, "reset")
+        with pytest.raises(runtime.BindingShapeError):
+            runtime.actuate_binding(shared.manager, binding)  # momentary
+        assert self._rows(shared, "actuate") == []
+
+    def test_raw_write_recorded_on_every_bound_board(self, shared):
+        runtime._audit_raw_actuator_set(
+            shared.manager,
+            shared.actuator,
+            shared.channel,
+            ChannelState.CLOSED,
+            ok=True,
+        )
+        rows = self._rows(shared, "actuator_set")
+        assert [r[:2] for r in rows] == [
+            ("actuator_channel", "relay-1[1]"),
+            ("sbc", "jetson-nano-2"),
+            ("sbc", "pi-2"),
+        ]
+        for row in rows[1:]:
+            assert row[3]["via"] == "relay-1[1]"
+            assert row[3]["channel_id"] == shared.channel.id
+            assert "via_id" not in row[3]

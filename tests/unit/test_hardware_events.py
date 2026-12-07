@@ -172,10 +172,132 @@ class TestRobustness:
         assert events == [
             ("a", "pi", "error", {"x": 1, "error": "refused"}),
             ("b", "pi", "error", {"x": 1, "error": "gone"}),
-            ("b", "pi-b", "error", {"via": "pi", "x": 1, "error": "gone"}),
+            (
+                "b",
+                "pi-b",
+                "error",
+                {"via": "pi", "via_id": board.id, "x": 1, "error": "gone"},
+            ),
             ("c", "pi", "ok", {"n": 2, "x": 1}),
-            ("c", "pi-b", "ok", {"via": "pi", "x": 1}),
+            ("c", "pi-b", "ok", {"via": "pi", "via_id": board.id, "x": 1}),
         ]
+
+    def test_details_named_like_the_echo_keys_dont_collide(self, manager, board):
+        """A caller's detail named via, via_id, for or error: one merged
+        dict, the echo's own keys winning there, never a TypeError after
+        the hardware acted."""
+        other = manager.create_sbc(name="pi-b")
+        t = audit.Target(manager.db, board, sharers=lambda: [other])
+        mine = {"via": "mine", "via_id": 99, "for": "me", "error": "mine"}
+        value = t.run_shared(
+            "a", lambda touching: touching() or 7, sharer_action="b", **mine
+        )
+        assert value == 7
+        events = {e["entity_name"]: e for e in _events(manager, "a", "b")}
+        assert _details(events["pi"]) == mine
+        assert _details(events["pi-b"]) == {
+            "via": "pi",
+            "via_id": board.id,
+            "for": "a",
+            "error": "mine",
+        }
+        audit.record_on_sharers(
+            manager.db, [other], "c", "ok", via="pi", details={"via": "x"}
+        )
+        assert _details(_events(manager, "c")[0]) == {"via": "pi"}
+
+    def test_recording_failures_never_change_the_outcome(self, manager, board):
+        other = manager.create_sbc(name="pi-b")
+
+        def broken_sharers():
+            raise RuntimeError("db gone")
+
+        t = audit.Target(manager.db, board, sharers=broken_sharers)
+        assert t.run_shared("a", lambda touching: touching() or 1) == 1
+        t = audit.Target(manager.db, board, sharers=lambda: [other])
+        boom = OSError("plug gone")
+
+        def fail(touching):
+            touching()
+            raise boom
+
+        with patch.object(audit.Target, "_emit", side_effect=RuntimeError("full")):
+            assert t.run_shared("b", lambda touching: touching() or 2) == 2
+            with pytest.raises(OSError) as exc:
+                t.run_shared("c", fail)
+        assert exc.value is boom
+
+    def _outlet_pair(self, manager):
+        other = manager.create_sbc(name="pi-b")
+        manager.assign_power_plug(
+            other.id, plug_type=PlugType.TASMOTA, address="10.9.9.9"
+        )
+        return other
+
+    def test_plug_failure_after_switching_is_an_error_on_sharers(self, manager, board):
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        self._outlet_pair(manager)
+        c = MagicMock()
+        c.power_off.return_value = False
+        with pytest.raises(RuntimeError, match="power_off failed"):
+            power_cycle_with_bindings(manager, board, c, 5, sleep_fn=lambda s: None)
+        c.power_on.assert_not_called()
+        events = _events(manager, "power_cycle")
+        assert [(e["entity_name"], e["result"]) for e in events] == [
+            ("pi", "error"),
+            ("pi-b", "error"),
+        ]
+
+    def test_plug_exception_propagates_unchanged(self, manager, board):
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        self._outlet_pair(manager)
+        boom = ConnectionError("plug unreachable")
+        c = MagicMock()
+        c.power_off.side_effect = boom
+        with pytest.raises(ConnectionError) as exc:
+            power_cycle_with_bindings(manager, board, c, 5, sleep_fn=lambda s: None)
+        assert exc.value is boom
+        assert [e["result"] for e in _events(manager, "power_cycle")] == [
+            "error",
+            "error",
+        ]
+
+    def test_power_cycle_ok_when_recording_on_sharers_fails(self, manager, board):
+        from labctl.actuators import runtime
+
+        other = self._outlet_pair(manager)
+        c = MagicMock()
+        c.power_on.return_value = c.power_off.return_value = True
+        real_emit = audit.Target._emit
+
+        def emit(self, action, result, details):
+            if self.sbc_name == other.name:
+                raise RuntimeError("disk full")
+            return real_emit(self, action, result, details)
+
+        real_boards = runtime.boards_on_plug
+
+        def flaky(*a, **k):
+            if c.power_on.called:
+                raise RuntimeError("db gone")
+            return real_boards(*a, **k)
+
+        with patch.object(audit.Target, "_emit", emit):
+            assert runtime.power_cycle_with_bindings(
+                manager, board, c, 5, sleep_fn=lambda s: None
+            )
+        c.reset_mock()  # flaky fails once power_on was called in this cycle
+        with patch("labctl.actuators.runtime.boards_on_plug", side_effect=flaky):
+            assert runtime.power_cycle_with_bindings(
+                manager, board, c, 5, sleep_fn=lambda s: None
+            )
+        assert [
+            e["result"]
+            for e in _events(manager, "power_cycle")
+            if e["entity_name"] == "pi"
+        ] == ["ok", "ok"]
 
     def test_refusal_before_switching_leaves_sharers_alone(self, manager, board):
         from labctl.actuators.runtime import ActuationError, enter_recovery

@@ -1,5 +1,6 @@
 """Unit tests for SDWire controller."""
 
+import json
 import subprocess
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -1766,3 +1767,132 @@ class TestRangeReadAndHash:
             ctrl.hash_file(partition=1, path="/dir")
         with pytest.raises(FileNotFoundError):
             ctrl.hash_file(partition=1, path="/missing")
+
+
+class TestSharedSDWireEchoes:
+    """What the controller does to the card is also recorded on the other
+    boards assigned the SDWire (audit.Target.run_shared, #57), once the
+    mux or card was touched; a refusal before that records nothing on
+    them."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.database import get_database
+        from labctl.core.manager import ResourceManager
+
+        m = ResourceManager(get_database(tmp_path / "lab.db"))
+        sw = m.create_sdwire_device(name="sw", serial_number="sn")
+        for name in ("pi-1", "pi-2"):
+            m.assign_sdwire(m.create_sbc(name=name).id, sw.id)
+        m.create_sbc(name="pi-3")  # on no SDWire
+        return m
+
+    @staticmethod
+    def _rows(manager, action):
+        rows = manager.db.execute(
+            "SELECT entity_name, result, details FROM audit_log"
+            " WHERE action = ? ORDER BY id",
+            (action,),
+        )
+        return [
+            (r["entity_name"], r["result"], json.loads(r["details"] or "{}"))
+            for r in rows
+        ]
+
+    def _ctrl(self, manager):
+        return SDWireController(
+            "sn", sbc=manager.get_sbc_by_name("pi-2"), db=manager.db
+        )
+
+    def test_switch_recorded_on_the_sharer(self, manager):
+        pi2 = manager.get_sbc_by_name("pi-2")
+        with patch.object(SDWireController, "_get_device", return_value=MagicMock()):
+            self._ctrl(manager).switch_to_host()
+        assert self._rows(manager, "sdwire_to_host") == [
+            ("pi-2", "ok", {}),
+            ("pi-1", "ok", {"via": "pi-2", "via_id": pi2.id}),
+        ]
+
+    def test_switch_refused_before_the_mux_records_nothing_on_sharers(self, manager):
+        with patch.object(
+            SDWireController, "_get_device", side_effect=RuntimeError("gone")
+        ):
+            with pytest.raises(RuntimeError):
+                self._ctrl(manager).switch_to_dut()
+        assert [r[:2] for r in self._rows(manager, "sdwire_to_dut")] == [
+            ("pi-2", "error")
+        ]
+
+    def test_switch_failure_after_touching_is_an_error_on_sharers(self, manager):
+        device = MagicMock()
+        device.switch_dut.side_effect = OSError("usb reset")
+        with patch.object(SDWireController, "_get_device", return_value=device):
+            with pytest.raises(OSError, match="usb reset"):
+                self._ctrl(manager).switch_to_dut()
+        assert [r[:2] for r in self._rows(manager, "sdwire_to_dut")] == [
+            ("pi-2", "error"),
+            ("pi-1", "error"),
+        ]
+        assert self._rows(manager, "sdwire_to_dut")[1][2]["error"] == "usb reset"
+
+    def test_flash_recorded_on_the_sharer_without_the_summary(self, manager):
+        def fake(*args):  # (image, bs, timeout, name, fd, touching)
+            args[-1]()
+            return {"bytes_written": 42}
+
+        with patch.object(SDWireController, "_flash_image", side_effect=fake):
+            self._ctrl(manager).flash_image("/img/os.img")
+        rows = self._rows(manager, "flash_image")
+        assert [r[:2] for r in rows] == [("pi-2", "ok"), ("pi-1", "ok")]
+        assert rows[0][2] == {"bytes_written": 42, "image": "os.img"}
+        assert rows[1][2]["image"] == "os.img"
+        assert "bytes_written" not in rows[1][2]
+
+    def test_flash_refused_before_the_card_records_nothing_on_sharers(self, manager):
+        """The real _flash_image: no block device, so dd never ran."""
+        with patch.object(SDWireController, "get_block_device", return_value=None):
+            with pytest.raises(RuntimeError, match="block device"):
+                self._ctrl(manager).flash_image("/img/os.img")
+        assert [r[:2] for r in self._rows(manager, "flash_image")] == [
+            ("pi-2", "error")
+        ]
+
+    def test_flash_interrupted_after_touching_is_interrupted_on_sharers(self, manager):
+        def fake(*args):
+            args[-1]()
+            raise KeyboardInterrupt
+
+        with patch.object(SDWireController, "_flash_image", side_effect=fake):
+            with pytest.raises(KeyboardInterrupt):
+                self._ctrl(manager).flash_image("/img/os.img")
+        assert [r[:2] for r in self._rows(manager, "flash_image")] == [
+            ("pi-2", "interrupted"),
+            ("pi-1", "interrupted"),
+        ]
+
+    def test_update_refused_before_mounting_records_nothing_on_sharers(self, manager):
+        with patch.object(SDWireController, "get_block_device", return_value="/dev/z"):
+            with patch.object(
+                SDWireController, "host_mount", side_effect=RuntimeError("no mount")
+            ):
+                with pytest.raises(RuntimeError):
+                    self._ctrl(manager).update_files(1, [])
+        assert [r[:2] for r in self._rows(manager, "sdwire_update")] == [
+            ("pi-2", "error")
+        ]
+
+    def test_update_recorded_on_the_sharer_once_mounted(self, manager):
+        @contextmanager
+        def mounted(*args, **kwargs):
+            yield MagicMock()
+
+        with (
+            patch.object(SDWireController, "get_block_device", return_value="/dev/z"),
+            patch.object(SDWireController, "host_mount", side_effect=mounted),
+            patch("labctl.sdwire.controller.subprocess.run"),
+        ):
+            self._ctrl(manager).update_files(1, [])
+        assert [r[:2] for r in self._rows(manager, "sdwire_update")] == [
+            ("pi-2", "ok"),
+            ("pi-1", "ok"),
+        ]
