@@ -43,6 +43,7 @@ from labctl.core.models import (
     DriverName,
     InvalidCustodyIdError,
     InvalidReleaseStatementError,
+    NotClaimantError,
     PlugType,
     PortType,
     ReleaseReason,
@@ -2953,6 +2954,61 @@ class TestEchoOriginGone:
         assert self._total(manager) == 1
 
 
+class TestBindingRowsOfColonBoards:
+    """A binding row is placed by the binding's id while it exists; a
+    deleted binding's row by its name, the longest board name it starts
+    with."""
+
+    def _press(self, manager, binding_id, name):
+        with audit.activity_context("cli:bob", "cli"):
+            audit.emit(
+                manager.db,
+                action="press",
+                entity_type="binding",
+                entity_id=binding_id,
+                entity_name=name,
+            )
+
+    def _presses(self, manager):
+        actions = _custody(manager, "me", full=True)["actions_since"]
+        return sum(a["counts"].get("press", 0) for a in actions)
+
+    def _bound(self, manager, clock):
+        manager.create_sbc(name="pi-1:b")
+        binding = TestSharedHardware._bind(None, manager, "pi-1:b", "r", 1, "reset")
+        TestSharedHardware._released(None, manager, clock)
+        return binding
+
+    def test_other_boards_binding_does_not_count(self, manager, clock):
+        """Boards pi-1 and pi-1:b: a press on pi-1:b's binding
+        (pi-1:b:reset) is not pi-1's."""
+        binding = self._bound(manager, clock)
+        self._press(manager, binding.id, "pi-1:b:reset")
+        assert self._presses(manager) == 0
+
+    def test_deleted_binding_placed_by_its_name(self, manager, clock):
+        """Its board still exists: the longest board name wins."""
+        binding = self._bound(manager, clock)
+        self._press(manager, binding.id, "pi-1:b:reset")
+        manager.delete_binding(binding.id)
+        assert self._presses(manager) == 0
+
+    def test_deleted_binding_of_this_board_counts(self, manager, clock):
+        binding = self._bound(manager, clock)
+        self._press(manager, 99999, "pi-1:reset")
+        assert binding.id != 99999
+        assert self._presses(manager) == 1
+
+    def test_deleted_binding_and_board_is_a_false_positive(self, manager, clock):
+        """The documented residual: the binding and its board are both
+        gone, so "pi-1:b:reset" reads as pi-1's (the safe direction)."""
+        binding = self._bound(manager, clock)
+        self._press(manager, binding.id, "pi-1:b:reset")
+        manager.delete_binding(binding.id)
+        manager.delete_sbc(manager.get_sbc_by_name("pi-1:b").id)
+        assert self._presses(manager) == 1
+
+
 class TestConfigurationOfASharingBoard:
     """#84 §3 counts a change to *the board's* configuration and actions
     on hardware it shares: a sharing board's own configuration is
@@ -3465,6 +3521,76 @@ class TestManyClaimsOnABoard:
         assert block["holders_more"] == "+2994 more: get_custody"
         assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
         assert elapsed < 10, elapsed  # generous: the bound is the guard
+
+
+class TestCompactFuzz:
+    ALPHABET = 'a\u00e9\u20ac\U0001f600\u0301\u4e00"\\</>x '
+
+    def _text(self, rng, n):
+        return "".join(rng.choice(self.ALPHABET) for _ in range(n))
+
+    def test_random_histories_stay_within_the_caps(self, tmp_path):
+        """Seeded random histories (long multi-byte names, statements,
+        force releases, outside-claim actions): the compact block stays
+        within its bound, and the unchanged block stays short."""
+        import random
+
+        from labctl.core.custody import compact_size
+
+        rng = random.Random(85)
+        m = ResourceManager(get_database(tmp_path / "f.db"))
+        m.create_sbc(name="pi")
+        for round_ in range(25):
+            for i in range(rng.randint(0, 8)):
+                session = f"s{round_}-{i}"
+                m.claim_sbc(
+                    sbc_name="pi",
+                    agent_name=self._text(rng, rng.randint(1, 300)),
+                    session_id=session,
+                    session_kind="mcp-stdio",
+                    duration_seconds=600,
+                    reason=self._text(rng, rng.randint(1, 500)),
+                    custody_id=self._text(rng, 128).strip() or "z",
+                )
+                if rng.choice(["release", "force", "release"]) == "force":
+                    m.force_release_claim("pi", "x")
+                    continue
+                fingerprint = {
+                    self._text(rng, 3).strip() or f"k{j}": self._text(rng, 10)
+                    for j in range(rng.randint(0, 32))
+                }
+                try:
+                    statement = ReleaseStatement(
+                        summary=self._text(rng, 400),
+                        functional_state=self._text(rng, 200),
+                        functional=rng.choice(["yes", "no", "unknown"]),
+                        fingerprint=fingerprint or None,
+                    )
+                except InvalidReleaseStatementError:
+                    statement = ReleaseStatement(
+                        functional="no", functional_state=self._text(rng, 200)
+                    )
+                m.release_claim("pi", session, statement=statement)
+            sbc = m.get_sbc_by_name("pi")
+            for i in range(rng.randint(0, 12)):
+                actor = f"cli:{self._text(rng, rng.randint(1, 80))}"
+                with audit.activity_context(actor, "cli"):
+                    m.update_sbc(sbc.id, description=str(i))
+                    audit.emit(
+                        m.db,
+                        action=rng.choice(
+                            ["power_on", "power_off", "flash_image", "serial_send"]
+                        ),
+                        entity_type="sbc",
+                        entity_id=sbc.id,
+                        entity_name="pi",
+                    )
+            for custody_id in ("nobody", "z"):
+                block = m.get_custody("pi", custody_id)
+                size = compact_size(block)
+                assert size <= CUSTODY_COMPACT_MAX_BYTES, (size, block)
+                if not block["activity_since_your_release"]:
+                    assert len(json.dumps(block)) < 200, block
 
 
 class TestCompactWorstCase:
@@ -4104,3 +4230,308 @@ class TestCustodyReadsOneSnapshot:
         for t in ts:
             t.join(60)
         assert errs == []
+
+
+# ---------------------------------------------------------------------------
+# Under load: concurrent claims and releases, a large activity log
+# (the query stays on its indexes), and ``since`` edges
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def m(tmp_path):
+    """A manager with boards a and b, on the real clock (the load tests)."""
+    mgr = ResourceManager(get_database(tmp_path / "c.db"))
+    mgr.create_sbc(name="a")
+    mgr.create_sbc(name="b")
+    return mgr
+
+
+class TestReleaseRace:
+    def test_four_threads_one_release_each_round(self, tmp_path):
+        """Four threads release the same claim at once, ten times: one
+        wins each round, the others get ClaimNotFoundError, and one
+        release is recorded per round."""
+        m = ResourceManager(get_database(tmp_path / "r4.db"))
+        m.create_sbc(name="x")
+        for _ in range(10):
+            m.claim_sbc("x", "a", "s", "mcp-stdio", 600, "r")
+            results = []
+
+            def release(i):
+                try:
+                    m.release_claim(
+                        "x", "s", statement=ReleaseStatement(summary=f"t{i}")
+                    )
+                    results.append("ok")
+                except ClaimNotFoundError:
+                    results.append("not found")
+                except Exception as exc:  # noqa: BLE001
+                    results.append(repr(exc))
+
+            threads = [threading.Thread(target=release, args=(i,)) for i in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            assert sorted(results) == ["not found"] * 3 + ["ok"], results
+        rows = m.db.execute(
+            "SELECT COUNT(*) AS n FROM audit_log WHERE action='release'"
+        )
+        assert rows[0]["n"] == 10
+
+    def test_two_releases_one_winner(self, tmp_path):
+        path = tmp_path / "r.db"
+        m = ResourceManager(get_database(path))
+        m.create_sbc(name="a")
+        for _ in range(15):
+            m.claim_sbc("a", "x", "s1", "mcp-stdio", 600, "r")
+            barrier = threading.Barrier(2)
+            outcomes = []
+
+            def rel(tag):
+                mm = ResourceManager(get_database(path))
+                barrier.wait()
+                try:
+                    mm.release_claim("a", "s1", statement=ReleaseStatement(summary=tag))
+                    outcomes.append(("ok", tag))
+                except ClaimNotFoundError:
+                    outcomes.append(("gone", tag))
+
+            ts = [threading.Thread(target=rel, args=(t,)) for t in ("t1", "t2")]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            oks = [t for o, t in outcomes if o == "ok"]
+            assert len(oks) == 1, outcomes
+            last = m.db.execute_one(
+                "SELECT release_summary FROM claims ORDER BY id DESC LIMIT 1"
+            )
+            assert last["release_summary"] == oks[0]
+            n = m.db.execute_one(
+                "SELECT COUNT(*) FROM audit_log WHERE action='release'"
+                " AND entity_type='sbc'"
+            )[0]
+            assert n == len(
+                m.db.execute("SELECT id FROM claims WHERE release_reason='released'")
+            )
+
+
+class TestConcurrentClaimReleaseCustody:
+    def test_hammer(self, tmp_path):
+        """Four threads claim, act and release one board for six seconds
+        while two read its custody: no error on any side, every action
+        made under its maker's claim (so none is outside-claim activity),
+        and every release stored with its statement."""
+        path = tmp_path / "h.db"
+        base = ResourceManager(get_database(path))
+        base.create_sbc(name="a")
+        errors = []
+        stop = time.monotonic() + 6
+
+        def worker(i):
+            mm = ResourceManager(get_database(path))
+            sess = f"mcp-stdio:{i}-1"
+            while time.monotonic() < stop:
+                try:
+                    mm.claim_sbc("a", f"w{i}", sess, "mcp-stdio", 600, "r")
+                except ClaimConflict:
+                    continue
+                except Exception as e:  # noqa: BLE001
+                    errors.append(("claim", repr(e)))
+                    continue
+                try:
+                    with audit.activity_context(sess, "mcp"):
+                        audit.emit(
+                            mm.db,
+                            action="power_cycle",
+                            entity_type="sbc",
+                            entity_id=1,
+                            entity_name="a",
+                        )
+                    mm.release_claim(
+                        "a",
+                        sess,
+                        statement=ReleaseStatement(functional="yes", summary=f"w{i}"),
+                    )
+                except (ClaimNotFoundError, NotClaimantError):
+                    pass
+                except Exception as e:  # noqa: BLE001
+                    errors.append(("release", repr(e)))
+
+        def reader():
+            mm = ResourceManager(get_database(path))
+            while time.monotonic() < stop:
+                try:
+                    blk = mm.get_custody("a", "mcp-stdio:0-1", full=True)
+                    # Every power_cycle was under its maker's claim.
+                    assert blk["actions_since"] == [], blk["actions_since"]
+                except Exception as e:  # noqa: BLE001
+                    errors.append(("read", repr(e)))
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        ts += [threading.Thread(target=reader) for _ in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert errors == [], errors[:5]
+        rows = base.db.execute(
+            "SELECT release_reason, release_functional FROM claims"
+            " WHERE released_at IS NOT NULL"
+        )
+        assert rows and all(
+            r["release_reason"] == "released" and r["release_functional"] == "yes"
+            for r in rows
+        )
+
+
+class TestLargeAuditLog:
+    def test_get_custody_fast_and_indexed(self, tmp_path):
+        path = tmp_path / "big.db"
+        m = ResourceManager(get_database(path))
+        target = m.create_sbc(name="target")
+        for i in range(200):
+            m.create_sbc(name=f"b{i:03d}")
+        now = timeutil.now()
+        conn = sqlite3.connect(path)
+        rows = []
+        actions = ["power_cycle", "power_on", "serial_send", "update"]
+        for i in range(200_000):
+            sbc_id = 2 + (i % 200)
+            t = now - timedelta(seconds=i * 6)
+            rows.append(
+                (
+                    actions[i % 4],
+                    "sbc",
+                    sbc_id,
+                    f"b{sbc_id - 2:03d}",
+                    timeutil.to_db_ms(t),
+                    "cli:x",
+                    "cli",
+                    "ok",
+                )
+            )
+        # Lots of pre_power_apply binding rows for the target, and noise.
+        for i in range(60_000):
+            t = now - timedelta(seconds=i * 3)
+            rows.append(
+                (
+                    "pre_power_apply",
+                    "binding",
+                    7,
+                    f"target:strap{i % 3}",
+                    timeutil.to_db_ms(t),
+                    "daemon",
+                    "daemon",
+                    "ok",
+                )
+            )
+        # The target's own history, mostly before the baseline.
+        for i in range(30_000):
+            t = now - timedelta(days=2, seconds=i)
+            rows.append(
+                (
+                    "power_cycle",
+                    "sbc",
+                    target.id,
+                    "target",
+                    timeutil.to_db_ms(t),
+                    "cli:y",
+                    "cli",
+                    "ok",
+                )
+            )
+        conn.executemany(
+            "INSERT INTO audit_log (action, entity_type, entity_id, entity_name,"
+            " logged_at, actor, source, result) VALUES (?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        # 300 claims of "me" on the target, each released with a statement
+        # (as release_claim stores them), the last one ending now.
+        end = timeutil.now()
+        observed = json.dumps(
+            {"power": None, "relays": [], "sdwire": None, "image_flashed": None},
+            separators=(",", ":"),
+        )
+        claims = []
+        for k in range(300):
+            released = end - timedelta(minutes=10 * (299 - k))
+            acquired = released - timedelta(minutes=5)
+            claims.append(
+                (
+                    target.id,
+                    "me",
+                    "s-me",
+                    "mcp-stdio",
+                    "fixed",
+                    "r",
+                    timeutil.to_db(acquired),
+                    600,
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired + timedelta(seconds=600)),
+                    timeutil.to_db(released),
+                    "released",
+                    "me",
+                    "me",
+                    f"run {k} done",
+                    ("yes", "no", "unknown")[k % 3],
+                    observed,
+                )
+            )
+        conn.executemany(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " hold, reason, acquired_at, duration_seconds, last_activity,"
+            " expires_at, released_at, release_reason, released_by, custody_id,"
+            " release_summary, release_functional, release_observed)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            claims,
+        )
+        conn.commit()
+        conn.close()
+        captured = []
+        real_execute = m.db.execute
+
+        def spy(sql, params=()):
+            if "binding_ranges" in sql:
+                captured.append((sql, params))
+            return real_execute(sql, params)
+
+        with patch.object(m.db, "execute", side_effect=spy):
+            t0 = time.perf_counter()
+            for _ in range(5):
+                blk = m.get_custody("target", "me")
+            elapsed = (time.perf_counter() - t0) / 5
+        assert blk["activity_since_your_release"] is False, blk
+        assert blk["baseline"] == timeutil.iso(end), blk
+        # Generous bounds: the query plan below is the guard.
+        assert elapsed < 10, elapsed
+        sql, params = captured[0]
+        conn = sqlite3.connect(path)
+        plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+        conn.close()
+        details = [p[-1] for p in plan]
+        assert not any(
+            d.startswith("SCAN audit_log") or d == "SCAN audit_log" for d in details
+        ), details
+        # Fresh claim (no baseline): 30-day window over the whole log.
+        t0 = time.perf_counter()
+        blk = m.get_custody("target", "stranger", full=True)
+        elapsed2 = time.perf_counter() - t0
+        assert elapsed2 < 10, elapsed2
+        assert blk["history_complete"] is False
+
+
+class TestSinceEdge:
+    def test_naive_since_is_utc(self, m):
+        m.claim_sbc("a", "x", "s", "mcp-stdio", 600, "r", custody_id="me")
+        m.release_claim("a", "s")
+        blk = m.get_custody("a", "me", since="2000-01-01T00:00:00")
+        assert blk["history_complete"] is False
+
+    def test_since_future(self, m):
+        m.claim_sbc("a", "x", "s", "mcp-stdio", 600, "r", custody_id="other")
+        blk = m.get_custody("a", "me", since="2999-01-01T00:00:00Z")
+        # Someone holds the board right now; that must still be activity.
+        assert blk["activity_since_your_release"] is True, blk

@@ -517,6 +517,10 @@ class BoardMap(NamedTuple):
       name one relay).
     - ``unshared_bindings``: ids of sharing boards' bindings on relay
       channels this board isn't on.
+    - ``bindings``: the board each existing binding (by id) is on, every
+      board's: a binding row is placed by its id while the binding exists.
+    - ``boards``: every board's name, to place a deleted binding's row by
+      its name.
     """
 
     board: str
@@ -526,6 +530,8 @@ class BoardMap(NamedTuple):
     ports: Mapping[int, str]
     channels: Mapping[int, frozenset[str]]
     unshared_bindings: frozenset[int]
+    bindings: Mapping[int, str] = {}
+    boards: frozenset[str] = frozenset()
 
 
 def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
@@ -549,9 +555,20 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
     if kind == "binding":
         if entity_id in board_map.unshared_bindings:
             return set()
-        # "<board>:<purpose>"; a board name may itself contain ":".
-        matches = [n for n in names if (entity_name or "").startswith(f"{n}:")]
-        return {max(matches, key=len)} if matches else set()
+        if entity_id in board_map.bindings:  # the binding exists: its board
+            name = board_map.bindings[entity_id]
+            return {name} if name in names else set()
+        # A deleted binding, by its name "<board>:<purpose>": the longest
+        # board name it starts with (a board name may itself contain ":").
+        matches = [
+            n
+            for n in board_map.boards | names
+            if (entity_name or "").startswith(f"{n}:")
+        ]
+        if not matches:
+            return set()
+        name = max(matches, key=len)
+        return {name} if name in names else set()
     if kind == "actuator_channel":
         return set(board_map.channels.get(entity_id, ()))
     return set()
@@ -585,7 +602,10 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
       the boards shared that hardware (another board's power cycle before
       it moved onto this board's outlet). That is a false positive, in
       the safe direction: the warning says the board may have changed.
-      (A new row is still placed this way; its echo, if any, is dropped
+      Likewise a deleted binding's row is placed by its name, the longest
+      current board name it starts with: if the board it was on is gone
+      too, a board whose name prefixes it ("a" for "a:b:reset") can count
+      it. (A new row is still placed this way; its echo, if any, is dropped
       while that board shares the hardware, so it isn't counted twice.)
     """
     board = board_map.board
