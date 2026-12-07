@@ -128,9 +128,27 @@ class ClaimActor:
     operator: bool = False
 
     def holds(self, claim: "Claim") -> bool:
-        if claim.session_id == self.session_id:
-            return True
-        return bool(self.owner) and claim.owner == self.owner
+        """Whether ``claim`` is this actor's: the same session, or the same
+        authenticated user (an empty owner matches nothing)."""
+        return not self.keys().isdisjoint(self.claim_keys(claim))
+
+    def keys(self) -> frozenset[tuple[str, str]]:
+        """The identities this actor holds a claim by: its session and,
+        when authenticated, its user. It holds a claim that shares one
+        (:meth:`claim_keys`)."""
+        keys = {("session", self.session_id)}
+        if self.owner:
+            keys.add(("owner", self.owner))
+        return frozenset(keys)
+
+    @staticmethod
+    def claim_keys(claim: "Claim") -> frozenset[tuple[str, str]]:
+        """The identities that hold ``claim``, as :meth:`keys` gives them.
+        Custody indexes claims by them (labctl.core.custody.unattributed)."""
+        keys = {("session", claim.session_id)}
+        if claim.owner:
+            keys.add(("owner", claim.owner))
+        return frozenset(keys)
 
     @classmethod
     def for_activity(cls, actor: Optional[str]) -> "ClaimActor":
@@ -215,8 +233,10 @@ CUSTODY_ID_MAX_CHARS = 128
 
 
 class InvalidCustodyIdError(ValueError):
-    """A ``custody_id`` that is not a string, too long, or holds control
-    characters. Raised before anything is claimed."""
+    """A ``custody_id`` a caller supplied that is not a string, too long,
+    or holds a refused character (raised before anything is claimed), or a
+    lookup key that is not a string or is blank. An id labctl derives never
+    raises it (:func:`normalize_custody_key`)."""
 
 
 # Letters that render as blank space (Hangul fillers). Their Unicode
@@ -241,24 +261,6 @@ def _custody_char_refused(ch: str) -> bool:
     return ch in _BLANK_LETTERS
 
 
-def _check_custody_text(value: Any, what: str) -> str:
-    """``value`` stripped of surrounding whitespace. It must be a string
-    without refused characters (see :func:`_custody_char_refused`). It may
-    be blank."""
-    if not isinstance(value, str):
-        raise InvalidCustodyIdError(
-            f"{what} must be a string, not {type(value).__name__}"
-        )
-    text = value.strip()
-    for ch in text:
-        if _custody_char_refused(ch):
-            raise InvalidCustodyIdError(
-                f"{what} contains an invisible, control or separator character "
-                f"(U+{ord(ch):04X})"
-            )
-    return text
-
-
 def validate_custody_id(value: Any) -> Optional[str]:
     """Check a ``custody_id`` a caller supplies (#84 §1).
 
@@ -276,7 +278,17 @@ def validate_custody_id(value: Any) -> Optional[str]:
     """
     if value is None:
         return None
-    text = _check_custody_text(value, "custody_id")
+    if not isinstance(value, str):
+        raise InvalidCustodyIdError(
+            f"custody_id must be a string, not {type(value).__name__}"
+        )
+    text = value.strip()
+    for ch in text:
+        if _custody_char_refused(ch):
+            raise InvalidCustodyIdError(
+                "custody_id contains an invisible, control or separator "
+                f"character (U+{ord(ch):04X})"
+            )
     if len(text) > CUSTODY_ID_MAX_CHARS:
         raise InvalidCustodyIdError(
             f"custody_id is {len(text)} characters; the limit is "
@@ -285,44 +297,73 @@ def validate_custody_id(value: Any) -> Optional[str]:
     return text or None
 
 
-def custody_key(value: Any, what: str = "custody_id") -> str:
-    """Check a custody identity that labctl derived (a default custody id)
-    or that is looked up (get_custody).
+def normalize_custody_key(value: Any) -> str:
+    """A custody identity labctl derived, in the one form it is stored and
+    looked up in. It never raises: a derived identity must never refuse a
+    claim.
 
-    It must be a non-blank string with no refused characters (see
-    :func:`_custody_char_refused`); it is returned stripped. It has no
-    length limit. The limit applies only to an id a caller supplies
-    (:func:`validate_custody_id`). A derived one holds a session ID or a
-    username of any length.
+    - A value that isn't a string becomes its ``str()``.
+    - Surrounding whitespace is stripped.
+    - Each refused character (see :func:`_custody_char_refused`) is
+      replaced by ``<U+XXXX>``, its code point in hex (at least four
+      digits, upper case). So ``api:b\u00a0ob`` is stored as
+      ``api:b<U+00A0>ob``.
+
+    The result has no refused characters and no surrounding whitespace,
+    so normalizing it again changes nothing: a stored id looked up through
+    this function finds itself. A caller-supplied id that passed
+    :func:`validate_custody_id` is unchanged by it too. There is no length
+    limit: a derived id holds a session ID or a username of any length.
+    """
+    text = value if isinstance(value, str) else str(value)
+    return "".join(
+        f"<U+{ord(ch):04X}>" if _custody_char_refused(ch) else ch for ch in text.strip()
+    )
+
+
+def custody_key(value: Any) -> str:
+    """The key get_custody looks a custody id up by: the id normalized as
+    a derived one is (:func:`normalize_custody_key`), so a stored derived
+    id is found whatever characters its source held.
 
     Raises:
-        InvalidCustodyIdError: not a string, blank, or containing a refused
-            character.
+        InvalidCustodyIdError: not a string, or blank.
     """
-    text = _check_custody_text(value, what)
-    if not text:
-        raise InvalidCustodyIdError(f"{what} is required")
-    return text
+    if not isinstance(value, str):
+        raise InvalidCustodyIdError(
+            f"custody_id must be a string, not {type(value).__name__}"
+        )
+    key = normalize_custody_key(value)
+    if not key:
+        raise InvalidCustodyIdError("custody_id is required")
+    return key
 
 
 def derived_custody_id(session_id: str, session_kind: str, owner: Optional[str]) -> str:
     """The custody identity the default rule (#84 §1) gives a claim, worked
-    out from the claim alone: its session ID for MCP claims; ``cli:<user>``
-    for a CLI claim (session ``cli-<user>@<host>``, actor ``cli:<user>``);
-    ``api:<owner>`` (``api:anonymous`` without auth) for a ``web`` claim,
-    which only the REST API makes (actor ``api:<user>``; the web UI has no
-    claim form). Schema v16 backfills existing claims with it, so a CLI or
-    REST user's first claim after the upgrade continues their history;
+    out from the claim alone, normalized (:func:`normalize_custody_key`).
+
+    - An MCP claim: its session ID.
+    - A CLI claim (session ``cli-<user>@<host>``, actor ``cli:<user>``):
+      ``cli:<user>``.
+    - A ``web`` claim: ``api:<owner>``, or ``api:anonymous`` without auth.
+      Only the REST API makes these (actor ``api:<user>``); the web UI has
+      no claim form.
+
+    Schema v16 backfills existing claims with it, so a CLI or REST user's
+    first claim after the upgrade continues their history.
     :meth:`ResourceManager.claim_sbc` falls back to it when no front end
     set the actor. (Over MCP HTTP the session ID is per server process and
-    user, D015; the MCP surface passes a per-connection custody_id.)"""
+    user, D015; the MCP surface passes a per-connection default.)
+    """
+    derived = session_id
     if session_kind == SessionKind.CLI.value and session_id.startswith("cli-"):
         user, at, _host = session_id[len("cli-") :].rpartition("@")
         if at and user:
-            return f"cli:{user}"
-    if session_kind == SessionKind.WEB.value:
-        return f"api:{owner or 'anonymous'}"
-    return session_id
+            derived = f"cli:{user}"
+    elif session_kind == SessionKind.WEB.value:
+        derived = f"api:{owner or 'anonymous'}"
+    return normalize_custody_key(derived)
 
 
 #: Release statement limits (#84 §2), in UTF-8 bytes (1 KiB = 1024).
@@ -751,7 +792,7 @@ def _parse_timestamp(value) -> Optional[datetime]:
     return timeutil.from_db(value)
 
 
-def _json_object(text) -> Optional[dict]:
+def json_object(text) -> Optional[dict]:
     """A stored JSON object, or None (NULL, unparseable, not an object)."""
     if not text:
         return None
@@ -883,10 +924,10 @@ class Claim:
             release_functional=(
                 row["release_functional"] if "release_functional" in keys else None
             ),
-            release_fingerprint=_json_object(
+            release_fingerprint=json_object(
                 row["release_fingerprint"] if "release_fingerprint" in keys else None
             ),
-            release_observed=_json_object(
+            release_observed=json_object(
                 row["release_observed"] if "release_observed" in keys else None
             ),
         )

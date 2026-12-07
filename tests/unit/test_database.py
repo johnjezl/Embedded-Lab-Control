@@ -2,15 +2,30 @@
 
 import sqlite3
 import threading
+from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
+from labctl.core import timeutil
 from labctl.core.database import (
     DEFAULT_TIMEOUT_SECONDS,
     SCHEMA_VERSION,
     Database,
     get_database,
 )
+
+SCHEMA_V15 = Path(__file__).resolve().parents[1] / "fixtures" / "schema_v15.sql"
+
+
+def _v15_database(path: Path) -> Path:
+    """A database at ``path`` as the v15 code created it
+    (tests/fixtures/schema_v15.sql, dumped from commit 033ecfc), not yet
+    upgraded."""
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA_V15.read_text())
+    conn.close()
+    return path
 
 
 class TestDatabase:
@@ -1051,13 +1066,10 @@ class TestMigrationV16:
             conn.close()
 
     def _at_v15(self, path):
-        """A current database taken back to v15 (the v16 columns and index
-        dropped), with claims of every session kind."""
-        Database(path).initialize()
+        """A v15 database (_v15_database) with claims of every session
+        kind."""
+        _v15_database(path)
         conn = sqlite3.connect(path)
-        conn.execute("DROP INDEX idx_claims_custody")
-        for column in self.COLUMNS:
-            conn.execute(f"ALTER TABLE claims DROP COLUMN {column}")
         conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
         for session, kind, owner, released_at, reason in self.V15_CLAIMS:
             conn.execute(
@@ -1067,8 +1079,6 @@ class TestMigrationV16:
                 " VALUES (1, 'a', ?, ?, ?, 'r', 60, '2999-01-01 00:00:00', ?, ?)",
                 (session, kind, owner, released_at, reason),
             )
-        conn.execute("DELETE FROM schema_version")
-        conn.execute("INSERT INTO schema_version (version) VALUES (15)")
         conn.commit()
         conn.close()
 
@@ -1230,3 +1240,235 @@ class TestMigrationV16:
         assert rows["cli-john@lab"] == "cli:john"
         for column in self.COLUMNS:
             assert column in self._claims_columns(path)
+
+    def test_fixture_is_schema_v15(self, tmp_path):
+        path = _v15_database(tmp_path / "v15.db")
+        conn = sqlite3.connect(path)
+        try:
+            (version,) = conn.execute(
+                "SELECT MAX(version) FROM schema_version"
+            ).fetchone()
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(claims)")}
+        finally:
+            conn.close()
+        assert version == 15
+        assert "custody_id" not in columns
+
+    def test_check_constraint_after_the_upgrade(self, tmp_path, clock):
+        from labctl.core.manager import ResourceManager
+
+        m = ResourceManager(get_database(_v15_database(tmp_path / "v15.db")))
+        m.create_sbc(name="pi")
+        m.claim_sbc("pi", "a", "mcp-stdio:1-1", "mcp-stdio", 60, "r")
+        with pytest.raises(sqlite3.IntegrityError):
+            with m.db.connect() as conn:
+                conn.execute("UPDATE claims SET release_functional = 'maybe'")
+        with pytest.raises(sqlite3.IntegrityError):
+            m.db.execute_insert(
+                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+                " reason, duration_seconds, expires_at, release_functional)"
+                " VALUES (1,'a','s','cli','r',1,'2030-01-01','maybe')"
+            )
+
+    def test_real_v15_database_upgrades(self, tmp_path, clock):
+        """A database with the v15 code's own schema (vendored), with a
+        second-precision release, upgrades and reports custody."""
+        from labctl.core.manager import ResourceManager
+
+        path = _v15_database(tmp_path / "v15.db")
+        now = timeutil.now()
+        released = timeutil.to_db_s(now - timedelta(days=1))
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        conn.execute(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " reason, duration_seconds, acquired_at, expires_at, released_at,"
+            " release_reason, released_by)"
+            " VALUES (1, 'john', 'cli-john@lab', 'cli', 'r', 3600, ?, ?, ?,"
+            " 'released', 'john')",
+            (
+                timeutil.to_db(now - timedelta(days=1, hours=1)),
+                timeutil.to_db(now + timedelta(days=1)),
+                released,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO audit_log (action, entity_type, entity_id, entity_name,"
+            " logged_at, actor, source)"
+            " VALUES ('power_cycle', 'sbc', 1, 'pi', ?, 'web:bob', 'web')",
+            (timeutil.to_db_ms(now - timedelta(hours=2)),),
+        )
+        conn.commit()
+        conn.close()
+        m = ResourceManager(get_database(path))
+        block = m.get_custody("pi", "cli:john", full=True)
+        assert block["baseline"] == timeutil.iso(timeutil.from_db(released))
+        assert block["history_complete"] is True
+        assert block["actions_since"] == [
+            {"actor": "web:bob", "counts": {"power_cycle": 1}}
+        ]
+
+    def _populate_v15(self, path, now):
+        c = sqlite3.connect(path)
+        c.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        rows = [
+            ("john", "cli-john@lab", "cli", None, "released"),
+            ("a", "mcp-http:1-1:alice", "mcp-http", "alice", "expired"),
+            ("w", "web:bob", "web", "bob", "released"),
+            ("w", "web:anonymous", "web", None, "force-released"),
+            ("s", "mcp-stdio:5-5", "mcp-stdio", None, "session-lost"),
+        ]
+        for i, (agent, sess, kind, owner, why) in enumerate(rows):
+            t = now - timedelta(hours=10 - i)
+            c.execute(
+                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+                " owner, reason, duration_seconds, acquired_at, expires_at,"
+                " released_at, release_reason, released_by) VALUES"
+                " (1, ?, ?, ?, ?, 'r', 600, ?, ?, ?, ?, 'x')",
+                (
+                    agent,
+                    sess,
+                    kind,
+                    owner,
+                    timeutil.to_db(t),
+                    timeutil.to_db(t + timedelta(minutes=10)),
+                    timeutil.to_db_s(t + timedelta(minutes=5)),
+                    why,
+                ),
+            )
+        c.commit()
+        c.close()
+
+    def test_backfill_and_continuity(self, tmp_path, clock):
+        from labctl.core import audit
+        from labctl.core.manager import ResourceManager
+        from labctl.core.models import cli_session_id
+
+        path = _v15_database(tmp_path / "v15.db")
+        self._populate_v15(path, timeutil.now())
+        m = ResourceManager(get_database(path))
+        rows = m.db.execute(
+            "SELECT session_id, custody_id, release_functional FROM claims ORDER BY id"
+        )
+        assert [(r[0], r[1], r[2]) for r in rows] == [
+            ("cli-john@lab", "cli:john", "unknown"),
+            ("mcp-http:1-1:alice", "mcp-http:1-1:alice", None),
+            ("web:bob", "api:bob", "unknown"),
+            ("web:anonymous", "api:anonymous", None),
+            ("mcp-stdio:5-5", "mcp-stdio:5-5", None),
+        ]
+        assert m.db.execute_one("SELECT MAX(version) FROM schema_version")[0] == 16
+        with audit.activity_context("cli:john", "cli"):
+            c = m.claim_sbc("pi", "john", cli_session_id("john"), "cli", 60, "r")
+        assert c.custody_id == "cli:john"
+        blk = m.get_custody("pi", "cli:john", full=True)
+        assert blk["baseline"] is not None
+        assert [h["custody_id"] for h in blk["holders_since"]] == [
+            "mcp-stdio:5-5",
+            "api:anonymous",
+            "api:bob",
+            "mcp-http:1-1:alice",
+        ]
+        notes = {h["custody_id"]: h.get("note") for h in blk["holders_since"]}
+        assert notes["mcp-http:1-1:alice"] == (
+            "ended without a statement (expired); state unknown"
+        )
+        assert notes["api:bob"] is None
+        with audit.activity_context("api:bob", "api"):
+            m.release_claim("pi", cli_session_id("john"))
+            c2 = m.claim_sbc("pi", "bob", "web:bob", "web", 60, "r", owner="bob")
+        assert c2.custody_id == "api:bob"
+        assert m.get_custody("pi", "api:bob")["baseline"] is not None
+
+    def test_concurrent_upgrade_from_threads(self, tmp_path, clock):
+        path = _v15_database(tmp_path / "v15.db")
+        self._populate_v15(path, timeutil.now())
+        errors = []
+        barrier = threading.Barrier(6)
+
+        def up():
+            try:
+                barrier.wait()
+                get_database(path)
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+
+        ts = [threading.Thread(target=up) for _ in range(6)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert errors == []
+        db = get_database(path)
+        assert db.execute_one("SELECT MAX(version) FROM schema_version")[0] == 16
+        assert (
+            db.execute_one("SELECT COUNT(*) FROM claims WHERE custody_id IS NULL")[0]
+            == 0
+        )
+
+    def test_backfill_of_an_odd_owner_round_trips(self, tmp_path, clock):
+        """A username from config isn't validated. Its derived id is
+        escaped (models.normalize_custody_key), never refused, and found
+        when looked up as stored."""
+        from labctl.core.manager import ResourceManager
+
+        path = _v15_database(tmp_path / "v15.db")
+        now = timeutil.now()
+        conn = sqlite3.connect(path)
+        conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        for i, (session, kind, owner) in enumerate(
+            [
+                ("web:b\u00a0ob", "web", "b\u00a0ob"),
+                ("web:carol ", "web", "carol "),
+                ("cli-j\u200bo@lab", "cli", None),
+            ]
+        ):
+            t = now - timedelta(hours=3 - i)
+            conn.execute(
+                "INSERT INTO claims (sbc_id, agent_name, session_id,"
+                " session_kind, owner, reason, duration_seconds, acquired_at,"
+                " expires_at, released_at, release_reason, released_by)"
+                " VALUES (1, 'a', ?, ?, ?, 'r', 600, ?, ?, ?, 'released', 'a')",
+                (
+                    session,
+                    kind,
+                    owner,
+                    timeutil.to_db(t),
+                    timeutil.to_db(t + timedelta(minutes=10)),
+                    timeutil.to_db_s(t + timedelta(minutes=5)),
+                ),
+            )
+        conn.commit()
+        conn.close()
+        m = ResourceManager(get_database(path))
+        stored = [r[0] for r in m.db.execute("SELECT custody_id FROM claims")]
+        assert stored == ["api:b<U+00A0>ob", "api:carol", "cli:j<U+200B>o"]
+        for custody_id in stored:
+            assert m.get_custody("pi", custody_id)["baseline"] is not None
+
+    def test_schema_has_the_custody_index(self, tmp_path):
+        db = Database(tmp_path / "labctl.db")
+        db.initialize()
+        plan = " ".join(
+            str(r[-1])
+            for r in db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM claims WHERE sbc_id = 1"
+                " AND custody_id = 'x'"
+            )
+        )
+        assert "idx_claims_custody" in plan
+
+    def test_check_constraint_on_release_functional(self, tmp_path):
+        db = Database(tmp_path / "labctl.db")
+        db.initialize()
+        db.execute_insert("INSERT INTO sbcs (name) VALUES ('pi')")
+        claim_id = db.execute_insert(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " reason, duration_seconds, expires_at)"
+            " VALUES (1, 'a', 's', 'cli', 'r', 1, '2030-01-01')"
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute_modify(
+                "UPDATE claims SET release_functional = 'maybe' WHERE id = ?",
+                (claim_id,),
+            )

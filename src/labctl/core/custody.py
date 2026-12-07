@@ -15,16 +15,15 @@ bench.
 from __future__ import annotations
 
 import json
+from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timedelta
+from itertools import accumulate
+from typing import Iterable, Mapping, NamedTuple, Optional, Union
 
 from labctl.core import timeutil
-from labctl.core.models import Claim, ClaimActor, ReleaseReason
-
-#: How long activity events are kept, in days. The claim sweep prunes older
-#: ones (sweep_claims' default; not configurable). Custody can't see past it.
-ACTIVITY_RETENTION_DAYS = 30
+from labctl.core.audit import ACTIVITY_RETENTION_DAYS
+from labctl.core.models import Claim, ClaimActor, ReleaseReason, json_object
 
 # Activity that counts for custody (#84 §3).
 #
@@ -34,7 +33,10 @@ ACTIVITY_RETENTION_DAYS = 30
 # - A row whose result is ``forbidden`` never counts: it was refused, so
 #   nothing happened. ``ok``, ``error`` and ``interrupted`` rows count: the
 #   hardware may have changed part way.
-# - Hardware actions count on the board and on boards sharing its hardware.
+# - Hardware actions count on the board. On a board sharing some of its
+#   hardware, they count only when they use that shared hardware
+#   (HARDWARE_USED): a flash of the other board's own SD card doesn't
+#   touch this board, even when the two share a plug outlet.
 # - Configuration changes count on the board itself only. #84 §3 counts "a
 #   change to the board's labctl configuration" and actions "on hardware it
 #   shares". Another board's address or name is neither.
@@ -75,6 +77,40 @@ _CONFIG_ACTIONS = {
 }
 CUSTODY_ACTIONS: dict[tuple[str, str], str] = {**_HARDWARE_ACTIONS, **_CONFIG_ACTIONS}
 CUSTODY_CONFIG_ACTIONS: frozenset[tuple[str, str]] = frozenset(_CONFIG_ACTIONS)
+
+_PLUG = frozenset({"plug"})
+_SDWIRE = frozenset({"sdwire"})
+_SERIAL = frozenset({"serial"})
+_RELAY = frozenset({"relay"})
+
+#: The hardware each hardware action's label uses, as the kinds of
+#: :meth:`ResourceManager.hardware_sharers`. An action recorded on a board
+#: sharing hardware with this one counts only if it uses a kind they share.
+#:
+#: - Power and the recovery composites switch the plug outlet. (A
+#:   composite's relay press is recorded as its own binding row.)
+#: - boot_test power-cycles, reads the console, and may first deploy an
+#:   image through the SDWire.
+#: - A binding verb or a raw channel write drives a relay channel.
+#:
+#: A test checks that every hardware label has an entry.
+HARDWARE_USED: dict[str, frozenset[str]] = {
+    "power_on": _PLUG,
+    "power_off": _PLUG,
+    "power_cycle": _PLUG,
+    "enter_recovery": _PLUG,
+    "exit_recovery": _PLUG,
+    "sdwire_to_host": _SDWIRE,
+    "sdwire_to_dut": _SDWIRE,
+    "sdwire_update": _SDWIRE,
+    "flash_image": _SDWIRE,
+    "serial_send": _SERIAL,
+    "boot_test": _PLUG | _SDWIRE | _SERIAL,
+    "actuate": _RELAY,
+    "press": _RELAY,
+    "release_binding": _RELAY,
+    "actuator_set": _RELAY,
+}
 
 #: Actions the code records that deliberately don't count:
 #:
@@ -305,18 +341,263 @@ def actor_holds_claim(actor: Optional[str], claim: Claim) -> bool:
     return bool(actor) and ClaimActor.for_activity(actor).holds(claim)
 
 
-def under_claim(actor: str, at: datetime, claim: Claim, until: datetime) -> bool:
-    """Whether an action was made under ``claim``.
+def parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
+    """``since`` as aware UTC (None: none given). ValueError if it isn't a
+    timestamp."""
+    if since is None:
+        return None
+    if isinstance(since, datetime):
+        return timeutil.from_db(since)
+    if isinstance(since, str):
+        parsed = timeutil.from_db(since)
+        if parsed is not None:
+            return parsed
+    raise ValueError(f"since: not a timestamp: {since!r}")
 
-    It was if ``claim``'s holder made it (``actor``), from the claim's
-    start up to ``until``. ``until`` is the claim's end, or now while it
-    holds the board. ``at`` is to the millisecond, so the start is compared
-    at that precision.
+
+@dataclass
+class Selection:
+    """The claims a custody block reports on (see :func:`select_claims`).
+
+    ``ends``: each claim's end by id (:func:`claim_end`). ``own``: the
+    caller's claims. ``holders``: the holders since the baseline, newest
+    first. ``start``: where counted activity starts (the baseline, or the
+    horizon without one). ``to_the_second``: ends stored to the second, as
+    (claim id, column).
     """
-    if claim.acquired_at is None:
+
+    custody: str
+    now: datetime
+    claims: list[Claim]
+    ends: dict[int, Optional[datetime]]
+    own: list[Claim]
+    holders: list[Claim]
+    baseline: Optional[datetime]
+    start: datetime
+    history_complete: bool
+    to_the_second: frozenset[tuple[int, str]]
+
+    def until(self, claim: Claim) -> datetime:
+        """Up to when the holder's actions were under ``claim``: its end,
+        or now while it holds the board. An end stored to the second
+        (before v16) was somewhere in that second, so the whole second
+        counts."""
+        end = self.ends[claim.id]
+        if end is None:
+            return self.now
+        column = "released_at" if end == claim.released_at else "expires_at"
+        if (claim.id, column) in self.to_the_second:
+            return end + timedelta(seconds=1) - timedelta(microseconds=1)
+        return end
+
+
+def select_claims(
+    claims: list[Claim],
+    to_the_second: Iterable[tuple[int, str]],
+    custody: str,
+    *,
+    since: Optional[datetime],
+    now: datetime,
+    retention_days: int,
+) -> Selection:
+    """Pick the baseline and the holders (the definitions are in
+    :meth:`ResourceManager.get_custody`). ``claims`` are the board's, oldest
+    first."""
+    horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+    ends = {c.id: claim_end(c, now) for c in claims}
+    own = [c for c in claims if c.custody_id == custody]
+    others = [c for c in claims if c.custody_id != custody]
+    ended_own = [c for c in own if ends[c.id] is not None]
+    baseline_claim = max(ended_own, key=lambda c: c.id, default=None)
+    if since is not None:
+        baseline: Optional[datetime] = since
+        holders = [c for c in others if ends[c.id] is None or ends[c.id] > since]
+    elif baseline_claim is not None:
+        baseline = ends[baseline_claim.id]
+        holders = [c for c in others if c.id > baseline_claim.id]
+    else:
+        baseline = None
+        holders = [c for c in others if ends[c.id] is None or ends[c.id] > horizon]
+    holders.sort(key=lambda c: c.id, reverse=True)
+    return Selection(
+        custody=custody,
+        now=now,
+        claims=claims,
+        ends=ends,
+        own=own,
+        holders=holders,
+        baseline=baseline,
+        start=baseline if baseline is not None else horizon,
+        history_complete=baseline is not None and baseline >= horizon,
+        to_the_second=frozenset(to_the_second),
+    )
+
+
+class Row(NamedTuple):
+    """A counted activity row: who, when (to the millisecond), its label,
+    and the board it went through when that isn't the reported one."""
+
+    actor: str
+    at: datetime
+    label: str
+    via: Optional[str]
+
+
+def unattributed(
+    rows: list[Row], claims: Iterable[Claim], selection: Selection
+) -> list[Row]:
+    """``rows`` not made under any of ``claims``.
+
+    A row was made under a claim if the claim's holder made it
+    (:func:`actor_holds_claim`), from the claim's start, compared to the
+    millisecond as rows are logged, up to ``selection.until(claim)``.
+
+    Each claim's window and holder identities
+    (:meth:`ClaimActor.claim_keys`) are worked out once. A claim that ended
+    before ``selection.start`` can't hold a counted row and is skipped.
+    Windows are indexed by identity and sorted, so a row is matched by a
+    bisection among the windows of its own actor's identities: the cost
+    grows with rows plus claims, not their product.
+    """
+    lowest = floor_ms(selection.start)
+    by_key: dict[tuple[str, str], list[tuple[datetime, datetime]]] = {}
+    for claim in claims:
+        if claim.acquired_at is None:
+            continue
+        until = selection.until(claim)
+        if until < lowest:
+            continue
+        window = (floor_ms(claim.acquired_at), until)
+        for key in ClaimActor.claim_keys(claim):
+            by_key.setdefault(key, []).append(window)
+    # Per identity: window starts, windows, and the latest end so far (for
+    # the walk back; claims on a board are exclusive, so it is short).
+    index = {}
+    for key, windows in by_key.items():
+        windows.sort()
+        reach = list(accumulate((w[1] for w in windows), max))
+        index[key] = ([w[0] for w in windows], windows, reach)
+    keys_of: dict[str, frozenset[tuple[str, str]]] = {}
+
+    def held(actor: str, at: datetime) -> bool:
+        keys = keys_of.get(actor)
+        if keys is None:
+            keys = keys_of[actor] = (
+                ClaimActor.for_activity(actor).keys() if actor else frozenset()
+            )
+        for key in keys:
+            if key not in index:
+                continue
+            starts, windows, reach = index[key]
+            i = bisect_right(starts, at) - 1
+            while i >= 0 and reach[i] >= at:
+                if windows[i][1] >= at:
+                    return True
+                i -= 1
         return False
-    in_window = floor_ms(claim.acquired_at) <= at <= until
-    return in_window and actor_holds_claim(actor, claim)
+
+    return [row for row in rows if not held(row.actor, row.at)]
+
+
+# ---------------------------------------------------------------------------
+# Placing activity rows on the board
+# ---------------------------------------------------------------------------
+
+
+class BoardMap(NamedTuple):
+    """Where activity rows land for custody: ``board``, and the boards
+    sharing its hardware (``names``, every one of them).
+
+    - ``shares``: per kind of hardware (plug, sdwire, serial, relay), the
+      boards sharing that kind (:meth:`ResourceManager.hardware_sharers`).
+    - ``ids``, ``ports``: board names by SBC id and by serial port id.
+    - ``channels``: by relay channel id, the boards bound to it, for the
+      channels on this board's relays (several boards when actuator records
+      name one relay).
+    - ``unshared_bindings``: ids of sharing boards' bindings on relay
+      channels this board isn't on.
+    """
+
+    board: str
+    names: frozenset[str]
+    shares: Mapping[str, frozenset[str]]
+    ids: Mapping[int, str]
+    ports: Mapping[int, str]
+    channels: Mapping[int, frozenset[str]]
+    unshared_bindings: frozenset[int]
+
+
+def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
+    """The boards (of ``board_map.names``) an activity row is about."""
+    kind = row["entity_type"]
+    entity_id = row["entity_id"]
+    entity_name = row["entity_name"]
+    names = board_map.names
+    if kind == "sbc":
+        if entity_id is not None:
+            name = board_map.ids.get(entity_id)
+            return {name} if name else set()
+        return {entity_name} if entity_name in names else set()
+    if kind == "serial_port":
+        found = {entity_name} if entity_name in names else set()
+        if entity_id in board_map.ports:
+            found.add(board_map.ports[entity_id])
+        return found
+    if kind in ("power_plug", "network_address", "sdwire"):
+        return {entity_name} if entity_name in names else set()
+    if kind == "binding":
+        if entity_id in board_map.unshared_bindings:
+            return set()
+        # "<board>:<purpose>"; a board name may itself contain ":".
+        matches = [n for n in names if (entity_name or "").startswith(f"{n}:")]
+        return {max(matches, key=len)} if matches else set()
+    if kind == "actuator_channel":
+        return set(board_map.channels.get(entity_id, ()))
+    return set()
+
+
+def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
+    """The activity rows that count for ``board_map.board`` (#84 §3).
+
+    ``rows`` are CUSTODY_ACTIONS rows, not refused, oldest first.
+
+    - A row on the board counts.
+    - A configuration change counts on the board itself only
+      (CUSTODY_CONFIG_ACTIONS).
+    - A hardware action on a sharing board counts only if it uses hardware
+      the two share (HARDWARE_USED). ``via`` names that board.
+    - A shared-outlet action is recorded on every board on the outlet
+      (_run_on_outlet). The copies carry ``details.via``, naming the board
+      it was done on. The original row counts, so a copy whose ``via`` is
+      one of these boards is dropped. Otherwise one action would count
+      twice.
+    """
+    board = board_map.board
+    counted = []
+    for row in rows:
+        pair = (row["action"], row["entity_type"])
+        label = CUSTODY_ACTIONS[pair]
+        boards = row_boards(row, board_map)
+        if board not in boards:
+            if pair in CUSTODY_CONFIG_ACTIONS:
+                continue
+            uses = HARDWARE_USED[label]
+            boards = {b for b in boards if any(b in board_map.shares[k] for k in uses)}
+            if not boards:
+                continue
+        via = (json_object(row["details"]) or {}).get("via")
+        via = via if isinstance(via, str) else None
+        if via in board_map.names:
+            continue
+        counted.append(
+            Row(
+                actor=row["actor"] or "internal",
+                at=timeutil.from_db(row["logged_at"]),
+                label=label,
+                via=via if board in boards else min(boards),
+            )
+        )
+    return counted
 
 
 # ---------------------------------------------------------------------------
@@ -561,3 +842,50 @@ def compact_block(
     if too_big() and fingerprint:
         shown_fingerprint = f"{len(fingerprint)} keys: get_custody"
     return render()
+
+
+def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
+    """The custody block (:meth:`ResourceManager.get_custody`) from the
+    chosen claims and the counted rows. Rows made under an own claim or a
+    listed holder's claim are dropped (:func:`unattributed`)."""
+    sel = selection
+    actions = group_actions(
+        [
+            (row.actor, row.via, row.label)
+            for row in unattributed(rows, [*sel.own, *sel.holders], sel)
+        ]
+    )
+    activity = bool(sel.holders) or bool(actions) or not sel.history_complete
+    ends = sel.ends
+    last_ended = max(
+        (c for c in sel.claims if ends[c.id] is not None),
+        key=lambda c: c.id,
+        default=None,
+    )
+    last_released = max(
+        (c for c in sel.claims if c.has_statement), key=lambda c: c.id, default=None
+    )
+    fingerprint = last_released.release_fingerprint if last_released else None
+    last_end = ends[last_ended.id] if last_ended else None
+    yours = last_ended is not None and last_ended.custody_id == sel.custody
+    head = {
+        "activity_since_your_release": activity,
+        "baseline": timeutil.iso(sel.baseline),
+        "history_complete": sel.history_complete,
+    }
+    if full:
+        block = dict(head)
+        warning = warning_text(last_ended, last_end, FULL_CAPS, yours=yours)
+        if warning:
+            block["warning"] = warning
+        block["holders_since"] = [
+            holder_entry(c, ends[c.id], FULL_CAPS, observed=True) for c in sel.holders
+        ]
+        block["actions_since"] = actions
+        block["last_fingerprint"] = fingerprint
+        return block
+    if not activity:
+        return unchanged_block(head, last_ended, last_end, yours)
+    return compact_block(
+        head, last_ended, ends, sel.holders, actions, fingerprint, yours=yours
+    )

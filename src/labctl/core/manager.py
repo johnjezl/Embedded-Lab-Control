@@ -12,21 +12,17 @@ import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, NamedTuple, Optional, Union
+from typing import Iterable, Optional, Union
 
 from labctl.core import audit, timeutil
+from labctl.core.audit import ACTIVITY_RETENTION_DAYS
 from labctl.core.custody import (
-    ACTIVITY_RETENTION_DAYS,
     CUSTODY_ACTIONS,
-    CUSTODY_CONFIG_ACTIONS,
-    FULL_CAPS,
-    claim_end,
-    compact_block,
-    group_actions,
-    holder_entry,
-    unchanged_block,
-    under_claim,
-    warning_text,
+    BoardMap,
+    counted_rows,
+    custody_block,
+    parse_since,
+    select_claims,
 )
 from labctl.core.database import DEFAULT_TIMEOUT_SECONDS as DEFAULT_DB_TIMEOUT
 from labctl.core.database import Database, get_database
@@ -67,6 +63,8 @@ from labctl.core.models import (
     custody_key,
     derived_custody_id,
     fingerprint_json,
+    json_object,
+    normalize_custody_key,
     validate_custody_id,
 )
 
@@ -129,30 +127,6 @@ _SDWIRE_AFTER = {
     "sdwire_update": "host",
 }
 _SDWIRE_SWITCHES = ("sdwire_to_host", "sdwire_to_dut")
-
-
-class _BoardMap(NamedTuple):
-    """Where activity rows land for custody: ``board`` and the boards
-    sharing its hardware (``names``), by SBC id, serial port id and relay
-    channel id (several boards when actuator records name one relay)."""
-
-    board: str
-    names: frozenset[str]
-    ids: dict[int, str]
-    ports: dict[int, str]
-    channels: dict[int, frozenset[str]]
-
-
-def _json_details(text: Optional[str]) -> dict:
-    """An activity row's details as a dict ({} if none or not JSON: a
-    details payload over the size limit is stored cut short)."""
-    if not text:
-        return {}
-    try:
-        value = json.loads(text)
-    except (json.JSONDecodeError, TypeError):
-        return {}
-    return value if isinstance(value, dict) else {}
 
 
 class ResourceManager:
@@ -1128,13 +1102,28 @@ class ResourceManager:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
         serial devices or relay channels: acting on one acts on the other,
         so a claim on either covers both (D013)."""
+        return sorted(set().union(*self.hardware_sharers(sbc_name).values()))
+
+    def hardware_sharers(self, sbc_name: str) -> dict[str, set[str]]:
+        """The other SBCs sharing each kind of ``sbc_name``'s hardware.
+
+        The keys: ``plug`` (its plug outlet), ``sdwire`` (its SDWire),
+        ``serial`` (a serial device or console port) and ``relay`` (a relay
+        channel). Each value is the set of other boards wired to it (empty
+        for an unknown board).
+        """
+        shared: dict[str, set[str]] = {
+            "plug": set(),
+            "sdwire": set(),
+            "serial": set(),
+            "relay": set(),
+        }
         sbc = self.get_sbc_by_name(sbc_name)
         if sbc is None:
-            return []
-        names: set[str] = set()
+            return shared
         if sbc.power_plug is not None:
             plug = sbc.power_plug
-            names.update(
+            shared["plug"].update(
                 self.sbcs_sharing_hardware(
                     plug=(plug.plug_type.value, plug.address, plug.plug_index)
                 )
@@ -1144,11 +1133,11 @@ class ResourceManager:
             (sbc.id,),
         )
         if row:
-            names.update(
+            shared["sdwire"].update(
                 self.sbcs_sharing_hardware(sdwire_device_id=row["sdwire_device_id"])
             )
         for port in sbc.serial_ports:
-            names.update(
+            shared["serial"].update(
                 self.sbcs_sharing_hardware(
                     serial_device_path=port.device_path,
                     serial_device_id=port.serial_device_id,
@@ -1160,10 +1149,11 @@ class ResourceManager:
             for b in self.list_bindings(
                 channel_ids=self.channels_on_same_device(channel_ids)
             ):
-                names.add(b.sbc_name)
-        names.discard(sbc_name)
-        names.discard(None)
-        return sorted(names)
+                shared["relay"].add(b.sbc_name)
+        for names in shared.values():
+            names.discard(sbc_name)
+            names.discard(None)
+        return shared
 
     def sbcs_using_serial_links(self, link_names: Optional[Iterable[str]]) -> list[str]:
         """Names of SBCs with a serial port that reaches its adapter through
@@ -2054,11 +2044,13 @@ class ResourceManager:
         2. ``default_custody_id``: the identity the surface derives for its
            caller, such as the MCP server's
            ``<session_id>#<mcp-session-id>``. Surfaces should always pass
-           it. It has no length limit (it holds a session ID or username
-           of any length), but must be non-blank, with no refused
-           characters (:func:`custody_key`).
+           it. It is normalized (:func:`normalize_custody_key`), never
+           refused: it has no length limit, and a refused character is
+           stored escaped. Blank counts as not given.
         3. Otherwise the core's fallback (:meth:`_default_custody_id`), for
-           direct callers.
+           direct callers. It is normalized the same way.
+
+        Only a ``custody_id`` the caller supplied can refuse the claim.
 
         Runs an expire-stale sweep inside the acquisition transaction so
         the partial unique index can't block a legitimate caller behind a
@@ -2071,7 +2063,7 @@ class ResourceManager:
         """
         custody_id = validate_custody_id(custody_id)
         if custody_id is None and default_custody_id is not None:
-            custody_id = custody_key(default_custody_id, "default_custody_id")
+            custody_id = normalize_custody_key(default_custody_id) or None
         if custody_id is None:
             custody_id = self._default_custody_id(session_id, session_kind, owner)
         sbc_id = self._require_sbc_id(sbc_name)
@@ -2187,14 +2179,16 @@ class ResourceManager:
         - With no front end's actor set (a direct call), the identity is
           worked out from the claim (:func:`derived_custody_id`). For CLI
           and REST claims that is the same as the actor.
+
+        The result is normalized (:func:`normalize_custody_key`).
         """
         if session_kind in (SessionKind.MCP_STDIO.value, SessionKind.MCP_HTTP.value):
-            return session_id
+            return normalize_custody_key(session_id)
         actor = audit.current_actor()
         # "internal"/"system": no front end set the actor (a direct call, a
         # test); fall back to the identity the claim itself implies.
         if actor and actor not in ("internal", "system"):
-            return actor
+            return normalize_custody_key(actor)
         return derived_custody_id(session_id, session_kind, owner)
 
     def get_active_claim(self, sbc_name: str) -> Optional[Claim]:
@@ -3038,7 +3032,7 @@ class ResourceManager:
         row = self._latest_board_event(sbc.id, sbc.name, ["flash_image"], extra, params)
         if row is None:
             return None
-        details = _json_details(row["details"])
+        details = json_object(row["details"]) or {}
         image = details.get("image")
         return {
             "image": image,
@@ -3066,20 +3060,6 @@ class ResourceManager:
         )
         return row["sha256"] if row else None
 
-    @staticmethod
-    def _parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
-        """``since`` as aware UTC (None: none given). ValueError if it
-        isn't a timestamp."""
-        if since is None:
-            return None
-        if isinstance(since, datetime):
-            return timeutil.from_db(since)
-        if isinstance(since, str):
-            parsed = timeutil.from_db(since)
-            if parsed is not None:
-                return parsed
-        raise ValueError(f"since: not a timestamp: {since!r}")
-
     def _board_claims(self, sbc_id: int) -> tuple[list[Claim], set[tuple[int, str]]]:
         """Every claim on record for a board, oldest first.
 
@@ -3105,11 +3085,12 @@ class ResourceManager:
         }
         return [Claim.from_row(r) for r in rows], to_the_second
 
-    def _custody_board_map(self, sbc: SBC) -> _BoardMap:
+    def _custody_board_map(self, sbc: SBC) -> BoardMap:
         """How to place an activity row on ``sbc`` or on a board sharing
         its hardware. It uses the current configuration: a row about a plug
         or binding that has since moved is placed where it is now."""
-        sharers = self.sbcs_sharing_hardware_with(sbc.name)
+        shares = self.hardware_sharers(sbc.name)
+        sharers = set().union(*shares.values())
         ids: dict[int, str] = {sbc.id: sbc.name}
         for name in sharers:
             other = self.get_sbc_by_name(name)
@@ -3123,72 +3104,38 @@ class ResourceManager:
                 tuple(ids),
             )
         }
-        # Relay channels: those bound to these boards, and the same-index
-        # channels of other records for the same relay board.
+        # Relay channels on this board's relays: its own, and the same-index
+        # channels of other records for the same relay board. A sharing
+        # board's binding on another channel is not shared.
+        bindings = [b for b in self.list_bindings() if b.sbc_id in ids]
+        own = {b.actuator_channel_id for b in bindings if b.sbc_id == sbc.id}
+        shared = self.channels_on_same_device(own)
         channels: dict[int, set[str]] = {}
-        for binding in self.list_bindings():
-            if binding.sbc_id not in ids:
+        unshared: set[int] = set()
+        for binding in bindings:
+            if binding.actuator_channel_id not in shared:
+                unshared.add(binding.id)
                 continue
             for cid in self.channels_on_same_device({binding.actuator_channel_id}):
                 channels.setdefault(cid, set()).add(ids[binding.sbc_id])
-        return _BoardMap(
+        return BoardMap(
             board=sbc.name,
             names=frozenset({sbc.name, *sharers}),
+            shares={kind: frozenset(names) for kind, names in shares.items()},
             ids=ids,
             ports=ports,
             channels={cid: frozenset(n) for cid, n in channels.items()},
+            unshared_bindings=frozenset(unshared),
         )
 
-    @staticmethod
-    def _custody_row_boards(row: sqlite3.Row, board_map: _BoardMap) -> set[str]:
-        """The boards (of ``board_map``'s set) an activity row is about."""
-        kind = row["entity_type"]
-        entity_id = row["entity_id"]
-        entity_name = row["entity_name"]
-        names = board_map.names
-        if kind == "sbc":
-            if entity_id is not None:
-                name = board_map.ids.get(entity_id)
-                return {name} if name else set()
-            return {entity_name} if entity_name in names else set()
-        if kind == "serial_port":
-            found = {entity_name} if entity_name in names else set()
-            if entity_id in board_map.ports:
-                found.add(board_map.ports[entity_id])
-            return found
-        if kind in ("power_plug", "network_address", "sdwire"):
-            return {entity_name} if entity_name in names else set()
-        if kind == "binding":
-            # "<board>:<purpose>"; a board name may itself contain ":".
-            matches = [n for n in names if (entity_name or "").startswith(f"{n}:")]
-            return {max(matches, key=len)} if matches else set()
-        if kind == "actuator_channel":
-            return set(board_map.channels.get(entity_id, ()))
-        return set()
-
-    def _custody_rows(
-        self, sbc: SBC, start: datetime
-    ) -> list[tuple[str, datetime, str, Optional[str]]]:
-        """The counted activity on ``sbc`` or on hardware it shares
-        (#84 §3), logged in or after ``start``'s millisecond.
-
-        Each row is (actor, logged at, label, via), oldest first. ``via``
-        names the board the action went through, when it isn't ``sbc``.
-
-        - A row in ``start``'s millisecond counts. ``start`` is usually a
-          release, and the row may come after it. The caller's own rows
-          there are under its own claim, and get_custody drops them.
-        - Configuration changes count on ``sbc`` itself only
-          (CUSTODY_CONFIG_ACTIONS).
-        - A shared-outlet action is recorded on every board on the outlet
-          (_run_on_outlet). The copies carry ``details.via``, naming the
-          board it was done on. The original row counts, so a copy whose
-          ``via`` is one of these boards is dropped. Otherwise one action
-          would count twice.
-        """
-        board_map = self._custody_board_map(sbc)
+    def _custody_activity(self, start: datetime) -> list[sqlite3.Row]:
+        """The CUSTODY_ACTIONS rows logged in or after ``start``'s
+        millisecond, not refused, oldest first. A row in ``start``'s
+        millisecond is included: ``start`` is usually a release, and the
+        row may come after it. The caller's own rows there are under its
+        own claim, and are dropped later."""
         pairs = list(CUSTODY_ACTIONS)
-        rows = self.db.execute(
+        return self.db.execute(
             "SELECT action, entity_type, entity_id, entity_name, details,"
             " logged_at, actor FROM audit_log"
             " WHERE logged_at >= ? AND result != 'forbidden'"
@@ -3197,28 +3144,6 @@ class ResourceManager:
             " ORDER BY logged_at, id",
             (timeutil.to_db_ms(start), *(v for pair in pairs for v in pair)),
         )
-        counted = []
-        for row in rows:
-            pair = (row["action"], row["entity_type"])
-            boards = self._custody_row_boards(row, board_map)
-            if not boards:
-                continue
-            on_board = sbc.name in boards
-            if pair in CUSTODY_CONFIG_ACTIONS and not on_board:
-                continue
-            via = _json_details(row["details"]).get("via")
-            via = via if isinstance(via, str) else None
-            if via in board_map.names:
-                continue
-            counted.append(
-                (
-                    row["actor"] or "internal",
-                    timeutil.from_db(row["logged_at"]),
-                    CUSTODY_ACTIONS[pair],
-                    via if on_board else min(boards),
-                )
-            )
-        return counted
 
     def get_custody(
         self,
@@ -3259,7 +3184,9 @@ class ResourceManager:
               now is included. Newest first.
             - ``actions_since``: CUSTODY_ACTIONS rows from the baseline's
               millisecond on, on the board, or (hardware actions only) on
-              a board sharing its hardware. Refused rows don't count. A
+              a board sharing its hardware, when the action uses the
+              hardware they share (custody.HARDWARE_USED). Refused rows
+              don't count. A
               row made under an own claim is the caller's own work, and is
               dropped. A row made under a listed holder's claim is that
               holder's, and is dropped too. The rest are counted per
@@ -3286,9 +3213,11 @@ class ResourceManager:
         Args:
             sbc_name: The board.
             custody_id: The custody identity to report for. It is a lookup
-                key: any non-blank string without control, separator or
-                invisible characters. No length limit: a derived default
-                may be longer than an id a caller may supply.
+                key, normalized as a derived id is
+                (:func:`normalize_custody_key`): stripped, refused
+                characters escaped. So a stored id is found as stored, and a
+                derived id is found from its raw source too. No length
+                limit.
             since: An ISO-8601 timestamp (with an offset, or UTC) or a
                 datetime, used as the baseline instead.
             full: Everything, untruncated. False gives the compact block.
@@ -3311,12 +3240,12 @@ class ResourceManager:
 
         Raises:
             UnknownSBCError: No such board.
-            InvalidCustodyIdError: ``custody_id`` is not a string, is
-                blank, or has a refused character.
+            InvalidCustodyIdError: ``custody_id`` is not a string, or is
+                blank.
             ValueError: ``since`` is not a timestamp.
         """
         custody = custody_key(custody_id)
-        since_at = self._parse_since(since)
+        since_at = parse_since(since)
         # One read transaction: the claims, the board's hardware and the
         # activity rows come from one view of the database. A claim or
         # action recorded meanwhile is either all in it or not at all.
@@ -3324,89 +3253,20 @@ class ResourceManager:
             sbc = self.get_sbc_by_name(sbc_name)
             if sbc is None:
                 raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
-            now = timeutil.now()
-            horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
             claims, to_the_second = self._board_claims(sbc.id)
-            ends = {c.id: claim_end(c, now) for c in claims}
-            own = [c for c in claims if c.custody_id == custody]
-            others = [c for c in claims if c.custody_id != custody]
-            ended_own = [c for c in own if ends[c.id] is not None]
-            baseline_claim = max(ended_own, key=lambda c: c.id, default=None)
-
-            if since_at is not None:
-                baseline = since_at
-                holders = [
-                    c for c in others if ends[c.id] is None or ends[c.id] > since_at
-                ]
-            elif baseline_claim is not None:
-                baseline = ends[baseline_claim.id]
-                holders = [c for c in others if c.id > baseline_claim.id]
-            else:
-                baseline = None
-                holders = [
-                    c for c in others if ends[c.id] is None or ends[c.id] > horizon
-                ]
-            holders.sort(key=lambda c: c.id, reverse=True)
-            start = baseline if baseline is not None else horizon
-            history_complete = baseline is not None and baseline >= horizon
-            rows = self._custody_rows(sbc, start)
-
-        def until(claim: Claim) -> datetime:
-            # Up to when the holder's actions were under ``claim``: its end,
-            # or now while it holds the board. An end stored to the second
-            # (before v16) was somewhere in that second, so the whole
-            # second counts.
-            end = ends[claim.id]
-            if end is None:
-                return now
-            column = "released_at" if end == claim.released_at else "expires_at"
-            if (claim.id, column) in to_the_second:
-                return end + timedelta(seconds=1) - timedelta(microseconds=1)
-            return end
-
-        actions = group_actions(
-            [
-                (actor, via, label)
-                for actor, at, label, via in rows
-                if not any(under_claim(actor, at, c, until(c)) for c in own)
-                and not any(under_claim(actor, at, c, until(c)) for c in holders)
-            ]
-        )
-        activity = bool(holders) or bool(actions) or not history_complete
-
-        last_ended = max(
-            (c for c in claims if ends[c.id] is not None),
-            key=lambda c: c.id,
-            default=None,
-        )
-        last_released = max(
-            (c for c in claims if c.has_statement), key=lambda c: c.id, default=None
-        )
-        fingerprint = last_released.release_fingerprint if last_released else None
-        last_end = ends[last_ended.id] if last_ended else None
-        yours = last_ended is not None and last_ended.custody_id == custody
-
-        head = {
-            "activity_since_your_release": activity,
-            "baseline": timeutil.iso(baseline),
-            "history_complete": history_complete,
-        }
-        if full:
-            block = dict(head)
-            warning = warning_text(last_ended, last_end, FULL_CAPS, yours=yours)
-            if warning:
-                block["warning"] = warning
-            block["holders_since"] = [
-                holder_entry(c, ends[c.id], FULL_CAPS, observed=True) for c in holders
-            ]
-            block["actions_since"] = actions
-            block["last_fingerprint"] = fingerprint
-            return block
-        if not activity:
-            return unchanged_block(head, last_ended, last_end, yours)
-        return compact_block(
-            head, last_ended, ends, holders, actions, fingerprint, yours=yours
-        )
+            selection = select_claims(
+                claims,
+                to_the_second,
+                custody,
+                since=since_at,
+                now=timeutil.now(),
+                retention_days=retention_days,
+            )
+            rows = counted_rows(
+                self._custody_activity(selection.start),
+                self._custody_board_map(sbc),
+            )
+        return custody_block(selection, rows, full=full)
 
     # --- Actuator Operations ---
 
