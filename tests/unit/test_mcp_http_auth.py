@@ -1183,6 +1183,13 @@ def _raw_call(url, token, session, tool, **arguments):
     return status, body
 
 
+def _digest(transport_session: str) -> str:
+    """The HTTP custody ID's stand-in for a transport session."""
+    import hashlib
+
+    return hashlib.sha256(transport_session.encode()).hexdigest()[:16]
+
+
 def _call(url, token, session, tool, **arguments) -> dict:
     """Call ``tool`` in MCP session ``session``; its JSON result."""
     status, body = _raw_call(url, token, session, tool, **arguments)
@@ -1213,7 +1220,7 @@ class TestLiveHttpCustody:
         assert claimed["status"] == "claimed"
         claim_a = manager.get_active_claim("pi")
         assert claim_a.session_id == claim_session
-        assert claim_a.custody_id == f"{claim_session}#{session_a}"
+        assert claim_a.custody_id == f"{claim_session}#{_digest(session_a)}"
         assert claimed["claim"]["custody_id"] == claim_a.custody_id
 
         released = _call(
@@ -1236,7 +1243,7 @@ class TestLiveHttpCustody:
         # One claimant (the same claim session and owner), two holders.
         assert claim_b.session_id == claim_session
         assert claim_b.owner == "alice"
-        assert claim_b.custody_id == f"{claim_session}#{session_b}"
+        assert claim_b.custody_id == f"{claim_session}#{_digest(session_b)}"
         custody = claimed_b["custody"]
         assert custody["activity_since_your_release"] is True
         [holder] = custody["holders_since"]
@@ -1357,7 +1364,7 @@ class TestLiveHttpCustody:
         assert status == 200, body
         claim = manager.get_active_claim("pi")
         assert claim is not None
-        assert claim.custody_id.endswith(f"#{a}")
+        assert claim.custody_id.endswith(f"#{_digest(a)}")
 
     def test_tool_call_without_session_header_refused(self, custody_server):
         url, manager = custody_server
@@ -1435,7 +1442,7 @@ class TestLiveHttpCustody:
         _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
         result = _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
         assert result["status"] == "already_claimed"
-        b_id = f"{mcp_server._SESSION_ID}:alice#{b}"
+        b_id = f"{mcp_server._SESSION_ID}:alice#{_digest(b)}"
         assert result["custody"] == manager.get_custody("pi", b_id)
         assert result["custody"]["activity_since_your_release"] is True
         assert result["custody"]["holders_since"][0]["agent_name"] == "a"
@@ -1468,6 +1475,30 @@ class TestLiveHttpCustody:
         assert custody["activity_since_your_release"] is True
         assert custody["warning"] == "last holder a released it as not functional"
         assert len(json.dumps(custody)) <= 1536
+
+    def test_transport_session_id_is_never_shown(self, custody_server):
+        """The mcp-session-id is the client's credential for its session:
+        custody IDs carry a digest of it, never the value, in the claims
+        table, list_claims, the claim result and custody blocks."""
+        from labctl import mcp_server
+
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        b = _open_session(url, ALICE_KEY)
+        claimed = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi")
+        _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
+        status, listed = _raw_call(url, ALICE_KEY, b, "list_claims")
+        assert status == 200
+        custody = _call(url, ALICE_KEY, b, "get_custody", sbc_name="pi")
+        rows = manager.db.execute("SELECT custody_id FROM claims ORDER BY id")
+        stored = [row["custody_id"] for row in rows]
+        assert stored == [
+            f"{mcp_server._SESSION_ID}:alice#{_digest(a)}",
+            f"{mcp_server._SESSION_ID}:alice#{_digest(b)}",
+        ]
+        for text in (json.dumps(claimed), listed, json.dumps(custody), *stored):
+            assert a not in text and b not in text
 
     def test_restart_without_exit_hook_keeps_the_users_claim(self, custody_server):
         """A SIGTERM restart runs no exit hook: alice's claim stays open,

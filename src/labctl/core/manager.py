@@ -3260,6 +3260,11 @@ class ResourceManager:
           seek per name (MIN over the range above the last name found),
           and the rows are then read by exact name from ``start`` on.
 
+        The query names no index (no ``INDEXED BY``): SQLite's planner
+        picks these two on its own, with or without ANALYZE statistics
+        (tests/unit/test_manager.py checks the plan on a populated log),
+        and a database missing one of them still answers, only slower.
+
         :func:`labctl.core.custody.counted_rows` places each row exactly.
         """
         names = sorted(board_map.names)
@@ -3270,42 +3275,39 @@ class ResourceManager:
         def marks(values) -> str:
             return ", ".join("?" * len(values))
 
-        def lookup(kind: str, where: str, values, index: str) -> None:
+        def lookup(kind: str, where: str, values) -> None:
             actions = sorted({a for a, t in CUSTODY_ACTIONS if t == kind})
             branches.append(
                 "SELECT action, entity_type, entity_id, entity_name, details,"
-                f" logged_at, actor FROM audit_log INDEXED BY {index}"
+                " logged_at, actor FROM audit_log"
                 f" WHERE entity_type = ? AND {where} AND logged_at >= ?"
                 f" AND result != 'forbidden' AND action IN ({marks(actions)})"
             )
             params.extend([kind, *values, start_ms, *actions])
 
-        by_id = "idx_audit_log_entity_time"
-        by_name = "idx_audit_log_entity_name_time"
         for kind, ids in (
             ("sbc", board_map.ids),
             ("serial_port", board_map.ports),
             ("actuator_channel", board_map.channels),
         ):
             if ids:
-                lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids), by_id)
+                lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids))
         # A board's rows with no entity id (a removal: _audit_removal) by name.
         for kind in ("sbc", "serial_port"):
             where = f"entity_id IS NULL AND entity_name IN ({marks(names)})"
-            lookup(kind, where, names, by_id)
+            lookup(kind, where, names)
         for kind in ("power_plug", "network_address", "sdwire"):
-            lookup(kind, f"entity_name IN ({marks(names)})", names, by_name)
+            lookup(kind, f"entity_name IN ({marks(names)})", names)
         lookup(
             "binding",
             "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)",
             [],
-            by_name,
         )
         # "<board>:" <= name < "<board>;" (";" follows ":"): the board's
         # binding names, whatever the purpose.
         ranges = [v for n in names for v in (f"{n}:", f"{n};")]
         step = (
-            f"(SELECT MIN(entity_name) FROM audit_log INDEXED BY {by_name}"
+            "(SELECT MIN(entity_name) FROM audit_log"
             " WHERE entity_type = 'binding' AND entity_name {} AND entity_name < {})"
         )
         first = step.format(">= lo", "hi")

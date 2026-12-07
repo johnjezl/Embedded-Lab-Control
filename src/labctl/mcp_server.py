@@ -15,6 +15,7 @@ Usage:
 """
 
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -510,12 +511,17 @@ def _default_custody_id(ctx: Context | None = None) -> str:
     """The caller's custody identity when it names none (#84 §1).
 
     - stdio: the session ID. One server process serves one client.
-    - HTTP: ``<session ID>#<transport session>``. The claim session ID is
-      per server process and user (D015), so two MCP sessions under one
-      API key share it and are one claimant. They are different agents,
-      though, and custody must tell them apart: each sees the other's
-      work as activity. Without a transport session (a request without
-      the header), the session ID.
+    - HTTP: ``<session ID>#<digest>``, the digest being the first 16 hex
+      digits of the SHA-256 of the transport session (the
+      ``mcp-session-id`` header). The claim session ID is per server
+      process and user (D015), so two MCP sessions under one API key
+      share it and are one claimant. They are different agents, though,
+      and custody must tell them apart: each sees the other's work as
+      activity. The transport session itself is the client's credential
+      for its session, so it is never shown (custody IDs are listed by
+      list_claims and the REST API); a digest tells sessions apart as
+      well. Without a transport session (a request without the header),
+      the session ID.
 
     A client that reconnects gets a new transport session, and so a new
     custody identity: it sees its own earlier work as activity, the safe
@@ -523,42 +529,51 @@ def _default_custody_id(ctx: Context | None = None) -> str:
     same ``custody_id`` each time.
 
     claim_sbc and get_custody both use it, so a bare get_custody reports
-    for the identity a bare claim_sbc records (and, after a claim_sbc that
-    named one, for that custody_id: see _caller_custody_id).
+    for the identity a bare claim_sbc records (and, after a claim_sbc on
+    the board that named one, for that custody_id: see
+    _caller_custody_id).
     """
     session_id = _get_session_id()
     transport = _transport_session_id(ctx)
-    return f"{session_id}#{transport}" if transport else session_id
+    if not transport:
+        return session_id
+    digest = hashlib.sha256(transport.encode("utf-8", "replace")).hexdigest()
+    return f"{session_id}#{digest[:16]}"
 
 
-# The custody_id each caller last gave claim_sbc, so that a bare
-# get_custody reports for the identity its claim recorded (#84 §5). Keyed
-# by the caller's default custody identity (stdio: the process; HTTP: the
-# session ID and the client's transport session). Not kept for a caller
-# that can't be told apart from others (unauthenticated HTTP without a
-# transport session), as _AGENT_NAME isn't. Tool calls run on worker
-# threads, hence the lock; the oldest entries go past the cap.
-_GIVEN_CUSTODY_IDS: dict[str, str] = {}
+# The custody identity each caller's last successful claim_sbc on a board
+# reported for, so that a bare get_custody on that board reports for it
+# too (#84 §5). Keyed by (the caller's default custody identity, the
+# board): stdio, the process; HTTP, the session ID and the client's
+# transport session. A claim on one board never changes another board's.
+# Not kept for a caller that can't be told apart from others
+# (unauthenticated HTTP without a transport session), as _AGENT_NAME
+# isn't. Tool calls run on worker threads, hence the lock; the oldest
+# entries go past the cap.
+_GIVEN_CUSTODY_IDS: dict[tuple[str, str], str] = {}
 _GIVEN_CUSTODY_IDS_LOCK = threading.Lock()
 _GIVEN_CUSTODY_IDS_MAX = 1024
 
 
-def _custody_memory_key(ctx: Context | None) -> str | None:
-    """Where the caller's given custody_id is kept, or None (not kept)."""
+def _custody_memory_key(ctx: Context | None, sbc_name: str) -> tuple[str, str] | None:
+    """Where the caller's custody_id for ``sbc_name`` is kept, or None
+    (not kept)."""
     if (
         _SESSION_KIND == "mcp-http"
         and _transport_session_id(ctx) is None
         and not _authenticated_user()
     ):
         return None
-    return _default_custody_id(ctx)
+    return _default_custody_id(ctx), sbc_name
 
 
-def _remember_custody_id(ctx: Context | None, custody_id: str | None) -> None:
-    """Keep the custody_id of the caller's last claim_sbc that claimed (or
-    found the claim already the caller's); None goes back to the
-    default."""
-    key = _custody_memory_key(ctx)
+def _remember_custody_id(
+    ctx: Context | None, sbc_name: str, custody_id: str | None
+) -> None:
+    """Keep the custody identity of the caller's last claim_sbc on
+    ``sbc_name`` that claimed (or found the claim already the caller's);
+    None goes back to the default."""
+    key = _custody_memory_key(ctx, sbc_name)
     if key is None:
         return
     with _GIVEN_CUSTODY_IDS_LOCK:
@@ -569,19 +584,28 @@ def _remember_custody_id(ctx: Context | None, custody_id: str | None) -> None:
                 del _GIVEN_CUSTODY_IDS[next(iter(_GIVEN_CUSTODY_IDS))]
 
 
-def _given_custody_id(ctx: Context | None) -> str | None:
-    """The custody_id kept for the caller (_remember_custody_id), if any."""
-    key = _custody_memory_key(ctx)
+def _given_custody_id(ctx: Context | None, sbc_name: str) -> str | None:
+    """The custody_id kept for the caller on ``sbc_name``
+    (_remember_custody_id), if any."""
+    key = _custody_memory_key(ctx, sbc_name)
     if key is None:
         return None
     with _GIVEN_CUSTODY_IDS_LOCK:
         return _GIVEN_CUSTODY_IDS.get(key)
 
 
-def _caller_custody_id(ctx: Context | None = None) -> str:
-    """get_custody's default identity: the custody_id kept from the
-    caller's last claim_sbc, else _default_custody_id."""
-    return _given_custody_id(ctx) or _default_custody_id(ctx)
+def _caller_custody_id(sbc_name: str, ctx: Context | None = None) -> str:
+    """get_custody's default identity on ``sbc_name``: the custody_id of
+    the board's open claim when it is the caller's own; else the one kept
+    from the caller's last claim_sbc on the board; else
+    _default_custody_id."""
+    try:
+        claim = _get_manager().get_open_claim(sbc_name)
+    except Exception:  # an unknown board: get_custody reports it
+        claim = None
+    if claim is not None and _is_callers_own_claim(claim, ctx):
+        return claim.custody_id
+    return _given_custody_id(ctx, sbc_name) or _default_custody_id(ctx)
 
 
 def _is_callers_own_claim(claim, ctx: Context | None) -> bool:
@@ -593,7 +617,10 @@ def _is_callers_own_claim(claim, ctx: Context | None) -> bool:
         return False
     if _SESSION_KIND != "mcp-http":
         return True
-    return claim.custody_id in (_default_custody_id(ctx), _given_custody_id(ctx))
+    return claim.custody_id in (
+        _default_custody_id(ctx),
+        _given_custody_id(ctx, claim.sbc_name or ""),
+    )
 
 
 def _custody_retention_days() -> int:
@@ -4440,9 +4467,10 @@ def claim_sbc(
             time to keep one identity across sessions. Claiming a board you
             already hold keeps the claim's custody_id (and re-claiming it
             without one reports for that custody_id). A later get_custody
-            without a custody_id reports for the identity this claim_sbc
-            reported for, when it claimed or found the claim already yours
-            (a refused claim changes nothing).
+            on this board without a custody_id reports for the identity
+            this claim_sbc reported for, when it claimed or found the claim
+            already yours (a refused claim, or a claim on another board,
+            changes nothing).
     """
     from labctl.core.models import (
         ClaimConflict,
@@ -4562,7 +4590,9 @@ def claim_sbc(
         else:
             identity = claim_args["default_custody_id"]
         _remember_custody_id(
-            ctx, None if identity == claim_args["default_custody_id"] else identity
+            ctx,
+            sbc_name,
+            None if identity == claim_args["default_custody_id"] else identity,
         )
         payload["custody"] = manager.get_custody(
             sbc_name, identity, retention_days=_custody_retention_days()
@@ -4938,9 +4968,10 @@ def get_custody(
 
     Args:
         sbc_name: Name of the SBC
-        custody_id: Whose custody to report (default: yours: the
-            custody_id your last claim_sbc gave, else the identity claim_sbc
-            records without one)
+        custody_id: Whose custody to report (default: yours on this
+            board: your open claim's custody_id when you hold it, else the
+            identity your last successful claim_sbc on the board reported
+            for, else the identity claim_sbc records without one)
         since: ISO-8601 timestamp (with an offset, or UTC) to report from
             instead of your last release
     """
@@ -4948,7 +4979,7 @@ def get_custody(
 
     _note_claim_board(sbc_name)
     if custody_id is None or (isinstance(custody_id, str) and not custody_id.strip()):
-        custody_id = _caller_custody_id(ctx)
+        custody_id = _caller_custody_id(sbc_name, ctx)
     try:
         block = _get_manager().get_custody(
             sbc_name,

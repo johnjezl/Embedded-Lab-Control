@@ -1219,6 +1219,75 @@ class TestRestCustody:
         assert claim.custody_id == "api:bot"
         assert claim.reason == "web claim"
 
+    # A form body (urlencoded or multipart) isn't read, as before #85,
+    # unless it carries a field that would be silently dropped.
+    _FORMS = pytest.mark.parametrize(
+        "multipart", [False, True], ids=["urlencoded", "multipart"]
+    )
+
+    @staticmethod
+    def _post_form(client, url, fields, multipart):
+        if multipart:
+            return client.post(
+                url, data=fields, headers=BOT, content_type="multipart/form-data"
+            )
+        return client.post(url, data=fields, headers=BOT)
+
+    @_FORMS
+    def test_release_form_without_statement_releases(self, lab, multipart):
+        """An old client's form release (requests.post(url, data=...))."""
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = self._post_form(
+            client, "/api/claims/c/release", {"note": "done"}, multipart
+        )
+        assert resp.status_code == 200, resp.data
+        assert resp.get_json()["statement"]["functional"] == "unknown"
+        assert manager.get_active_claim("c") is None
+
+    @_FORMS
+    @pytest.mark.parametrize(
+        "field", ["summary", "functional_state", "functional", "fingerprint"]
+    )
+    def test_release_form_with_statement_releases_nothing(self, lab, multipart, field):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = self._post_form(
+            client, "/api/claims/c/release", {field: "no", "note": "x"}, multipart
+        )
+        assert resp.status_code == 400, resp.data
+        body = resp.get_json()
+        assert body["error"] == "invalid_release_statement"
+        assert body["field"] == "body"
+        assert "as JSON" in body["message"]
+        assert body["message"].endswith("Nothing was released.")
+        assert manager.get_active_claim("c") is not None
+
+    @_FORMS
+    def test_claim_form_without_custody_id_uses_defaults(self, lab, multipart):
+        """As before #85: the form isn't read (its reason too)."""
+        client, manager = lab
+        resp = self._post_form(
+            client, "/api/claims/c", {"reason": "from a form"}, multipart
+        )
+        assert resp.status_code == 201, resp.data
+        claim = manager.get_active_claim("c")
+        assert claim.reason == "web claim"
+        assert claim.custody_id == "api:bot"
+
+    @_FORMS
+    def test_claim_form_with_custody_id_claims_nothing(self, lab, multipart):
+        client, manager = lab
+        resp = self._post_form(
+            client, "/api/claims/c", {"reason": "r", "custody_id": "X"}, multipart
+        )
+        assert resp.status_code == 400, resp.data
+        body = resp.get_json()
+        assert body["error"] == "invalid_request"
+        assert body["field"] == "body"
+        assert "custody_id as JSON" in body["message"]
+        assert manager.get_active_claim("c") is None
+
     @pytest.mark.parametrize(
         "content_type", ["application/x-www-form-urlencoded", "text/plain"]
     )

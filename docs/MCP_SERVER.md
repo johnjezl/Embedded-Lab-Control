@@ -728,7 +728,9 @@ and actions on it (or on hardware it shares) outside their claims.
 - **Custody identity.** `claim_sbc(..., custody_id="...")` (at most 128
   characters) names you for custody; it grants no claim rights. The
   default is your session: over stdio the session ID; over HTTP the
-  session ID plus the client's MCP session (`<session>#<mcp-session-id>`),
+  session ID plus a digest of the client's MCP session
+  (`<session>#<first 16 hex of SHA-256 of the mcp-session-id>`: the
+  session ID itself is never shown),
   so two agents sharing one API key are different holders while claim
   checks still treat them as one user. After a reconnect your own
   earlier work shows as activity; pass the same `custody_id` each time to
@@ -762,11 +764,14 @@ and actions on it (or on hardware it shares) outside their claims.
   position, image flashed; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
 - **`get_custody`** returns the full record, plus `sbc_name`. Without a
-  `custody_id` it reports for the identity your last successful
-  `claim_sbc` reported for (`claimed` or `already_claimed`, in this
-  stdio session or this HTTP client connection; a refused claim changes
-  nothing), else for the default identity; an unauthenticated HTTP
-  request without an MCP session header always gets the default. Errors:
+  `custody_id` it reports, on that board, for your open claim's
+  `custody_id` when you hold it (from this stdio session or this HTTP
+  client connection); else for the identity your last successful
+  `claim_sbc` on that board reported for (`claimed` or
+  `already_claimed`; a refused claim, or a claim on another board,
+  changes nothing); else for the default identity. An unauthenticated
+  HTTP request without an MCP session header gets the default unless
+  it holds the board's claim. Errors:
   `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
   (`labctl custody <sbc> [--json]`) and REST (`GET
   /api/claims/<sbc>/custody`) show the same record.
