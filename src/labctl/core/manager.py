@@ -3211,7 +3211,8 @@ class ResourceManager:
         # Relay channels on this board's relays: its own, and the same-index
         # channels of other records for the same relay board. A sharing
         # board's binding on another channel is not shared.
-        bindings = [b for b in self.list_bindings() if b.sbc_id in ids]
+        every_binding = self.list_bindings()
+        bindings = [b for b in every_binding if b.sbc_id in ids]
         own = {b.actuator_channel_id for b in bindings if b.sbc_id == sbc.id}
         shared = self.channels_on_same_device(own)
         channels: dict[int, set[str]] = {}
@@ -3230,6 +3231,10 @@ class ResourceManager:
             ports=ports,
             channels={cid: frozenset(n) for cid, n in channels.items()},
             unshared_bindings=frozenset(unshared),
+            bindings={b.id: b.sbc_name for b in every_binding if b.sbc_name},
+            boards=frozenset(
+                r["name"] for r in self.db.execute("SELECT name FROM sbcs")
+            ),
         )
 
     def _custody_activity(

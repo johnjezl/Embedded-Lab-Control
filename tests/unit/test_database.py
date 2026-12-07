@@ -4,6 +4,7 @@ import sqlite3
 import threading
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -1585,3 +1586,56 @@ class TestSnapshot:
         asyncio.run(main())
         assert seen == {"before": 2, "after": 2}
         assert manager.get_sbc_by_name("pi-async") is not None
+
+
+class TestSnapshotIsolation:
+    def test_snapshot_does_not_see_another_threads_write(self, tmp_path):
+        """A snapshot reads one state: a row another thread commits
+        meanwhile appears only after it."""
+        from labctl.core.database import Database
+        from labctl.core.manager import ResourceManager
+
+        db = Database(tmp_path / "s.db")
+        db.initialize()
+        manager = ResourceManager(db)
+        manager.create_sbc(name="x")
+        with db.snapshot():
+            before = len(db.execute("SELECT * FROM sbcs"))
+            writer = threading.Thread(target=lambda: manager.create_sbc(name="y"))
+            writer.start()
+            writer.join()
+            inside = len(db.execute("SELECT * FROM sbcs"))
+        assert inside == before
+        assert len(db.execute("SELECT * FROM sbcs")) == before + 1
+
+    def test_release_inside_snapshot_is_refused_cleanly(self, tmp_path):
+        """A write inside a read-only snapshot raises RuntimeError and
+        changes nothing: the claim stays open."""
+        from labctl.core.manager import get_manager
+
+        manager = get_manager(tmp_path / "w.db")
+        manager.create_sbc(name="x")
+        manager.claim_sbc(
+            sbc_name="x",
+            agent_name="a",
+            session_id="s",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+        )
+        with manager.db.snapshot():
+            with pytest.raises(RuntimeError):
+                manager.release_claim("x", "s")
+        assert manager.get_active_claim("x") is not None
+
+
+class TestPreV16CodeAgainstV16:
+    def test_older_code_refuses(self, tmp_path):
+        from labctl.core import database
+        from labctl.core.database import Database, SchemaTooNewError
+
+        path = tmp_path / "v16.db"
+        Database(path).initialize()
+        with patch.object(database, "SCHEMA_VERSION", 15):
+            with pytest.raises(SchemaTooNewError):
+                Database(path).initialize()

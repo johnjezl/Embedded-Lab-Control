@@ -1034,6 +1034,41 @@ class TestRestCustody:
         same = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
         assert "note" not in same.get_json()
 
+    def test_own_action_is_not_activity_another_users_is(self, lab, power):
+        """The caller's own power action under its claim is not activity
+        at its next claim; another user's action on a board sharing the
+        outlet, while the board is free, is (via that board)."""
+        client, manager = lab
+        assert client.post("/api/claims/a", json={}, headers=BOT).status_code == 201
+        on = client.post("/api/sbcs/a/power", json={"action": "on"}, headers=BOT)
+        assert on.status_code == 200
+        released = client.post(
+            "/api/claims/a/release",
+            json={"functional": "yes", "fingerprint": {"k": "v"}},
+            headers=BOT,
+        )
+        assert released.get_json()["observed"]["power"]["state"] == "on"
+        again = client.post("/api/claims/a", json={}, headers=BOT)
+        assert again.get_json()["custody"]["activity_since_your_release"] is False
+        client.post("/api/claims/a/release", headers=BOT)
+        off = client.post("/api/sbcs/b/power", json={"action": "off"}, headers=BOT2)
+        assert off.status_code == 200
+        block = client.get("/api/claims/a/custody", headers=BOT).get_json()
+        assert block["activity_since_your_release"] is True
+        assert any(e.get("via") == "b" for e in block["actions_since"]), block
+
+    def test_auth_off_identity_round_trip(self, tmp_path, power):
+        """Without auth the caller is api:anonymous: its claim stores that
+        custody_id, and its next claim sees no activity."""
+        app, client, manager = _make(tmp_path, auth=False)
+        manager.create_sbc(name="x")
+        first = client.post("/api/claims/x", json={})
+        assert first.status_code == 201
+        assert first.get_json()["claim"]["custody_id"] == "api:anonymous"
+        client.post("/api/claims/x/release", json={})
+        again = client.post("/api/claims/x", json={})
+        assert again.get_json()["custody"]["activity_since_your_release"] is False
+
     def test_already_claimed_custody_is_the_callers(self, lab):
         """409 already_claimed of the caller's own claim with custody_id X
         while the claim keeps Y: the block is Y's (the caller's own claim
@@ -1052,7 +1087,10 @@ class TestRestCustody:
         )
         assert resp.status_code == 409
         body = resp.get_json()
-        assert "'X' was not applied" in body["note"]
+        assert body["note"] == (
+            "custody_id 'X' was not applied: your claim keeps its custody_id "
+            "'Y'. Release it and claim again to change it."
+        )
         assert body["custody"] == manager.get_custody("c", "Y")
         assert body["custody"]["activity_since_your_release"] is False
         assert manager.get_active_claim("c").custody_id == "Y"
@@ -1085,7 +1123,10 @@ class TestRestCustody:
         )
         assert resp.status_code == 409
         body = resp.get_json()
-        assert "'X' was not applied" in body["note"]
+        assert body["note"] == (
+            "custody_id 'X' was not applied: the held claim (another session "
+            "of yours) keeps custody_id 'Y'; this report is for 'X'."
+        )
         assert body["custody"] == manager.get_custody("c", "X")
         assert [h["custody_id"] for h in body["custody"]["holders_since"]] == ["Y"]
 

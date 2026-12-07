@@ -341,8 +341,9 @@ identity's last release (also on `409 "already_claimed"`: a re-claim
 of the caller's own claim, from the same claim session, reports for
 that claim's `custody_id` even when another `custody_id` is given (a
 `note` says it was not applied), so the caller's own claim is never
-another holder; another session's claim reports for the given
-`custody_id`, else the default). If the custody lookup fails after the
+another holder; another session's claim of the same user reports for
+the given `custody_id`, with a `note` that the held claim keeps its
+own, else the default). If the custody lookup fails after the
 claim, the claim stands and `custody` is `{"error", "message"}`. `POST
 /api/claims/<name>/release` takes an optional release statement
 (`summary`, `functional_state`, `functional`, `fingerprint`; a bad one

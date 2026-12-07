@@ -967,11 +967,18 @@ def create_claim(sbc_name: str):
             ),
         }
         if custody_id is not None and custody_id != claim.custody_id:
-            body["note"] = (
-                f"custody_id {custody_id!r} was not applied: your claim keeps "
-                f"its custody_id {claim.custody_id!r}. Release it and claim again "
-                "to change it."
-            )
+            if claim.session_id == actor.session_id:
+                body["note"] = (
+                    f"custody_id {custody_id!r} was not applied: your claim "
+                    f"keeps its custody_id {claim.custody_id!r}. Release it "
+                    "and claim again to change it."
+                )
+            else:
+                body["note"] = (
+                    f"custody_id {custody_id!r} was not applied: the held "
+                    "claim (another session of yours) keeps custody_id "
+                    f"{claim.custody_id!r}; this report is for {custody_id!r}."
+                )
         return jsonify(body), 409
 
     try:
