@@ -3159,6 +3159,39 @@ class TestClaimHeldBoard:
         assert manager.get_active_claim("pi-5-1").custody_id == "held"
         assert "not applied" not in result.output
 
+    def test_bare_reclaim_reports_for_the_claims_custody_id(self, claim_runner):
+        """The caller's own held claim is never another holder to it: a
+        bare re-claim reports for the claim's custody_id."""
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T")
+        _cli(runner, config, "release", "pi-5-1")
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T")
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "again")
+        assert result.exit_code == 1
+        assert "Custody: no activity recorded since your release at" in (result.output)
+        assert "[T]" not in result.output
+        assert "not applied" not in result.output
+
+    def test_bare_reclaim_of_another_sessions_claim_keeps_default(self, claim_runner):
+        """A claim the CLI holds by another session (not this user's CLI
+        session) is reported for the caller's default identity."""
+        from labctl.core.models import ClaimActor
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T")
+        claim = manager.get_active_claim("pi-5-1")
+        with (
+            patch(
+                "labctl.cli._cli_claim_actor",
+                return_value=ClaimActor(session_id=claim.session_id, operator=True),
+            ),
+            patch("labctl.cli._cli_session_id", return_value="cli:someone@else"),
+        ):
+            result = _cli(runner, config, "claim", "pi-5-1", "-r", "again")
+        assert result.exit_code == 1
+        assert "Custody: activity recorded" in result.output
+        assert "[T]" in result.output
+
     def test_other_custody_id_noted_and_reported_for_caller(self, claim_runner):
         """Re-claiming with another --custody-id: the claim keeps its own,
         the note says so (as MCP and REST do), and the notice is for the

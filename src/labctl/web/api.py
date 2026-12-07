@@ -913,7 +913,15 @@ def create_claim(sbc_name: str):
                 f"with POST /api/claims/{sbc_name}/renew"
             ),
             "claim": claim.to_dict(),
-            "custody": _claim_custody(sbc_name, custody_id),
+            # A bare re-claim of the caller's own claim (the same claim
+            # session) reports for the claim's custody_id, so the caller's
+            # own claim isn't another holder to it; another session of the
+            # same user (D015) gets its own default identity.
+            "custody": _claim_custody(
+                sbc_name,
+                custody_id
+                or (claim.custody_id if claim.session_id == actor.session_id else None),
+            ),
         }
         if custody_id is not None and custody_id != claim.custody_id:
             body["note"] = (

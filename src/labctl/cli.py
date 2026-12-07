@@ -5583,10 +5583,19 @@ def _refuse_own_claim(
     """Exit 1: the caller already holds ``claim`` on ``sbc_name``.
 
     First the custody notice, as after a claim, for the caller's custody
-    identity (``custody_id``, else ``cli:<user>``). The claim keeps its
-    own custody_id; if the caller asked for another, a note says so (as
-    MCP and REST do)."""
-    _show_claim_custody(manager, config, sbc_name, custody_id or _cli_custody_id())
+    identity: ``custody_id`` when given; else the claim's own custody_id,
+    when the claim is this caller's (made from the CLI by the same user:
+    the same claim session), so its own claim isn't reported to it as
+    another holder; else ``cli:<user>``. The claim keeps its own
+    custody_id; if the caller asked for another, a note says so (as MCP
+    and REST do)."""
+    if custody_id is not None:
+        identity = custody_id
+    elif claim.session_id == _cli_session_id() and claim.custody_id:
+        identity = claim.custody_id
+    else:
+        identity = _cli_custody_id()
+    _show_claim_custody(manager, config, sbc_name, identity)
     if custody_id is not None and custody_id != claim.custody_id:
         click.echo(
             f"Note: custody_id {custody_id!r} was not applied: your claim "

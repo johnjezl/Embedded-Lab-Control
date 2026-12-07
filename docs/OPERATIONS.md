@@ -338,7 +338,9 @@ renew) must be whole minutes within the configured bounds.
 one is `400 "invalid_custody_id"` and nothing is claimed) and answers
 with `custody`, what labctl recorded about the board since that
 identity's last release (also on `409 "already_claimed"`, where it is
-the caller's identity even if the held claim keeps another). `POST
+the caller's identity even if the held claim keeps another; without a
+`custody_id`, a re-claim of the caller's own claim from the same claim
+session reports for that claim's `custody_id`). `POST
 /api/claims/<name>/release` takes an optional release statement
 (`summary`, `functional_state`, `functional`, `fingerprint`; a bad one
 is `400 "invalid_release_statement"` with `field`, and nothing is

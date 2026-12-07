@@ -638,14 +638,15 @@ board (#73). `claim_sbc(..., hold="session")` keeps the claim for as
 long as the MCP session lasts, however far apart its calls are:
 
 - **stdio**: the server heartbeats the session's claims every 30 s while
-  it serves its client. When the client goes away (the agent exits or is
-  killed, closing the server's stdin), the server exits and ends
-  them as `session-lost`: the holder made no release statement, so the
-  next claimant's custody says the board's state is unknown
+  it serves its client. When the server exits (the client goes away,
+  closing its stdin, or it returns normally), it ends them as
+  `session-lost`: the holder made no release statement, so the next
+  claimant's custody says the board's state is unknown
   ([below](#custody)). A new stdio session is a new identity: it gets no
-  lapse warning about them. If the server itself dies without releasing them (killed, or
-  crashed), they expire `claims.session_timeout_minutes` after its last
-  heartbeat, like any claim whose session is gone: a process that looks
+  lapse warning about them. A SIGINT alone doesn't stop the server
+  while its stdin is open. If the server dies without ending them
+  (SIGTERM, killed, or crashed), they expire
+  `claims.session_timeout_minutes` after its last heartbeat, like any claim whose session is gone: a process that looks
   gone may only be in another PID namespace (a container sharing the
   database), so the dead-session sweep doesn't release it sooner. The
   server also stops heartbeating once its parent process (the client)
@@ -662,6 +663,12 @@ long as the MCP session lasts, however far apart its calls are:
   interactive stop (SIGINT, Ctrl-C) or a normal exit ends the claims of
   this server process as `session-lost` (as above); the same user's next
   session is then told the claim lapsed.
+
+  Without authentication (fixed claims only) a SIGTERM restart leaves a
+  claim with no owner: on the restarted server it is nobody's, so it
+  refuses its own agent with `sbc_claimed` until it expires. Free it
+  with `force_release_sbc` (an unauthenticated caller is an operator),
+  or wait for it to expire.
 
 A session claim's `duration_seconds` is that heartbeat window, so
 `lab://claims`, `labctl claims list`, the dashboard and the SBC page show
@@ -728,7 +735,10 @@ and actions on it (or on hardware it shares) outside their claims.
   keep one identity. A bad `custody_id` is refused
   (`invalid_custody_id`) and nothing is claimed. Re-claiming a board you
   hold keeps the claim's `custody_id` (a `note` says so if you passed
-  another). "You" includes another connection under the same API key
+  another); re-claiming it without one, from the session (over HTTP,
+  the connection) that made it, reports for the claim's `custody_id`,
+  so your own claim is never another holder to you. "You" includes
+  another connection under the same API key
   (the same owner): it gets `already_claimed`, with a `custody` block
   computed for its own identity (so work done by the connection holding
   the claim shows as activity), and a release statement it gives is
@@ -752,10 +762,11 @@ and actions on it (or on hardware it shares) outside their claims.
   position, image flashed; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
 - **`get_custody`** returns the full record, plus `sbc_name`. Without a
-  `custody_id` it reports for the one your last `claim_sbc` gave (in
-  this stdio session, or this HTTP client connection), else for the
-  default identity; an unauthenticated HTTP request without an MCP
-  session header always gets the default. Errors:
+  `custody_id` it reports for the identity your last successful
+  `claim_sbc` reported for (`claimed` or `already_claimed`, in this
+  stdio session or this HTTP client connection; a refused claim changes
+  nothing), else for the default identity; an unauthenticated HTTP
+  request without an MCP session header always gets the default. Errors:
   `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
   (`labctl custody <sbc> [--json]`) and REST (`GET
   /api/claims/<sbc>/custody`) show the same record.

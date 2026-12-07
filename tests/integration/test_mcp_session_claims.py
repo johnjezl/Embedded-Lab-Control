@@ -148,6 +148,37 @@ def test_killed_server_is_released_after_its_window(lab, server):
     assert released.release_reason.value == "session-lost"
 
 
+def test_sigterm_leaves_the_claim_open(lab, server):
+    """SIGTERM ends the process without its exit hook: the claim stays
+    open until it expires, as when the server is killed."""
+    manager, _ = lab
+    claim = _claim_session(server, manager)
+    server.proc.send_signal(signal.SIGTERM)
+    server.proc.wait(timeout=30)
+    assert manager.get_open_claim("pi-1").id == claim.id
+    rows = manager.db.execute("SELECT 1 FROM audit_log WHERE action = 'session_lost'")
+    assert rows == []
+
+
+def test_sigint_alone_does_not_stop_the_server(lab, server):
+    """While its stdin is open a SIGINT doesn't stop the stdio server (the
+    SDK's stdin reader keeps waiting): the claim stays held. Once the
+    client closes stdin, the server exits and ends it as session-lost."""
+    import time
+
+    manager, _ = lab
+    claim = _claim_session(server, manager)
+    server.proc.send_signal(signal.SIGINT)
+    time.sleep(1)
+    assert server.proc.poll() is None
+    assert manager.get_active_claim("pi-1").id == claim.id
+    server.proc.stdin.close()
+    server.proc.wait(timeout=30)
+    assert manager.get_open_claim("pi-1") is None
+    [ended] = manager.list_claim_history("pi-1")
+    assert ended.release_reason.value == "session-lost"
+
+
 def test_claim_notices_reach_the_client(lab, server):
     """Over the wire: the tool's own text first, claim notices second."""
     manager, _ = lab

@@ -1054,9 +1054,35 @@ class TestRestCustody:
         assert body["custody"] == manager.get_custody("c", "X")
         assert body["custody"]["activity_since_your_release"] is True
         assert manager.get_active_claim("c").custody_id == "Y"
-        # Without a custody_id, the caller's default (api:bot).
+        # Without a custody_id, the held claim is the caller's own (the
+        # same claim session): reported for its custody_id, so the
+        # caller's own claim is no other holder.
         plain = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
-        assert plain.get_json()["custody"] == manager.get_custody("c", "api:bot")
+        block = plain.get_json()["custody"]
+        assert block == manager.get_custody("c", "Y")
+        assert block["activity_since_your_release"] is False
+        assert "note" not in plain.get_json()
+
+    def test_bare_reclaim_of_same_users_other_session_claim(self, lab):
+        """The same user's claim from another session (MCP over HTTP,
+        D015): the caller's default identity, which sees that claim as
+        another holder."""
+        client, manager = lab
+        manager.claim_sbc(
+            sbc_name="c",
+            agent_name="mcp",
+            session_id="mcp-http:1-1:bot",
+            session_kind="mcp-http",
+            duration_seconds=600,
+            reason="r",
+            owner="bot",
+            custody_id="Y",
+        )
+        resp = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        assert resp.status_code == 409
+        block = resp.get_json()["custody"]
+        assert block == manager.get_custody("c", "api:bot")
+        assert block["holders_since"][0]["custody_id"] == "Y"
 
     def test_release_statement_stored_and_shown_to_next(self, lab):
         client, manager = lab

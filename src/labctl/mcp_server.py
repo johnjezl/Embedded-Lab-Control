@@ -555,8 +555,9 @@ def _custody_memory_key(ctx: Context | None) -> str | None:
 
 
 def _remember_custody_id(ctx: Context | None, custody_id: str | None) -> None:
-    """Keep the custody_id claim_sbc was given (None: it was given none,
-    so a bare get_custody goes back to the default)."""
+    """Keep the custody_id of the caller's last claim_sbc that claimed (or
+    found the claim already the caller's); None goes back to the
+    default."""
     key = _custody_memory_key(ctx)
     if key is None:
         return
@@ -568,16 +569,31 @@ def _remember_custody_id(ctx: Context | None, custody_id: str | None) -> None:
                 del _GIVEN_CUSTODY_IDS[next(iter(_GIVEN_CUSTODY_IDS))]
 
 
-def _caller_custody_id(ctx: Context | None = None) -> str:
-    """get_custody's default identity: the custody_id the caller's last
-    claim_sbc gave, else _default_custody_id."""
+def _given_custody_id(ctx: Context | None) -> str | None:
+    """The custody_id kept for the caller (_remember_custody_id), if any."""
     key = _custody_memory_key(ctx)
-    if key is not None:
-        with _GIVEN_CUSTODY_IDS_LOCK:
-            given = _GIVEN_CUSTODY_IDS.get(key)
-        if given:
-            return given
-    return _default_custody_id(ctx)
+    if key is None:
+        return None
+    with _GIVEN_CUSTODY_IDS_LOCK:
+        return _GIVEN_CUSTODY_IDS.get(key)
+
+
+def _caller_custody_id(ctx: Context | None = None) -> str:
+    """get_custody's default identity: the custody_id kept from the
+    caller's last claim_sbc, else _default_custody_id."""
+    return _given_custody_id(ctx) or _default_custody_id(ctx)
+
+
+def _is_callers_own_claim(claim, ctx: Context | None) -> bool:
+    """True when ``claim`` was made by this very caller, not by another
+    session of the same user (D015): over stdio, by this process's
+    session; over HTTP, also by this client connection, whose claim
+    carries its default custody identity or the custody_id it gave."""
+    if claim.session_id != _get_session_id() or not claim.custody_id:
+        return False
+    if _SESSION_KIND != "mcp-http":
+        return True
+    return claim.custody_id in (_default_custody_id(ctx), _given_custody_id(ctx))
 
 
 def _custody_retention_days() -> int:
@@ -4422,9 +4438,11 @@ def claim_sbc(
             (over HTTP, this client connection), so after a reconnect your
             own earlier work shows as activity. Pass the same value each
             time to keep one identity across sessions. Claiming a board you
-            already hold keeps the claim's custody_id. A later get_custody
-            without a custody_id reports for the one given here (until a
-            claim_sbc gives none).
+            already hold keeps the claim's custody_id (and re-claiming it
+            without one reports for that custody_id). A later get_custody
+            without a custody_id reports for the identity this claim_sbc
+            reported for, when it claimed or found the claim already yours
+            (a refused claim changes nothing).
     """
     from labctl.core.models import (
         ClaimConflict,
@@ -4508,7 +4526,6 @@ def claim_sbc(
             }
         )
 
-    _remember_custody_id(ctx, custody_id)
     manager = _get_manager()
     claim_args = dict(
         sbc_name=sbc_name,
@@ -4529,17 +4546,26 @@ def claim_sbc(
         """The success result: the claim, the caller's custody block, and
         for a session claim how it is kept.
 
-        The block is the caller's (``custody_id``, else its default). For
-        a new claim that is the claim's custody_id. On already_claimed the
-        claim can be another session's of the same user (D015), which
-        keeps its own custody_id: the caller still gets what happened
-        since *its* last release."""
+        The block is the caller's identity: ``custody_id`` when given;
+        else the claim's own custody_id when the claim is new or this
+        caller's own (a bare re-claim of your claim, which keeps the
+        custody_id it was made with); else, for another session's claim
+        of the same user (D015), the caller's default, so it still gets
+        what happened since *its* last release. That identity is kept for
+        a bare get_custody; only a claim that succeeds changes it."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
+        if custody_id is not None:
+            identity = custody_id
+        elif status == "claimed" or _is_callers_own_claim(claim, ctx):
+            identity = claim.custody_id or claim_args["default_custody_id"]
+        else:
+            identity = claim_args["default_custody_id"]
+        _remember_custody_id(
+            ctx, None if identity == claim_args["default_custody_id"] else identity
+        )
         payload["custody"] = manager.get_custody(
-            sbc_name,
-            custody_id or claim_args["default_custody_id"],
-            retention_days=_custody_retention_days(),
+            sbc_name, identity, retention_days=_custody_retention_days()
         )
         if claim.session_held:
             payload["session_hold"] = _session_hold_text()
@@ -5722,17 +5748,28 @@ def _release_session_claims():
     statement, and the next claimant's custody says the board's state is
     unknown (#84 §2).
 
-    It runs from atexit, so only on an exit that runs it: a stdio server's
-    (its client went away, or an interactive stop), and an HTTP server
-    stopped interactively (SIGINT) or exiting normally. An HTTP server
-    stopped with SIGTERM (systemd, update.sh) never gets here (uvicorn
-    re-raises the signal), and that is intended: its users' claims survive
-    the restart and stay theirs (the user's next session holds them by
-    owner, D013), or expire after their heartbeat window if the user
-    doesn't come back. Ending every agent's claims on a deploy restart
-    would be worse. When it does end them, the same user's next session
-    over authenticated HTTP is told the claim lapsed (#73); a new stdio
-    process is a new identity and is told nothing.
+    It runs from atexit, so only on an exit that runs it:
+
+    - stdio: when the server exits, i.e. its stdin closes (the client went
+      away) or it returns normally. A SIGINT alone doesn't stop it while
+      stdin is open (the SDK's stdin reader keeps waiting); SIGTERM ends
+      the process without running this, leaving the claims open until
+      they expire, as when it is killed.
+    - HTTP: on an interactive stop (SIGINT) or a normal exit. A SIGTERM
+      stop (systemd, update.sh) never gets here (uvicorn re-raises the
+      signal), and that is intended: with authentication, the users'
+      claims survive the restart and stay theirs (the user's next session
+      holds them by owner, D013), or expire after their heartbeat window
+      if the user doesn't come back. Ending every agent's claims on a
+      deploy restart would be worse. Without authentication a claim has
+      no owner, so after the restart it is nobody's on the new server: it
+      refuses its own agent (``sbc_claimed``) until it expires, unless an
+      operator frees it with force_release_sbc (every unauthenticated
+      caller is one).
+
+    When it does end them, the same user's next session over
+    authenticated HTTP is told the claim lapsed (#73); a new stdio process
+    is a new identity and is told nothing.
 
     It runs after the CLI invocation's audit context has ended, so it
     names its own: ``daemon:mcp``, as the claim sweep does. Best effort:
