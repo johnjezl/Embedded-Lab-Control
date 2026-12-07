@@ -212,12 +212,15 @@ def validate_custody_id(value: Any) -> Optional[str]:
 
 def derived_custody_id(session_id: str, session_kind: str, owner: Optional[str]) -> str:
     """The custody identity the default rule (#84 §1) gives a claim, worked
-    out from the claim alone: its session ID for MCP claims, otherwise the
-    activity-log actor of the surface that made it (``cli:<user>`` from a
-    CLI session ``cli-<user>@<host>``, ``api:<owner>`` for a REST claim,
-    ``api:anonymous`` without auth). Schema v16 backfills existing claims
-    with it, and :meth:`ResourceManager.claim_sbc` falls back to it when
-    no front end set the actor, so history keeps its continuity."""
+    out from the claim alone: its session ID for MCP claims; ``cli:<user>``
+    for a CLI claim (session ``cli-<user>@<host>``, actor ``cli:<user>``);
+    ``api:<owner>`` (``api:anonymous`` without auth) for a ``web`` claim,
+    which only the REST API makes (actor ``api:<user>``; the web UI has no
+    claim form). Schema v16 backfills existing claims with it, so a CLI or
+    REST user's first claim after the upgrade continues their history;
+    :meth:`ResourceManager.claim_sbc` falls back to it when no front end
+    set the actor. (Over MCP HTTP the session ID is per server process and
+    user, D015; the MCP surface passes a per-connection custody_id.)"""
     if session_kind == SessionKind.CLI.value and session_id.startswith("cli-"):
         user, at, _host = session_id[len("cli-") :].rpartition("@")
         if at and user:
