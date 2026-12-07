@@ -260,8 +260,9 @@ rechecks record nothing.
 
 | Command | Description |
 |---------|-------------|
-| `labctl claim <sbc> -r "<reason>" [-d 2h]` | Claim exclusive access to an SBC (`--reason` is required) |
-| `labctl release <sbc>` | Release your active claim |
+| `labctl claim <sbc> -r "<reason>" [-d 2h] [--custody-id ID]` | Claim exclusive access to an SBC (`--reason` is required); then prints what labctl recorded about it since your last claim on it ended |
+| `labctl release <sbc> [--summary T] [--functional-state T] [--functional yes\|no\|unknown] [--fingerprint KEY=VALUE ...]` | Release your active claim, with an optional statement for the next holder |
+| `labctl custody <sbc> [--since TS] [--custody-id ID] [--json]` | What labctl recorded about a board since your last claim on it ended (recorded activity only) |
 | `labctl renew <sbc>` | Extend your active claim |
 | `labctl force-release <sbc> -r "<reason>"` | Override: release the active claim, whoever holds it (yours too) |
 | `labctl request-release <sbc> -r "<reason>"` | Politely ask the claimant to release |
@@ -622,9 +623,10 @@ Key activity and claims endpoints:
 | `GET /api/claims` | List all active claims |
 | `GET /api/claims/<sbc>` | Show the current claim on one SBC |
 | `GET /api/claims/<sbc>/history` | Show released claim history for one SBC |
-| `POST /api/claims/<sbc>` | Create a claim (`duration_minutes`, `reason`, `agent_name`; with `claims.require_agent_name` and auth off, `agent_name` is required) |
+| `GET /api/claims/<sbc>/custody` | Custody record since a holder's last release (`custody_id`, default the caller; `since`) |
+| `POST /api/claims/<sbc>` | Create a claim (`duration_minutes`, `reason`, `agent_name`; with `claims.require_agent_name` and auth off, `agent_name` is required; optional `custody_id`). The response includes `custody` |
 | `POST /api/claims/<sbc>/renew` | Renew a claim held by the current caller |
-| `POST /api/claims/<sbc>/release` | Release a claim held by the current caller |
+| `POST /api/claims/<sbc>/release` | Release a claim held by the current caller (optional `summary`, `functional_state`, `functional`, `fingerprint`) |
 | `POST /api/claims/<sbc>/force-release` | Operator override for an active claim |
 | `POST /api/claims/<sbc>/request-release` | Record a polite release request for the current claimant |
 

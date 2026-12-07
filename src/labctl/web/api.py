@@ -706,6 +706,52 @@ def get_claim_history(sbc_name: str):
     return jsonify({"history": [c.to_dict() for c in history]})
 
 
+@api_bp.route("/claims/<sbc_name>/custody", methods=["GET"])
+def get_custody(sbc_name: str):
+    """What labctl recorded about an SBC since a custody holder's last
+    claim on it ended (#84 §5): the full custody block, plus ``sbc_name``.
+
+    Query params:
+      custody_id=X  Whose custody (default: the caller's, ``api:<user>``,
+                    as a claim over REST records it).
+      since=TS      ISO-8601 timestamp (with an offset, or UTC) to report
+                    from instead of the last release.
+
+    Only activity recorded through labctl is reported, not changes over
+    SSH to the board's OS, direct ser2net connections, or at the bench.
+    """
+    from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
+
+    custody_id = request.args.get("custody_id")
+    if custody_id is None or not custody_id.strip():
+        custody_id = audit.current_actor()
+    try:
+        block = g.manager.get_custody(
+            sbc_name,
+            custody_id,
+            since=request.args.get("since"),
+            full=True,
+            retention_days=g.config.claims.auto_prune_released_after_days,
+        )
+    except UnknownSBCError:
+        return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
+    except InvalidCustodyIdError as exc:  # a ValueError: caught first
+        return jsonify({"error": "invalid_custody_id", "message": str(exc)}), 400
+    except ValueError as exc:
+        return jsonify({"error": "invalid_since", "message": str(exc)}), 400
+    return jsonify({"sbc_name": sbc_name, **block})
+
+
+def _claim_custody(sbc_name: str, claim) -> dict:
+    """The compact custody block for ``claim``'s custody identity, as a
+    claim response carries it (#84 §3)."""
+    return g.manager.get_custody(
+        sbc_name,
+        claim.custody_id,
+        retention_days=g.config.claims.auto_prune_released_after_days,
+    )
+
+
 def _duration_seconds(value):
     """Minutes from a request body as seconds within the configured bounds,
     or an error response."""
@@ -756,11 +802,34 @@ def create_claim(sbc_name: str):
 
     The claim belongs to the caller's user (with auth), so their other
     sessions (the web UI, MCP over HTTP) count as holding it too.
+
+    ``custody_id`` (optional) is who the caller is for custody (#84 §1;
+    default: its activity-log actor, ``api:<user>``). It grants no claim
+    rights. The response's ``custody`` says what labctl recorded about
+    the board since that identity's last claim on it ended.
     """
     from labctl.actuators.runtime import ChannelBusyError
-    from labctl.core.models import ClaimConflict, UnknownSBCError
+    from labctl.core.models import (
+        ClaimConflict,
+        InvalidCustodyIdError,
+        UnknownSBCError,
+        validate_custody_id,
+    )
 
     data = _json_body()
+    # Checked first: an invalid custody_id claims nothing.
+    try:
+        custody_id = validate_custody_id(data.get("custody_id"))
+    except InvalidCustodyIdError as exc:
+        return (
+            jsonify(
+                {
+                    "error": "invalid_custody_id",
+                    "message": f"{exc}. Nothing was claimed.",
+                }
+            ),
+            400,
+        )
     config = g.config
     duration_s, error = _duration_seconds(
         data.get("duration_minutes", config.claims.default_duration_minutes)
@@ -796,20 +865,23 @@ def create_claim(sbc_name: str):
     grace = config.claims.grace_period_seconds
 
     def already_claimed(claim):
-        return (
-            jsonify(
-                {
-                    "error": "already_claimed",
-                    "sbc_name": sbc_name,
-                    "message": (
-                        f"You already hold the claim on '{sbc_name}'; extend it "
-                        f"with POST /api/claims/{sbc_name}/renew"
-                    ),
-                    "claim": claim.to_dict(),
-                }
+        body = {
+            "error": "already_claimed",
+            "sbc_name": sbc_name,
+            "message": (
+                f"You already hold the claim on '{sbc_name}'; extend it "
+                f"with POST /api/claims/{sbc_name}/renew"
             ),
-            409,
-        )
+            "claim": claim.to_dict(),
+            "custody": _claim_custody(sbc_name, claim),
+        }
+        if custody_id is not None and custody_id != claim.custody_id:
+            body["note"] = (
+                f"custody_id {custody_id!r} was not applied: your claim keeps "
+                f"its custody_id {claim.custody_id!r}. Release it and claim again "
+                "to change it."
+            )
+        return jsonify(body), 409
 
     try:
         if config.claims.enabled:
@@ -836,6 +908,8 @@ def create_claim(sbc_name: str):
             reason=reason,
             grace_seconds=grace,
             owner=actor.owner,
+            custody_id=custody_id,
+            default_custody_id=audit.current_actor(),
         )
     except UnknownSBCError:
         return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
@@ -849,25 +923,64 @@ def create_claim(sbc_name: str):
     except ChannelBusyError as exc:
         return jsonify({"error": "channel_busy", "message": str(exc)}), 409
 
-    return jsonify({"status": "claimed", "claim": claim.to_dict()}), 201
+    return (
+        jsonify(
+            {
+                "status": "claimed",
+                "claim": claim.to_dict(),
+                "custody": _claim_custody(sbc_name, claim),
+            }
+        ),
+        201,
+    )
 
 
 @api_bp.route("/claims/<sbc_name>/release", methods=["POST"])
 def release_claim(sbc_name: str):
-    """Release a claim (the caller's user must hold it)."""
+    """Release a claim (the caller's user must hold it).
+
+    The optional release statement (#84 §2) is shown to the board's next
+    holder: ``summary`` (at most 2048 bytes as UTF-8), ``functional_state``
+    (1024), ``functional`` (``yes``/``no``/``unknown``, the default) and
+    ``fingerprint`` (an object of string values: at most 32 keys and 2048
+    bytes as compact JSON). An invalid one is ``400
+    invalid_release_statement`` (with ``field``) and nothing is released.
+    """
     from labctl.core.models import (
         ClaimNotFoundError,
+        InvalidReleaseStatementError,
         NotClaimantError,
+        ReleaseStatement,
         UnknownSBCError,
     )
 
+    data = _json_body()
+    try:
+        statement = ReleaseStatement(
+            summary=data.get("summary"),
+            functional_state=data.get("functional_state"),
+            functional=data.get("functional"),
+            fingerprint=data.get("fingerprint"),
+        )
+    except InvalidReleaseStatementError as exc:
+        return (
+            jsonify(
+                {
+                    "error": "invalid_release_statement",
+                    "field": exc.field,
+                    "message": f"{exc}. Nothing was released.",
+                }
+            ),
+            400,
+        )
     actor = claims.web_actor()
     try:
-        g.manager.release_claim(
+        released = g.manager.release_claim(
             sbc_name,
             actor.session_id,
             owner=actor.owner,
             released_by=claims.web_user_name(),
+            statement=statement,
         )
     except UnknownSBCError:
         return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
@@ -876,7 +989,13 @@ def release_claim(sbc_name: str):
     except NotClaimantError:
         g.manager.record_not_claimant(sbc_name, f"{request.method} {request.path}")
         return jsonify({"error": "not_claimant"}), 403
-    return jsonify({"status": "released"})
+    return jsonify(
+        {
+            "status": "released",
+            "statement": released.statement_dict(),
+            "observed": released.release_observed,
+        }
+    )
 
 
 @api_bp.route("/claims/<sbc_name>/renew", methods=["POST"])

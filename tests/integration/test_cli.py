@@ -2818,3 +2818,297 @@ class TestSdwireLargeFiles:
         assert result.exit_code != 0
         assert "powered on" in result.output
         ctrl.switch_to_host.assert_not_called()
+
+
+# --- Device custody (#84, #85) ---
+
+
+def _me():
+    from labctl.cli import _cli_user
+
+    return _cli_user()
+
+
+def _cli(runner, config, *args):
+    return runner.invoke(main, ["-c", str(config), *args])
+
+
+def _released_by_other(manager, sbc="pi-5-1", *, agent="other", statement=None):
+    """Another agent claims ``sbc`` over MCP and releases it."""
+    session = f"mcp-stdio:{agent}"
+    manager.claim_sbc(
+        sbc_name=sbc,
+        agent_name=agent,
+        session_id=session,
+        session_kind="mcp-stdio",
+        duration_seconds=600,
+        reason=f"{agent}'s work",
+    )
+    return manager.release_claim(sbc, session, statement=statement)
+
+
+class TestClaimCustodyNotice:
+    def test_first_claim_has_no_earlier_claim(self, claim_runner):
+        runner, config, manager = claim_runner
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert result.exit_code == 0, result.output
+        assert (
+            "Custody: activity recorded (no earlier claim of yours on record)"
+            in result.output
+        )
+        assert manager.get_active_claim("pi-5-1").custody_id == f"cli:{_me()}"
+
+    def test_no_activity_since_own_release_is_one_line(self, claim_runner):
+        from labctl.core import timeutil
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        released = manager.list_claim_history("pi-5-1")[0]
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "again")
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert lines[0].startswith("Claimed 'pi-5-1'")
+        assert lines[1:] == [
+            "Custody: no activity recorded since your release at "
+            f"{timeutil.local(released.released_at)}."
+        ]
+
+    def test_activity_lists_holders_actions_and_warning(self, claim_runner):
+        from labctl.core.models import ReleaseStatement
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        _released_by_other(
+            manager,
+            statement=ReleaseStatement(
+                functional="no", functional_state="kernel panic at boot"
+            ),
+        )
+        sbc = manager.get_sbc_by_name("pi-5-1")
+        with audit.activity_context("api:bob", "api"):
+            manager.update_sbc(sbc.id, description="moved to bench 2")
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "again")
+        assert result.exit_code == 0, result.output
+        out = result.output
+        assert "Custody: activity recorded since your release at" in out
+        assert "  held by other [mcp-stdio:other]" in out
+        assert "released, functional: no" in out
+        assert "  outside those claims, api:bob: update_sbc x1" in out
+        assert "  Details: labctl custody pi-5-1" in out
+        assert "  Warning: last holder other released it as not functional" in out
+
+    def test_holder_without_statement(self, claim_runner):
+        runner, config, manager = claim_runner
+        manager.claim_sbc(
+            sbc_name="pi-5-1",
+            agent_name="gone",
+            session_id="mcp-stdio:gone",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+        )
+        manager.force_release_claim("pi-5-1", "stuck")
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert result.exit_code == 0, result.output
+        assert (
+            "ended without a statement (force-released); state unknown" in result.output
+        )
+
+    def test_at_most_five_holders(self, claim_runner):
+        runner, config, manager = claim_runner
+        for i in range(7):
+            _released_by_other(manager, agent=f"agent-{i}")
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert result.exit_code == 0, result.output
+        assert result.output.count("  held by ") == 5
+        assert "  +2 more holder(s)" in result.output
+        assert "agent-6" in result.output  # newest first
+        assert "agent-0" not in result.output
+
+    def test_custody_id_option(self, claim_runner):
+        runner, config, manager = claim_runner
+        result = _cli(
+            runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "ci-run-7"
+        )
+        assert result.exit_code == 0, result.output
+        assert manager.get_active_claim("pi-5-1").custody_id == "ci-run-7"
+
+    @pytest.mark.parametrize("bad", ["x" * 129, "a\tb"])
+    def test_invalid_custody_id_claims_nothing(self, claim_runner, bad):
+        runner, config, manager = claim_runner
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", bad)
+        assert result.exit_code == 2
+        assert "--custody-id" in result.output
+        assert manager.get_open_claim("pi-5-1") is None
+
+    def test_claims_disabled_still_claims_and_reports(self, claim_runner):
+        runner, config, manager = claim_runner
+        config.write_text(config.read_text().replace("enabled: true", "enabled: false"))
+        result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert result.exit_code == 0, result.output
+        assert "Custody: activity recorded" in result.output
+
+
+class TestReleaseStatementOptions:
+    def test_statement_stored(self, claim_runner):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        result = _cli(
+            runner,
+            config,
+            "release",
+            "pi-5-1",
+            "--summary",
+            "reflashed",
+            "--functional-state",
+            "boots to a shell",
+            "--functional",
+            "YES",
+            "--fingerprint",
+            "uname -r=6.6.1",
+            "--fingerprint",
+            "cmdline=console=ttyS0 root=/dev/mmcblk0p2",
+        )
+        assert result.exit_code == 0, result.output
+        assert "Released claim on 'pi-5-1'" in result.output
+        released = manager.list_claim_history("pi-5-1")[0]
+        assert released.statement_dict() == {
+            "summary": "reflashed",
+            "functional_state": "boots to a shell",
+            "functional": "yes",
+            "fingerprint": {
+                "uname -r": "6.6.1",
+                "cmdline": "console=ttyS0 root=/dev/mmcblk0p2",
+            },
+        }
+
+    def test_plain_release_is_unknown(self, claim_runner):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert _cli(runner, config, "release", "pi-5-1").exit_code == 0
+        released = manager.list_claim_history("pi-5-1")[0]
+        assert released.statement_dict()["functional"] == "unknown"
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["--fingerprint", "no-equals-sign"],
+            ["--fingerprint", "=value"],
+            ["--fingerprint", "k=1", "--fingerprint", "k=2"],
+            ["--functional", "maybe"],
+        ],
+    )
+    def test_usage_errors_release_nothing(self, claim_runner, args):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        result = _cli(runner, config, "release", "pi-5-1", *args)
+        assert result.exit_code == 2, result.output
+        assert manager.get_active_claim("pi-5-1") is not None
+
+    @pytest.mark.parametrize(
+        "args,option",
+        [
+            (["--summary", "x" * 2049], "--summary"),
+            (["--functional-state", "y" * 1025], "--functional-state"),
+            (["--fingerprint", " k=v"], "--fingerprint"),
+        ],
+    )
+    def test_invalid_statement_releases_nothing(self, claim_runner, args, option):
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        result = _cli(runner, config, "release", "pi-5-1", *args)
+        assert result.exit_code == 1
+        assert f"Error: {option}:" in result.output
+        assert "Nothing was released" in result.output
+        assert manager.get_active_claim("pi-5-1") is not None
+
+
+class TestCustodyCommand:
+    def test_text_shows_full_record_and_caveat(self, claim_runner):
+        from labctl.core.models import ReleaseStatement
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        _released_by_other(
+            manager,
+            statement=ReleaseStatement(
+                summary="new rootfs",
+                functional="yes",
+                functional_state="boots",
+                fingerprint={"os": "bookworm"},
+            ),
+        )
+        result = _cli(runner, config, "custody", "pi-5-1")
+        assert result.exit_code == 0, result.output
+        out = result.output
+        assert f"Custody of 'pi-5-1' for cli:{_me()}" in out
+        assert "Activity recorded since your release at" in out
+        assert "Holders since: 1" in out
+        assert "other [mcp-stdio:other]" in out
+        assert "summary: new rootfs" in out
+        assert "at power-on: boots" in out
+        assert "recorded at release:" in out
+        assert "Actions outside those claims: none" in out
+        assert "  os = bookworm" in out
+        assert "only activity recorded through labctl" in out
+        assert "SSH" in out and "ser2net" in out and "bench" in out
+
+    def test_text_without_activity(self, claim_runner):
+        runner, config, _ = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        result = _cli(runner, config, "custody", "pi-5-1")
+        assert result.exit_code == 0, result.output
+        assert "  No activity recorded since your release at" in result.output
+        assert "Holders since: none" in result.output
+        assert "Last fingerprint: none" in result.output
+
+    def test_json_is_the_block(self, claim_runner):
+        import json
+
+        runner, config, manager = claim_runner
+        _released_by_other(manager)
+        result = _cli(runner, config, "custody", "pi-5-1", "--json")
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == {
+            "sbc_name": "pi-5-1",
+            **manager.get_custody("pi-5-1", f"cli:{_me()}", full=True),
+        }
+
+    def test_custody_id_and_since(self, claim_runner):
+        import json
+
+        runner, config, manager = claim_runner
+        _released_by_other(manager)
+        result = _cli(
+            runner,
+            config,
+            "custody",
+            "pi-5-1",
+            "--json",
+            "--custody-id",
+            "mcp-stdio:other",
+            "--since",
+            "2020-01-01T00:00:00Z",
+        )
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["baseline"] == "2020-01-01T00:00:00.000000Z"
+        assert data["holders_since"] == []
+        text = _cli(
+            runner, config, "custody", "pi-5-1", "--since", "2020-01-01T00:00:00Z"
+        )
+        assert "Activity recorded since " in text.output
+        assert "since your release" not in text.output
+
+    def test_errors(self, claim_runner):
+        runner, config, _ = claim_runner
+        unknown = _cli(runner, config, "custody", "ghost")
+        assert unknown.exit_code == 1
+        assert "ghost" in unknown.output
+        bad_since = _cli(runner, config, "custody", "pi-5-1", "--since", "soon")
+        assert bad_since.exit_code == 2
+        assert "--since" in bad_since.output

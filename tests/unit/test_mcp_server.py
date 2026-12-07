@@ -3638,10 +3638,10 @@ class TestMcpSdkRegistration:
         return anyio.run(coro_fn, *args)
 
     def test_counts_unchanged(self):
-        """55 tools, 14 resources (8 static + 6 templates), 2 prompts."""
+        """56 tools, 14 resources (8 static + 6 templates), 2 prompts."""
         from labctl.mcp_server import mcp
 
-        assert len(self._run(mcp.list_tools)) == 55
+        assert len(self._run(mcp.list_tools)) == 56
         resources = self._run(mcp.list_resources)
         templates = self._run(mcp.list_resource_templates)
         assert len(resources) + len(templates) == 14
@@ -6359,3 +6359,541 @@ class TestSdwireLargeFiles:
         assert result["digest"] == "00"
         ctrl.switch_to_host.assert_not_called()
         ctrl.switch_to_dut.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Device custody (#84, #85): custody_id on claim_sbc, the release statement
+# on release_sbc, get_custody.
+# ---------------------------------------------------------------------------
+
+
+def _other_holder(manager, *, session="other-session", statement=None, agent="other"):
+    """Another agent claims test-sbc-1 and releases it with ``statement``."""
+    manager.claim_sbc(
+        sbc_name="test-sbc-1",
+        agent_name=agent,
+        session_id=session,
+        session_kind="mcp-stdio",
+        duration_seconds=600,
+        reason="their work",
+    )
+    return manager.release_claim("test-sbc-1", session, statement=statement)
+
+
+class _FakeContext:
+    """What _transport_session_id reads from an injected Context."""
+
+    def __init__(self, headers=None, error=None):
+        self._headers = headers
+        self._error = error
+
+    @property
+    def headers(self):
+        if self._error is not None:
+            raise self._error
+        return self._headers
+
+
+class TestMcpCustodyIdentity:
+    """The default custody identity: the session over stdio, the session
+    plus the transport session over HTTP (#84 §1)."""
+
+    def test_stdio_default_is_session_id(self, claims_env):
+        from labctl import mcp_server
+
+        assert mcp_server._default_custody_id() == "test-session-1"
+        assert mcp_server._default_custody_id(None) == "test-session-1"
+
+    def test_http_default_appends_transport_session(self, claims_env):
+        from starlette.datastructures import Headers
+
+        from labctl import mcp_server
+
+        # Starlette's headers, as the SDK passes them: case-insensitive.
+        ctx = _FakeContext(Headers({"Mcp-Session-Id": "abc123"}))
+        with patch("labctl.mcp_server._authenticated_user", return_value="alice"):
+            assert mcp_server._default_custody_id(ctx) == "test-session-1:alice#abc123"
+
+    @pytest.mark.parametrize(
+        "ctx",
+        [
+            _FakeContext(None),  # stdio: no headers
+            _FakeContext({}),  # a request without the header
+            _FakeContext({"mcp-session-id": "  "}),
+            _FakeContext(error=ValueError("outside a request")),
+        ],
+    )
+    def test_without_transport_session_falls_back(self, claims_env, ctx):
+        from labctl import mcp_server
+
+        assert mcp_server._default_custody_id(ctx) == "test-session-1"
+
+    def test_ctx_hidden_from_input_schemas(self):
+        """The SDK injects the Context; clients never see it."""
+        import anyio
+
+        from labctl.mcp_server import mcp
+
+        schemas = {t.name: t.input_schema for t in anyio.run(mcp.list_tools)}
+        assert set(schemas["get_custody"]["properties"]) == {
+            "sbc_name",
+            "custody_id",
+            "since",
+        }
+        assert "custody_id" in schemas["claim_sbc"]["properties"]
+        assert "ctx" not in schemas["claim_sbc"]["properties"]
+        assert set(schemas["release_sbc"]["properties"]) == {
+            "sbc_name",
+            "summary",
+            "functional_state",
+            "functional",
+            "fingerprint",
+        }
+
+    def test_sdk_call_without_request_uses_session_id(self, claims_env):
+        """Through the SDK's own call_tool (no HTTP request), the injected
+        Context has no headers: the stdio default."""
+        import anyio
+
+        from labctl.mcp_server import mcp
+
+        result = anyio.run(
+            mcp.call_tool, "claim_sbc", {"sbc_name": "test-sbc-1", "reason": "r"}
+        )
+        assert not result.is_error, result
+        body = json.loads(result.content[0].text)
+        assert body["status"] == "claimed"
+        assert body["claim"]["custody_id"] == "test-session-1"
+        assert claims_env.get_active_claim("test-sbc-1").custody_id == (
+            "test-session-1"
+        )
+
+
+class TestMcpClaimCustody:
+    def test_first_claim_has_no_earlier_claim(self, claims_env):
+        from labctl.mcp_server import claim_sbc
+
+        result = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r"))
+        assert result["status"] == "claimed"
+        custody = result["custody"]
+        assert custody["activity_since_your_release"] is True
+        assert custody["baseline"] is None
+        assert custody["history_complete"] is False
+        assert result["claim"]["custody_id"] == "test-session-1"
+
+    def test_reclaim_after_own_release_is_unchanged(self, claims_env):
+        from labctl.mcp_server import claim_sbc, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        release_sbc(sbc_name="test-sbc-1")
+        result = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="again"))
+        custody = result["custody"]
+        assert set(custody) == {
+            "activity_since_your_release",
+            "baseline",
+            "history_complete",
+        }
+        assert custody["activity_since_your_release"] is False
+        assert custody["history_complete"] is True
+        released = claims_env.list_claim_history("test-sbc-1")[0]
+        from labctl.core import timeutil
+
+        assert custody["baseline"] == timeutil.iso(released.released_at)
+
+    def test_explicit_custody_id_spans_sessions(self, claims_env):
+        """The same custody_id from a new session continues the record."""
+        from labctl.mcp_server import claim_sbc, release_sbc
+
+        result = json.loads(
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="  agent-x  ")
+        )
+        assert result["claim"]["custody_id"] == "agent-x"
+        release_sbc(sbc_name="test-sbc-1")
+        with patch("labctl.mcp_server._SESSION_ID", "test-session-2"):
+            again = json.loads(
+                claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="agent-x")
+            )
+            fresh = json.loads(claim_sbc(sbc_name="test-sbc-2", reason="r"))
+        assert again["custody"]["activity_since_your_release"] is False
+        assert fresh["claim"]["custody_id"] == "test-session-2"
+
+    def test_blank_custody_id_means_default(self, claims_env):
+        from labctl.mcp_server import claim_sbc
+
+        result = json.loads(
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id=" ")
+        )
+        assert result["claim"]["custody_id"] == "test-session-1"
+
+    @pytest.mark.parametrize("bad", ["x" * 129, "a\x00b", "a​b", 5, ["a"]])
+    def test_invalid_custody_id_claims_nothing(self, claims_env, bad):
+        from labctl import mcp_server
+
+        with patch("labctl.mcp_server._set_agent_name") as remember:
+            result = json.loads(
+                mcp_server.claim_sbc(
+                    sbc_name="test-sbc-1",
+                    reason="r",
+                    agent_name="someone",
+                    custody_id=bad,
+                )
+            )
+        assert result["error"] == "invalid_custody_id"
+        assert result["message"]
+        assert claims_env.get_open_claim("test-sbc-1") is None
+        remember.assert_not_called()
+
+    def test_already_claimed_has_custody_and_keeps_custody_id(self, claims_env):
+        from labctl.mcp_server import claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="first")
+        result = json.loads(
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="second")
+        )
+        assert result["status"] == "already_claimed"
+        assert result["claim"]["custody_id"] == "first"
+        assert claims_env.get_active_claim("test-sbc-1").custody_id == "first"
+        assert "custody" in result
+        assert "'second' was not applied" in result["note"]
+        assert "'first'" in result["note"]
+
+    @pytest.mark.parametrize("custody_id", [None, "first"])
+    def test_already_claimed_without_different_id_has_no_note(
+        self, claims_env, custody_id
+    ):
+        from labctl.mcp_server import claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="first")
+        result = json.loads(
+            claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id=custody_id)
+        )
+        assert result["status"] == "already_claimed"
+        assert result["custody"]["baseline"] is None
+        assert "note" not in result
+
+    def test_already_claimed_notes_combine(self, claims_env):
+        """The session-hold note and the custody note both reach the
+        caller."""
+        from labctl.mcp_server import claim_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="first")
+        result = json.loads(
+            claim_sbc(
+                sbc_name="test-sbc-1",
+                hold="session",
+                duration_minutes=10,
+                custody_id="second",
+            )
+        )
+        assert result["status"] == "already_claimed"
+        assert "duration_minutes is not used" in result["note"]
+        assert "'second' was not applied" in result["note"]
+
+    def test_claim_shows_previous_holder_and_statement(self, claims_env):
+        from labctl.core.models import ReleaseStatement
+        from labctl.mcp_server import claim_sbc
+
+        _other_holder(
+            claims_env,
+            statement=ReleaseStatement(
+                summary="flashed a test kernel",
+                functional="no",
+                functional_state="hangs in U-Boot",
+                fingerprint={"kernel": "6.6.1-test"},
+            ),
+        )
+        result = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r"))
+        custody = result["custody"]
+        assert custody["activity_since_your_release"] is True
+        [holder] = custody["holders_since"]
+        assert holder["agent_name"] == "other"
+        assert holder["statement"]["functional"] == "no"
+        assert holder["statement"]["summary"] == "flashed a test kernel"
+        assert custody["last_fingerprint"] == {"kernel": "6.6.1-test"}
+        assert "not functional: hangs in U-Boot" in custody["warning"]
+
+    def test_custody_works_with_claims_disabled(self, claims_env):
+        from labctl import mcp_server
+
+        mcp_server._get_config().claims.enabled = False
+        result = json.loads(mcp_server.claim_sbc(sbc_name="test-sbc-1", reason="r"))
+        assert result["status"] == "claimed"
+        assert result["custody"]["activity_since_your_release"] is True
+
+    def test_claim_result_has_no_notice_block(self, claims_env):
+        """claim_sbc's result is unchanged in shape: custody is a key of
+        the first block; no claim notices block is added for it."""
+        import anyio
+
+        from labctl.mcp_server import mcp
+
+        result = anyio.run(
+            mcp.call_tool, "claim_sbc", {"sbc_name": "test-sbc-1", "reason": "r"}
+        )
+        assert len(result.content) == 1
+        assert "custody" in json.loads(result.content[0].text)
+
+
+class TestMcpReleaseStatement:
+    def test_plain_release_unchanged_plus_statement(self, claims_env):
+        from labctl.mcp_server import claim_sbc, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        result = json.loads(release_sbc(sbc_name="test-sbc-1"))
+        assert result["status"] == "released"
+        assert result["sbc_name"] == "test-sbc-1"
+        assert result["statement"] == {
+            "summary": None,
+            "functional_state": None,
+            "functional": "unknown",
+            "fingerprint": None,
+        }
+        assert "observed" in result
+
+    def test_statement_stored_and_shown_to_next_claimant(self, claims_env):
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", agent_name="first-agent")
+        result = json.loads(
+            release_sbc(
+                sbc_name="test-sbc-1",
+                summary="  updated the bootloader  ",
+                functional_state="boots to login",
+                functional="YES",
+                fingerprint={"uname -r": "6.6.1", "u-boot": "2024.04"},
+            )
+        )
+        assert result["statement"] == {
+            "summary": "updated the bootloader",
+            "functional_state": "boots to login",
+            "functional": "yes",
+            "fingerprint": {"uname -r": "6.6.1", "u-boot": "2024.04"},
+        }
+        released = claims_env.list_claim_history("test-sbc-1")[0]
+        assert released.statement_dict() == result["statement"]
+        assert result["observed"] == released.release_observed
+
+        with patch("labctl.mcp_server._SESSION_ID", "test-session-2"):
+            claimed = json.loads(
+                claim_sbc(sbc_name="test-sbc-1", reason="r", agent_name="second")
+            )
+            full = json.loads(get_custody(sbc_name="test-sbc-1"))
+        [holder] = claimed["custody"]["holders_since"]
+        assert holder["custody_id"] == "test-session-1"
+        assert holder["statement"]["summary"] == "updated the bootloader"
+        assert claimed["custody"]["last_fingerprint"] == {
+            "uname -r": "6.6.1",
+            "u-boot": "2024.04",
+        }
+        assert full["holders_since"][0]["observed"] == released.release_observed
+
+    @pytest.mark.parametrize(
+        "kwargs,field",
+        [
+            ({"summary": "x" * 2049}, "summary"),
+            ({"functional_state": "é" * 513}, "functional_state"),
+            ({"functional": "maybe"}, "functional"),
+            ({"fingerprint": {"a": 1}}, "fingerprint"),
+            ({"fingerprint": {f"k{i}": "v" for i in range(33)}}, "fingerprint"),
+            ({"fingerprint": ["a"]}, "fingerprint"),
+            ({"summary": 5}, "summary"),
+        ],
+    )
+    def test_invalid_statement_releases_nothing(self, claims_env, kwargs, field):
+        from labctl.mcp_server import claim_sbc, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        result = json.loads(release_sbc(sbc_name="test-sbc-1", **kwargs))
+        assert result["error"] == "invalid_release_statement"
+        assert result["field"] == field
+        assert "Nothing was released" in result["message"]
+        assert claims_env.get_active_claim("test-sbc-1") is not None
+
+    def test_statement_checked_before_claim(self, claims_env):
+        """A bad statement is reported even without a claim: nothing to
+        release either way, and the caller fixes the statement first."""
+        from labctl.mcp_server import release_sbc
+
+        result = json.loads(release_sbc(sbc_name="test-sbc-1", functional="maybe"))
+        assert result["error"] == "invalid_release_statement"
+
+    def test_release_errors_unchanged(self, claims_env):
+        from labctl.mcp_server import release_sbc
+
+        assert (
+            json.loads(release_sbc(sbc_name="test-sbc-1", summary="s"))["error"]
+            == "claim_not_found"
+        )
+        assert json.loads(release_sbc(sbc_name="ghost"))["error"] == "unknown_sbc"
+
+    def test_release_through_sdk(self, claims_env):
+        import anyio
+
+        from labctl.mcp_server import claim_sbc, mcp
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        result = anyio.run(
+            mcp.call_tool,
+            "release_sbc",
+            {
+                "sbc_name": "test-sbc-1",
+                "functional": "no",
+                "fingerprint": {"k": "v"},
+            },
+        )
+        body = json.loads(result.content[0].text)
+        assert body["statement"]["functional"] == "no"
+        assert body["statement"]["fingerprint"] == {"k": "v"}
+
+
+class TestMcpGetCustody:
+    FULL_KEYS = {
+        "sbc_name",
+        "activity_since_your_release",
+        "baseline",
+        "history_complete",
+        "holders_since",
+        "actions_since",
+        "last_fingerprint",
+    }
+
+    def test_default_is_callers_custody(self, claims_env):
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        release_sbc(sbc_name="test-sbc-1")
+        result = json.loads(get_custody(sbc_name="test-sbc-1"))
+        assert set(result) == self.FULL_KEYS
+        assert result["sbc_name"] == "test-sbc-1"
+        assert result["activity_since_your_release"] is False
+        assert result["holders_since"] == []
+        assert result["actions_since"] == []
+        assert result["last_fingerprint"] is None
+        assert result == {
+            "sbc_name": "test-sbc-1",
+            **claims_env.get_custody("test-sbc-1", "test-session-1", full=True),
+        }
+
+    def test_blank_custody_id_means_default(self, claims_env):
+        from labctl.mcp_server import get_custody
+
+        assert json.loads(get_custody("test-sbc-1", custody_id="")) == json.loads(
+            get_custody("test-sbc-1")
+        )
+
+    def test_explicit_custody_id(self, claims_env):
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        release_sbc(sbc_name="test-sbc-1")
+        _other_holder(claims_env)
+        mine = json.loads(get_custody("test-sbc-1"))
+        theirs = json.loads(get_custody("test-sbc-1", custody_id="other-session"))
+        assert [h["agent_name"] for h in mine["holders_since"]] == ["other"]
+        assert theirs["holders_since"] == []
+        assert theirs["activity_since_your_release"] is False
+
+    def test_since_replaces_baseline(self, claims_env):
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        release_sbc(sbc_name="test-sbc-1")
+        old = json.loads(get_custody("test-sbc-1", since="2020-01-01T00:00:00Z"))
+        assert old["baseline"] == "2020-01-01T00:00:00.000000Z"
+        assert old["history_complete"] is False
+        assert old["activity_since_your_release"] is True
+        future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        assert (
+            json.loads(get_custody("test-sbc-1", since=future))[
+                "activity_since_your_release"
+            ]
+            is False
+        )
+
+    def test_errors(self, claims_env):
+        from labctl.mcp_server import get_custody
+
+        assert json.loads(get_custody("ghost"))["error"] == "unknown_sbc"
+        bad_since = json.loads(get_custody("test-sbc-1", since="yesterday"))
+        assert bad_since["error"] == "invalid_since"
+        assert "yesterday" in bad_since["message"]
+        bad_id = json.loads(get_custody("test-sbc-1", custody_id=5))
+        assert bad_id["error"] == "invalid_custody_id"
+
+    def test_long_custody_id_is_a_lookup_key(self, claims_env):
+        """get_custody looks up any stored id, even one longer than a
+        caller may set (a derived id has no length limit)."""
+        from labctl.mcp_server import get_custody
+
+        result = json.loads(get_custody("test-sbc-1", custody_id="x" * 300))
+        assert result["activity_since_your_release"] is True
+
+    def test_annotations(self):
+        from labctl.mcp_server import TOOL_ANNOTATIONS
+
+        ann = TOOL_ANNOTATIONS["get_custody"]
+        assert ann.title == "Get custody"
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is False
+        assert ann.idempotent_hint is True
+        assert ann.open_world_hint is False
+
+    def test_runs_as_an_mcp_activity(self, claims_env):
+        """Like get_claim: attributed to the session and a sign of life
+        for its session claims (#73)."""
+        from labctl.mcp_server import claim_sbc, get_custody
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", hold="session")
+        with patch("labctl.mcp_server._heartbeat_caller_session_claims") as heartbeat:
+            get_custody("test-sbc-1")
+        heartbeat.assert_called_once()
+
+    def test_result_about_held_board_carries_claim_status(self, claims_env):
+        """Through the SDK, the claim notices block follows (as get_claim)."""
+        import anyio
+
+        from labctl.mcp_server import claim_sbc, mcp
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r")
+        result = anyio.run(mcp.call_tool, "get_custody", {"sbc_name": "test-sbc-1"})
+        assert not result.is_error, result
+        assert json.loads(result.content[0].text)["sbc_name"] == "test-sbc-1"
+        notices = json.loads(result.content[1].text)
+        assert "test-sbc-1" in notices["claim_status"]
+
+
+class TestMcpCustodyDocstrings:
+    """#85: the docstrings say custody reports recorded activity only."""
+
+    @pytest.mark.parametrize("tool", ["claim_sbc", "release_sbc", "get_custody"])
+    def test_recorded_activity_caveat(self, tool):
+        import anyio
+
+        from labctl.mcp_server import mcp
+
+        [description] = [
+            t.description for t in anyio.run(mcp.list_tools) if t.name == tool
+        ]
+        text = " ".join(description.split())
+        assert "only activity recorded through labctl" in text
+        for part in ("SSH to the board's OS", "direct ser2net", "at the bench"):
+            assert part in text, (tool, part)
+        assert "fingerprint" in text
+
+    @pytest.mark.parametrize(
+        "tool,args",
+        [
+            ("claim_sbc", ["custody_id"]),
+            (
+                "release_sbc",
+                ["summary", "functional_state", "functional", "fingerprint"],
+            ),
+            ("get_custody", ["custody_id", "since"]),
+        ],
+    )
+    def test_new_arguments_described(self, tool, args):
+        from labctl import mcp_server
+
+        doc = getattr(mcp_server, tool).__doc__
+        for arg in args:
+            assert f"{arg}:" in doc, (tool, arg)

@@ -53,6 +53,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `flash_image` | destructive | yes |  |
 | `force_release_sbc` | destructive | yes |  |
 | `get_claim` | read |  |  |
+| `get_custody` | read |  |  |
 | `list_claims` | read |  |  |
 | `list_images` | read |  | Uploading is not a tool: `PUT /images/<name>` on the HTTP port writes `mcp.upload_dir` (system-write; its uploader or an operator may replace an image) |
 | `power_cycle` | destructive | yes | Sets pre_power relays like `power_on`, after power-off; `delay` 0-86400 s; default and minimum the largest stored cycle delay among the boards on the outlet (3.0 for one without) |
@@ -215,6 +216,7 @@ exactly like the commands they stand for.
 | `completion` | read |  |  |
 | `connect` | shared-resource |  | Interactive console; what you type reaches the board |
 | `console` | shared-resource |  | As `connect` |
+| `custody` | read |  | What labctl recorded about a board since your last claim on it ended (#84) |
 | `edit` | db-write |  | `--cycle-delay` also claim-checks boards sharing its hardware |
 | `enter-recovery` | destructive | yes | Power off, assert strap, power on |
 | `exit-recovery` | destructive | yes | Power cycle with the strap released |
@@ -330,6 +332,19 @@ nothing is checked or logged as an override). Claiming over REST (`POST
 board whose shared hardware someone else holds, or one the caller already
 holds (`409 "already_claimed"`: renew it instead). Durations (claim and
 renew) must be whole minutes within the configured bounds.
+
+**Custody (#84):** `POST /api/claims/<name>` takes an optional
+`custody_id` (default the caller's activity actor, `api:<user>`; a bad
+one is `400 "invalid_custody_id"` and nothing is claimed) and answers
+with `custody`, what labctl recorded about the board since that
+identity's last release (also on `409 "already_claimed"`). `POST
+/api/claims/<name>/release` takes an optional release statement
+(`summary`, `functional_state`, `functional`, `fingerprint`; a bad one
+is `400 "invalid_release_statement"` with `field`, and nothing is
+released) and answers with `statement` and `observed`. `GET
+/api/claims/<name>/custody?custody_id=&since=` is the full record
+(`404` unknown board, `400` `invalid_since`/`invalid_custody_id`).
+Custody shows only activity recorded through labctl.
 
 Not checked: reading (every `GET`), the web serial console, health
 checks, and the claims endpoints themselves.

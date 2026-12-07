@@ -162,3 +162,27 @@ def test_claim_notices_reach_the_client(lab, server):
         "result": first["text"],
         "claim_notices": notices,
     }
+
+
+def test_stdio_custody_id_is_the_session(lab, server):
+    """Over stdio the default custody identity is the session ID (#84 §1):
+    the process serves one client. A release statement and get_custody
+    work over the wire."""
+    manager, _ = lab
+    claimed = json.loads(
+        server.call("claim_sbc", sbc_name="pi-1", duration_minutes=10, agent_name="t")
+    )
+    claim = manager.get_active_claim("pi-1")
+    assert claim.session_id.startswith("mcp-stdio:")
+    assert claim.custody_id == claim.session_id
+    assert claimed["custody"]["baseline"] is None
+    released = json.loads(
+        server.call("release_sbc", sbc_name="pi-1", summary="done", functional="yes")
+    )
+    assert released["statement"]["functional"] == "yes"
+    custody = json.loads(server.call("get_custody", sbc_name="pi-1"))
+    assert custody["activity_since_your_release"] is False
+    assert custody == {
+        "sbc_name": "pi-1",
+        **manager.get_custody("pi-1", claim.session_id, full=True),
+    }

@@ -961,3 +961,188 @@ class TestRefusalsRecorded:
         client.post("/sbc/a/power/on", data={"_csrf_token": _csrf(client, "/sbc/a")})
         (event,) = _refusals(manager)
         assert event["details"]["attempted"] == "POST /sbc/a/power/on"
+
+
+# --- Device custody (#84, #85) ---
+
+
+class TestRestCustody:
+    def test_claim_has_custody_and_default_identity(self, lab):
+        client, manager = lab
+        resp = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        assert resp.status_code == 201
+        body = resp.get_json()
+        assert body["status"] == "claimed"
+        assert body["claim"]["custody_id"] == "api:bot"
+        assert manager.get_active_claim("c").custody_id == "api:bot"
+        # The compact block: no earlier claim, and the fixture's plug
+        # assignment (no claim) is recorded configuration activity. Its
+        # actor is whatever audit context the test process has, so only
+        # the counts are pinned.
+        custody = body["custody"]
+        [action] = custody.pop("actions_since")
+        assert action["counts"] == {"assign_power_plug": 1}
+        assert custody == {
+            "activity_since_your_release": True,
+            "baseline": None,
+            "history_complete": False,
+            "holders_since": [],
+            "last_fingerprint": None,
+        }
+
+    def test_claim_with_custody_id(self, lab):
+        client, manager = lab
+        resp = client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": " run-42 "}, headers=BOT
+        )
+        assert resp.status_code == 201
+        assert manager.get_active_claim("c").custody_id == "run-42"
+
+    @pytest.mark.parametrize("bad", ["x" * 129, "a\nb", 5, ["a"], {"a": 1}])
+    def test_invalid_custody_id_claims_nothing(self, lab, bad):
+        client, manager = lab
+        resp = client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": bad}, headers=BOT
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["error"] == "invalid_custody_id"
+        assert manager.get_open_claim("c") is None
+
+    def test_reclaim_after_own_release_is_unchanged(self, lab):
+        client, _ = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        client.post("/api/claims/c/release", headers=BOT)
+        resp = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        assert resp.status_code == 201
+        custody = resp.get_json()["custody"]
+        assert custody["activity_since_your_release"] is False
+        assert custody["history_complete"] is True
+
+    def test_already_claimed_has_custody_and_note(self, lab):
+        client, manager = lab
+        client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "a"}, headers=BOT
+        )
+        resp = client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "b"}, headers=BOT
+        )
+        assert resp.status_code == 409
+        body = resp.get_json()
+        assert body["error"] == "already_claimed"
+        assert "custody" in body
+        assert "'b' was not applied" in body["note"]
+        assert manager.get_active_claim("c").custody_id == "a"
+        same = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        assert "note" not in same.get_json()
+
+    def test_release_statement_stored_and_shown_to_next(self, lab):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = client.post(
+            "/api/claims/c/release",
+            json={
+                "summary": "new image",
+                "functional_state": "boots",
+                "functional": "No",
+                "fingerprint": {"os": "bookworm"},
+            },
+            headers=BOT,
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["status"] == "released"
+        assert body["statement"] == {
+            "summary": "new image",
+            "functional_state": "boots",
+            "functional": "no",
+            "fingerprint": {"os": "bookworm"},
+        }
+        released = manager.list_claim_history("c")[0]
+        assert body["observed"] == released.release_observed
+        nxt = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT2)
+        custody = nxt.get_json()["custody"]
+        assert custody["holders_since"][0]["custody_id"] == "api:bot"
+        assert custody["last_fingerprint"] == {"os": "bookworm"}
+        assert "not functional" in custody["warning"]
+
+    def test_plain_release_unchanged(self, lab):
+        client, _ = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = client.post("/api/claims/c/release", headers=BOT)
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["status"] == "released"
+        assert body["statement"]["functional"] == "unknown"
+
+    @pytest.mark.parametrize(
+        "body,field",
+        [
+            ({"summary": "x" * 2049}, "summary"),
+            ({"functional_state": 3}, "functional_state"),
+            ({"functional": "maybe"}, "functional"),
+            ({"fingerprint": {"a": 1}}, "fingerprint"),
+            ({"fingerprint": "a=b"}, "fingerprint"),
+        ],
+    )
+    def test_invalid_statement_releases_nothing(self, lab, body, field):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        resp = client.post("/api/claims/c/release", json=body, headers=BOT)
+        assert resp.status_code == 400
+        data = resp.get_json()
+        assert data["error"] == "invalid_release_statement"
+        assert data["field"] == field
+        assert manager.get_active_claim("c") is not None
+
+    def test_get_custody_defaults_to_caller(self, lab):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        client.post("/api/claims/c/release", headers=BOT)
+        resp = client.get("/api/claims/c/custody", headers=BOT)  # role agent
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body == {
+            "sbc_name": "c",
+            **manager.get_custody("c", "api:bot", full=True),
+        }
+        assert body["activity_since_your_release"] is False
+        other = client.get("/api/claims/c/custody", headers=BOT2).get_json()
+        assert other["holders_since"][0]["custody_id"] == "api:bot"
+
+    def test_get_custody_explicit_id_and_since(self, lab):
+        client, _ = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        client.post("/api/claims/c/release", headers=BOT)
+        resp = client.get(
+            "/api/claims/c/custody",
+            query_string={"custody_id": "api:bot", "since": "2020-01-01T00:00:00Z"},
+            headers=OP,
+        )
+        assert resp.status_code == 200
+        body = resp.get_json()
+        assert body["baseline"] == "2020-01-01T00:00:00.000000Z"
+        assert body["history_complete"] is False
+        blank = client.get(
+            "/api/claims/c/custody", query_string={"custody_id": ""}, headers=BOT
+        )
+        assert blank.get_json()["activity_since_your_release"] is False
+
+    def test_get_custody_errors(self, lab):
+        client, _ = lab
+        assert client.get("/api/claims/ghost/custody", headers=BOT).status_code == 404
+        resp = client.get(
+            "/api/claims/c/custody", query_string={"since": "later"}, headers=BOT
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["error"] == "invalid_since"
+        assert client.get("/api/claims/c/custody").status_code == 401
+
+    def test_without_auth_identity_is_anonymous(self, tmp_path):
+        _, client, manager = _make(tmp_path, auth=False)
+        manager.create_sbc(name="d")
+        resp = client.post("/api/claims/d", json={"reason": "r"})
+        assert resp.status_code == 201
+        assert manager.get_active_claim("d").custody_id == "api:anonymous"
+        client.post("/api/claims/d/release", json={"functional": "yes"})
+        custody = client.get("/api/claims/d/custody").get_json()
+        assert custody["activity_since_your_release"] is False

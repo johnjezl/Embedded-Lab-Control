@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import pytest
@@ -993,14 +994,14 @@ def whoami_tool():
     mcp_server.mcp.remove_tool("test_whoami")
 
 
-@pytest.fixture
-def live_server(http_auth_restore, whoami_tool):
-    """Serve the MCP app on an ephemeral loopback port with auth enabled."""
+@contextmanager
+def _serving(config):
+    """Serve the MCP app on an ephemeral loopback port with auth enabled
+    (``config``'s users); yields its URL."""
     import uvicorn
 
     from labctl import mcp_server
 
-    config = _config(allowed_hosts=["lab.example.com"])
     with patch.object(mcp_server, "_fresh_config", return_value=config):
         mcp_server._enable_http_auth()
         app = mcp_server.mcp.streamable_http_app(
@@ -1024,6 +1025,13 @@ def live_server(http_auth_restore, whoami_tool):
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+
+
+@pytest.fixture
+def live_server(http_auth_restore, whoami_tool):
+    """Serve the MCP app on an ephemeral loopback port with auth enabled."""
+    with _serving(_config(allowed_hosts=["lab.example.com"])) as url:
+        yield url
 
 
 INIT = {
@@ -1112,3 +1120,150 @@ class TestLiveHttpAuth:
 
     def test_configured_host_header_accepted(self, live_server):
         assert _post(live_server, INIT, ALICE_KEY, host="lab.example.com")[0] == 200
+
+
+# ---------------------------------------------------------------------------
+# Device custody over real HTTP (#85): two MCP sessions under one API key
+# are one claimant (D015) but two custody holders.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def custody_server(http_auth_restore, tmp_path):
+    """The MCP app over HTTP (transport ``http``), auth on, claims on, a
+    throwaway lab with board ``pi``. Yields (url, manager)."""
+    from labctl import mcp_server
+    from labctl.core.database import get_database
+    from labctl.core.manager import ResourceManager
+
+    manager = ResourceManager(get_database(tmp_path / "lab.db"))
+    manager.create_sbc(name="pi")
+    config = _config()
+    config.database_path = tmp_path / "lab.db"
+    saved = (mcp_server._SESSION_ID, mcp_server._SESSION_KIND)
+    mcp_server._set_transport("http")
+    try:
+        with (
+            patch.object(mcp_server, "_get_manager", return_value=manager),
+            patch.object(mcp_server, "_get_config", return_value=config),
+            patch.dict(mcp_server._USER_AGENT_NAMES, clear=True),
+            _serving(config) as url,
+        ):
+            yield url, manager
+    finally:
+        mcp_server._SESSION_ID, mcp_server._SESSION_KIND = saved
+
+
+def _rpc_result(body: str) -> dict:
+    """The JSON-RPC result of a response, sent as JSON or as an SSE
+    stream."""
+    if body.lstrip().startswith("{"):
+        return json.loads(body)["result"]
+    for line in body.splitlines():
+        if line.startswith("data:"):
+            message = json.loads(line[len("data:") :])
+            if "result" in message or "error" in message:
+                return message["result"]
+    raise AssertionError(f"no JSON-RPC result in {body!r}")
+
+
+def _call(url, token, session, tool, **arguments) -> dict:
+    """Call ``tool`` in MCP session ``session``; its JSON result."""
+    status, _, body = _post(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        },
+        token,
+        session,
+    )
+    assert status == 200, body
+    result = _rpc_result(body)
+    assert not result.get("isError"), result
+    return json.loads(result["content"][0]["text"])
+
+
+class TestLiveHttpCustody:
+    def test_two_sessions_one_key_are_two_custody_holders(self, custody_server):
+        from labctl import mcp_server
+
+        url, manager = custody_server
+        session_a = _open_session(url, ALICE_KEY)
+        session_b = _open_session(url, ALICE_KEY)
+        assert session_a != session_b
+        claim_session = f"{mcp_server._SESSION_ID}:alice"
+        assert claim_session.startswith("mcp-http:")
+
+        claimed = _call(
+            url, ALICE_KEY, session_a, "claim_sbc", sbc_name="pi", agent_name="a"
+        )
+        assert claimed["status"] == "claimed"
+        claim_a = manager.get_active_claim("pi")
+        assert claim_a.session_id == claim_session
+        assert claim_a.custody_id == f"{claim_session}#{session_a}"
+        assert claimed["claim"]["custody_id"] == claim_a.custody_id
+
+        released = _call(
+            url,
+            ALICE_KEY,
+            session_a,
+            "release_sbc",
+            sbc_name="pi",
+            summary="updated U-Boot",
+            functional="yes",
+            fingerprint={"u-boot": "2024.04"},
+        )
+        assert released["statement"]["summary"] == "updated U-Boot"
+
+        claimed_b = _call(
+            url, ALICE_KEY, session_b, "claim_sbc", sbc_name="pi", agent_name="b"
+        )
+        assert claimed_b["status"] == "claimed"
+        claim_b = manager.get_active_claim("pi")
+        # One claimant (the same claim session and owner), two holders.
+        assert claim_b.session_id == claim_session
+        assert claim_b.owner == "alice"
+        assert claim_b.custody_id == f"{claim_session}#{session_b}"
+        custody = claimed_b["custody"]
+        assert custody["activity_since_your_release"] is True
+        [holder] = custody["holders_since"]
+        assert holder["agent_name"] == "a"
+        assert holder["statement"]["summary"] == "updated U-Boot"
+        assert custody["last_fingerprint"] == {"u-boot": "2024.04"}
+
+        # get_custody defaults to the calling session's identity too.
+        full_b = _call(url, ALICE_KEY, session_b, "get_custody", sbc_name="pi")
+        assert full_b["holders_since"][0]["custody_id"] == claim_a.custody_id
+        full_a = _call(url, ALICE_KEY, session_a, "get_custody", sbc_name="pi")
+        assert [h["custody_id"] for h in full_a["holders_since"]] == [
+            claim_b.custody_id
+        ]
+
+    def test_claim_enforcement_still_sees_one_owner(self, custody_server):
+        """Session A may act on, re-claim and release session B's claim:
+        the same user (D015). Custody identity changes none of that."""
+        url, manager = custody_server
+        session_a = _open_session(url, ALICE_KEY)
+        session_b = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, session_b, "claim_sbc", sbc_name="pi", agent_name="b")
+        custody_b = manager.get_active_claim("pi").custody_id
+
+        again = _call(url, ALICE_KEY, session_a, "claim_sbc", sbc_name="pi")
+        assert again["status"] == "already_claimed"
+        assert again["claim"]["custody_id"] == custody_b
+        assert "note" not in again  # no custody_id was asked for
+
+        released = _call(url, ALICE_KEY, session_a, "release_sbc", sbc_name="pi")
+        assert released["status"] == "released"
+        assert manager.get_active_claim("pi") is None
+
+    def test_other_user_is_refused_as_before(self, custody_server):
+        url, manager = custody_server
+        session_a = _open_session(url, ALICE_KEY)
+        session_bob = _open_session(url, BOB_KEY)
+        _call(url, ALICE_KEY, session_a, "claim_sbc", sbc_name="pi", agent_name="a")
+        refused = _call(url, BOB_KEY, session_bob, "claim_sbc", sbc_name="pi")
+        assert refused["error"] == "sbc_claimed"
