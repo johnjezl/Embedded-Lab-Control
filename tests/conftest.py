@@ -325,6 +325,29 @@ def _undo_kasa_zone_fallback():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_audit_context():
+    """Start and end every test with the default audit context (actor,
+    source and agent "internal"/"internal"/None).
+
+    ``audit.set_context`` lasts for the rest of the context (the monitor
+    daemon calls it, and so do tests), so one test's actor would carry
+    into every later test in the process: it changes what they record
+    and the custody identity derived from the actor
+    (ResourceManager._default_custody_id). ``labctl.cli.main`` scopes its
+    own ``cli:<user>`` to the invocation.
+    """
+    from labctl.core import audit
+
+    variables = (audit._actor, audit._source, audit._agent)
+    defaults = ("internal", "internal", None)
+    for var, value in zip(variables, defaults):
+        var.set(value)
+    yield
+    for var, value in zip(variables, defaults):
+        var.set(value)
+
+
+@pytest.fixture(autouse=True)
 def _fresh_config_warnings():
     """Config warnings are logged once per process (labctl.core.config
     _warn_once); start every test with a clean slate so it sees its own."""

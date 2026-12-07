@@ -720,7 +720,10 @@ and actions on it (or on hardware it shares) outside their claims.
   keep one identity. A bad `custody_id` is refused
   (`invalid_custody_id`) and nothing is claimed. Re-claiming a board you
   hold keeps the claim's `custody_id` (a `note` says so if you passed
-  another).
+  another). "You" includes another connection under the same API key
+  (the same owner): it gets `already_claimed`, its `custody` block is for
+  the held claim's `custody_id`, and a release statement it gives is
+  recorded on that claim.
 - **`claim_sbc`'s `custody`.** `activity_since_your_release`,
   `baseline` (when your last claim ended) and `history_complete` (false
   without such a claim, or when it is older than the history kept:
