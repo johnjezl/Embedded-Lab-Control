@@ -742,12 +742,14 @@ def get_custody(sbc_name: str):
     return jsonify({"sbc_name": sbc_name, **block})
 
 
-def _claim_custody(sbc_name: str, claim) -> dict:
-    """The compact custody block for ``claim``'s custody identity, as a
-    claim response carries it (#84 §3)."""
+def _claim_custody(sbc_name: str, custody_id: str | None) -> dict:
+    """The compact custody block a claim response carries (#84 §3), for
+    the caller's custody identity: ``custody_id``, else its default (the
+    activity actor, ``api:<user>``). On already_claimed that can differ
+    from the held claim's own custody_id, which is kept."""
     return g.manager.get_custody(
         sbc_name,
-        claim.custody_id,
+        custody_id or audit.current_actor(),
         retention_days=g.config.claims.auto_prune_released_after_days,
     )
 
@@ -873,7 +875,7 @@ def create_claim(sbc_name: str):
                 f"with POST /api/claims/{sbc_name}/renew"
             ),
             "claim": claim.to_dict(),
-            "custody": _claim_custody(sbc_name, claim),
+            "custody": _claim_custody(sbc_name, custody_id),
         }
         if custody_id is not None and custody_id != claim.custody_id:
             body["note"] = (
@@ -928,7 +930,7 @@ def create_claim(sbc_name: str):
             {
                 "status": "claimed",
                 "claim": claim.to_dict(),
-                "custody": _claim_custody(sbc_name, claim),
+                "custody": _claim_custody(sbc_name, custody_id),
             }
         ),
         201,

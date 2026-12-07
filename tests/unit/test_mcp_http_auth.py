@@ -1275,8 +1275,9 @@ class TestLiveHttpCustody:
         assert refused["error"] == "sbc_claimed"
 
 
-class TestLiveHttpCustodyEdges:
-    """Review round 1 of #85 surfaces: more of custody over real HTTP."""
+class TestLiveHttpCustodyHolders:
+    """Custody holders, identities and errors over real HTTP: reconnects,
+    explicit ids across sessions, a client-sent ctx, the session header."""
 
     def test_two_sessions_no_custody_id_are_two_holders_one_owner(self, custody_server):
         url, manager = custody_server
@@ -1413,3 +1414,31 @@ class TestLiveHttpCustodyEdges:
         actors = [r["actor"] for r in rows]
         assert actors and all("task-zz" not in x for x in actors)
         assert all(x.startswith("mcp-http:") for x in actors)
+
+    def test_other_session_reclaim_reports_callers_custody(self, custody_server):
+        """A released; B (same key) claimed, released and claimed again.
+        A's claim_sbc is already_claimed (one owner), but the custody block
+        is A's: B's claims are activity since A's release."""
+        url, manager = custody_server
+        a = _open_session(url, ALICE_KEY)
+        b = _open_session(url, ALICE_KEY)
+        _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        custody_a = manager.get_active_claim("pi").custody_id
+        _call(url, ALICE_KEY, a, "release_sbc", sbc_name="pi", functional="yes")
+        _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
+        _call(url, ALICE_KEY, b, "release_sbc", sbc_name="pi", summary="flashed")
+        _call(url, ALICE_KEY, b, "claim_sbc", sbc_name="pi", agent_name="b")
+        held = manager.get_active_claim("pi")
+        result = _call(url, ALICE_KEY, a, "claim_sbc", sbc_name="pi", agent_name="a")
+        assert result["status"] == "already_claimed"
+        assert result["claim"]["custody_id"] == held.custody_id != custody_a
+        custody = result["custody"]
+        assert custody["activity_since_your_release"] is True
+        assert [h["ended"] for h in custody["holders_since"]] == [
+            "active",
+            "released",
+        ]
+        assert custody == manager.get_custody("pi", custody_a)
+        mine = _call(url, ALICE_KEY, a, "get_custody", sbc_name="pi")
+        assert mine["activity_since_your_release"] is True
+        assert manager.get_active_claim("pi").custody_id == held.custody_id

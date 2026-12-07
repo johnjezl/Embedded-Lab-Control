@@ -24,6 +24,7 @@ from labctl.core.config import Config, load_config
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import (
     AddressType,
+    Claim,
     DriverName,
     PlugType,
     PortType,
@@ -5571,12 +5572,27 @@ def _print_claim_row(claim) -> None:
             click.echo(f"      ⚠ release request from {req.requested_by}: {req.reason}")
 
 
-def _refuse_own_claim(sbc_name: str, claim, manager=None, config=None) -> None:
-    """Exit 1: the caller already holds ``claim`` on ``sbc_name``. With
-    ``manager`` and ``config``, first the custody notice for that claim's
-    custody identity (as after a claim)."""
-    if manager is not None and config is not None:
-        _show_claim_custody(manager, config, sbc_name, claim)
+def _refuse_own_claim(
+    sbc_name: str,
+    claim: Claim,
+    *,
+    manager: ResourceManager,
+    config: Config,
+    custody_id: str | None,
+) -> None:
+    """Exit 1: the caller already holds ``claim`` on ``sbc_name``.
+
+    First the custody notice, as after a claim, for the caller's custody
+    identity (``custody_id``, else ``cli:<user>``). The claim keeps its
+    own custody_id; if the caller asked for another, a note says so (as
+    MCP and REST do)."""
+    _show_claim_custody(manager, config, sbc_name, custody_id or _cli_custody_id())
+    if custody_id is not None and custody_id != claim.custody_id:
+        click.echo(
+            f"Note: custody_id {custody_id!r} was not applied: your claim "
+            f"keeps its custody_id {claim.custody_id!r}. Release it and claim "
+            "again to change it."
+        )
     remaining = (
         int(claim.time_remaining.total_seconds())
         if claim.time_remaining is not None
@@ -5661,7 +5677,9 @@ def claim_cmd(
         except UnknownSBCError:
             own = None  # claim_sbc reports it
         if own is not None and own.is_active and actor.holds(own):
-            _refuse_own_claim(sbc_name, own, manager, config)
+            _refuse_own_claim(
+                sbc_name, own, manager=manager, config=config, custody_id=custody_id
+            )
         try:
             # An expired claim in its grace period still blocks everyone
             # but its holder from claiming this board (not from claiming
@@ -5691,7 +5709,13 @@ def claim_cmd(
         sys.exit(1)
     except ClaimConflict as exc:
         if actor.holds(exc.claim):
-            _refuse_own_claim(sbc_name, exc.claim, manager, config)
+            _refuse_own_claim(
+                sbc_name,
+                exc.claim,
+                manager=manager,
+                config=config,
+                custody_id=custody_id,
+            )
         _refuse_claimed(sbc_name, exc.claim, override_hint=False)
     except _channel_busy_error() as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -5702,7 +5726,7 @@ def claim_cmd(
         f"Claimed '{sbc_name}' as '{claim.agent_name}' until {expires} "
         f"({_format_remaining(int(claim.time_remaining.total_seconds()))} from now)"
     )
-    _show_claim_custody(manager, config, sbc_name, claim)
+    _show_claim_custody(manager, config, sbc_name, claim.custody_id)
 
 
 # --- Custody (#84) ---
@@ -5780,11 +5804,13 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
         click.echo(f"  +{len(actions) - limit} more actor(s)")
 
 
-def _show_claim_custody(manager, config: Config, sbc_name: str, claim) -> None:
-    """The custody notice for ``claim``'s custody identity."""
+def _show_claim_custody(
+    manager: ResourceManager, config: Config, sbc_name: str, custody_id: str
+) -> None:
+    """The custody notice after a claim, for ``custody_id``."""
     block = manager.get_custody(
         sbc_name,
-        claim.custody_id,
+        custody_id,
         full=True,
         retention_days=config.claims.auto_prune_released_after_days,
     )

@@ -186,3 +186,55 @@ def test_stdio_custody_id_is_the_session(lab, server):
         "sbc_name": "pi-1",
         **manager.get_custody("pi-1", claim.session_id, full=True),
     }
+
+
+# The probe: `labctl -c CFG mcp` in a fresh interpreter, whose fake
+# transport claims a board; the server's exit releases it (atexit).
+_ATEXIT_PROBE = """
+import sys
+from pathlib import Path
+from unittest.mock import patch
+src, db, cfg = sys.argv[1:4]
+sys.path.insert(0, src)
+from labctl.core.manager import get_manager
+get_manager(Path(db)).create_sbc(name="a")
+from labctl import mcp_server
+from labctl.cli import main
+def fake_run(*args, **kwargs):
+    mcp_server.claim_sbc("a", duration_minutes=5, agent_name="t")
+with patch.object(mcp_server.mcp, "run", fake_run), \\
+     patch.object(mcp_server, "_start_expiry_thread", lambda **k: None), \\
+     patch.object(mcp_server, "check_stdio_startup", lambda c: None):
+    main(["-c", cfg, "mcp"], standalone_mode=False)
+"""
+
+
+def test_session_exit_release_recorded_as_daemon_mcp(tmp_path):
+    """The release at server exit runs after the CLI invocation's audit
+    context has ended: it is recorded as daemon:mcp, like the sweep."""
+    import sqlite3
+    from pathlib import Path
+
+    import labctl
+
+    db = tmp_path / "lab.db"
+    config = tmp_path / "c.yaml"
+    config.write_text(f"database_path: {db}\n")
+    probe = tmp_path / "probe.py"
+    probe.write_text(_ATEXIT_PROBE)
+    src = Path(labctl.__file__).resolve().parents[1]
+    proc = subprocess.run(
+        [sys.executable, "-I", str(probe), str(src), str(db), str(config)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env={**os.environ, "HOME": str(tmp_path)},
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr
+    rows = (
+        sqlite3.connect(db)
+        .execute("SELECT actor, source FROM audit_log WHERE action = 'release'")
+        .fetchall()
+    )
+    assert rows == [("daemon:mcp", "daemon")]

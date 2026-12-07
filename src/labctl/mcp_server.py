@@ -4478,13 +4478,19 @@ def claim_sbc(
     )
 
     def claimed(status: str, claim, **extra) -> str:
-        """The success result: the claim, its custody block, and for a
-        session claim how it is kept."""
+        """The success result: the claim, the caller's custody block, and
+        for a session claim how it is kept.
+
+        The block is the caller's (``custody_id``, else its default). For
+        a new claim that is the claim's custody_id. On already_claimed the
+        claim can be another session's of the same user (D015), which
+        keeps its own custody_id: the caller still gets what happened
+        since *its* last release."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
         payload["custody"] = manager.get_custody(
             sbc_name,
-            claim.custody_id,
+            custody_id or claim_args["default_custody_id"],
             retention_days=_custody_retention_days(),
         )
         if claim.session_held:
@@ -5659,21 +5665,26 @@ Compile a report with:
 
 
 def _release_session_claims():
-    """Best-effort release of claims held by this MCP session on exit."""
-    try:
-        manager = _get_manager()
-        for claim in manager.list_active_claims():
-            if _is_process_session(claim.session_id):
-                try:
-                    manager.release_claim(claim.sbc_name, claim.session_id)
-                    logger.info(
-                        "Released claim on '%s' (session exit)",
-                        claim.sbc_name,
-                    )
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    """Best-effort release of claims held by this MCP session on exit.
+
+    It runs at exit (atexit), after the CLI invocation's audit context
+    has ended, so it names its own: ``daemon:mcp``, as the claim sweep
+    does."""
+    with audit.activity_context("daemon:mcp", "daemon"):
+        try:
+            manager = _get_manager()
+            for claim in manager.list_active_claims():
+                if _is_process_session(claim.session_id):
+                    try:
+                        manager.release_claim(claim.sbc_name, claim.session_id)
+                        logger.info(
+                            "Released claim on '%s' (session exit)",
+                            claim.sbc_name,
+                        )
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
 
 def _sweep_claims_once() -> None:
