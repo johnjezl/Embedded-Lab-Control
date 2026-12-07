@@ -1305,8 +1305,10 @@ def _sdwire_max_read_bytes(encoding: str, result_limit: int) -> int:
     """The most file bytes one sdwire_cat call may read with ``encoding``
     so that the content stays within ``result_limit`` (mcp.max_read_mb):
     hex doubles, base64 adds a third. Text gets the same 3/4 as base64,
-    leaving room for JSON escapes (a newline or tab takes 2 bytes); text
-    that escapes past the limit anyway is refused on the result."""
+    leaving some room for JSON escapes. The result is measured as sent,
+    escaped twice (once in the result's JSON, again in the JSON-RPC
+    message), so a newline or tab costs 3 bytes and a quote 4: text heavy
+    in those can be refused as result_too_large below max_bytes."""
     if encoding == "hex":
         return result_limit // 2
     return result_limit // 4 * 3
@@ -2784,8 +2786,9 @@ def sdwire_cat(
         sbc_name: Name of the SBC with an assigned SDWire device
         partition: Partition number (e.g., 1 for the first partition)
         path: File on the partition
-        max_bytes: Refuse to read more than this (default: 1 MiB, or the
-            server's limit for the encoding when that is lower)
+        max_bytes: Refuse to read more than this (default: 1 MiB, or
+            length when that is larger; at most the server's limit for
+            the encoding)
         encoding: "text" (UTF-8, the default), "base64" or "hex"
         offset: Byte to start at (default: 0)
         length: Bytes to read from offset (default: to the end of the
@@ -2806,8 +2809,13 @@ def sdwire_cat(
     result_limit = _get_config().mcp.max_read_mb << 20
     cap = _sdwire_max_read_bytes(encoding, result_limit)
     if max_bytes is None:
-        # The default never trips the limit, however low it is set.
-        max_bytes = min(_SDWIRE_DEFAULT_MAX_BYTES, cap)
+        # The default never trips the limit, however low it is set. A
+        # length over 1 MiB is the request: it needs no max_bytes too, up
+        # to the limit (#79 review 5).
+        wanted = _SDWIRE_DEFAULT_MAX_BYTES
+        if length is not None:
+            wanted = max(length, wanted)
+        max_bytes = min(wanted, cap)
     elif max_bytes > cap:
         # A ceiling, not a request: lowering it keeps a generous max_bytes
         # working for files that fit (#79 review 4). One that doesn't is
@@ -2954,8 +2962,11 @@ def sdwire_hash(
 
     Returns JSON with "algorithm", "digest" (lowercase hex; crc32 as 8
     digits), "offset", "bytes_hashed" (fewer than length when the file
-    ends first) and file metadata ("size", "mtime", "mode"). Errors are
-    JSON with "error" and "message" ("algorithm_unavailable": the host's
+    ends first), file metadata ("size", "mtime", "mode") as it was after
+    hashing, and "changed": true when the file's size or mtime changed
+    while it was hashed (the digest then covers neither version reliably:
+    hash it again). Errors are JSON with "error" and "message"
+    ("algorithm_unavailable": the host's
     Python can't compute it, e.g. md5 in FIPS mode; use sha256). Your
     claim on the board is kept alive while it runs.
 

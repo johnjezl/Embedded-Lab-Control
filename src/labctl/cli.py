@@ -2634,8 +2634,9 @@ def sdwire_hash_cmd(
     """Hash a file, or a byte range of one, on an SBC SD card partition.
 
     Hashed on this host in chunks, so any size of file works. Card
-    handling as `sdwire cat`. Prints JSON with "digest" (lowercase hex)
-    and "bytes_hashed".
+    handling as `sdwire cat`. Prints JSON with "digest" (lowercase hex),
+    "bytes_hashed" and "changed" (true when the file changed while it was
+    hashed: hash it again).
     """
     from labctl.sdwire.controller import (
         SDWireArgumentError,

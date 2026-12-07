@@ -5931,8 +5931,8 @@ class TestSdwireLargeFiles:
         assert ctrl.read_file.call_args.kwargs["max_bytes"] == cap
 
     def test_ordinary_text_at_the_limit_fits(self, env):
-        # Newlines escape to 2 bytes; 40-character lines at the text limit
-        # stay within mcp.max_read_mb.
+        # Newlines cost 3 bytes as sent (escaped twice); 40-character lines
+        # at the text limit stay within mcp.max_read_mb.
         ctrl, _, set_config = env
         set_config({"mcp": {"max_read_mb": 1}})
         text = ("a" * 39 + "\n") * (786432 // 40)
@@ -5983,7 +5983,7 @@ class TestSdwireLargeFiles:
             ({"offset": -1}, "invalid_argument"),
             ({"length": -5}, "invalid_argument"),
             ({"encoding": "utf16"}, "invalid_argument"),
-            ({"length": 2 * 1024 * 1024}, "size_limit_exceeded"),
+            ({"length": 2 * 1024 * 1024, "max_bytes": 1024}, "size_limit_exceeded"),
             ({"length": 8 * 1024 * 1024}, "size_limit_exceeded"),
         ],
     )
@@ -6039,11 +6039,33 @@ class TestSdwireLargeFiles:
         assert "Input/output error" in result["message"]
         ctrl.switch_to_dut.assert_called_once()
 
+    def test_length_alone_over_default_is_the_request(self, env):
+        # A length over 1 MiB without max_bytes reads it (#79 review 5).
+        ctrl, _, _ = env
+        ctrl.read_file.return_value = {"content": "AAEC", "encoding": "base64"}
+
+        result = self._cat(
+            path="/f", encoding="base64", offset=0, length=2 * 1024 * 1024
+        )
+
+        assert "error" not in result
+        assert ctrl.read_file.call_args.kwargs["max_bytes"] == 2 * 1024 * 1024
+
+    def test_length_alone_over_limit_still_refused(self, env):
+        ctrl, _, _ = env
+
+        result = self._cat(path="/f", encoding="base64", length=4 * 1024 * 1024)
+
+        assert result["error"] == "size_limit_exceeded"
+        ctrl.switch_to_host.assert_not_called()
+
     def test_length_over_max_bytes_says_raise_max_bytes(self, env):
         # The caller is already reading a range: the fix is max_bytes.
         ctrl, _, _ = env
 
-        result = self._cat(path="/f", offset=0, length=2 * 1024 * 1024)
+        result = self._cat(
+            path="/f", offset=0, length=2 * 1024 * 1024, max_bytes=1024 * 1024
+        )
 
         assert result["error"] == "size_limit_exceeded"
         assert "max_bytes=2097152" in result["suggestion"]

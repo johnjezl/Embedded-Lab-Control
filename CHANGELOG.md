@@ -38,11 +38,13 @@ labctl that shares it together, and reconnect stdio MCP agents.
   an SD card partition, or a byte range of it, on the lab host (sha256,
   sha1, sha512, md5 or crc32), reading it in chunks, so a file of any size
   can be compared without reading it through `sdwire_cat`. Same card
-  handling and claim rules as the other read tools.
+  handling and claim rules as the other read tools. `changed` in the
+  result is true when the file's size or mtime moved while it was hashed.
 - `offset` / `length` on `sdwire_cat` (`--offset` / `--length` on `labctl
   sdwire cat`) read part of a file (#78). Results also carry `offset` and
   `bytes_read`; `truncated` is now true when the file goes on past what
   was returned. Bad ranges are refused before the card is switched.
+  Over MCP, a `length` above 1 MiB needs no matching `max_bytes`.
 
 ### Changed
 

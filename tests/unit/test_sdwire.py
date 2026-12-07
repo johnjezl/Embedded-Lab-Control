@@ -1627,6 +1627,62 @@ class TestRangeReadAndHash:
         assert result["digest"] == hashlib.sha256(data[7:3008]).hexdigest()
         assert result["bytes_hashed"] == 3001
 
+    def test_hash_unchanged_file_not_flagged(self, card):
+        ctrl, root = card
+        (root / "f.bin").write_bytes(b"abcdef")
+
+        result = ctrl.hash_file(partition=1, path="/f.bin")
+
+        assert result["changed"] is False
+
+    @pytest.mark.parametrize("algorithm", ["sha256", "crc32"])
+    def test_hash_flags_file_that_grows_while_hashed(self, card, algorithm):
+        # The metadata is the file's after hashing, and "changed" says it
+        # moved under the hash (#79 review 5).
+        import zlib
+
+        from labctl.sdwire import controller
+
+        ctrl, root = card
+        target = root / "f.bin"
+        target.write_bytes(b"a" * 3000)
+        real_crc32 = zlib.crc32
+        real_new_hasher = controller._new_hasher
+
+        def grow():
+            with open(target, "ab") as f:
+                f.write(b"b" * 500)
+
+        class GrowingHasher:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def update(self, chunk):
+                grow()
+                self.inner.update(chunk)
+
+            def hexdigest(self):
+                return self.inner.hexdigest()
+
+        def crc32(chunk, value=0):
+            grow()
+            return real_crc32(chunk, value)
+
+        with (
+            patch.object(controller, "_HASH_CHUNK", 1000),
+            patch.object(
+                controller,
+                "_new_hasher",
+                lambda a: (None if a == "crc32" else GrowingHasher(real_new_hasher(a))),
+            ),
+            patch.object(zlib, "crc32", crc32),
+        ):
+            result = ctrl.hash_file(partition=1, path="/f.bin", algorithm=algorithm)
+
+        assert result["bytes_hashed"] == 3000
+        assert result["changed"] is True
+        assert result["size"] == 3000 + 3 * 500
+
     def test_hash_length_past_end_hashes_to_end(self, card):
         import hashlib
 
