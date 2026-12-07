@@ -2897,9 +2897,10 @@ class ResourceManager:
               left the card in (on any board now sharing the device, since
               that board was given it), None if none is on record or the
               latest switch failed.
-            - ``image_flashed``: the latest successful flash of the board
-              since ``since``: image name and sha256 (None: the activity
-              log doesn't record one), else None.
+            - ``image_flashed``: the latest successful flash of the board's
+              card since ``since`` (through any board sharing its SDWire,
+              as for ``sdwire``): image name and sha256 (None: the
+              activity log doesn't record one), else None.
         """
         return {
             "power": self._observed_power(sbc),
@@ -2918,16 +2919,26 @@ class ResourceManager:
     ) -> Optional[sqlite3.Row]:
         """The latest non-refused event of these actions on a board (by id,
         or by name for a row recorded without one), with ``extra`` SQL
-        conditions."""
+        conditions.
+
+        Each half reads idx_audit_log_entity_time newest first and stops at
+        the first match (an OR of the two would read every row of the kind
+        and sort them).
+        """
         actions = list(actions)
-        return self.db.execute_one(
-            "SELECT action, result, logged_at, details FROM audit_log"
-            " WHERE entity_type = 'sbc'"
-            " AND (entity_id = ? OR (entity_id IS NULL AND entity_name = ?))"
-            f" AND action IN ({', '.join('?' * len(actions))})"
+        cond = (
+            f"action IN ({', '.join('?' * len(actions))})"
             f" AND result != 'forbidden' {extra}"
+            " ORDER BY logged_at DESC, id DESC LIMIT 1"
+        )
+        cols = "SELECT action, result, logged_at, details, id FROM audit_log"
+        return self.db.execute_one(
+            f"SELECT * FROM ({cols} WHERE entity_type = 'sbc' AND entity_id = ?"
+            f" AND {cond}) UNION ALL SELECT * FROM ({cols}"
+            " WHERE entity_type = 'sbc' AND entity_id IS NULL"
+            f" AND entity_name = ? AND {cond})"
             " ORDER BY logged_at DESC, id DESC LIMIT 1",
-            (sbc_id, sbc_name, *actions, *extra_params),
+            (sbc_id, *actions, *extra_params, sbc_name, *actions, *extra_params),
         )
 
     def _observed_power(self, sbc: SBC) -> Optional[dict]:
@@ -2981,46 +2992,56 @@ class ResourceManager:
             for r in rows
         ]
 
-    def _observed_sdwire(self, sbc: SBC) -> Optional[dict]:
+    def _latest_card_event(
+        self, sbc: SBC, actions: Iterable[str], extra: str = "", params=()
+    ) -> Optional[sqlite3.Row]:
+        """The latest event of these actions on ``sbc``'s SD card.
+
+        The SDWire is one physical mux: a board sharing it moves and writes
+        this board's card too. Each sharing board's events count only since
+        it was given the device (its latest SDWire assignment on record).
+        Without an SDWire, the board's own events.
+        """
         if sbc.sdwire is None:
-            return None
-        # The mux is one physical switch: a board sharing the device moves
-        # it for this one too. Each board's events count only since it was
-        # given the device (its latest SDWire assignment on record).
+            return self._latest_board_event(sbc.id, sbc.name, actions, extra, params)
         boards = self.db.execute(
             "SELECT s.id, s.name FROM sdwire_assignments a"
             " JOIN sbcs s ON s.id = a.sbc_id WHERE a.sdwire_device_id = ?",
             (sbc.sdwire.id,),
         )
-        switches = ", ".join(f"'{a}'" for a in _SDWIRE_SWITCHES)
-        latest: Optional[tuple[datetime, sqlite3.Row]] = None
-        for board in boards:
-            row = self._latest_board_event(
+        since_assigned = (
+            " AND logged_at > COALESCE((SELECT MAX(logged_at) FROM audit_log"
+            " WHERE action = 'assign' AND entity_type = 'sdwire'"
+            " AND entity_name = ?), '')"
+        )
+        rows = [
+            self._latest_board_event(
                 board["id"],
                 board["name"],
-                _SDWIRE_AFTER,
-                extra=(
-                    # A failed flash or update doesn't move the card; only a
-                    # failed switch leaves its position unknown.
-                    f"AND (result = 'ok' OR action IN ({switches}))"
-                    " AND logged_at > COALESCE((SELECT MAX(logged_at) FROM"
-                    " audit_log WHERE action = 'assign' AND entity_type = 'sdwire'"
-                    " AND entity_name = ?), '')"
-                ),
-                extra_params=(board["name"],),
+                actions,
+                extra + since_assigned,
+                (*params, board["name"]),
             )
-            if row is None:
-                continue
-            at = timeutil.from_db(row["logged_at"])
-            if latest is None or at > latest[0]:
-                latest = (at, row)
-        if latest is None:
+            for board in boards
+        ]
+        rows = [r for r in rows if r is not None]
+        return max(rows, key=lambda r: (r["logged_at"], r["id"]), default=None)
+
+    def _observed_sdwire(self, sbc: SBC) -> Optional[dict]:
+        if sbc.sdwire is None:
+            return None
+        switches = ", ".join(f"'{a}'" for a in _SDWIRE_SWITCHES)
+        # A failed flash or update doesn't move the card; only a failed
+        # switch leaves its position unknown.
+        row = self._latest_card_event(
+            sbc, _SDWIRE_AFTER, f"AND (result = 'ok' OR action IN ({switches}))"
+        )
+        if row is None:
             return {"device": sbc.sdwire.name, "position": None, "at": None}
-        at, row = latest
         return {
             "device": sbc.sdwire.name,
             "position": _SDWIRE_AFTER[row["action"]] if row["result"] == "ok" else None,
-            "at": timeutil.iso(at),
+            "at": timeutil.db_iso(row["logged_at"]),
         }
 
     def _observed_flash(self, sbc: SBC, since: Optional[datetime]) -> Optional[dict]:
@@ -3029,7 +3050,7 @@ class ResourceManager:
             # logged_at is to the millisecond: compare at that precision.
             extra += " AND logged_at >= ?"
             params = (timeutil.to_db_ms(since),)
-        row = self._latest_board_event(sbc.id, sbc.name, ["flash_image"], extra, params)
+        row = self._latest_card_event(sbc, ["flash_image"], extra, params)
         if row is None:
             return None
         details = json_object(row["details"]) or {}
@@ -3128,21 +3149,66 @@ class ResourceManager:
             unshared_bindings=frozenset(unshared),
         )
 
-    def _custody_activity(self, start: datetime) -> list[sqlite3.Row]:
-        """The CUSTODY_ACTIONS rows logged in or after ``start``'s
-        millisecond, not refused, oldest first. A row in ``start``'s
-        millisecond is included: ``start`` is usually a release, and the
-        row may come after it. The caller's own rows there are under its
-        own claim, and are dropped later."""
+    def _custody_activity(
+        self, start: datetime, board_map: BoardMap
+    ) -> list[sqlite3.Row]:
+        """The CUSTODY_ACTIONS rows, not refused, logged in or after
+        ``start``'s millisecond, about ``board_map``'s boards. A row in
+        ``start``'s millisecond is included: ``start`` is usually a release,
+        and the row may come after it (the caller's own rows there are
+        under its own claim, and are dropped later).
+
+        The query reads the logged_at range (``+entity_type`` keeps the
+        planner off the entity index, which would read every row of a kind
+        in the lab) and narrows to the boards' ids, names, ports, bindings
+        and channels. :func:`labctl.core.custody.counted_rows` places each
+        row exactly.
+        """
+
+        def among(column: str, values) -> tuple[str, list]:
+            values = list(values)
+            if not values:
+                return "0", []
+            return f"{column} IN ({', '.join('?' * len(values))})", values
+
+        names = sorted(board_map.names)
+        ids, ids_p = among("entity_id", board_map.ids)
+        by_name, names_p = among("entity_name", names)
+        null_name = f"(entity_id IS NULL AND {by_name})"
+        ports, ports_p = among("entity_id", board_map.ports)
+        channels, channels_p = among("entity_id", board_map.channels)
+        bindings = " OR ".join(["substr(entity_name, 1, ?) = ?"] * len(names)) or "0"
+        bindings_p = [v for n in names for v in (len(n) + 1, f"{n}:")]
         pairs = list(CUSTODY_ACTIONS)
+        where = (
+            f"(+entity_type = 'sbc' AND ({ids} OR {null_name}))"
+            f" OR (+entity_type = 'serial_port' AND ({ports} OR {by_name}))"
+            " OR (+entity_type IN ('power_plug', 'network_address', 'sdwire')"
+            f" AND {by_name})"
+            f" OR (+entity_type = 'binding' AND ({bindings}))"
+            f" OR (+entity_type = 'actuator_channel' AND {channels})"
+        )
+        params = [
+            *ids_p,
+            *names_p,
+            *ports_p,
+            *names_p,
+            *names_p,
+            *bindings_p,
+            *channels_p,
+        ]
         return self.db.execute(
             "SELECT action, entity_type, entity_id, entity_name, details,"
             " logged_at, actor FROM audit_log"
             " WHERE logged_at >= ? AND result != 'forbidden'"
-            " AND (action, entity_type) IN"
+            " AND (action, +entity_type) IN"
             f" (VALUES {', '.join(['(?, ?)'] * len(pairs))})"
-            " ORDER BY logged_at, id",
-            (timeutil.to_db_ms(start), *(v for pair in pairs for v in pair)),
+            f" AND ({where})",
+            (
+                timeutil.to_db_ms(start),
+                *(v for pair in pairs for v in pair),
+                *params,
+            ),
         )
 
     def get_custody(
@@ -3262,9 +3328,9 @@ class ResourceManager:
                 now=timeutil.now(),
                 retention_days=retention_days,
             )
+            board_map = self._custody_board_map(sbc)
             rows = counted_rows(
-                self._custody_activity(selection.start),
-                self._custody_board_map(sbc),
+                self._custody_activity(selection.start, board_map), board_map
             )
         return custody_block(selection, rows, full=full)
 
@@ -3383,9 +3449,7 @@ class ResourceManager:
         if count > 0:
             for b in bindings:
                 label = (
-                    f"{b['sbc_name']}:{b['purpose']}"
-                    if b["sbc_name"]
-                    else (b["purpose"])
+                    f"{b['sbc_name']}:{b['purpose']}" if b["sbc_name"] else b["purpose"]
                 )
                 self._audit_log(
                     "delete",

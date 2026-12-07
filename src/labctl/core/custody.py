@@ -446,18 +446,13 @@ class Row(NamedTuple):
 def unattributed(
     rows: list[Row], claims: Iterable[Claim], selection: Selection
 ) -> list[Row]:
-    """``rows`` not made under any of ``claims``.
+    """``rows`` not made under any of ``claims``: by the claim's holder
+    (:func:`actor_holds_claim`), from its start (to the millisecond, as
+    rows are logged) up to ``selection.until(claim)``.
 
-    A row was made under a claim if the claim's holder made it
-    (:func:`actor_holds_claim`), from the claim's start, compared to the
-    millisecond as rows are logged, up to ``selection.until(claim)``.
-
-    Each claim's window and holder identities
-    (:meth:`ClaimActor.claim_keys`) are worked out once. A claim that ended
-    before ``selection.start`` can't hold a counted row and is skipped.
-    Windows are indexed by identity and sorted, so a row is matched by a
-    bisection among the windows of its own actor's identities: the cost
-    grows with rows plus claims, not their product.
+    Claim windows are indexed by holder identity
+    (:meth:`ClaimActor.claim_keys`) and bisected, so the cost grows with
+    rows plus claims, not their product.
     """
     lowest = floor_ms(selection.start)
     by_key: dict[tuple[str, str], list[tuple[datetime, datetime]]] = {}
@@ -559,7 +554,7 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
 def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     """The activity rows that count for ``board_map.board`` (#84 §3).
 
-    ``rows`` are CUSTODY_ACTIONS rows, not refused, oldest first.
+    ``rows`` are CUSTODY_ACTIONS rows, not refused.
 
     - A row on the board counts.
     - A configuration change counts on the board itself only
@@ -567,27 +562,32 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     - A hardware action on a sharing board counts only if it uses hardware
       the two share (HARDWARE_USED). ``via`` names that board.
     - A shared-outlet action is recorded on every board on the outlet
-      (_run_on_outlet). The copies carry ``details.via``, naming the board
-      it was done on. The original row counts, so a copy whose ``via`` is
-      one of these boards is dropped. Otherwise one action would count
-      twice.
+      (_run_on_outlet); the copies carry ``details.via``, the board it was
+      done on. A copy is dropped when that board's own row counts here (it
+      is this board, or still shares the hardware the action uses), so one
+      action counts once. Otherwise the copy is the only record left, and
+      counts.
     """
     board = board_map.board
+
+    def shared(name: str, uses: frozenset[str]) -> bool:
+        return any(name in board_map.shares[k] for k in uses)
+
     counted = []
     for row in rows:
         pair = (row["action"], row["entity_type"])
         label = CUSTODY_ACTIONS[pair]
+        uses = HARDWARE_USED.get(label, frozenset())
         boards = row_boards(row, board_map)
         if board not in boards:
             if pair in CUSTODY_CONFIG_ACTIONS:
                 continue
-            uses = HARDWARE_USED[label]
-            boards = {b for b in boards if any(b in board_map.shares[k] for k in uses)}
+            boards = {b for b in boards if shared(b, uses)}
             if not boards:
                 continue
         via = (json_object(row["details"]) or {}).get("via")
         via = via if isinstance(via, str) else None
-        if via in board_map.names:
+        if via is not None and (via == board or shared(via, uses)):
             continue
         counted.append(
             Row(
@@ -782,30 +782,16 @@ def compact_block(
     *,
     yours: bool = False,
 ) -> dict:
-    """The compact block with activity (#84 §3). It is at most
+    """The compact block with activity (#84 §3), at most
     CUSTODY_COMPACT_MAX_BYTES.
 
-    Texts are cut to COMPACT_CAPS. At most 5 holders are listed, newest
-    first. The newest has its compact observed state. While the block is
-    still too big, these steps run in order:
-
-    1. Drop holders from the oldest end, keeping one. The newest holder
-       matters most, and holders are the largest parts.
-    2. Drop actors from the end of ``actions_since``, keeping one. A count
-       says less than a holder's statement, and ``actions_more`` still
-       says there was more.
-    3. Replace the fingerprint by its key count. ``get_custody`` has it.
-
-    What is left then fits (see COMPACT_CAPS).
-
-    Args:
-        head: activity_since_your_release, baseline, history_complete.
-        last_ended: The board's most recent ended claim, for ``warning``.
-        ends: Each claim's end by id (:func:`claim_end`).
-        holders: ``holders_since``, newest first.
-        actions: ``actions_since`` (:func:`group_actions`).
-        fingerprint: The last release's fingerprint.
-        yours: ``last_ended`` is the caller's own claim.
+    Texts are cut to COMPACT_CAPS; at most 5 holders (newest first, the
+    newest with its compact observed state). While still too big: drop
+    the oldest holders (keeping one, the largest parts), then trailing
+    actors (keeping one; ``actions_more`` says so), then replace the
+    fingerprint by its key count. What is left fits (see COMPACT_CAPS).
+    ``ends``: each claim's end by id; ``yours``: ``last_ended`` is the
+    caller's own claim.
     """
     last_end = ends.get(last_ended.id) if last_ended else None
     warning = warning_text(last_ended, last_end, COMPACT_CAPS, yours=yours)

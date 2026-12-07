@@ -1472,3 +1472,103 @@ class TestMigrationV16:
                 "UPDATE claims SET release_functional = 'maybe' WHERE id = ?",
                 (claim_id,),
             )
+
+    def test_audit_entity_time_index(self, tmp_path):
+        """A fresh database has idx_audit_log_entity_time, and the v16
+        upgrade adds it to a v15 one."""
+        indexes = "SELECT name FROM sqlite_master WHERE type = 'index'"
+        fresh = Database(tmp_path / "fresh.db")
+        fresh.initialize()
+        assert "idx_audit_log_entity_time" in {r[0] for r in fresh.execute(indexes)}
+        path = _v15_database(tmp_path / "v15.db")
+        conn = sqlite3.connect(path)
+        before = {r[0] for r in conn.execute(indexes)}
+        conn.close()
+        assert "idx_audit_log_entity_time" not in before
+        upgraded = get_database(path)
+        assert "idx_audit_log_entity_time" in {r[0] for r in upgraded.execute(indexes)}
+
+
+class TestSnapshot:
+    """Database.snapshot: one read-only transaction, pinned per context
+    (thread or asyncio task), joined when nested."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.manager import ResourceManager
+
+        m = ResourceManager(get_database(tmp_path / "lab.db"))
+        m.create_sbc(name="pi-1")
+        m.create_sbc(name="pi-2")
+        return m
+
+    def test_snapshot_is_read_only_and_nests(self, manager):
+        with manager.db.snapshot() as outer:
+            with manager.db.snapshot() as inner, manager.db.connect() as conn:
+                assert inner is outer and conn is outer
+            assert manager.get_sbc_by_name("pi-1") is not None
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                manager.db.execute_modify("UPDATE sbcs SET name = 'x'")
+        # Outside, connections are their own again.
+        assert manager.db.execute_modify("UPDATE sbcs SET status = status") == 2
+
+    def test_other_thread_writes_while_snapshot_open(self, manager):
+        db = manager.db
+        opened, written = threading.Event(), threading.Event()
+        seen = {}
+
+        def reader():
+            with db.snapshot():
+                seen["before"] = db.execute_one("SELECT COUNT(*) FROM sbcs")[0]
+                opened.set()
+                written.wait(10)
+                seen["after"] = db.execute_one("SELECT COUNT(*) FROM sbcs")[0]
+
+        t = threading.Thread(target=reader)
+        t.start()
+        assert opened.wait(10)
+        manager.create_sbc(name="pi-9")  # same Database, other thread
+        written.set()
+        t.join(10)
+        assert seen == {"before": 2, "after": 2}
+        assert db.execute_one("SELECT COUNT(*) FROM sbcs")[0] == 3
+
+    def test_exception_inside_snapshot_unpins(self, manager):
+        with pytest.raises(RuntimeError):
+            with manager.db.snapshot():
+                raise RuntimeError("boom")
+        manager.create_sbc(name="pi-x")
+
+    def test_snapshot_pin_is_not_shared_across_asyncio_tasks(self, manager):
+        """A snapshot held across an await: another task on the same thread
+        writes through the same Database. The write succeeds (it doesn't
+        land on the read-only snapshot connection), and the snapshot
+        doesn't see it."""
+        import asyncio
+
+        seen = {}
+
+        async def main():
+            gate, written = asyncio.Event(), asyncio.Event()
+
+            async def snap():
+                with manager.db.snapshot():
+                    seen["before"] = manager.db.execute_one(
+                        "SELECT COUNT(*) FROM sbcs"
+                    )[0]
+                    gate.set()
+                    await written.wait()
+                    seen["after"] = manager.db.execute_one("SELECT COUNT(*) FROM sbcs")[
+                        0
+                    ]
+
+            async def write():
+                await gate.wait()
+                manager.create_sbc(name="pi-async")
+                written.set()
+
+            await asyncio.gather(snap(), write())
+
+        asyncio.run(main())
+        assert seen == {"before": 2, "after": 2}
+        assert manager.get_sbc_by_name("pi-async") is not None
