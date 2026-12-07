@@ -845,6 +845,8 @@ class SDWireController:
 
         ``digest`` is lowercase hex (crc32: 8 digits). ``bytes_hashed`` is
         how much was hashed, less than ``length`` when the file ends first.
+        The metadata is the file's after hashing; ``changed`` is true when
+        its size or mtime moved while it was hashed.
         """
         import zlib
 
@@ -869,15 +871,23 @@ class SDWireController:
                         else:
                             hasher.update(chunk)
                         hashed += len(chunk)
+                    # As read_file does: describe the file as hashed, and
+                    # say when it moved under the hash (#79 review 5).
+                    after = os.fstat(f.fileno())
             except PermissionError as e:
                 raise PermissionError(path) from e
 
+            changed = (after.st_size, after.st_mtime_ns) != (
+                stat_result.st_size,
+                stat_result.st_mtime_ns,
+            )
             return {
                 "algorithm": algorithm,
                 "digest": f"{crc:08x}" if hasher is None else hasher.hexdigest(),
-                **_serialize_stat(stat_result, owner_mount=False),
+                **_serialize_stat(after, owner_mount=False),
                 "offset": offset,
                 "bytes_hashed": hashed,
+                "changed": changed,
             }
 
     def get_disk_info(self) -> dict:
