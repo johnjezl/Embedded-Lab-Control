@@ -192,6 +192,32 @@ class BootTestResult:
         return "\n".join(lines)
 
 
+def _touching(fn, touched):
+    """``fn`` (None stays None), calling the boot test's ``touching()``
+    (the first item of ``touched`` once it runs) before each call."""
+    if fn is None:
+        return None
+
+    def wrapped(*args, **kwargs):
+        if touched:
+            touched[0]()
+        return fn(*args, **kwargs)
+
+    return wrapped
+
+
+def _boot_test_sharers(target) -> list:
+    """The boards sharing the hardware a boot test uses with ``target``'s
+    board: its plug outlet, SDWire and serial devices."""
+    from labctl.core.manager import ResourceManager
+
+    manager = ResourceManager(target.db)
+    shared = manager.hardware_sharers(target.sbc_name)
+    names = sorted(shared["plug"] | shared["sdwire"] | shared["serial"])
+    boards = (manager.get_sbc_by_name(n) for n in names)
+    return [b for b in boards if b is not None]
+
+
 def run_boot_test(
     sbc_name: str,
     expect_pattern: str,
@@ -215,7 +241,14 @@ def run_boot_test(
     ``target`` (an audit.Target for the SBC) when given: one event for
     the test, with its counts, and ``error`` if it stopped before all its
     runs (failed boots are an outcome, in the counts). Its power cycles,
-    deploy and card switches are recorded by the code that does them."""
+    deploy and card switches are recorded by the code that does them.
+    Once it first deploys or power-cycles, the boards sharing the plug
+    outlet, SDWire or serial device are affected too and get the event
+    with ``via=<sbc>`` (:meth:`Target.run_shared`)."""
+    if target is not None:
+        touched = []
+        power_cycle_fn = _touching(power_cycle_fn, touched)
+        deploy_fn = _touching(deploy_fn, touched)
     kwargs = dict(
         sbc_name=sbc_name,
         expect_pattern=expect_pattern,
@@ -235,9 +268,15 @@ def run_boot_test(
     )
     if target is None:
         return _run_boot_test(**kwargs)
-    return target.run(
+
+    def run(touching):
+        touched.append(touching)
+        return _run_boot_test(**kwargs)
+
+    return target.run_shared(
         "boot_test",
-        lambda: _run_boot_test(**kwargs),
+        run,
+        target.sharers or (lambda: _boot_test_sharers(target)),
         summary=lambda r: {
             "completed_runs": len(r.runs),
             "passed": r.passed_count,

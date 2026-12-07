@@ -142,16 +142,29 @@ def resolve_port(manager, port_name: str):
 
 def port_target(manager, port):
     """The activity-stream target for a serial port: its SBC, or the port
-    itself if it has none (#57)."""
+    itself if it has none (#57). Its sharers are the boards with a port on
+    the same serial device: a write reaches them too."""
     from types import SimpleNamespace
 
     from labctl.core.audit import Target
 
+    def sharers():
+        return manager.sbcs_sharing(
+            serial_device_path=port.device_path,
+            serial_device_id=getattr(port, "serial_device_id", None),
+            tcp_port=getattr(port, "tcp_port", None),
+        )
+
     sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
     name = port.alias or port.device_path
     if sbc is not None:
-        return Target(manager.db, sbc, port=name)
-    return Target(manager.db, SimpleNamespace(id=port.id, name=name), "serial_port")
+        return Target(manager.db, sbc, sharers=sharers, port=name)
+    return Target(
+        manager.db,
+        SimpleNamespace(id=port.id, name=name),
+        "serial_port",
+        sharers=sharers,
+    )
 
 
 def capture_serial_output(
@@ -277,10 +290,11 @@ def send_serial_data(
     target=None,
 ) -> SendResult:
     """:func:`_send_serial_data`, recorded as ``serial_send`` against
-    ``target`` (:func:`port_target`) when given. Only the size is recorded,
+    ``target`` (:func:`port_target`) when given, and on the boards sharing
+    the serial device once the data is written. Only the size is recorded,
     never the data (it can be a password typed at a login prompt)."""
 
-    def run():
+    def run(touching=None):
         return _send_serial_data(
             tcp_host,
             tcp_port,
@@ -289,11 +303,12 @@ def send_serial_data(
             capture_timeout,
             capture_until,
             pacing,
+            touching=touching,
         )
 
     if target is None:
         return run()
-    return target.run(
+    return target.run_shared(
         "serial_send",
         run,
         summary=lambda r: {"bytes_sent": r.bytes_sent},
@@ -308,6 +323,7 @@ def _send_serial_data(
     capture_timeout: Optional[float] = None,
     capture_until: Optional[str] = None,
     pacing: Optional[SendPacing] = None,
+    touching=None,
 ) -> SendResult:
     """Send data to a serial port via ser2net TCP.
 
@@ -322,6 +338,7 @@ def _send_serial_data(
         capture_timeout: If set, capture response for this many seconds
         capture_until: If set, capture until this regex matches
         pacing: Optional write pacing to avoid receiver RX-FIFO overrun
+        touching: Called once connected, just before the data is written
 
     Returns:
         SendResult with send status and optional capture.
@@ -344,6 +361,7 @@ def _send_serial_data(
             capture_timeout,
             capture_until,
             pacing,
+            touching,
         )
 
     # Send only
@@ -352,6 +370,8 @@ def _send_serial_data(
 
     try:
         sock.connect((tcp_host, tcp_port))
+        if touching is not None:
+            touching()
         _write_payload(sock, raw, pacing)
         return SendResult(sent=True, bytes_sent=_payload_len(raw))
     except (ConnectionRefusedError, OSError) as e:
@@ -372,8 +392,10 @@ def _send_and_capture(
     timeout: float,
     until_pattern: Optional[str] = None,
     pacing: Optional[SendPacing] = None,
+    touching=None,
 ) -> SendResult:
-    """Send data then capture response on the same connection."""
+    """Send data then capture response on the same connection
+    (``touching()`` just before the data is written)."""
     compiled_pattern = None
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)
@@ -402,6 +424,8 @@ def _send_and_capture(
         # Send data
         sock.setblocking(True)
         sock.settimeout(5.0)
+        if touching is not None:
+            touching()
         _write_payload(sock, raw_data, pacing)
         bytes_sent = _payload_len(raw_data)
 

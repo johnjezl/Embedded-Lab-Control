@@ -199,6 +199,23 @@ def _drive(
     return driver.set_channel(channel_index, closed=target is ChannelState.CLOSED)
 
 
+#: The binding verbs recorded on the other boards bound to the channel,
+#: and the action they are recorded as there (on the board itself:
+#: ``release`` on an SBC is a claim release).
+_ECHOED_VERBS = {"actuate": "actuate", "press": "press", "release": "release_binding"}
+
+
+def _relay_sharers(manager, channel: ActuatorChannel, origin=None) -> list:
+    """The boards (other than ``origin``) bound to ``channel`` or to the
+    same channel of another record for its relay board."""
+    bindings = manager.list_bindings(
+        channel_ids=manager.channels_on_same_device({channel.id})
+    )
+    names = sorted({b.sbc_name for b in bindings if b.sbc_name not in (None, origin)})
+    boards = (manager.get_sbc_by_name(n) for n in names)
+    return [b for b in boards if b is not None]
+
+
 def _audit_actuator_event(
     manager,
     action: str,
@@ -217,6 +234,11 @@ def _audit_actuator_event(
     stream is the project's "who did what to which device" log. Every
     successful or failed actuate/release/press lands here.
 
+    It is called once the channel was driven (or a drive was attempted),
+    so an actuate/release/press is also recorded on each other board
+    bound to that relay channel, as ``actuate``/``release_binding``/
+    ``press`` with ``via=<this board>`` (#57).
+
     Defensive: any failure here is logged but never raised — a verb
     that physically succeeded must not be reported as failed because
     audit bookkeeping went sideways.
@@ -233,6 +255,7 @@ def _audit_actuator_event(
             details.update(extra)
         if error is not None:
             details["error"] = error
+        result = "ok" if ok else "error"
         audit.emit(
             manager.db,
             action=action,
@@ -243,9 +266,18 @@ def _audit_actuator_event(
                 if binding.sbc_name
                 else binding.purpose
             ),
-            result="ok" if ok else "error",
+            result=result,
             details=details,
         )
+        if action in _ECHOED_VERBS and binding.sbc_name:
+            audit.record_on_sharers(
+                manager.db,
+                _relay_sharers(manager, channel, binding.sbc_name),
+                _ECHOED_VERBS[action],
+                result,
+                via=binding.sbc_name,
+                **details,
+            )
     except Exception as e:  # noqa: BLE001
         logger.warning(
             "audit emit failed for action=%s binding=%s: %s",
@@ -264,7 +296,9 @@ def _audit_raw_actuator_set(
     ok: bool,
     error: Optional[str] = None,
 ) -> None:
-    """Audit-log a raw `actuator set` that bypasses any binding."""
+    """Audit-log a raw `actuator set` that bypasses any binding. It is
+    also recorded on each board bound to that relay channel, with
+    ``via=<actuator>[<channel>]`` and ``channel_id`` (#57)."""
     try:
         from labctl.core import audit
 
@@ -275,14 +309,25 @@ def _audit_raw_actuator_set(
         }
         if error is not None:
             details["error"] = error
+        name = f"{actuator.name}[{channel.channel_index}]"
+        result = "ok" if ok else "error"
         audit.emit(
             manager.db,
             action="actuator_set",
             entity_type="actuator_channel",
             entity_id=channel.id,
-            entity_name=f"{actuator.name}[{channel.channel_index}]",
-            result="ok" if ok else "error",
+            entity_name=name,
+            result=result,
             details=details,
+        )
+        audit.record_on_sharers(
+            manager.db,
+            _relay_sharers(manager, channel),
+            "actuator_set",
+            result,
+            via=name,
+            channel_id=channel.id,
+            **details,
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(
@@ -972,42 +1017,15 @@ def _run_on_outlet(
     calls ``switching()`` just before it first switches the plug outlet;
     from then on the boards sharing the outlet were switched too, so
     each gets the same result as ``sharer_action`` (default ``action``)
-    with ``via=<sbc>`` (#57). A refusal before that records nothing on
-    them: their power was never touched."""
-    target = _target(manager, sbc)
-    switched = []
+    with ``via=<sbc>`` (#57, :meth:`Target.run_shared`). A refusal before
+    that records nothing on them: their power was never touched."""
 
-    def run():
-        return fn(lambda: switched.append(True))
+    def sharers():
+        return [b for b in boards_on_plug(manager, sbc) if b.name not in skip_sharers]
 
-    def record_sharers_as(result, **more):
-        if not switched:
-            return
-        try:
-            sharers = [
-                b
-                for b in boards_on_plug(manager, sbc)
-                if b.name != sbc.name and b.name not in skip_sharers
-            ]
-        except Exception:  # noqa: BLE001 - recording must not break power
-            logger.debug("outlet sharers of %s unknown", sbc.name, exc_info=True)
-            return
-        extra = {"via": sbc.name, **details, **more}
-        if sharer_action is not None:
-            extra["for"] = action
-        for board in sharers:
-            _target(manager, board).record(sharer_action or action, result, **extra)
-
-    try:
-        value = target.run(action, run, **details)
-    except Exception as e:
-        record_sharers_as("error", error=str(e) or type(e).__name__)
-        raise
-    except BaseException as e:
-        record_sharers_as("interrupted", error=type(e).__name__)
-        raise
-    record_sharers_as("error" if value is False else "ok")
-    return value
+    return _target(manager, sbc).run_shared(
+        action, fn, sharers, sharer_action=sharer_action, **details
+    )
 
 
 def power_cycle_with_bindings(

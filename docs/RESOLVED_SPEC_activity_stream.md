@@ -348,7 +348,20 @@ runtime's `power_on_with_bindings`, `power_off_board`,
 built with `sbc=`/`db=` (switch, flash, file updates; not the read
 tools' round trips); serial send (size only); `run_boot_test` (one
 event, with counts, `error` if it stopped early). Power events are also
-recorded on boards sharing the outlet (`via`). Results: `ok`, `error`,
+recorded on boards sharing the outlet (`via`). Since #85 every kind of
+shared hardware is echoed this way, through one helper
+(`audit.record_on_sharers`, used by `Target.run_shared`), once the
+hardware was actually touched (a refusal before that records nothing on
+the sharers): SDWire switches, flashes and file updates on the other
+boards assigned that SDWire; a serial send on the boards with a port on
+the same serial device; a boot test, once it power-cycles or deploys, on
+the boards sharing its outlet, SDWire or serial device; a binding's
+actuate/press/release on the other boards bound to that relay channel
+(recorded there as `actuate`/`press`/`release_binding`), and a raw
+`actuator_set` on every board bound to the channel (`via` the channel,
+with `channel_id`). The echo records who was affected when it happened,
+so device custody still counts it after the hardware stops being shared
+(`custody.counted_rows`). Results: `ok`, `error`,
 `forbidden` (a claim refusal, `claim_refused`), `interrupted` (cut short,
 e.g. Ctrl+C).
 `tests/unit/test_hardware_events.py` checks that every mutating MCP tool

@@ -12,7 +12,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 from labctl.core import audit, timeutil
 from labctl.core.audit import ACTIVITY_RETENTION_DAYS
@@ -1097,6 +1097,14 @@ class ResourceManager:
             )
             names.update(r["name"] for r in rows)
         return sorted(names)
+
+    def sbcs_sharing(self, **hardware: Any) -> list[SBC]:
+        """The SBCs :meth:`sbcs_sharing_hardware` names, by name."""
+        boards = (
+            self.get_sbc_by_name(n)
+            for n in sorted(self.sbcs_sharing_hardware(**hardware))
+        )
+        return [b for b in boards if b is not None]
 
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
@@ -2271,7 +2279,10 @@ class ResourceManager:
             The claim as stored now: released, with the statement and the
             state labctl last recorded for the board (``release_observed``,
             see :meth:`observed_state`; nothing is probed), all written in
-            the one UPDATE that releases it.
+            the one UPDATE that releases it. The claim is checked, the
+            state read and the UPDATE made in one write transaction, so
+            the observed state is the board's as of the release: no action
+            recorded meanwhile is missing from it.
 
         Raises:
             ClaimNotFoundError: no active claim (or it ended meanwhile).
@@ -2290,6 +2301,25 @@ class ResourceManager:
         # Check it again: a ReleaseStatement is checked when built, but its
         # fingerprint dict could have been changed since.
         statement = replace(statement) if statement is not None else ReleaseStatement()
+        with self.db.write_transaction():
+            claim = self._release_checked(sbc_name, session_id, owner)
+            sbc = self.get_sbc(claim.sbc_id)
+            observed = (
+                self.observed_state(sbc, since=claim.acquired_at) if sbc else None
+            )
+            self._store_release(claim, statement, observed, released_by)
+        self._audit_log(
+            "release",
+            "sbc",
+            claim.sbc_id,
+            sbc_name,
+            f"Released by {released_by or claim.agent_name}",
+        )
+        # Re-fetch fresh state so callers see released_at populated.
+        return self._get_claim_by_id(claim.id)
+
+    def _release_checked(self, sbc_name, session_id, owner) -> Claim:
+        """The active claim on ``sbc_name``, if the caller holds it."""
         claim = self.get_active_claim(sbc_name)
         if claim is None:
             raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
@@ -2297,10 +2327,12 @@ class ResourceManager:
             raise NotClaimantError(
                 f"Claim on '{sbc_name}' is held by a different session"
             )
-        sbc = self.get_sbc(claim.sbc_id)
-        observed = self.observed_state(sbc, since=claim.acquired_at) if sbc else None
-        # Conditional on the claim still being open: a sweep that expired it
-        # meanwhile ended it without a statement, and that stands.
+        return claim
+
+    def _store_release(self, claim, statement, observed, released_by) -> None:
+        """Release ``claim`` with ``statement`` and ``observed``."""
+        # Conditional on the claim still being open (belt and braces: the
+        # caller's write transaction already holds the lock).
         released = self.db.execute_modify(
             """
             UPDATE claims
@@ -2331,16 +2363,7 @@ class ResourceManager:
             ),
         )
         if not released:
-            raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
-        self._audit_log(
-            "release",
-            "sbc",
-            claim.sbc_id,
-            sbc_name,
-            f"Released by {released_by or claim.agent_name}",
-        )
-        # Re-fetch fresh state so callers see released_at populated.
-        return self._get_claim_by_id(claim.id)
+            raise ClaimNotFoundError(f"No active claim on SBC '{claim.sbc_name}'")
 
     def force_release_claim(
         self, sbc_name: str, reason: str, released_by: str = "operator"
@@ -3158,58 +3181,67 @@ class ResourceManager:
         and the row may come after it (the caller's own rows there are
         under its own claim, and are dropped later).
 
-        The query reads the logged_at range (``+entity_type`` keeps the
-        planner off the entity index, which would read every row of a kind
-        in the lab) and narrows to the boards' ids, names, ports, bindings
-        and channels. :func:`labctl.core.custody.counted_rows` places each
-        row exactly.
+        The query is a UNION ALL of lookups on idx_audit_log_entity_time
+        (entity_type, entity_id, logged_at), one per kind of row, so it
+        reads the rows about these boards, not the lab's whole window:
+
+        - ``sbc`` rows by the boards' ids, from ``start`` on; rows with no
+          entity id by name;
+        - ``serial_port`` rows by the boards' port ids (a removal, with no
+          entity id, by name), and ``actuator_channel`` rows by the
+          channel ids on this board's relays, from ``start`` on;
+        - ``power_plug``, ``network_address``, ``sdwire`` and ``binding``
+          rows by kind, filtered on the boards' names (``binding``:
+          ``<board>:`` prefixes). The index narrows these to the kind
+          only, so every row of the kind in the lab is read: they are
+          configuration changes and relay verbs (``binding`` also has the
+          ``pre_power_apply`` rows, read and dropped), far fewer than the
+          hardware actions, and pruned with the rest.
+
+        :func:`labctl.core.custody.counted_rows` places each row exactly.
         """
-
-        def among(column: str, values) -> tuple[str, list]:
-            values = list(values)
-            if not values:
-                return "0", []
-            return f"{column} IN ({', '.join('?' * len(values))})", values
-
         names = sorted(board_map.names)
-        ids, ids_p = among("entity_id", board_map.ids)
-        by_name, names_p = among("entity_name", names)
-        null_name = f"(entity_id IS NULL AND {by_name})"
-        ports, ports_p = among("entity_id", board_map.ports)
-        channels, channels_p = among("entity_id", board_map.channels)
-        bindings = " OR ".join(["substr(entity_name, 1, ?) = ?"] * len(names)) or "0"
-        bindings_p = [v for n in names for v in (len(n) + 1, f"{n}:")]
-        pairs = list(CUSTODY_ACTIONS)
-        where = (
-            f"(+entity_type = 'sbc' AND ({ids} OR {null_name}))"
-            f" OR (+entity_type = 'serial_port' AND ({ports} OR {by_name}))"
-            " OR (+entity_type IN ('power_plug', 'network_address', 'sdwire')"
-            f" AND {by_name})"
-            f" OR (+entity_type = 'binding' AND ({bindings}))"
-            f" OR (+entity_type = 'actuator_channel' AND {channels})"
+        start_ms = timeutil.to_db_ms(start)
+        branches: list[str] = []
+        params: list = []
+
+        def marks(values) -> str:
+            return ", ".join("?" * len(values))
+
+        def lookup(kind: str, where: str, values) -> None:
+            actions = sorted({a for a, t in CUSTODY_ACTIONS if t == kind})
+            branches.append(
+                "SELECT action, entity_type, entity_id, entity_name, details,"
+                " logged_at, actor FROM audit_log"
+                " INDEXED BY idx_audit_log_entity_time"
+                f" WHERE entity_type = ? AND {where} AND logged_at >= ?"
+                f" AND result != 'forbidden' AND action IN ({marks(actions)})"
+            )
+            params.extend([kind, *values, start_ms, *actions])
+
+        def by_id(kind: str, ids) -> None:
+            if ids:
+                lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids))
+
+        by_id("sbc", board_map.ids)
+        lookup("sbc", f"entity_id IS NULL AND entity_name IN ({marks(names)})", names)
+        by_id("serial_port", board_map.ports)
+        # A removal (_audit_removal) names the board, with no entity id.
+        lookup(
+            "serial_port",
+            f"entity_id IS NULL AND entity_name IN ({marks(names)})",
+            names,
         )
-        params = [
-            *ids_p,
-            *names_p,
-            *ports_p,
-            *names_p,
-            *names_p,
-            *bindings_p,
-            *channels_p,
-        ]
-        return self.db.execute(
-            "SELECT action, entity_type, entity_id, entity_name, details,"
-            " logged_at, actor FROM audit_log"
-            " WHERE logged_at >= ? AND result != 'forbidden'"
-            " AND (action, +entity_type) IN"
-            f" (VALUES {', '.join(['(?, ?)'] * len(pairs))})"
-            f" AND ({where})",
-            (
-                timeutil.to_db_ms(start),
-                *(v for pair in pairs for v in pair),
-                *params,
-            ),
+        by_id("actuator_channel", board_map.channels)
+        for kind in ("power_plug", "network_address", "sdwire"):
+            lookup(kind, f"entity_name IN ({marks(names)})", names)
+        prefixes = " OR ".join(["substr(entity_name, 1, ?) = ?"] * len(names))
+        lookup(
+            "binding",
+            f"({prefixes})",
+            [v for n in names for v in (len(n) + 1, f"{n}:")],
         )
+        return self.db.execute(" UNION ALL ".join(branches), tuple(params))
 
     def get_custody(
         self,
