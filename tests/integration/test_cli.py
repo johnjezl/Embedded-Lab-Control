@@ -3157,13 +3157,35 @@ class TestClaimHeldBoard:
         assert "Error: you already hold the claim on 'pi-5-1'" in result.output
         assert result.output.index("Custody:") < result.output.index("Error:")
         assert manager.get_active_claim("pi-5-1").custody_id == "held"
+        assert "not applied" not in result.output
+
+    def test_other_custody_id_noted_and_reported_for_caller(self, claim_runner):
+        """Re-claiming with another --custody-id: the claim keeps its own,
+        the note says so (as MCP and REST do), and the notice is for the
+        identity the caller asked about."""
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2")
+        _cli(runner, config, "release", "pi-5-1")
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T1")
+        result = _cli(
+            runner, config, "claim", "pi-5-1", "-r", "r", "--custody-id", "T2"
+        )
+        assert result.exit_code == 1
+        assert (
+            "Note: custody_id 'T2' was not applied: your claim keeps its "
+            "custody_id 'T1'." in result.output
+        )
+        # T2 released, then T1 has held it since: activity for T2.
+        assert "Custody: activity recorded since your release at" in result.output
+        assert "[T1]" in result.output
+        assert manager.get_active_claim("pi-5-1").custody_id == "T1"
 
 
 class TestCliAuditContextScoped:
     def test_actor_reset_after_invocation(self, claim_runner):
         """labctl.cli.main's cli:<user> lasts for the invocation only: a
         direct claim afterwards in the same process derives its own
-        custody identity (#85 review)."""
+        custody identity."""
         runner, config, manager = claim_runner
         assert _cli(runner, config, "custody", "pi-5-1").exit_code == 0
         assert audit.current_actor() == "internal"
@@ -3183,3 +3205,63 @@ class TestCliAuditContextScoped:
         _cli(runner, config, "claim", "pi-5-1", "-r", "r")
         [row] = manager.db.execute("SELECT actor FROM audit_log WHERE action = 'claim'")
         assert row["actor"] == f"cli:{_me()}"
+
+    def test_release_and_refusal_recorded_as_cli_user(self, claim_runner):
+        """A command that ends in sys.exit(1) (a non-claimant's release)
+        records its refusal as the CLI user, and the actor is reset
+        afterwards."""
+        runner, config, manager = claim_runner
+        manager.claim_sbc(
+            sbc_name="pi-5-1",
+            agent_name="o",
+            session_id="mcp-stdio:other",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+        )
+        result = _cli(runner, config, "release", "pi-5-1")
+        assert result.exit_code == 1
+        rows = manager.db.execute(
+            "SELECT action, actor FROM audit_log WHERE action NOT IN "
+            "('claim', 'create')"
+        )
+        actors = [r["actor"] for r in rows]
+        assert actors and set(actors) == {f"cli:{_me()}"}, list(map(dict, rows))
+        assert audit.current_actor() == "internal"
+
+    def test_error_exit_resets_actor(self, claim_runner):
+        runner, config, _ = claim_runner
+        assert _cli(runner, config, "custody", "ghost").exit_code == 1
+        assert audit.current_actor() == "internal"
+
+    def test_outer_context_restored_after_invocation(self, claim_runner):
+        runner, config, _ = claim_runner
+        with audit.activity_context("outer:me", "test"):
+            assert _cli(runner, config, "custody", "pi-5-1").exit_code == 0
+            assert audit.current_actor() == "outer:me"
+            assert audit.current_source() == "test"
+
+    def test_monitor_daemon_runs_as_daemon_monitor(self, claim_runner):
+        """labctl monitor names its own actor (daemon:monitor) for the
+        daemon's work, and the context is reset after it."""
+        runner, config, manager = claim_runner
+        seen = {}
+
+        class FakeDaemon:
+            def __init__(self, manager, **kwargs):
+                self.manager = manager
+
+            def start(self):
+                seen["actor"] = audit.current_actor()
+                seen["source"] = audit.current_source()
+                self.manager._audit_log("daemon_probe", "sbc", None, "pi-5-1", "x")
+
+        with patch("labctl.health.MonitorDaemon", FakeDaemon):
+            result = _cli(runner, config, "monitor", "--no-alerts")
+        assert result.exit_code == 0, result.output
+        assert (seen["actor"], seen["source"]) == ("daemon:monitor", "daemon")
+        [row] = manager.db.execute(
+            "SELECT actor FROM audit_log WHERE action = 'daemon_probe'"
+        )
+        assert row["actor"] == "daemon:monitor"
+        assert audit.current_actor() == "internal"

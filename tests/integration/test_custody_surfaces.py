@@ -135,7 +135,8 @@ def test_three_surfaces_agree(lab, since_days):
 
 
 # ---------------------------------------------------------------------------
-# Every surface, edge by edge (review round 1 of #85 surfaces).
+# Every surface, edge by edge: existing callers, invalid input, claims that
+# ended without a statement, agreement, claims disabled, size caps.
 # ---------------------------------------------------------------------------
 
 
@@ -167,7 +168,7 @@ def env(tmp_path):
     return manager, cfg
 
 
-def _mcp_patches(manager, cfg, session="mcp-stdio:critic"):
+def _mcp_patches(manager, cfg, session="mcp-stdio:surfaces"):
     from labctl import mcp_server
 
     return (
@@ -175,11 +176,11 @@ def _mcp_patches(manager, cfg, session="mcp-stdio:critic"):
         patch.object(mcp_server, "_get_config", return_value=load_config(cfg)),
         patch.object(mcp_server, "_SESSION_ID", session),
         patch.object(mcp_server, "_SESSION_KIND", "mcp-stdio"),
-        patch.object(mcp_server, "_AGENT_NAME", "critic"),
+        patch.object(mcp_server, "_AGENT_NAME", "surfaces-agent"),
     )
 
 
-def _call_mcp(manager, cfg, tool, session="mcp-stdio:critic", **kw):
+def _call_mcp(manager, cfg, tool, session="mcp-stdio:surfaces", **kw):
     from labctl import mcp_server
 
     p = _mcp_patches(manager, cfg, session)

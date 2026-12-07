@@ -1034,6 +1034,30 @@ class TestRestCustody:
         same = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
         assert "note" not in same.get_json()
 
+    def test_already_claimed_custody_is_the_callers(self, lab):
+        """409 already_claimed with custody_id X while the held claim keeps
+        Y: the block is X's (what claiming would have told X)."""
+        client, manager = lab
+        client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "Y"}, headers=BOT
+        )
+        client.post("/api/claims/c/release", headers=BOT)
+        client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "Y"}, headers=BOT
+        )
+        resp = client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "X"}, headers=BOT
+        )
+        assert resp.status_code == 409
+        body = resp.get_json()
+        assert "'X' was not applied" in body["note"]
+        assert body["custody"] == manager.get_custody("c", "X")
+        assert body["custody"]["activity_since_your_release"] is True
+        assert manager.get_active_claim("c").custody_id == "Y"
+        # Without a custody_id, the caller's default (api:bot).
+        plain = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        assert plain.get_json()["custody"] == manager.get_custody("c", "api:bot")
+
     def test_release_statement_stored_and_shown_to_next(self, lab):
         client, manager = lab
         client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)

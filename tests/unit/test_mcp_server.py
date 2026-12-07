@@ -6553,7 +6553,7 @@ class TestMcpClaimCustody:
         assert result["status"] == "already_claimed"
         assert result["claim"]["custody_id"] == "first"
         assert claims_env.get_active_claim("test-sbc-1").custody_id == "first"
-        assert "custody" in result
+        assert result["custody"] == claims_env.get_custody("test-sbc-1", "second")
         assert "'second' was not applied" in result["note"]
         assert "'first'" in result["note"]
 
