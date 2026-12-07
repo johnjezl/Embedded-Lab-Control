@@ -524,11 +524,29 @@ class _FakeKasaIotProtocol:
     """
 
     def __init__(self, fixture, host="192.168.1.100"):
+        from kasa import (
+            DeviceConfig,
+            DeviceConnectionParameters,
+            DeviceEncryptionType,
+            DeviceFamily,
+        )
+
         self.fixture = fixture
         self.requests = []
         self.closed = False
         # Device.host and .port read these.
         self._transport = types.SimpleNamespace(_host=host, _port=None)
+        # Device.config reads this, as every real protocol has it. The
+        # recorded HS300 (firmware 1.1.2) speaks KLAP login v2; python-kasa
+        # 0.13 sizes its update queries by the encryption (#90).
+        self.config = DeviceConfig(
+            host,
+            connection_type=DeviceConnectionParameters(
+                DeviceFamily.IotSmartPlugSwitch,
+                DeviceEncryptionType.Klap,
+                login_version=2,
+            ),
+        )
 
     async def query(self, request, retry_count=3):
         import json
