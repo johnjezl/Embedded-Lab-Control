@@ -356,6 +356,8 @@ class Database:
         # doesn't self-deadlock. Nothing in the current codebase does
         # this, but Lock made it a sharp edge.
         self._init_lock = threading.RLock()
+        # The connection of a read snapshot open in this thread (snapshot()).
+        self._local = threading.local()
 
     def initialize(self) -> None:
         """Initialize database schema if needed.
@@ -849,9 +851,16 @@ class Database:
         is a belt-and-suspenders for sqlite3 stdlib versions where the
         ``timeout=`` plumbing has historically been buggy.
 
+        Inside :meth:`snapshot` in the same thread, it yields the
+        snapshot's connection instead (left open, its transaction kept).
+
         Yields:
             SQLite connection with row factory set to sqlite3.Row.
         """
+        pinned = getattr(self._local, "conn", None)
+        if pinned is not None:
+            yield pinned
+            return
         conn = sqlite3.connect(self.db_path, timeout=self.timeout_seconds)
         conn.row_factory = sqlite3.Row
         # Best-effort per-connection tuning. A caller without OS-level
@@ -894,6 +903,36 @@ class Database:
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def snapshot(self) -> Generator[sqlite3.Connection, None, None]:
+        """Read in one transaction: every query this thread makes through
+        this Database inside the block (execute, execute_one, connect, so
+        any manager method) uses one connection whose ``BEGIN`` and first
+        read fix the view, so all of them see the database as it was at
+        that moment (under WAL, writers carry on; they aren't seen). Reads
+        only: the connection is ``query_only``, so a write inside fails
+        instead of being lost. Nested calls join the open snapshot.
+
+        Yields:
+            The snapshot's connection.
+        """
+        pinned = getattr(self._local, "conn", None)
+        if pinned is not None:
+            yield pinned
+            return
+        with self.connect() as conn:
+            conn.execute("PRAGMA query_only = ON")
+            conn.execute("BEGIN")
+            # A deferred transaction takes its read snapshot at its first
+            # read, not at BEGIN.
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+            self._local.conn = conn
+            try:
+                yield conn
+            finally:
+                self._local.conn = None
+                conn.rollback()
 
     def execute(
         self,

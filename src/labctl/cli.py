@@ -5485,10 +5485,12 @@ def _cli_user() -> str:
 def _cli_session_id() -> str:
     """CLI sessions are scoped to user@host (see _cli_user) so
     release-by-claimant works across invocations from the same user on the
-    same machine, with or without sudo."""
-    import socket
+    same machine, with or without sudo. Custody builds the same ID from an
+    activity-log actor (ClaimActor.for_activity), so both use
+    cli_session_id."""
+    from labctl.core.models import cli_session_id
 
-    return f"cli-{_cli_user()}@{socket.gethostname()}"
+    return cli_session_id(_cli_user())
 
 
 def _default_agent_name() -> str:

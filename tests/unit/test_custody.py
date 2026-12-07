@@ -12,16 +12,19 @@ from unittest.mock import MagicMock
 import pytest
 
 from labctl.core import audit, timeutil
-from labctl.core.database import get_database
-from labctl.core.manager import (
+from labctl.core.custody import (
     CUSTODY_ACTIONS,
     CUSTODY_COMPACT_MAX_BYTES,
     CUSTODY_CONFIG_ACTIONS,
     CUSTODY_IGNORED_ACTIONS,
     CUSTODY_UNCHANGED_MAX_CHARS,
-    ResourceManager,
     actor_holds_claim,
+    compact_block,
+    truncate,
+    unchanged_block,
 )
+from labctl.core.database import get_database
+from labctl.core.manager import ResourceManager
 from labctl.core.models import (
     ChannelState,
     Claim,
@@ -33,13 +36,16 @@ from labctl.core.models import (
     InvalidReleaseStatementError,
     PlugType,
     PortType,
+    ReleaseReason,
     ReleaseStatement,
     ShapeMode,
     UnknownSBCError,
+    cli_session_id,
     validate_custody_id,
 )
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "labctl"
+SCHEMA_V15 = Path(__file__).resolve().parents[1] / "fixtures" / "schema_v15.sql"
 
 MCP_A = "mcp-stdio:100-1"
 MCP_B = "mcp-stdio:200-2"
@@ -59,6 +65,16 @@ def manager(tmp_path, clock):
     m.create_sbc(name="pi-1")
     m.create_sbc(name="pi-2")
     return m
+
+
+def _v15_database(tmp_path) -> Path:
+    """A database as the v15 code created it (tests/fixtures/schema_v15.sql,
+    dumped from commit 033ecfc), not yet upgraded."""
+    path = tmp_path / "v15.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA_V15.read_text())
+    conn.close()
+    return path
 
 
 def _claim(
@@ -924,7 +940,7 @@ class TestActivitySinceYourRelease:
                 shape_active=ChannelState.CLOSED,
             )
             manager.delete_binding(b.id)
-        block = _custody(manager, "task-1")
+        block = _custody(manager, "task-1", full=True)
         assert block["actions_since"] == [
             {
                 "actor": "web:alice",
@@ -1069,7 +1085,10 @@ class TestHolders:
             "last holder bob released it as not functional: hangs in UEFI x"
         )
         quoted = block["warning"].split(": ", 1)[1]
-        assert len(quoted) == 120 and quoted.endswith("…")
+        # COMPACT_CAPS.warning_state: 48 bytes of JSON, "…" (\u2026) 6.
+        assert quoted == "hangs in UEFI " + "x" * 28 + "…"
+        full = _custody(manager, "me", full=True)["warning"]
+        assert full.split(": ", 1)[1] == "hangs in UEFI " + "x" * 100 + "…"
 
     def test_functional_no_without_a_state(self, manager, clock):
         self._baseline(manager, clock)
@@ -1236,7 +1255,7 @@ class TestAttribution:
         _release(manager)
         clock.advance(1)
         with audit.activity_context("cli:john", "cli"):
-            _claim(manager, session="cli-john@lab", kind="cli")
+            _claim(manager, session=cli_session_id("john"), kind="cli")
         clock.advance(1)
         _act(manager, "pi-1", "cli:john", "power_cycle")
         _act(manager, "pi-1", "cli:jo", "power_off")  # another user
@@ -1339,7 +1358,7 @@ class TestActorHoldsClaim:
         assert not actor_holds_claim("mcp-http:1-1:anonymous", claim)
 
     def test_cli(self):
-        claim = self._c("cli-john@lab", "cli")
+        claim = self._c(cli_session_id("john"), "cli")
         assert actor_holds_claim("cli:john", claim)
         assert not actor_holds_claim("cli:jo", claim)
         assert not actor_holds_claim("cli:john@lab", claim)
@@ -1347,7 +1366,7 @@ class TestActorHoldsClaim:
 
     @pytest.mark.parametrize("actor", ["", None, "internal", "system", "daemon:x"])
     def test_others(self, actor):
-        assert not actor_holds_claim(actor, self._c("cli-john@lab", "cli"))
+        assert not actor_holds_claim(actor, self._c(cli_session_id("john"), "cli"))
 
 
 # ---------------------------------------------------------------------------
@@ -1360,10 +1379,15 @@ class TestGetCustodyArguments:
         with pytest.raises(UnknownSBCError):
             manager.get_custody("nope", "me")
 
-    @pytest.mark.parametrize("value", ["", "  ", None, "x" * 129, 5])
+    @pytest.mark.parametrize("value", ["", "  ", None, 5, "a\x00b", "a\u200bb"])
     def test_invalid_custody_id(self, manager, value):
         with pytest.raises(InvalidCustodyIdError):
             manager.get_custody("pi-1", value)
+
+    def test_long_custody_id_is_a_valid_key(self, manager):
+        """A lookup key: no length cap (a derived id may be long)."""
+        block = manager.get_custody("pi-1", "x" * 500)
+        assert block["baseline"] is None
 
     @pytest.mark.parametrize("since", ["yesterday", "", "2026-13-01", 12])
     def test_unparseable_since(self, manager, since):
@@ -1537,10 +1561,10 @@ class TestCompactSize:
         _claim(manager, session=MCP_B, custody="bob", reason="r" * 100)
         _release(manager, session=MCP_B, summary="s" * 300, functional_state="f" * 200)
         (holder,) = _custody(manager, "me")["holders_since"]
-        assert len(holder["statement"]["summary"]) == 200
-        assert holder["statement"]["summary"].endswith("…")
-        assert len(holder["statement"]["functional_state"]) == 120
-        assert len(holder["reason"]) == 80
+        # Caps are bytes of JSON; the "…" counts 6 (\u2026).
+        assert holder["statement"]["summary"] == "s" * 194 + "…"
+        assert holder["statement"]["functional_state"] == "f" * 114 + "…"
+        assert holder["reason"] == "r" * 74 + "…"
         assert holder["custody_id"] == "bob"
 
     def test_long_agent_name_capped_in_compact_warning(self, manager, clock):
@@ -1553,7 +1577,7 @@ class TestCompactSize:
         manager.expire_stale_claims(grace_seconds=60)
         compact = _custody(manager, "me")
         assert compact["activity_since_your_release"] is True
-        assert ("last holder " + "a" * 79 + "…") in compact["warning"]
+        assert ("last holder " + "a" * 18 + "… ended") in compact["warning"]
         assert ("a" * 500) in _custody(manager, "me", full=True)["warning"]
 
     def test_five_holders_at_most(self, manager, clock):
@@ -1846,12 +1870,11 @@ class TestUnchangedBlockSize:
         _release(manager, functional="no", functional_state="x" * 1024)
         warning = _custody(manager, "me", full=True)["warning"]
         assert warning.startswith("last holder " + "a" * 128)
-        assert warning.endswith("x" * 119 + "…")
+        assert warning.endswith(": " + "x" * 114 + "…")
 
     def test_someone_elses_claim_at_the_baseline_fits(self):
         """A tie at the baseline can leave another holder's claim as the
-        board's last ended one: named, shortened until the block fits."""
-        from labctl.core.custody import unchanged_block
+        board's last ended one: not named, so the block fits."""
 
         claim = Claim(
             id=1,
@@ -1867,7 +1890,9 @@ class TestUnchangedBlockSize:
         }
         block = unchanged_block(head, claim, timeutil.now(), yours=False)
         assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS
-        assert block["warning"].startswith("last holder")
+        assert block["warning"] == (
+            "last holder ended without a statement (expired); state unknown"
+        )
 
 
 class TestCascadedConfiguration:
@@ -2185,12 +2210,12 @@ class TestReviewerCases:
         clock.advance(5)
         _release(manager)
         clock.advance(5)
-        _claim(manager, session="cli-bob@lab", kind="cli", custody="bob")
+        _claim(manager, session=cli_session_id("bob"), kind="cli", custody="bob")
         _act(manager, "pi-1", "cli:bob", "power_on")
         _act(manager, "pi-1", "cli:carol", "power_off")
         _act(manager, "pi-1", "api:dave", "power_off", result="forbidden")
         clock.advance(5)
-        manager.release_claim("pi-1", "cli-bob@lab")
+        manager.release_claim("pi-1", cli_session_id("bob"))
         assert _custody(manager, "me", full=True)["actions_since"] == [
             {"actor": "cli:carol", "counts": {"power_off": 1}}
         ]
@@ -2212,29 +2237,9 @@ class TestReviewerCases:
         ]
 
     def test_real_v15_database_upgrades(self, tmp_path, clock):
-        """A database made by the v15 code itself (from git), with a
+        """A database with the v15 code's own schema (vendored), with a
         second-precision release, upgrades and reports custody."""
-        import importlib.util
-        import subprocess
-
-        repo = Path(__file__).resolve().parents[2]
-        try:
-            src = subprocess.run(
-                ["git", "-C", str(repo), "show", "033ecfc:src/labctl/core/database.py"],
-                check=True,
-                capture_output=True,
-                text=True,
-            ).stdout
-        except (OSError, subprocess.CalledProcessError):
-            pytest.skip("the v15 code isn't in this checkout's history")
-        module_path = tmp_path / "old_database.py"
-        module_path.write_text(src)
-        spec = importlib.util.spec_from_file_location("old_database", module_path)
-        old = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(old)
-        assert old.SCHEMA_VERSION == 15
-        path = tmp_path / "v15.db"
-        old.Database(path).initialize()
+        path = _v15_database(tmp_path)
         now = timeutil.now()
         released = timeutil.to_db_s(now - timedelta(days=1))
         conn = sqlite3.connect(path)
@@ -2266,3 +2271,540 @@ class TestReviewerCases:
         assert block["actions_since"] == [
             {"actor": "web:bob", "counts": {"power_cycle": 1}}
         ]
+
+
+# ---------------------------------------------------------------------------
+# Review round 2
+# ---------------------------------------------------------------------------
+
+
+class TestDerivedCustodyIds:
+    """The 128-character limit applies only to a custody_id a caller
+    supplies: an id labctl derives (from a session ID or username of any
+    length) is stored and can be looked up."""
+
+    def test_long_mcp_http_user_default(self, manager, clock):
+        user = "u" * 130
+        session = f"mcp-http:1-1:{user}"
+        c = _claim(manager, session=session, kind="mcp-http", owner=user)
+        assert c.custody_id == session
+        _release(manager, session=session, owner=user)
+        block = manager.get_custody("pi-1", c.custody_id)
+        assert block["activity_since_your_release"] is False
+
+    def test_long_cli_user_default(self, manager, clock):
+        user = "j" * 130
+        with audit.activity_context(f"cli:{user}", "cli"):
+            c = _claim(manager, session=cli_session_id(user), kind="cli")
+            manager.release_claim("pi-1", cli_session_id(user))
+        assert c.custody_id == f"cli:{user}"
+        block = manager.get_custody("pi-1", c.custody_id)
+        assert block["activity_since_your_release"] is False
+
+    def test_surface_default_custody_id(self, manager, clock):
+        """The MCP surface's per-connection default, however long."""
+        session = "mcp-http:1-1:" + "u" * 130
+        derived = f"{session}#" + "f" * 40
+        c = manager.claim_sbc(
+            "pi-1",
+            "agent",
+            session,
+            "mcp-http",
+            3600,
+            "r",
+            owner="u" * 130,
+            default_custody_id=f"  {derived} ",
+        )
+        assert c.custody_id == derived
+        manager.release_claim("pi-1", session, owner="u" * 130)
+        assert manager.get_custody("pi-1", derived)["baseline"] is not None
+
+    def test_supplied_custody_id_wins_over_the_default(self, manager, clock):
+        c = manager.claim_sbc(
+            "pi-1",
+            "a",
+            MCP_A,
+            "mcp-stdio",
+            60,
+            "r",
+            custody_id="task-1",
+            default_custody_id="derived",
+        )
+        assert c.custody_id == "task-1"
+
+    def test_explicit_129_characters_still_refused(self, manager, clock):
+        with pytest.raises(InvalidCustodyIdError, match="129 characters"):
+            _claim(manager, custody="x" * 129)
+        assert manager.get_active_claim("pi-1") is None
+
+    @pytest.mark.parametrize("value", ["", "   ", "a\x00b", "a​b", 7])
+    def test_invalid_default_refused(self, manager, clock, value):
+        with pytest.raises(InvalidCustodyIdError):
+            manager.claim_sbc(
+                "pi-1", "a", MCP_A, "mcp-stdio", 60, "r", default_custody_id=value
+            )
+        assert manager.get_active_claim("pi-1") is None
+
+    def test_default_custody_id_is_keyword_only(self, manager, clock):
+        args = ("pi-1", "a", MCP_A, "mcp-stdio", 60, "r", None, 60, None)
+        with pytest.raises(TypeError):
+            manager.claim_sbc(*args, "fixed", None, "derived")
+
+
+class TestPreV16SecondPrecision:
+    """A release stored before v16 (CURRENT_TIMESTAMP, to the second) ended
+    somewhere in that second: the holder's own rows in it are its own."""
+
+    def _pre_v16_release(self, manager, clock, actor):
+        clock.now = clock.now.replace(microsecond=100000)
+        c = _claim(manager, custody="me")
+        clock.advance(0.5)
+        _act(manager, "pi-1", actor, "power_off")
+        clock.advance(0.3)
+        manager.db.execute_modify(
+            "UPDATE claims SET released_at = ?, release_reason = 'released',"
+            " release_functional = 'unknown' WHERE id = ?",
+            (timeutil.to_db_s(timeutil.now()), c.id),
+        )
+        clock.advance(10)
+        return _custody(manager, "me", full=True)
+
+    def test_holders_own_action_in_the_release_second_dropped(self, manager, clock):
+        block = self._pre_v16_release(manager, clock, MCP_A)
+        assert block["actions_since"] == [], block
+
+    def test_strangers_action_in_that_second_counts(self, manager, clock):
+        block = self._pre_v16_release(manager, clock, "cli:eve")
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"power_off": 1}}
+        ]
+
+    def test_pre_v16_deadline_to_the_second(self, manager, clock):
+        """The same for an expiry deadline stored to the second."""
+        clock.now = clock.now.replace(microsecond=100000)
+        c = _claim(manager, custody="me", seconds=60)
+        deadline = timeutil.to_db_s(clock.now + timedelta(seconds=60))
+        manager.db.execute_modify(
+            "UPDATE claims SET expires_at = ? WHERE id = ?", (deadline, c.id)
+        )
+        clock.advance(60.5)  # past the stored deadline, inside its second
+        _act(manager, "pi-1", MCP_A, "power_off")
+        _act(manager, "pi-1", "cli:eve", "power_on")
+        clock.advance(10)
+        block = _custody(manager, "me", full=True)
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"power_on": 1}}
+        ]
+
+    def test_v16_end_has_no_slack(self, manager, clock):
+        """A v16 end is to the microsecond: an own action after it counts."""
+        clock.now = clock.now.replace(microsecond=100000)
+        _claim(manager, custody="me")
+        clock.advance(0.3)
+        _release(manager)
+        clock.advance(0.3)
+        _act(manager, "pi-1", MCP_A, "power_off")
+        block = _custody(manager, "me", full=True)
+        assert block["actions_since"] == [{"actor": MCP_A, "counts": {"power_off": 1}}]
+
+
+class TestVendoredV15Schema:
+    def test_fixture_is_schema_v15(self, tmp_path):
+        path = _v15_database(tmp_path)
+        conn = sqlite3.connect(path)
+        try:
+            (version,) = conn.execute(
+                "SELECT MAX(version) FROM schema_version"
+            ).fetchone()
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(claims)")}
+        finally:
+            conn.close()
+        assert version == 15
+        assert "custody_id" not in columns
+
+    def test_check_constraint_after_the_upgrade(self, tmp_path, clock):
+        m = ResourceManager(get_database(_v15_database(tmp_path)))
+        m.create_sbc(name="pi")
+        m.claim_sbc("pi", "a", MCP_A, "mcp-stdio", 60, "r")
+        with pytest.raises(sqlite3.IntegrityError):
+            with m.db.connect() as conn:
+                conn.execute("UPDATE claims SET release_functional = 'maybe'")
+
+
+class TestSharedMcpHttpSession:
+    """Two MCP HTTP connections under one user share one claim session ID
+    (D015). An action is tied to a claim by the claim checks' rule, not by
+    custody id, so session B's action during A's claim is A's."""
+
+    S = "mcp-http:1-1:alice"
+
+    def _claim_as(self, manager, custody):
+        _claim(manager, session=self.S, kind="mcp-http", owner="alice", custody=custody)
+
+    def test_session_bs_action_during_as_claim_is_as(self, manager, clock):
+        self._claim_as(manager, "A")
+        clock.advance(5)
+        _release(manager, session=self.S, owner="alice")
+        clock.advance(5)
+        self._claim_as(manager, "A")
+        clock.advance(1)
+        _act(manager, "pi-1", self.S, "power_off")  # session B
+        block = _custody(manager, "A", full=True)
+        assert block["actions_since"] == []
+        assert block["activity_since_your_release"] is False
+
+    def test_for_b_it_is_under_as_claim(self, manager, clock):
+        self._claim_as(manager, "B")
+        clock.advance(5)
+        _release(manager, session=self.S, owner="alice")
+        clock.advance(5)
+        self._claim_as(manager, "A")
+        clock.advance(1)
+        _act(manager, "pi-1", self.S, "power_off")  # session B
+        block = _custody(manager, "B", full=True)
+        assert [h["custody_id"] for h in block["holders_since"]] == ["A"]
+        assert block["actions_since"] == []
+
+    def test_same_user_unclaimed_action_between_claims_counts(self, manager, clock):
+        self._claim_as(manager, "A")
+        clock.advance(5)
+        _release(manager, session=self.S, owner="alice")
+        clock.advance(5)
+        _act(manager, "pi-1", self.S, "power_off")  # session B, no claim
+        _act(manager, "pi-1", "api:alice", "power_on")
+        block = _custody(manager, "A", full=True)
+        assert block["activity_since_your_release"] is True
+        assert {a["actor"] for a in block["actions_since"]} == {self.S, "api:alice"}
+
+
+class TestSnapshot:
+    """get_custody reads claims, the board's hardware and the activity rows
+    in one read transaction."""
+
+    def test_a_write_between_its_queries_is_not_half_seen(
+        self, manager, clock, monkeypatch
+    ):
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        board_claims = ResourceManager._board_claims
+
+        def then_another_process_writes(self, sbc_id):
+            result = board_claims(self, sbc_id)
+            conn = sqlite3.connect(self.db.db_path)
+            conn.execute(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source)"
+                " VALUES ('power_off', 'sbc', ?, 'pi-1', ?, 'cli:eve', 'cli')",
+                (sbc_id, timeutil.to_db_ms(timeutil.now())),
+            )
+            conn.commit()
+            conn.close()
+            return result
+
+        monkeypatch.setattr(
+            ResourceManager, "_board_claims", then_another_process_writes
+        )
+        assert _custody(manager, "me", full=True)["actions_since"] == []
+        monkeypatch.undo()
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"power_off": 1}}
+        ]
+
+    def test_snapshot_is_read_only_and_nests(self, manager):
+        with manager.db.snapshot() as outer:
+            with manager.db.snapshot() as inner, manager.db.connect() as conn:
+                assert inner is outer and conn is outer
+            assert manager.get_sbc_by_name("pi-1") is not None
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                manager.db.execute_modify("UPDATE sbcs SET name = 'x'")
+        # Outside, connections are their own again.
+        assert manager.db.execute_modify("UPDATE sbcs SET status = status") == 2
+
+
+class TestClaimActorForActivity:
+    """One rule ties an activity-log actor to a claim: the ClaimActor its
+    front end builds for claim checks."""
+
+    @pytest.mark.parametrize(
+        "actor, session, owner",
+        [
+            ("mcp-stdio:1-1", "mcp-stdio:1-1", None),
+            ("mcp-http:1-1", "mcp-http:1-1", None),
+            ("mcp-http:1-1:alice", "mcp-http:1-1:alice", "alice"),
+            ("api:alice", "web:alice", "alice"),
+            ("web:alice", "web:alice", "alice"),
+            ("api:anonymous", "web:anonymous", None),
+            ("internal", "internal", None),
+            ("daemon:monitor", "daemon:monitor", None),
+            ("", "", None),
+            (None, "", None),
+        ],
+    )
+    def test_per_surface(self, actor, session, owner):
+        assert ClaimActor.for_activity(actor) == ClaimActor(session, owner)
+
+    def test_cli(self):
+        assert ClaimActor.for_activity("cli:john") == ClaimActor(cli_session_id("john"))
+        assert cli_session_id("john", "lab") == "cli-john@lab"
+
+    def test_cli_claim_from_another_host_is_not_matched(self):
+        """The actor has no host: a CLI claim counts as the CLI user's on
+        this host only, as the CLI's own claim checks do."""
+        claim = Claim(session_id="cli-john@elsewhere", session_kind="cli")
+        assert not actor_holds_claim("cli:john", claim)
+
+    def test_agrees_with_the_cli(self):
+        from labctl import cli
+
+        built = cli._cli_claim_actor()
+        recorded = f"cli:{cli._cli_user()}"  # cli.main's audit context
+        derived = ClaimActor.for_activity(recorded)
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
+
+    @pytest.mark.parametrize(
+        "session_id, user",
+        [("mcp-stdio:9-9", None), ("mcp-http:9-9", None), ("mcp-http:9-9", "alice")],
+    )
+    def test_agrees_with_mcp(self, monkeypatch, session_id, user):
+        mcp_server = pytest.importorskip("labctl.mcp_server")
+        monkeypatch.setattr(mcp_server, "_SESSION_ID", session_id)
+        monkeypatch.setattr(mcp_server, "_authenticated_user", lambda: user)
+        built = mcp_server._caller_actor()
+        # mcp_server records each tool call as _get_session_id().
+        derived = ClaimActor.for_activity(mcp_server._get_session_id())
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
+
+    @pytest.mark.parametrize(
+        "auth, path, headers, login",
+        [
+            (True, "/api/sbcs", {"X-API-Key": "alice-key-0123456789"}, None),
+            (True, "/", {}, "alice"),
+            (False, "/api/sbcs", {}, None),
+        ],
+    )
+    def test_agrees_with_rest_and_web(self, tmp_path, auth, path, headers, login):
+        pytest.importorskip("flask")
+        from flask import session
+
+        from labctl.core.config import AuthConfig, Config, UserConfig
+        from labctl.web.app import create_app
+        from labctl.web.claims import web_actor
+
+        users = [UserConfig(username="alice", api_key="alice-key-0123456789")]
+        config = Config(
+            database_path=tmp_path / "web.db",
+            auth=AuthConfig(enabled=auth, secret_key="s", users=users),
+        )
+        app = create_app(config)
+        with app.test_request_context(path, headers=headers):
+            if login:
+                session["user"] = login
+            app.preprocess_request()
+            try:
+                built = web_actor()
+                derived = ClaimActor.for_activity(audit.current_actor())
+            finally:
+                app.do_teardown_request()
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
+
+
+class TestCompactWorstCase:
+    """COMPACT_CAPS and UNCHANGED_CAPS are fixed: the worst case fits by
+    construction (the arithmetic is in labctl.core.custody)."""
+
+    T = timeutil.from_db("2026-12-06 12:00:00.123456")
+    # ASCII fills every cap exactly: the worst case. A four-byte character
+    # is 12 bytes escaped, a quote 2: caps can't be overrun either way.
+    FILLS = ["a", "😀", '"']
+
+    def _claim(self, fill="a", **kw):
+        big = fill * 300
+        relay = {"purpose": big, "actuator": big, "channel": 1, "state": big}
+        fields = dict(
+            id=7,
+            agent_name=big,
+            custody_id=big,
+            reason=big,
+            acquired_at=self.T,
+            expires_at=self.T,
+            released_at=self.T,
+            release_reason=ReleaseReason.RELEASED,
+            release_summary=big,
+            release_functional_state=big,
+            release_functional="no",
+            release_fingerprint={str(i): "x" for i in range(32)},
+            release_observed={
+                "power": {"state": big, "at": big, "source": big},
+                "relays": [relay] * 9,
+                "sdwire": {"device": big, "position": big, "at": big},
+                "image_flashed": {"image": big, "sha256": big, "at": big},
+            },
+        )
+        fields.update(kw)
+        return Claim(**fields)
+
+    @pytest.mark.parametrize("fill", FILLS)
+    def test_compact_worst_case_fits(self, fill):
+        claim = self._claim(fill)
+        labels = sorted(set(CUSTODY_ACTIONS.values()), key=len, reverse=True)
+        counts = {label: 9999999999 - i for i, label in enumerate(labels)}
+        big = fill * 300
+        actions = [{"actor": big, "counts": counts, "via": big}] * 3
+        head = {
+            "activity_since_your_release": True,
+            "baseline": timeutil.iso(self.T),
+            "history_complete": False,
+        }
+        block = compact_block(
+            head, claim, {7: self.T}, [claim] * 9, actions, claim.release_fingerprint
+        )
+        assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
+        if fill == "a":
+            # The figure COMPACT_CAPS' arithmetic adds up to.
+            assert _size(block) == 1469
+        # It took every step: one holder (with observed), one actor, the
+        # fingerprint as its key count.
+        assert len(block["holders_since"]) == 1
+        assert block["holders_since"][0]["observed"]["relays_more"] == 7
+        assert len(block["actions_since"]) == 1
+        assert len(block["actions_since"][0]["counts"]) == 5  # 4 + other
+        assert block["last_fingerprint"] == "32 keys: get_custody"
+        assert block["holders_more"] == "+8 more: get_custody"
+        assert block["actions_more"] == "+2 more: get_custody"
+
+    @pytest.mark.parametrize("yours", [True, False])
+    @pytest.mark.parametrize(
+        "how", ["released", "expired", "force-released", "session-lost"]
+    )
+    @pytest.mark.parametrize("fill", FILLS)
+    def test_unchanged_worst_case_fits(self, yours, how, fill):
+        statement = how == "released"
+        claim = self._claim(
+            fill,
+            release_reason=ReleaseReason(how),
+            release_summary="s" if statement else None,
+            release_functional_state=fill * 300 if statement else None,
+            release_functional="no" if statement else None,
+        )
+        head = {
+            "activity_since_your_release": False,
+            "baseline": timeutil.iso(self.T),
+            "history_complete": True,
+        }
+        block = unchanged_block(head, claim, self.T, yours)
+        assert "warning" in block
+        assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS, block
+
+    def test_truncate_counts_json_bytes(self):
+        assert truncate("a" * 10, 10) == "a" * 10
+        assert truncate("a" * 11, 10) == "aaaa…"  # "…" is 6 bytes escaped
+        assert truncate("😀" * 3, 12) == "…"  # 12 bytes each
+        assert truncate("é" * 3, 18) == "é" * 3
+        assert truncate('"' * 9, 10) == '""…'  # each \" is 2
+        assert truncate("abc", 3) == "abc" and truncate("abcd", 3) == ""
+        assert truncate(None, 5) is None and truncate("x" * 99, None) == "x" * 99
+
+
+class TestCriticRound2:
+    """Adopted from the round-2 review (adapted)."""
+
+    def test_baseline_older_than_activity_but_kept_claim(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(40 * 86400)
+        manager.sweep_claims(grace_seconds=60, prune_after_days=90)
+        block = manager.get_custody("pi-1", "me", retention_days=90)
+        assert block["baseline"] is not None
+        assert block["history_complete"] is False
+        assert block["activity_since_your_release"] is True
+
+    def test_holder_of_sharing_board_acts_counts_here(self, manager, clock):
+        for name in ("pi-1", "pi-2"):
+            manager.assign_power_plug(
+                manager.get_sbc_by_name(name).id, PlugType.KASA, "10.0.0.5", 3
+            )
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(5)
+        bob = cli_session_id("bob")
+        _claim(manager, sbc="pi-2", session=bob, kind="cli", custody="b")
+        _act(manager, "pi-2", "cli:bob", "power_off")
+        clock.advance(5)
+        block = manager.get_custody("pi-1", "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:bob", "counts": {"power_off": 1}, "via": "pi-2"}
+        ]
+
+    @pytest.mark.parametrize("ch, n", [("😀", 512), ("é", 1024), ("a", 2048)])
+    def test_summary_byte_boundary(self, ch, n):
+        assert ReleaseStatement(summary=ch * n).summary == ch * n
+        with pytest.raises(InvalidReleaseStatementError) as e:
+            ReleaseStatement(summary=ch * n + "a")
+        assert e.value.field == "summary"
+
+    def test_fingerprint_bytes_multibyte_boundary(self):
+        v = "é" * ((2048 - 8) // 2)  # {"k":"<v>"}: 8 bytes besides v
+        assert ReleaseStatement(fingerprint={"k": v}).fingerprint == {"k": v}
+        with pytest.raises(InvalidReleaseStatementError):
+            ReleaseStatement(fingerprint={"k": v + "a"})
+
+    def test_fingerprint_roundtrip_multibyte(self, manager, clock):
+        _claim(manager)
+        fp = {"ключ": "значение😀"}
+        _release(manager, fingerprint=fp)
+        assert _custody(manager, "x", full=True)["last_fingerprint"] == fp
+
+    def test_since_older_than_horizon(self, manager, clock):
+        block = _custody(manager, "x", since=timeutil.now() - timedelta(days=31))
+        assert block["history_complete"] is False
+        assert block["activity_since_your_release"] is True
+
+    def test_since_naive_is_utc(self, manager, clock):
+        t = timeutil.now()
+        clock.advance(5)
+        _act(manager, "pi-1", "cli:j", "power_on")
+        full = _custody(manager, "x", since=t.replace(tzinfo=None), full=True)
+        assert full["actions_since"] == [{"actor": "cli:j", "counts": {"power_on": 1}}]
+
+    def test_unchanged_since_mode_someone_elses_nonfunctional(self, manager, clock):
+        _claim(manager, session=MCP_B, agent="😀" * 128, custody="bob")
+        clock.advance(1)
+        _release(manager, session=MCP_B, functional="no", functional_state="😀" * 256)
+        clock.advance(1)
+        block = _custody(manager, "me", since=timeutil.now())
+        assert block["activity_since_your_release"] is False
+        assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS, block
+        assert block["warning"].startswith("last holder released it as not")
+
+    def test_compact_many_actors_only(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        for i in range(300):
+            _act(manager, "pi-1", f"cli:{i:03d}" + "😀" * 120, "power_on")
+        block = _custody(manager, "me")
+        assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
+        assert block["actions_more"].startswith("+")
+        assert len(json.dumps(block, ensure_ascii=False).encode()) <= 1600
+
+    def test_forbidden_only_is_no_activity(self, manager, clock):
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        _act(manager, "pi-1", "api:eve", "power_off", result="forbidden")
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+
+    def test_tie_release_and_next_claim(self, manager, clock):
+        _claim(manager, custody="me")
+        _release(manager)
+        _claim(manager, session=MCP_B, custody="bob")
+        _release(manager, session=MCP_B)
+        block = _custody(manager, "me", full=True)
+        assert [h["custody_id"] for h in block["holders_since"]] == ["bob"]
