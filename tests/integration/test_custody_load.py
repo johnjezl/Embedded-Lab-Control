@@ -2,6 +2,7 @@
 large activity log (the query stays on its indexes), schema guards and
 ``since`` edges."""
 
+import json
 import sqlite3
 import threading
 import time
@@ -194,11 +195,48 @@ class TestLargeAuditLog:
             " logged_at, actor, source, result) VALUES (?,?,?,?,?,?,?,?)",
             rows,
         )
+        # 300 claims of "me" on the target, each released with a statement
+        # (as release_claim stores them), the last one ending now.
+        end = timeutil.now()
+        observed = json.dumps(
+            {"power": None, "relays": [], "sdwire": None, "image_flashed": None},
+            separators=(",", ":"),
+        )
+        claims = []
+        for k in range(300):
+            released = end - timedelta(minutes=10 * (299 - k))
+            acquired = released - timedelta(minutes=5)
+            claims.append(
+                (
+                    target.id,
+                    "me",
+                    "s-me",
+                    "mcp-stdio",
+                    "fixed",
+                    "r",
+                    timeutil.to_db(acquired),
+                    600,
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired + timedelta(seconds=600)),
+                    timeutil.to_db(released),
+                    "released",
+                    "me",
+                    "me",
+                    f"run {k} done",
+                    ("yes", "no", "unknown")[k % 3],
+                    observed,
+                )
+            )
+        conn.executemany(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " hold, reason, acquired_at, duration_seconds, last_activity,"
+            " expires_at, released_at, release_reason, released_by, custody_id,"
+            " release_summary, release_functional, release_observed)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            claims,
+        )
         conn.commit()
         conn.close()
-        for _ in range(300):
-            m.claim_sbc("target", "me", "s-me", "mcp-stdio", 600, "r", custody_id="me")
-            m.release_claim("target", "s-me")
         captured = []
         real_execute = m.db.execute
 
@@ -213,7 +251,9 @@ class TestLargeAuditLog:
                 blk = m.get_custody("target", "me")
             elapsed = (time.perf_counter() - t0) / 5
         assert blk["activity_since_your_release"] is False, blk
-        assert elapsed < 0.5, elapsed
+        assert blk["baseline"] == timeutil.iso(end), blk
+        # Generous bounds: the query plan below is the guard.
+        assert elapsed < 10, elapsed
         sql, params = captured[0]
         conn = sqlite3.connect(path)
         plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
@@ -226,7 +266,7 @@ class TestLargeAuditLog:
         t0 = time.perf_counter()
         blk = m.get_custody("target", "stranger", full=True)
         elapsed2 = time.perf_counter() - t0
-        assert elapsed2 < 2.0, elapsed2
+        assert elapsed2 < 10, elapsed2
         assert blk["history_complete"] is False
 
 

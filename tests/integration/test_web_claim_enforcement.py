@@ -1035,8 +1035,10 @@ class TestRestCustody:
         assert "note" not in same.get_json()
 
     def test_already_claimed_custody_is_the_callers(self, lab):
-        """409 already_claimed with custody_id X while the held claim keeps
-        Y: the block is X's (what claiming would have told X)."""
+        """409 already_claimed of the caller's own claim with custody_id X
+        while the claim keeps Y: the block is Y's (the caller's own claim
+        is never another holder to it), and the note says X was not
+        applied."""
         client, manager = lab
         client.post(
             "/api/claims/c", json={"reason": "r", "custody_id": "Y"}, headers=BOT
@@ -1051,8 +1053,8 @@ class TestRestCustody:
         assert resp.status_code == 409
         body = resp.get_json()
         assert "'X' was not applied" in body["note"]
-        assert body["custody"] == manager.get_custody("c", "X")
-        assert body["custody"]["activity_since_your_release"] is True
+        assert body["custody"] == manager.get_custody("c", "Y")
+        assert body["custody"]["activity_since_your_release"] is False
         assert manager.get_active_claim("c").custody_id == "Y"
         # Without a custody_id, the held claim is the caller's own (the
         # same claim session): reported for its custody_id, so the
@@ -1062,6 +1064,60 @@ class TestRestCustody:
         assert block == manager.get_custody("c", "Y")
         assert block["activity_since_your_release"] is False
         assert "note" not in plain.get_json()
+
+    def test_other_sessions_claim_with_custody_id_reported_for_it(self, lab):
+        """The same user's claim from another session (D015) with an
+        explicit custody_id: reported for that id, which sees the held
+        claim as another holder."""
+        client, manager = lab
+        manager.claim_sbc(
+            sbc_name="c",
+            agent_name="mcp",
+            session_id="mcp-http:1-1:bot",
+            session_kind="mcp-http",
+            duration_seconds=600,
+            reason="r",
+            owner="bot",
+            custody_id="Y",
+        )
+        resp = client.post(
+            "/api/claims/c", json={"reason": "r", "custody_id": "X"}, headers=BOT
+        )
+        assert resp.status_code == 409
+        body = resp.get_json()
+        assert "'X' was not applied" in body["note"]
+        assert body["custody"] == manager.get_custody("c", "X")
+        assert [h["custody_id"] for h in body["custody"]["holders_since"]] == ["Y"]
+
+    def test_custody_failure_after_claim_is_in_the_body(self, lab):
+        """The claim is made: a failing custody lookup is reported in
+        ``custody`` (201, and 409 on a re-claim), not a 500."""
+        from labctl.core.manager import ResourceManager
+
+        client, manager = lab
+        with patch.object(
+            ResourceManager,
+            "get_custody",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            made = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+            again = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        unavailable = {"error": "custody_unavailable", "message": "database is locked"}
+        assert made.status_code == 201
+        assert made.get_json()["custody"] == unavailable
+        assert again.status_code == 409
+        assert again.get_json()["custody"] == unavailable
+        assert manager.get_active_claim("c") is not None
+
+    @pytest.mark.parametrize("since", ["", "%20"])
+    def test_blank_since_is_no_since(self, lab, since):
+        client, manager = lab
+        client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
+        client.post("/api/claims/c/release", headers=BOT)
+        blank = client.get(f"/api/claims/c/custody?since={since}", headers=BOT)
+        plain = client.get("/api/claims/c/custody", headers=BOT)
+        assert blank.status_code == 200, blank.get_json()
+        assert blank.get_json() == plain.get_json()
 
     def test_bare_reclaim_of_same_users_other_session_claim(self, lab):
         """The same user's claim from another session (MCP over HTTP,

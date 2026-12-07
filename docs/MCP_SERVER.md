@@ -730,21 +730,26 @@ and actions on it (or on hardware it shares) outside their claims.
   default is your session: over stdio the session ID; over HTTP the
   session ID plus a digest of the client's MCP session
   (`<session>#<first 16 hex of SHA-256 of the mcp-session-id>`: the
-  session ID itself is never shown),
+  mcp-session-id itself is never shown, only a digest of it),
   so two agents sharing one API key are different holders while claim
   checks still treat them as one user. After a reconnect your own
   earlier work shows as activity; pass the same `custody_id` each time to
   keep one identity. A bad `custody_id` is refused
-  (`invalid_custody_id`) and nothing is claimed. Re-claiming a board you
-  hold keeps the claim's `custody_id` (a `note` says so if you passed
-  another); re-claiming it without one, from the session (over HTTP,
-  the connection) that made it, reports for the claim's `custody_id`,
-  so your own claim is never another holder to you. "You" includes
-  another connection under the same API key
-  (the same owner): it gets `already_claimed`, with a `custody` block
-  computed for its own identity (so work done by the connection holding
-  the claim shows as activity), and a release statement it gives is
-  recorded on the held claim.
+  (`invalid_custody_id`) and nothing is claimed. One rule picks the
+  identity `claim_sbc`'s `custody` and a bare `get_custody` report for,
+  per board: (1) the board's open claim when it is yours (made by this
+  stdio session; over HTTP, by this connection): that claim's
+  `custody_id`, whatever `custody_id` you pass, so your own claim is
+  never another holder to you; (2) else the `custody_id` passed to
+  `claim_sbc`; (3) else the identity your last successful `claim_sbc`
+  on that board reported for; (4) else the default. Re-claiming a board
+  you hold keeps the claim's `custody_id` (a `note` says so if you
+  passed another). "You" includes another connection under the same
+  API key (the same owner): it gets `already_claimed`, with a `custody`
+  block computed for its own identity (the `custody_id` it passed, else
+  as above), so work done by the connection holding the claim shows as
+  activity; a release statement it gives is recorded on the held
+  claim.
 - **`claim_sbc`'s `custody`.** `activity_since_your_release`,
   `baseline` (when your last claim ended) and `history_complete` (false
   without such a claim, or when it is older than the history kept:
@@ -755,7 +760,8 @@ and actions on it (or on hardware it shares) outside their claims.
   with the claim held). It is kept under 1.5 KB: a long holder
   `custody_id` is shortened there, keeping its start and its last 16
   bytes with a "…" between; `get_custody` has everything, ids in
-  full.
+  full. If the custody lookup fails after the claim was made, the
+  claim still stands and `custody` is `{"error": ..., "message": ...}`.
 - **Release statement.** `release_sbc` takes `summary` (at most 2048
   bytes), `functional_state` (what the board does at power-on, 1024),
   `functional` (`yes`, `no` or `unknown`, the default) and `fingerprint`
@@ -764,14 +770,14 @@ and actions on it (or on hardware it shares) outside their claims.
   position, image flashed; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
 - **`get_custody`** returns the full record, plus `sbc_name`. Without a
-  `custody_id` it reports, on that board, for your open claim's
-  `custody_id` when you hold it (from this stdio session or this HTTP
-  client connection); else for the identity your last successful
-  `claim_sbc` on that board reported for (`claimed` or
-  `already_claimed`; a refused claim, or a claim on another board,
-  changes nothing); else for the default identity. An unauthenticated
-  HTTP request without an MCP session header gets the default unless
-  it holds the board's claim. Errors:
+  `custody_id` (or with a blank one) it reports by the rule above:
+  your open claim's `custody_id` when you hold the board; else the
+  identity your last successful `claim_sbc` on that board reported for
+  (`claimed` or `already_claimed`; a refused claim, or a claim on
+  another board, changes nothing); else the default identity. An
+  unauthenticated HTTP request without an MCP session header gets the
+  default unless it holds the board's claim. A blank `since` is no
+  `since`. Errors:
   `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
   (`labctl custody <sbc> [--json]`) and REST (`GET
   /api/claims/<sbc>/custody`) show the same record.

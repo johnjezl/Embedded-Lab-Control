@@ -6729,9 +6729,99 @@ class TestMcpClaimCustody:
         assert result["status"] == "already_claimed"
         assert result["claim"]["custody_id"] == "first"
         assert claims_env.get_active_claim("test-sbc-1").custody_id == "first"
-        assert result["custody"] == claims_env.get_custody("test-sbc-1", "second")
+        # Your own claim: reported for its custody_id, never as another
+        # holder, whatever custody_id you pass (the note says it wasn't
+        # applied).
+        assert result["custody"] == claims_env.get_custody("test-sbc-1", "first")
         assert "'second' was not applied" in result["note"]
         assert "'first'" in result["note"]
+
+    def test_own_claim_with_other_id_matches_bare_get_custody(self, claims_env):
+        """claim_sbc's block on your own claim with another custody_id is
+        what a bare get_custody then reports, and never lists your own
+        claim as a holder."""
+        from labctl import mcp_server
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="X")
+        release_sbc(sbc_name="test-sbc-1")
+        claim_sbc(sbc_name="test-sbc-1", reason="r")  # bare: the default
+        own = claims_env.get_active_claim("test-sbc-1").custody_id
+        again = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="X"))
+        assert again["status"] == "already_claimed"
+        assert "'X' was not applied" in again["note"]
+        bare = json.loads(get_custody(sbc_name="test-sbc-1"))
+        assert bare == {
+            "sbc_name": "test-sbc-1",
+            **claims_env.get_custody("test-sbc-1", own, full=True),
+        }
+        assert again["custody"] == claims_env.get_custody("test-sbc-1", own)
+        assert own not in [h["custody_id"] for h in bare["holders_since"]]
+        assert mcp_server._given_custody_id(None, "test-sbc-1") is None
+
+    def test_own_claim_with_other_id_over_http(self, claims_env):
+        """Over HTTP the same, per connection: A's own claim with another
+        id is reported for its custody_id; B (same user, another
+        connection) with an explicit id is reported for that id."""
+        from starlette.datastructures import Headers
+
+        from labctl.mcp_server import claim_sbc, get_custody
+
+        a = _FakeContext(Headers({"Mcp-Session-Id": "conn-a"}))
+        b = _FakeContext(Headers({"Mcp-Session-Id": "conn-b"}))
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            claim_sbc(sbc_name="test-sbc-1", reason="r", ctx=a)
+            a_id = claims_env.get_active_claim("test-sbc-1").custody_id
+            mine = json.loads(
+                claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="X", ctx=a)
+            )
+            bare = json.loads(get_custody(sbc_name="test-sbc-1", ctx=a))
+            theirs = json.loads(
+                claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="Y", ctx=b)
+            )
+        assert a_id.endswith("#" + _digest("conn-a"))
+        assert "'X' was not applied" in mine["note"]
+        assert mine["custody"] == claims_env.get_custody("test-sbc-1", a_id)
+        assert bare == {
+            "sbc_name": "test-sbc-1",
+            **claims_env.get_custody("test-sbc-1", a_id, full=True),
+        }
+        assert a_id not in [h["custody_id"] for h in bare["holders_since"]]
+        assert "'Y' was not applied" in theirs["note"]
+        assert theirs["custody"] == claims_env.get_custody("test-sbc-1", "Y")
+
+    def test_custody_failure_after_claim_is_reported_not_raised(self, claims_env):
+        """The claim is made: a failing custody lookup is reported in
+        ``custody``, not as a tool error."""
+        from labctl.mcp_server import claim_sbc
+
+        with patch.object(
+            type(claims_env),
+            "get_custody",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            result = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r"))
+            again = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r"))
+        assert result["status"] == "claimed"
+        assert result["custody"] == {
+            "error": "custody_unavailable",
+            "message": "database is locked",
+        }
+        assert again["status"] == "already_claimed"
+        assert again["custody"]["error"] == "custody_unavailable"
+        assert claims_env.get_active_claim("test-sbc-1") is not None
+
+    @pytest.mark.parametrize("since", ["", "   "])
+    def test_get_custody_blank_since_is_none(self, claims_env, since):
+        from labctl.mcp_server import get_custody
+
+        assert json.loads(get_custody("test-sbc-1", since=since)) == json.loads(
+            get_custody("test-sbc-1")
+        )
 
     @pytest.mark.parametrize("custody_id", [None, "first"])
     def test_already_claimed_without_different_id_has_no_note(
@@ -7124,7 +7214,7 @@ class TestMcpGetCustody:
         for kwargs, error in refusals:
             result = json.loads(claim_sbc(reason="r", **kwargs))
             assert result["error"] == error, (kwargs, result)
-            assert mcp_server._caller_custody_id("test-sbc-1") == "task-42", kwargs
+            assert mcp_server._custody_identity("test-sbc-1") == "task-42", kwargs
             assert mcp_server._given_custody_id(None, "test-sbc-2") is None
 
     def test_agent_name_required_keeps_the_remembered_id(self, claims_env):
@@ -7179,8 +7269,8 @@ class TestMcpGetCustody:
             claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42", ctx=a)
             mine = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r", ctx=a))
             other = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r", ctx=b))
-            assert mcp_server._caller_custody_id("test-sbc-1", a) == "task-42"
-            assert mcp_server._caller_custody_id(
+            assert mcp_server._custody_identity("test-sbc-1", a) == "task-42"
+            assert mcp_server._custody_identity(
                 "test-sbc-1", b
             ) == "mcp-http:1-1:alice#" + _digest("conn-b")
         assert mine["status"] == other["status"] == "already_claimed"
@@ -7231,7 +7321,7 @@ class TestMcpGetCustody:
             claim_sbc(sbc_name="test-sbc-1", reason="r", custody_id="task-42", ctx=a)
             mine = json.loads(get_custody(sbc_name="test-sbc-1", ctx=a))
             other = json.loads(get_custody(sbc_name="test-sbc-1", ctx=b))
-            assert mcp_server._caller_custody_id(
+            assert mcp_server._custody_identity(
                 "test-sbc-1", b
             ) == "mcp-http:1-1:alice#" + _digest("conn-b")
         assert mine["holders_since"] == []
@@ -7270,6 +7360,31 @@ class TestMcpGetCustody:
                 "id-3",
                 "id-4",
             ]
+
+    def test_given_custody_ids_evict_oldest_first(self, claims_env):
+        """The oldest entry goes first; remembering again makes an entry
+        the newest."""
+        from starlette.datastructures import Headers
+
+        from labctl import mcp_server
+
+        def ctx(name):
+            return _FakeContext(Headers({"Mcp-Session-Id": name}))
+
+        with (
+            patch("labctl.mcp_server._GIVEN_CUSTODY_IDS_MAX", 3),
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+        ):
+            for n in range(4):
+                mcp_server._remember_custody_id(ctx(f"t{n}"), "test-sbc-1", f"id{n}")
+            assert mcp_server._given_custody_id(ctx("t0"), "test-sbc-1") is None
+            assert mcp_server._given_custody_id(ctx("t3"), "test-sbc-1") == "id3"
+            assert len(mcp_server._GIVEN_CUSTODY_IDS) == 3
+            mcp_server._remember_custody_id(ctx("t1"), "test-sbc-1", "id1b")
+            mcp_server._remember_custody_id(ctx("t9"), "test-sbc-1", "id9")
+            assert mcp_server._given_custody_id(ctx("t1"), "test-sbc-1") == "id1b"
+            assert mcp_server._given_custody_id(ctx("t2"), "test-sbc-1") is None
 
     def test_long_custody_id_is_a_lookup_key(self, claims_env):
         """get_custody looks up any stored id, even one longer than a
