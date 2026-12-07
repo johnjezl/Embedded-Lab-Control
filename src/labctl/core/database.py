@@ -33,7 +33,7 @@ from typing import Generator, Optional
 logger = logging.getLogger(__name__)
 
 # Current schema version
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 class SchemaTooNewError(RuntimeError):
@@ -191,6 +191,17 @@ CREATE TABLE IF NOT EXISTS claims (
     released_at TIMESTAMP,
     release_reason TEXT,  -- released, expired, force-released, session-lost
     released_by TEXT,
+    -- Custody (v16, #84): the holder's self-asserted identity, used only to
+    -- tell it what happened since its last claim (never for claim rights)
+    custody_id TEXT,
+    -- Release statement (release_reason 'released' only)
+    release_summary TEXT,                -- <= 2048 UTF-8 bytes
+    release_functional_state TEXT,       -- <= 1024 UTF-8 bytes
+    release_functional TEXT
+        CHECK(release_functional IN ('yes','no','unknown')
+              OR release_functional IS NULL),
+    release_fingerprint TEXT,            -- JSON object, string -> string
+    release_observed TEXT,               -- JSON: what labctl knew at release
     FOREIGN KEY (sbc_id) REFERENCES sbcs(id) ON DELETE CASCADE
 );
 
@@ -303,6 +314,8 @@ CREATE INDEX IF NOT EXISTS idx_claims_holder_session ON claims(session_id);
 CREATE INDEX IF NOT EXISTS idx_claims_holder_owner
     ON claims(owner) WHERE owner IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_claims_sbc_latest ON claims(sbc_id, id);
+-- A board's claims by custody identity (v16, #84)
+CREATE INDEX IF NOT EXISTS idx_claims_custody ON claims(sbc_id, custody_id);
 CREATE INDEX IF NOT EXISTS idx_claim_requests_claim
     ON claim_requests(claim_id);
 CREATE INDEX IF NOT EXISTS idx_actuator_channels_actuator
@@ -815,6 +828,9 @@ class Database:
                     if needs <= cols:
                         conn.execute(f"CREATE INDEX IF NOT EXISTS {name} {sql}")
 
+        if from_version < 16:
+            _migrate_v16_custody(conn)
+
         # OR IGNORE: tolerate a concurrent process that has already
         # bumped schema_version to the current value during a race.
         conn.execute(
@@ -1026,6 +1042,76 @@ def _local_to_utc(
             stored = timeutil.to_db_ms(aware) if millis else timeutil.to_db(aware)
             updates.append((stored, row_id))
         conn.executemany(f"UPDATE {table} SET {column} = ? WHERE id = ?", updates)
+
+
+# v16 columns of claims (#84), in the order the fresh schema has them.
+_V16_CLAIM_COLUMNS = (
+    ("custody_id", "TEXT"),
+    ("release_summary", "TEXT"),
+    ("release_functional_state", "TEXT"),
+    (
+        "release_functional",
+        "TEXT CHECK(release_functional IN ('yes','no','unknown')"
+        " OR release_functional IS NULL)",
+    ),
+    ("release_fingerprint", "TEXT"),
+    ("release_observed", "TEXT"),
+)
+
+
+def _migrate_v16_custody(conn: sqlite3.Connection) -> None:
+    """v16 (#84): custody identity and release statements on claims.
+
+    Adds the columns (tolerating ones already there: another process may
+    have just migrated, or a pre-release build added some) and backfills
+    so existing history keeps its continuity under the default rule:
+    ``custody_id`` as :func:`labctl.core.models.derived_custody_id` gives
+    it, and ``release_functional = 'unknown'`` on claims their holder
+    released (a release by a client that passed no statement says
+    "unknown"). Only NULLs are filled, so running it twice changes nothing.
+    A database without a claims table has nothing to migrate; a hand-made
+    table lacking a column the backfill or the index reads skips that step.
+    """
+    from labctl.core.models import derived_custody_id
+
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claims'"
+    ).fetchone()
+    if not has_table:
+        return
+    for name, decl in _V16_CLAIM_COLUMNS:
+        try:
+            conn.execute(f"ALTER TABLE claims ADD COLUMN {name} {decl}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)")}
+    if {"id", "session_id", "session_kind"} <= cols:
+        owner = "owner" if "owner" in cols else "NULL"
+        rows = conn.execute(
+            f"SELECT id, session_id, session_kind, {owner} FROM claims"
+            " WHERE custody_id IS NULL"
+        ).fetchall()
+        for claim_id, session_id, session_kind, claim_owner in rows:
+            conn.execute(
+                "UPDATE claims SET custody_id = ? WHERE id = ?",
+                (
+                    derived_custody_id(
+                        session_id or "", session_kind or "", claim_owner
+                    ),
+                    claim_id,
+                ),
+            )
+    if "release_reason" in cols:
+        conn.execute(
+            "UPDATE claims SET release_functional = 'unknown'"
+            " WHERE release_reason = 'released' AND release_functional IS NULL"
+        )
+    if "sbc_id" in cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_claims_custody"
+            " ON claims(sbc_id, custody_id)"
+        )
 
 
 def _executescript_atomic(conn: sqlite3.Connection, sql: str) -> None:

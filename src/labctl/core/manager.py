@@ -8,9 +8,10 @@ import json
 import logging
 import math
 import os
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 
 from labctl.core import audit, timeutil
 from labctl.core.database import DEFAULT_TIMEOUT_SECONDS as DEFAULT_DB_TIMEOUT
@@ -33,6 +34,7 @@ from labctl.core.models import (
     ClaimRequiredError,
     DesiredState,
     DriverName,
+    InvalidCustodyIdError,
     NetworkAddress,
     NotClaimantError,
     NotOperatorError,
@@ -40,13 +42,18 @@ from labctl.core.models import (
     PortType,
     PowerPlug,
     ReleaseReason,
+    ReleaseStatement,
     SamplePhase,
     SDWireDevice,
     SerialDevice,
     SerialPort,
+    SessionKind,
     ShapeMode,
     Status,
     UnknownSBCError,
+    derived_custody_id,
+    fingerprint_json,
+    validate_custody_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +63,265 @@ logger = logging.getLogger(__name__)
 #: user's claims from earlier sessions count as theirs, and a weeks-old
 #: lapse would read as one that just happened.
 LAPSE_NOTICE_SECONDS = 24 * 3600
+
+#: How long activity events are kept: the claim sweep prunes older ones
+#: (sweep_claims' default, not configurable). Custody can't see past it.
+ACTIVITY_RETENTION_DAYS = 30
+
+#: Activity that counts for device custody (#84 §3, #85), keyed on
+#: (action, entity_type) because one name can mean two things (``release``
+#: is both a claim release and a binding release). The value is the label
+#: the counts in ``actions_since`` use. Rows whose result is ``forbidden``
+#: never count (refused: nothing happened); ``ok``, ``error`` and
+#: ``interrupted`` do (the hardware may have changed part way).
+#:
+#: Not counted (CUSTODY_IGNORED_ACTIONS): the claim lifecycle (claims are
+#: reported as holders), ``pre_power_apply`` (a side effect of the power
+#: action already counted), ``safe_drive`` (daemon start-up, no board),
+#: ``image_upload``/``image_delete`` (files on the host, not a board),
+#: creating, renaming and deleting serial-adapter, SDWire and actuator
+#: inventory, and creating or deleting a board. Reads and daemon health
+#: probes record nothing. A test checks every action the code records is
+#: in exactly one of the two, so a new one can't be missed silently.
+CUSTODY_ACTIONS: dict[tuple[str, str], str] = {
+    # Hardware
+    ("power_on", "sbc"): "power_on",
+    ("power_off", "sbc"): "power_off",
+    ("power_cycle", "sbc"): "power_cycle",
+    ("enter_recovery", "sbc"): "enter_recovery",
+    ("exit_recovery", "sbc"): "exit_recovery",
+    ("sdwire_to_host", "sbc"): "sdwire_to_host",
+    ("sdwire_to_dut", "sbc"): "sdwire_to_dut",
+    ("sdwire_update", "sbc"): "sdwire_update",
+    ("flash_image", "sbc"): "flash_image",
+    ("serial_send", "sbc"): "serial_send",
+    # A write to a port recorded against the port (serial.capture.port_target)
+    ("serial_send", "serial_port"): "serial_send",
+    ("boot_test", "sbc"): "boot_test",
+    ("actuate", "binding"): "actuate",
+    ("press", "binding"): "press",
+    ("release", "binding"): "release_binding",
+    ("actuator_set", "actuator_channel"): "actuator_set",
+    # The board's labctl configuration
+    ("update", "sbc"): "update_sbc",
+    ("assign", "serial_port"): "assign_serial_port",
+    ("remove", "serial_port"): "remove_serial_port",
+    ("assign", "power_plug"): "assign_power_plug",
+    ("remove", "power_plug"): "remove_power_plug",
+    ("set", "network_address"): "set_network_address",
+    ("remove", "network_address"): "remove_network_address",
+    ("assign", "sdwire"): "sdwire_assign",
+    ("remove", "sdwire"): "sdwire_unassign",
+    ("create", "binding"): "bind",
+    ("delete", "binding"): "unbind",
+    ("create", "actuator_channel"): "actuator_channel_add",
+    ("delete", "actuator"): "actuator_remove",
+}
+
+#: Actions the code records that deliberately don't count (see above).
+CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("claim", "sbc"),
+        ("release", "sbc"),
+        ("force_release", "sbc"),
+        ("claim_expired", "sbc"),
+        ("claim_renew", "sbc"),
+        ("claim_refused", "sbc"),
+        ("claim_override", "sbc"),
+        ("release_request", "sbc"),
+        ("session_lost", "sbc"),
+        ("pre_power_apply", "binding"),
+        ("safe_drive", "daemon"),
+        ("image_upload", "image"),
+        ("image_delete", "image"),
+        ("create", "sbc"),
+        ("delete", "sbc"),
+        ("create", "serial_device"),
+        ("update", "serial_device"),
+        ("delete", "serial_device"),
+        ("create", "sdwire_device"),
+        ("delete", "sdwire_device"),
+        ("create", "actuator"),
+    }
+)
+
+#: Ceiling of a compact custody block with activity (#84 §3: ~1.5 KB), in
+#: bytes of ``json.dumps(block, separators=(",", ":"))``. That escapes
+#: non-ASCII (up to 12 bytes a character), so it bounds any client's
+#: encoding of the same block.
+CUSTODY_COMPACT_MAX_BYTES = 1536
+#: Holders a compact block lists at most; the rest are "+N more".
+CUSTODY_COMPACT_MAX_HOLDERS = 5
+#: How a holder that ended without a statement reads (#84 §2).
+CUSTODY_NO_STATEMENT_NOTE = "ended without a statement ({reason}); state unknown"
+
+# Text caps in a compact block, in characters (#84 §3 sizes). Only those
+# in _COMPACT_FIRST_CAPPED apply at full size; the rest, and smaller caps,
+# only when a block with one holder and one actor is still over the
+# ceiling.
+_COMPACT_CAPS = {
+    "summary": 200,
+    "functional_state": 120,
+    "reason": 80,
+    "agent_name": 80,
+    "custody_id": 128,
+    "actor": 128,
+    "via": 128,
+}
+# agent_name isn't in #84's list; capped too so a long agent name can't
+# grow the block (the warning quotes it even without activity).
+_COMPACT_FIRST_CAPPED = ("summary", "functional_state", "reason", "agent_name")
+# The shrink steps: each scales every cap; 0 leaves "…" for each text.
+_COMPACT_SCALES = (1.0, 0.5, 0.25, 0.1, 0.0)
+# Count labels an actor keeps once the scale is at or below this.
+_COMPACT_COUNTS_SCALE = 0.25
+_COMPACT_COUNTS_KEPT = 3
+# Warning text: the functional_state it quotes, in characters.
+_WARNING_STATE_CHARS = 120
+
+# What a recorded action leaves the board's power at (observed state).
+_POWER_AFTER = {
+    "power_on": "on",
+    "power_cycle": "on",
+    # The recovery composites end by powering the board on.
+    "enter_recovery": "on",
+    "exit_recovery": "on",
+    "power_off": "off",
+}
+# Where an action leaves the SD card: flashing and file updates need the
+# card on the host (the front ends switch it there first, recorded) and
+# don't switch it themselves (sdwire.controller).
+_SDWIRE_AFTER = {
+    "sdwire_to_host": "host",
+    "sdwire_to_dut": "dut",
+    "flash_image": "host",
+    "sdwire_update": "host",
+}
+_SDWIRE_SWITCHES = ("sdwire_to_host", "sdwire_to_dut")
+
+
+def _truncate(text: Optional[str], cap: Optional[int]) -> Optional[str]:
+    """``text`` cut to ``cap`` characters, the last an ellipsis (None:
+    uncapped)."""
+    if text is None or cap is None or len(text) <= cap:
+        return text
+    if cap <= 1:
+        return "…"
+    return text[: cap - 1] + "…"
+
+
+def _to_ms(dt: datetime) -> datetime:
+    """``dt`` cut to the millisecond, the precision activity is logged at."""
+    return dt.replace(microsecond=dt.microsecond // 1000 * 1000)
+
+
+def _compact_size(block: dict) -> int:
+    return len(json.dumps(block, separators=(",", ":")).encode("utf-8"))
+
+
+def _actor_identity(actor: str) -> tuple[Optional[str], Optional[str]]:
+    """(user, CLI user) an activity-log actor names, for matching it to a
+    claim: ``api:<u>`` / ``web:<u>`` and an authenticated
+    ``mcp-http:<pid>-<epoch>:<u>`` name user ``u``; ``cli:<u>`` names CLI
+    user ``u`` (a CLI claim has no owner, so that is a separate identity,
+    as it is for :class:`ClaimActor`)."""
+    kind, sep, rest = actor.partition(":")
+    if not sep or not rest:
+        return None, None
+    if kind in ("api", "web"):
+        return rest, None
+    if kind == "cli":
+        return None, rest
+    if kind == "mcp-http":
+        parts = actor.split(":", 2)
+        if len(parts) == 3 and parts[2]:
+            return parts[2], None
+    return None, None
+
+
+def _json_details(text) -> dict:
+    """An activity row's details as a dict ({} if none or not JSON: a
+    details payload over the size limit is stored cut short)."""
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _scaled_caps(scale: float, *, compact: bool) -> dict:
+    """Text caps for a custody block: none in full mode; in compact the
+    #84 caps at scale 1, every cap times ``scale`` below it."""
+    if not compact:
+        return {key: None for key in _COMPACT_CAPS}
+    if scale >= 1.0:
+        return {
+            key: (cap if key in _COMPACT_FIRST_CAPPED else None)
+            for key, cap in _COMPACT_CAPS.items()
+        }
+    return {key: int(cap * scale) for key, cap in _COMPACT_CAPS.items()}
+
+
+def _compact_action(entry: dict, caps: dict, scale: float) -> dict:
+    """An ``actions_since`` entry for a compact block: actor and via
+    shortened per ``caps``; at the last shrink steps only the three most
+    frequent count labels are kept, the rest summed as ``other``."""
+    counts = entry["counts"]
+    if scale <= _COMPACT_COUNTS_SCALE and len(counts) > _COMPACT_COUNTS_KEPT:
+        top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        kept = dict(sorted(top[:_COMPACT_COUNTS_KEPT]))
+        kept["other"] = sum(n for _, n in top[_COMPACT_COUNTS_KEPT:])
+        counts = kept
+    out = {"actor": _truncate(entry["actor"], caps["actor"]), "counts": counts}
+    if "via" in entry:
+        out["via"] = _truncate(entry["via"], caps["via"])
+    return out
+
+
+def actor_holds_claim(actor: Optional[str], claim: Claim) -> bool:
+    """Whether activity recorded as ``actor`` was made by ``claim``'s
+    holder: :meth:`ClaimActor.holds` (the same session, or the same
+    authenticated user from any session) for the actor strings each front
+    end records (#84 §3). The activity log has no claim column to go by
+    (see labctl.core.audit), so this and the claim's time window are how
+    an action is tied to a claim.
+
+    - MCP: the actor is the claim session itself (``mcp-stdio:...``,
+      ``mcp-http:...[:<user>]``); over authenticated HTTP the user also
+      matches a claim the same user made elsewhere (``owner``).
+    - REST and web UI: ``api:<u>`` / ``web:<u>`` match a claim owned by
+      ``u``, and a REST claim of session ``web:<u>`` (that is also how an
+      unauthenticated REST caller's ``api:anonymous`` matches its
+      ``web:anonymous`` claim, which has no owner).
+    - CLI: ``cli:<u>`` matches a CLI claim of session ``cli-<u>@<host>``
+      (the actor doesn't carry the host).
+
+    Args:
+        actor: The activity row's actor.
+        claim: The claim.
+
+    Returns:
+        True when the claim's holder made it.
+    """
+    if not actor:
+        return False
+    if actor == claim.session_id:
+        return True
+    user, cli_user = _actor_identity(actor)
+    if user is not None:
+        if claim.owner and claim.owner == user:
+            return True
+        if (
+            claim.session_kind == SessionKind.WEB.value
+            and claim.session_id == f"web:{user}"
+            and actor.split(":", 1)[0] in ("api", "web")
+        ):
+            return True
+    if cli_user is not None and claim.session_kind == SessionKind.CLI.value:
+        return claim.session_id.startswith(f"cli-{cli_user}@")
+    return False
 
 
 def _norm_usb_id(value: str) -> str:
@@ -1640,7 +1906,7 @@ class ResourceManager:
         self,
         grace_seconds: int,
         prune_after_days: int,
-        activity_retention_days: int = 30,
+        activity_retention_days: int = ACTIVITY_RETENTION_DAYS,
     ) -> dict:
         """One claim sweep, shared by ``labctl claims expire`` and the MCP
         server's sweep thread: release expired and dead-session claims,
@@ -1704,15 +1970,17 @@ class ResourceManager:
         ).fetchall()
         if expired:
             ids = [row["id"] for row in expired]
+            # Microseconds (not CURRENT_TIMESTAMP's seconds), so the end of a
+            # claim and an action in the same second order correctly (#84).
             conn.execute(
                 f"""
                 UPDATE claims
-                SET released_at = CURRENT_TIMESTAMP,
+                SET released_at = ?,
                     release_reason = ?,
                     released_by = 'system'
                 WHERE released_at IS NULL AND id IN ({", ".join("?" * len(ids))})
                 """,
-                (ReleaseReason.EXPIRED.value, *ids),
+                (timeutil.to_db(timeutil.now()), ReleaseReason.EXPIRED.value, *ids),
             )
         return expired
 
@@ -1845,12 +2113,16 @@ class ResourceManager:
             if not self.db.execute_modify(
                 """
                 UPDATE claims
-                SET released_at = CURRENT_TIMESTAMP,
+                SET released_at = ?,
                     release_reason = ?,
                     released_by = 'system'
                 WHERE id = ? AND released_at IS NULL
                 """,
-                (ReleaseReason.SESSION_LOST.value, claim.id),
+                (
+                    self._fmt_ts(timeutil.now()),
+                    ReleaseReason.SESSION_LOST.value,
+                    claim.id,
+                ),
             ):
                 continue  # released meanwhile (another sweep, its holder)
             logger.info(
@@ -1890,7 +2162,9 @@ class ResourceManager:
             )
         return count
 
-    def prune_activity_events(self, older_than_days: int = 30) -> int:
+    def prune_activity_events(
+        self, older_than_days: int = ACTIVITY_RETENTION_DAYS
+    ) -> int:
         """Delete audit events older than the retention threshold."""
         count = audit.prune_old_events(self.db, older_than_days=older_than_days)
         if count:
@@ -1955,12 +2229,22 @@ class ResourceManager:
         grace_seconds: int = 60,
         owner: Optional[str] = None,
         hold: str = ClaimHold.FIXED.value,
+        custody_id: Optional[str] = None,
     ) -> Claim:
         """Acquire an exclusive claim on an SBC.
 
         ``owner`` is the authenticated labctl username, if any (see
         :class:`ClaimActor`). ``hold`` is a :class:`ClaimHold` value; for
         a session claim, ``duration_seconds`` is its heartbeat window.
+
+        ``custody_id`` (#84 §1) is the holder's self-asserted identity for
+        custody (:meth:`get_custody`) only: it grants no claim rights and no
+        claim check reads it. It is checked first (InvalidCustodyIdError
+        before anything is claimed); None or blank gives the default: the
+        session ID for MCP claims, otherwise the activity-log actor of the
+        calling front end (``cli:<user>``, ``api:<user>``, ``web:<user>``),
+        or, with no front end's actor set, the same identity worked out
+        from the claim (:func:`derived_custody_id`).
 
         Runs an expire-stale sweep inside the acquisition transaction so
         the partial unique index can't block a legitimate caller behind a
@@ -1971,6 +2255,9 @@ class ResourceManager:
         Snapshot check only; ownership across the claim's lifetime is
         enforced by the DB-backed claim row.
         """
+        custody_id = validate_custody_id(custody_id) or self._default_custody_id(
+            session_id, session_kind, owner
+        )
         sbc_id = self._require_sbc_id(sbc_name)
 
         # Phase 6 gate: no actuator-channel verb in flight on bound channels.
@@ -2016,9 +2303,9 @@ class ResourceManager:
                 INSERT INTO claims (
                     sbc_id, agent_name, session_id, session_kind, owner, hold,
                     reason, context_json, acquired_at, duration_seconds,
-                    last_activity, expires_at
+                    last_activity, expires_at, custody_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     sbc_id,
@@ -2033,6 +2320,7 @@ class ResourceManager:
                     duration_seconds,
                     self._fmt_ts(now),
                     self._fmt_ts(expires_at),
+                    custody_id,
                 ),
             )
             claim_id = cursor.lastrowid
@@ -2061,6 +2349,20 @@ class ResourceManager:
             f"Claimed by {agent_name} ({session_kind}) {held_for}: {reason}",
         )
         return claim
+
+    @staticmethod
+    def _default_custody_id(
+        session_id: str, session_kind: str, owner: Optional[str]
+    ) -> str:
+        """The custody identity of a claim made without one (#84 §1)."""
+        if session_kind in (SessionKind.MCP_STDIO.value, SessionKind.MCP_HTTP.value):
+            return session_id
+        actor = audit.current_actor()
+        # "internal"/"system": no front end set the actor (a direct call, a
+        # test); fall back to the identity the claim itself implies.
+        if actor and actor not in ("internal", "system"):
+            return actor
+        return derived_custody_id(session_id, session_kind, owner)
 
     def get_active_claim(self, sbc_name: str) -> Optional[Claim]:
         """Return the active claim on an SBC, or None if free."""
@@ -2123,11 +2425,35 @@ class ResourceManager:
         session_id: str,
         owner: Optional[str] = None,
         released_by: Optional[str] = None,
+        statement: Optional[ReleaseStatement] = None,
     ) -> Claim:
         """Release the active claim held by ``session_id`` (or by the
         authenticated user ``owner``, from any session) on an SBC.
-        ``released_by`` names who released it (default: the claim's
-        agent name)."""
+
+        Args:
+            sbc_name: The board.
+            session_id: The caller's claim session.
+            owner: The caller's authenticated username, if any.
+            released_by: Who released it (default: the claim's agent name).
+            statement: What the holder says about the board it leaves
+                (#84 §2); None is a statement with functional ``unknown``
+                and no text, as an older client's plain release is.
+
+        Returns:
+            The claim as stored now: released, with the statement and the
+            state labctl last recorded for the board (``release_observed``,
+            see :meth:`observed_state`; nothing is probed), all written in
+            the one UPDATE that releases it.
+
+        Raises:
+            ClaimNotFoundError: no active claim (or it ended meanwhile).
+            NotClaimantError: someone else holds it.
+            InvalidReleaseStatementError: ``statement`` was changed after
+                it was built and is no longer valid; nothing is released.
+        """
+        # Re-run the checks: a ReleaseStatement is validated when built, but
+        # its fingerprint dict could have been changed since.
+        statement = replace(statement) if statement is not None else ReleaseStatement()
         claim = self.get_active_claim(sbc_name)
         if claim is None:
             raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
@@ -2135,16 +2461,41 @@ class ResourceManager:
             raise NotClaimantError(
                 f"Claim on '{sbc_name}' is held by a different session"
             )
-        self.db.execute_modify(
+        sbc = self.get_sbc(claim.sbc_id)
+        observed = self.observed_state(sbc, since=claim.acquired_at) if sbc else None
+        # Conditional on the claim still being open: a sweep that expired it
+        # meanwhile ended it without a statement, and that stands.
+        released = self.db.execute_modify(
             """
             UPDATE claims
-            SET released_at = CURRENT_TIMESTAMP,
+            SET released_at = ?,
                 release_reason = ?,
-                released_by = ?
-            WHERE id = ?
+                released_by = ?,
+                release_summary = ?,
+                release_functional_state = ?,
+                release_functional = ?,
+                release_fingerprint = ?,
+                release_observed = ?
+            WHERE id = ? AND released_at IS NULL
             """,
-            (ReleaseReason.RELEASED.value, released_by or claim.agent_name, claim.id),
+            (
+                self._fmt_ts(timeutil.now()),
+                ReleaseReason.RELEASED.value,
+                released_by or claim.agent_name,
+                statement.summary,
+                statement.functional_state,
+                statement.functional,
+                (
+                    fingerprint_json(statement.fingerprint)
+                    if statement.fingerprint
+                    else None
+                ),
+                json.dumps(observed, separators=(",", ":")) if observed else None,
+                claim.id,
+            ),
         )
+        if not released:
+            raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
         self._audit_log(
             "release",
             "sbc",
@@ -2166,16 +2517,22 @@ class ResourceManager:
         claim = self.get_active_claim(sbc_name)
         if claim is None:
             raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
-        self.db.execute_modify(
+        if not self.db.execute_modify(
             """
             UPDATE claims
-            SET released_at = CURRENT_TIMESTAMP,
+            SET released_at = ?,
                 release_reason = ?,
                 released_by = ?
-            WHERE id = ?
+            WHERE id = ? AND released_at IS NULL
             """,
-            (ReleaseReason.FORCE_RELEASED.value, released_by, claim.id),
-        )
+            (
+                self._fmt_ts(timeutil.now()),
+                ReleaseReason.FORCE_RELEASED.value,
+                released_by,
+                claim.id,
+            ),
+        ):  # released meanwhile (its holder, a sweep): nothing to force
+            raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
         self._audit_log(
             "force_release",
             "sbc",
@@ -2678,6 +3035,618 @@ class ResourceManager:
         if claim.released_at is None:
             self._load_pending_requests(claim)
         return claim
+
+    # --- Device custody (#84, #85) ---
+
+    def observed_state(self, sbc: SBC, since: Optional[datetime] = None) -> dict:
+        """What labctl last recorded about ``sbc``'s hardware, without
+        probing anything (#84 §2): stored with a release statement.
+
+        Args:
+            sbc: The board (with its SDWire loaded, as get_sbc gives it).
+            since: Start of the claim; ``image_flashed`` looks no earlier.
+
+        Returns:
+            ``{"power", "relays", "sdwire", "image_flashed"}``:
+
+            - ``power``: ``{"state": on|off|unknown, "at", "source":
+              action|monitor}`` from the newer of the latest power action
+              recorded on the board (shared-outlet echoes included; one
+              that failed or was interrupted leaves ``unknown``) and the
+              monitor's last observation; None if neither.
+            - ``relays``: each binding of the board with its channel's last
+              written state (``[]`` without bindings).
+            - ``sdwire``: None without an SDWire; else its name and the
+              position the latest recorded switch, flash or file update
+              left the card in (on any board now sharing the device, since
+              that board was given it), None if none is on record or the
+              latest switch failed.
+            - ``image_flashed``: the latest successful flash of the board
+              since ``since``: image name and sha256 (None: the activity
+              log doesn't record one), else None.
+        """
+        return {
+            "power": self._observed_power(sbc),
+            "relays": self._observed_relays(sbc),
+            "sdwire": self._observed_sdwire(sbc),
+            "image_flashed": self._observed_flash(sbc, since),
+        }
+
+    _ON_BOARD = "(entity_id = ? OR (entity_id IS NULL AND entity_name = ?))"
+
+    def _latest_board_event(
+        self,
+        sbc_id: int,
+        sbc_name: str,
+        actions: Iterable[str],
+        extra: str = "",
+        extra_params: tuple = (),
+    ):
+        """The latest non-refused event of these actions on a board."""
+        actions = list(actions)
+        return self.db.execute_one(
+            "SELECT action, result, logged_at, details FROM audit_log"
+            f" WHERE entity_type = 'sbc' AND {self._ON_BOARD}"
+            f" AND action IN ({', '.join('?' * len(actions))})"
+            f" AND result != 'forbidden' {extra}"
+            " ORDER BY logged_at DESC, id DESC LIMIT 1",
+            (sbc_id, sbc_name, *actions, *extra_params),
+        )
+
+    def _observed_power(self, sbc: SBC) -> Optional[dict]:
+        row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)
+        action = None
+        if row is not None:
+            action = {
+                "state": (
+                    _POWER_AFTER[row["action"]] if row["result"] == "ok" else "unknown"
+                ),
+                "at": timeutil.from_db(row["logged_at"]),
+                "source": "action",
+            }
+        monitor = None
+        monitor_at = timeutil.from_db(sbc.last_power_at)
+        if sbc.last_power_state and monitor_at is not None:
+            state = sbc.last_power_state.lower()
+            monitor = {
+                "state": state if state in ("on", "off") else "unknown",
+                "at": monitor_at,
+                "source": "monitor",
+            }
+        # On a tie (the monitor's time is to the second) the action wins:
+        # it is what someone did, the observation may predate it.
+        candidates = [c for c in (action, monitor) if c is not None]
+        if not candidates:
+            return None
+        newest = max(candidates, key=lambda c: (c["at"], c["source"] == "action"))
+        return {**newest, "at": timeutil.iso(newest["at"])}
+
+    def _observed_relays(self, sbc: SBC) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT b.purpose, a.name AS actuator, c.channel_index, c.last_state"
+            " FROM bindings b"
+            " JOIN actuator_channels c ON c.id = b.actuator_channel_id"
+            " JOIN actuators a ON a.id = c.actuator_id"
+            " WHERE b.sbc_id = ? ORDER BY b.purpose",
+            (sbc.id,),
+        )
+        return [
+            {
+                "purpose": r["purpose"],
+                "actuator": r["actuator"],
+                "channel": r["channel_index"],
+                "state": r["last_state"],
+            }
+            for r in rows
+        ]
+
+    def _observed_sdwire(self, sbc: SBC) -> Optional[dict]:
+        if sbc.sdwire is None:
+            return None
+        # The mux is one physical switch: a board sharing the device moves
+        # it for this one too. Each board's events count only since it was
+        # given the device (its latest SDWire assignment on record).
+        boards = self.db.execute(
+            "SELECT s.id, s.name FROM sdwire_assignments a"
+            " JOIN sbcs s ON s.id = a.sbc_id WHERE a.sdwire_device_id = ?",
+            (sbc.sdwire.id,),
+        )
+        latest = None
+        switches = ", ".join(f"'{a}'" for a in _SDWIRE_SWITCHES)
+        for board in boards:
+            row = self._latest_board_event(
+                board["id"],
+                board["name"],
+                _SDWIRE_AFTER,
+                extra=(
+                    # A failed flash or update doesn't move the card; only a
+                    # failed switch leaves its position unknown.
+                    f"AND (result = 'ok' OR action IN ({switches}))"
+                    " AND logged_at > COALESCE((SELECT MAX(logged_at) FROM"
+                    " audit_log WHERE action = 'assign' AND entity_type = 'sdwire'"
+                    " AND entity_name = ?), '')"
+                ),
+                extra_params=(board["name"],),
+            )
+            if row is None:
+                continue
+            at = timeutil.from_db(row["logged_at"])
+            if latest is None or at > latest[0]:
+                latest = (at, row)
+        if latest is None:
+            return {"device": sbc.sdwire.name, "position": None, "at": None}
+        at, row = latest
+        return {
+            "device": sbc.sdwire.name,
+            "position": _SDWIRE_AFTER[row["action"]] if row["result"] == "ok" else None,
+            "at": timeutil.iso(at),
+        }
+
+    def _observed_flash(self, sbc: SBC, since: Optional[datetime]) -> Optional[dict]:
+        extra, params = "AND result = 'ok'", ()
+        if since is not None:
+            # logged_at is to the millisecond: compare at that precision.
+            extra += " AND logged_at >= ?"
+            params = (timeutil.to_db_ms(since),)
+        row = self._latest_board_event(sbc.id, sbc.name, ["flash_image"], extra, params)
+        if row is None:
+            return None
+        details = _json_details(row["details"])
+        return {
+            "image": details.get("image"),
+            "sha256": details.get("sha256"),
+            "at": timeutil.db_iso(row["logged_at"]),
+        }
+
+    @staticmethod
+    def _claim_end(claim: Claim, now: datetime) -> Optional[datetime]:
+        """When ``claim`` stopped holding the board, None while it holds it.
+
+        A claim that ran out ended at its deadline, not when a sweep got to
+        it (``released_at`` of an expired or session-lost claim is the
+        sweep's time, which may be much later): activity in between was not
+        under it. One past its deadline but not swept yet has ended too.
+        """
+        ends = []
+        if claim.released_at is not None:
+            ends.append(claim.released_at)
+        if claim.expires_at is not None and (
+            claim.released_at is not None or claim.expires_at < now
+        ):
+            ends.append(claim.expires_at)
+        return min(ends) if ends else None
+
+    @staticmethod
+    def _claim_ended(claim: Claim, end: Optional[datetime]) -> str:
+        """How ``claim`` ended: a ReleaseReason value, ``expired`` (past its
+        deadline, not swept yet) or ``active``."""
+        if claim.released_at is not None:
+            # An unrecognized reason is shown as an end without a statement.
+            return (claim.release_reason or ReleaseReason.EXPIRED).value
+        return "active" if end is None else ReleaseReason.EXPIRED.value
+
+    @staticmethod
+    def _parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
+        if since is None:
+            return None
+        if isinstance(since, datetime):
+            return timeutil.from_db(since)
+        if isinstance(since, str):
+            parsed = timeutil.from_db(since)
+            if parsed is not None:
+                return parsed
+        raise ValueError(f"since: not a timestamp: {since!r}")
+
+    def _board_claims(self, sbc_id: int) -> list[Claim]:
+        rows = self.db.execute(
+            """
+            SELECT c.*, s.name AS sbc_name
+            FROM claims c JOIN sbcs s ON s.id = c.sbc_id
+            WHERE c.sbc_id = ?
+            ORDER BY c.id
+            """,
+            (sbc_id,),
+        )
+        return [Claim.from_row(r) for r in rows]
+
+    def _custody_board_map(self, sbc: SBC, sharers: list[str]):
+        """What :meth:`_custody_row_boards` needs to place an activity row
+        on ``sbc`` or one of its ``sharers``, from the current
+        configuration (a row about a plug or binding since moved is placed
+        where it is now)."""
+        names = {sbc.name, *sharers}
+        ids: dict[int, str] = {sbc.id: sbc.name}
+        for name in sharers:
+            other = self.get_sbc_by_name(name)
+            if other is not None:
+                ids[other.id] = name
+        ports: dict[int, str] = {}
+        if ids:
+            marks = ", ".join("?" * len(ids))
+            for r in self.db.execute(
+                f"SELECT id, sbc_id FROM serial_ports WHERE sbc_id IN ({marks})",
+                tuple(ids),
+            ):
+                ports[r["id"]] = ids[r["sbc_id"]]
+        # Relay channels: the channels bound to these boards and the
+        # same-index channels of other records for the same relay board.
+        channels: dict[int, set[str]] = {}
+        for binding in self.list_bindings():
+            if binding.sbc_name not in names:
+                continue
+            for cid in self.channels_on_same_device({binding.actuator_channel_id}):
+                channels.setdefault(cid, set()).add(binding.sbc_name)
+        actuators: dict[int, set[str]] = {}
+        if channels:
+            marks = ", ".join("?" * len(channels))
+            for r in self.db.execute(
+                f"SELECT id, actuator_id FROM actuator_channels WHERE id IN ({marks})",
+                tuple(channels),
+            ):
+                actuators.setdefault(r["actuator_id"], set()).update(channels[r["id"]])
+        return names, ids, ports, channels, actuators
+
+    @staticmethod
+    def _custody_row_boards(row, board_map) -> set[str]:
+        """The boards (of ``board_map``'s set) an activity row is about."""
+        names, ids, ports, channels, actuators = board_map
+        kind = row["entity_type"]
+        entity_id = row["entity_id"]
+        entity_name = row["entity_name"]
+        if kind == "sbc":
+            if entity_id is not None:
+                return {ids[entity_id]} if entity_id in ids else set()
+            return {entity_name} if entity_name in names else set()
+        if kind == "serial_port":
+            found = {entity_name} if entity_name in names else set()
+            if entity_id in ports:
+                found.add(ports[entity_id])
+            return found
+        if kind in ("power_plug", "network_address", "sdwire"):
+            return {entity_name} if entity_name in names else set()
+        if kind == "binding":
+            # "<board>:<purpose>"; a board name may itself contain ":".
+            matches = [n for n in names if (entity_name or "").startswith(f"{n}:")]
+            return {max(matches, key=len)} if matches else set()
+        if kind == "actuator_channel":
+            return set(channels.get(entity_id, ()))
+        if kind == "actuator":
+            return set(actuators.get(entity_id, ()))
+        return set()
+
+    def _custody_rows(
+        self, sbc: SBC, start: datetime
+    ) -> list[tuple[str, datetime, str, Optional[str]]]:
+        """Counted activity after ``start`` on ``sbc`` or hardware it
+        shares (#84 §3): (actor, logged at, label, via) per row, oldest
+        first, ``via`` naming the board it went through when not ``sbc``.
+
+        A row with ``details.via`` naming one of these boards is the echo
+        of a shared-outlet action recorded on each board on the outlet
+        (actuators.runtime._run_on_outlet): its origin row is counted, so
+        the echo is dropped, or one physical action would count twice.
+        """
+        sharers = self.sbcs_sharing_hardware_with(sbc.name)
+        board_map = self._custody_board_map(sbc, sharers)
+        names = board_map[0]
+        actions = sorted({action for action, _ in CUSTODY_ACTIONS})
+        rows = self.db.execute(
+            "SELECT action, entity_type, entity_id, entity_name, details,"
+            " logged_at, actor FROM audit_log"
+            # To the second first (cheap, indexed, any stored layout), then
+            # exactly in Python.
+            " WHERE logged_at >= ? AND result != 'forbidden'"
+            f" AND action IN ({', '.join('?' * len(actions))})"
+            " ORDER BY logged_at, id",
+            (timeutil.to_db_s(start), *actions),
+        )
+        counted = []
+        for row in rows:
+            label = CUSTODY_ACTIONS.get((row["action"], row["entity_type"]))
+            if label is None:
+                continue
+            at = timeutil.from_db(row["logged_at"])
+            # Logged to the millisecond, so an action in the same
+            # millisecond as the start (a release) sorts before it.
+            if at is None or at <= start:
+                continue
+            boards = self._custody_row_boards(row, board_map)
+            if not boards:
+                continue
+            via = _json_details(row["details"]).get("via")
+            if isinstance(via, str) and via in names:
+                continue
+            if sbc.name in boards:
+                via = via if isinstance(via, str) else None
+            else:
+                via = min(boards)
+            counted.append((row["actor"] or "internal", at, label, via))
+        return counted
+
+    @staticmethod
+    def _under_claim(actor: str, at: datetime, claim: Claim, now: datetime) -> bool:
+        """Whether an action by ``actor`` at ``at`` was made under
+        ``claim``: by its holder, between its start and its end."""
+        if claim.acquired_at is None:
+            return False
+        end = ResourceManager._claim_end(claim, now) or now
+        # ``at`` is to the millisecond; compare the start at that precision.
+        return _to_ms(claim.acquired_at) <= at <= end and actor_holds_claim(
+            actor, claim
+        )
+
+    def get_custody(
+        self,
+        sbc_name: str,
+        custody_id: str,
+        since: Union[str, datetime, None] = None,
+        full: bool = False,
+        *,
+        retention_days: int = ACTIVITY_RETENTION_DAYS,
+    ) -> dict:
+        """What labctl recorded about ``sbc_name`` since ``custody_id``'s
+        last claim on it ended (#84 §3, §5): the custody block that
+        ``claim_sbc`` returns and ``get_custody`` / ``labctl custody`` /
+        ``GET /api/claims/<sbc>/custody`` show.
+
+        Only activity that went through labctl is recorded: not changes
+        over SSH to the board's own OS, direct connections to ser2net, or
+        anything done at the bench. So "no activity" means none on record,
+        never that the board is unchanged: compare the last fingerprint
+        with the board before relying on what you remember.
+
+        Definitions:
+            - own claims: this board's claims with this ``custody_id``.
+            - baseline: when the most recent ended own claim ended (a claim
+              that ran out ended at its deadline), or ``since``.
+            - horizon: now - min(``retention_days``,
+              ACTIVITY_RETENTION_DAYS) days; older history may be pruned.
+              ``history_complete`` = a baseline at or after it.
+            - ``holders_since``: other custody ids' claims on the board
+              that held it after the baseline (the horizon without one),
+              including one holding it now; newest first.
+            - ``actions_since``: CUSTODY_ACTIONS rows (not refused) after
+              then on the board or on hardware it shares, not made under
+              an own claim (dropped: the caller's own work) or a listed
+              holder's claim (that holder's), counted per (actor, via).
+              An action by the caller between claims counts: labctl can't
+              tie an unclaimed action to a custody id.
+            - ``activity_since_your_release`` = any holder, any action, or
+              incomplete history.
+            - ``last_fingerprint``: of the board's most recent release.
+            - ``warning``: when the board's most recent ended claim (anyone's)
+              ended without a statement or was released as not functional.
+
+        Args:
+            sbc_name: The board.
+            custody_id: The custody identity to report for.
+            since: An ISO-8601 timestamp (with an offset, or UTC) or a
+                datetime to use as the baseline instead.
+            full: Everything, untruncated (False: the compact block).
+            retention_days: ``claims.auto_prune_released_after_days``:
+                released claims older than this are gone.
+
+        Returns:
+            The block. Compact without activity:
+            ``{"activity_since_your_release": false, "baseline",
+            "history_complete": true}`` (+ ``warning``). Compact with
+            activity adds ``holders_since`` (at most 5; ``holders_more``),
+            ``actions_since`` (``actions_more``) and ``last_fingerprint``,
+            texts shortened, within CUSTODY_COMPACT_MAX_BYTES. Full has
+            every key (``warning`` when it applies), all holders (each
+            released one with its ``observed`` state) and all actions.
+
+        Raises:
+            UnknownSBCError: no such board.
+            InvalidCustodyIdError: ``custody_id`` invalid or blank.
+            ValueError: ``since`` is not a timestamp.
+        """
+        custody = validate_custody_id(custody_id)
+        if custody is None:
+            raise InvalidCustodyIdError("custody_id is required")
+        since_at = self._parse_since(since)
+        sbc = self.get_sbc_by_name(sbc_name)
+        if sbc is None:
+            raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
+        now = timeutil.now()
+        horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+
+        claims = self._board_claims(sbc.id)
+        ends = {c.id: self._claim_end(c, now) for c in claims}
+        own = [c for c in claims if c.custody_id == custody]
+        if since_at is not None:
+            baseline = since_at
+        else:
+            baseline = max(
+                (ends[c.id] for c in own if ends[c.id] is not None), default=None
+            )
+        start = baseline if baseline is not None else horizon
+        history_complete = baseline is not None and baseline >= horizon
+
+        holders = [
+            c
+            for c in claims
+            if c.custody_id != custody and (ends[c.id] is None or ends[c.id] > start)
+        ]
+        holders.sort(key=lambda c: (c.acquired_at or now, c.id or 0), reverse=True)
+
+        counts: dict[tuple[str, Optional[str]], dict[str, int]] = {}
+        for actor, at, label, via in self._custody_rows(sbc, start):
+            if any(self._under_claim(actor, at, c, now) for c in own):
+                continue
+            if any(self._under_claim(actor, at, c, now) for c in holders):
+                continue
+            group = counts.setdefault((actor, via), {})
+            group[label] = group.get(label, 0) + 1
+        actions = [
+            {
+                "actor": actor,
+                "counts": dict(sorted(group.items())),
+                **({"via": via} if via is not None else {}),
+            }
+            for (actor, via), group in sorted(
+                counts.items(),
+                key=lambda kv: (kv[0][0], kv[0][1] is not None, kv[0][1] or ""),
+            )
+        ]
+
+        activity = bool(holders) or bool(actions) or not history_complete
+
+        ended = [c for c in claims if ends[c.id] is not None]
+        last_ended = max(ended, key=lambda c: (ends[c.id], c.id), default=None)
+        released = [c for c in claims if c.has_statement]
+        last_released = max(released, key=lambda c: (c.released_at, c.id), default=None)
+        fingerprint = last_released.release_fingerprint if last_released else None
+
+        head = {
+            "activity_since_your_release": activity,
+            "baseline": timeutil.iso(baseline),
+            "history_complete": history_complete,
+        }
+        if full:
+            block = dict(head)
+            warning = self._custody_warning(last_ended, ends, 1.0, compact=False)
+            if warning:
+                block["warning"] = warning
+            block["holders_since"] = [
+                self._holder_entry(c, ends[c.id], None, observed=True) for c in holders
+            ]
+            block["actions_since"] = actions
+            block["last_fingerprint"] = fingerprint
+            return block
+        if not activity:
+            warning = self._custody_warning(last_ended, ends, 1.0, compact=True)
+            return {**head, "warning": warning} if warning else head
+        return self._compact_custody(
+            head, last_ended, ends, holders, actions, fingerprint
+        )
+
+    @staticmethod
+    def _custody_warning(
+        claim: Optional[Claim], ends: dict, scale: float, *, compact: bool
+    ) -> Optional[str]:
+        """The warning about the board's most recent ended claim, if any;
+        in compact, the agent name is capped like a holder's."""
+        if claim is None:
+            return None
+        caps = _scaled_caps(scale, compact=compact)
+        agent = _truncate(claim.agent_name, caps["agent_name"])
+        if not claim.has_statement:
+            reason = ResourceManager._claim_ended(claim, ends[claim.id])
+            return f"last holder {agent} " + CUSTODY_NO_STATEMENT_NOTE.format(
+                reason=reason
+            )
+        if claim.release_functional != "no":
+            return None
+        text = f"last holder {agent} released it as not functional"
+        state = claim.release_functional_state
+        if state:
+            cap = (
+                _WARNING_STATE_CHARS
+                if scale >= 1.0
+                else int(_WARNING_STATE_CHARS * scale)
+            )
+            text += f": {_truncate(state, cap)}"
+        return text
+
+    def _holder_entry(
+        self,
+        claim: Claim,
+        end: Optional[datetime],
+        caps: Optional[dict],
+        *,
+        observed: bool,
+    ) -> dict:
+        """One ``holders_since`` entry; ``caps`` shortens its texts
+        (None: untruncated)."""
+        caps = caps or {}
+        ended = self._claim_ended(claim, end)
+        entry = {
+            "agent_name": _truncate(claim.agent_name, caps.get("agent_name")),
+            "custody_id": _truncate(claim.custody_id, caps.get("custody_id")),
+            "reason": _truncate(claim.reason, caps.get("reason")),
+            "acquired_at": timeutil.iso(claim.acquired_at),
+            "ended_at": timeutil.iso(end),
+            "ended": ended,
+        }
+        statement = claim.statement_dict(include_fingerprint=False)
+        if statement is not None:
+            statement["summary"] = _truncate(statement["summary"], caps.get("summary"))
+            statement["functional_state"] = _truncate(
+                statement["functional_state"], caps.get("functional_state")
+            )
+        entry["statement"] = statement
+        if statement is None and ended != "active":
+            entry["note"] = CUSTODY_NO_STATEMENT_NOTE.format(reason=ended)
+        if observed and claim.has_statement:
+            entry["observed"] = claim.release_observed
+        return entry
+
+    def _compact_custody(
+        self,
+        head: dict,
+        last_ended: Optional[Claim],
+        ends: dict,
+        holders: list[Claim],
+        actions: list[dict],
+        fingerprint: Optional[dict],
+    ) -> dict:
+        """The compact block with activity, fitted to
+        CUSTODY_COMPACT_MAX_BYTES (#84 §3): at most 5 holders, texts
+        shortened; then, while it is too big, holders dropped from the
+        oldest (one kept), actors from the end (one kept), the fingerprint
+        replaced by its key count, the newest holder's observed state left
+        out, and finally every text shortened in steps down to "…"."""
+        n_holders = min(len(holders), CUSTODY_COMPACT_MAX_HOLDERS)
+        n_actions = len(actions)
+        collapse = False
+        observed = True
+
+        def build(scale: float) -> dict:
+            caps = _scaled_caps(scale, compact=True)
+            block = dict(head)
+            warning = self._custody_warning(last_ended, ends, scale, compact=True)
+            if warning:
+                block["warning"] = warning
+            block["holders_since"] = [
+                self._holder_entry(c, ends[c.id], caps, observed=observed and i == 0)
+                for i, c in enumerate(holders[:n_holders])
+            ]
+            if len(holders) > n_holders:
+                block["holders_more"] = f"+{len(holders) - n_holders} more: get_custody"
+            block["actions_since"] = [
+                _compact_action(a, caps, scale) for a in actions[:n_actions]
+            ]
+            if len(actions) > n_actions:
+                block["actions_more"] = f"+{len(actions) - n_actions} more: get_custody"
+            block["last_fingerprint"] = (
+                f"{len(fingerprint)} keys: get_custody"
+                if collapse and fingerprint
+                else fingerprint
+            )
+            return block
+
+        def fits(block: dict) -> bool:
+            return _compact_size(block) <= CUSTODY_COMPACT_MAX_BYTES
+
+        block = build(1.0)
+        while not fits(block) and n_holders > 1:
+            n_holders -= 1
+            block = build(1.0)
+        while not fits(block) and n_actions > 1:
+            n_actions -= 1
+            block = build(1.0)
+        if not fits(block) and fingerprint:
+            collapse = True
+            block = build(1.0)
+        if not fits(block):
+            observed = False
+            block = build(1.0)
+        for scale in _COMPACT_SCALES[1:]:
+            if fits(block):
+                break
+            block = build(scale)
+        return block
 
     # --- Actuator Operations ---
 

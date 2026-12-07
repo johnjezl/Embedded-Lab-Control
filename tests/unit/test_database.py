@@ -1003,3 +1003,230 @@ class TestConcurrency:
             db._init_lock.release()
         finally:
             db._init_lock.release()
+
+
+class TestMigrationV16:
+    """v16 (#84): custody identity and release statements on claims,
+    backfilled so existing history keeps continuity under the default
+    rule."""
+
+    COLUMNS = (
+        "custody_id",
+        "release_summary",
+        "release_functional_state",
+        "release_functional",
+        "release_fingerprint",
+        "release_observed",
+    )
+
+    # session_id, kind, owner, released_at, release_reason
+    V15_CLAIMS = [
+        ("mcp-stdio:10-1", "mcp-stdio", None, "2026-11-01 00:00:00", "released"),
+        ("mcp-http:11-1:alice", "mcp-http", "alice", "2026-11-02 00:00:00", "expired"),
+        ("mcp-http:12-1", "mcp-http", None, "2026-11-03 00:00:00", "session-lost"),
+        ("cli-john@lab", "cli", None, "2026-11-04 00:00:00", "released"),
+        ("web:bob", "web", "bob", "2026-11-05 00:00:00", "force-released"),
+        ("web:anonymous", "web", None, "2026-11-06 00:00:00", "released"),
+        ("cli-weird", "cli", None, None, None),  # active, odd session ID
+    ]
+
+    def _claims_columns(self, path):
+        conn = sqlite3.connect(path)
+        try:
+            return [r[1] for r in conn.execute("PRAGMA table_info(claims)")]
+        finally:
+            conn.close()
+
+    def _indexes(self, path):
+        conn = sqlite3.connect(path)
+        try:
+            return {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    " AND tbl_name = 'claims'"
+                )
+            }
+        finally:
+            conn.close()
+
+    def _at_v15(self, path):
+        """A current database taken back to v15 (the v16 columns and index
+        dropped), with claims of every session kind."""
+        Database(path).initialize()
+        conn = sqlite3.connect(path)
+        conn.execute("DROP INDEX idx_claims_custody")
+        for column in self.COLUMNS:
+            conn.execute(f"ALTER TABLE claims DROP COLUMN {column}")
+        conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        for session, kind, owner, released_at, reason in self.V15_CLAIMS:
+            conn.execute(
+                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+                " owner, reason, duration_seconds, expires_at, released_at,"
+                " release_reason)"
+                " VALUES (1, 'a', ?, ?, ?, 'r', 60, '2999-01-01 00:00:00', ?, ?)",
+                (session, kind, owner, released_at, reason),
+            )
+        conn.execute("DELETE FROM schema_version")
+        conn.execute("INSERT INTO schema_version (version) VALUES (15)")
+        conn.commit()
+        conn.close()
+
+    def _rows(self, path):
+        conn = sqlite3.connect(path)
+        try:
+            return [
+                tuple(r)
+                for r in conn.execute(
+                    "SELECT session_id, custody_id, release_functional,"
+                    " release_summary, release_fingerprint, release_observed"
+                    " FROM claims ORDER BY id"
+                )
+            ]
+        finally:
+            conn.close()
+
+    def test_fresh_database_has_the_columns_and_index(self, tmp_path):
+        path = tmp_path / "labctl.db"
+        Database(path).initialize()
+        columns = self._claims_columns(path)
+        for column in self.COLUMNS:
+            assert column in columns
+        assert "idx_claims_custody" in self._indexes(path)
+
+    def test_v15_upgraded_with_backfill(self, tmp_path):
+        path = tmp_path / "labctl.db"
+        self._at_v15(path)
+        db = Database(path)
+        db.initialize()
+        assert self._rows(path) == [
+            ("mcp-stdio:10-1", "mcp-stdio:10-1", "unknown", None, None, None),
+            ("mcp-http:11-1:alice", "mcp-http:11-1:alice", None, None, None, None),
+            ("mcp-http:12-1", "mcp-http:12-1", None, None, None, None),
+            ("cli-john@lab", "cli:john", "unknown", None, None, None),
+            ("web:bob", "api:bob", None, None, None, None),
+            ("web:anonymous", "api:anonymous", "unknown", None, None, None),
+            ("cli-weird", "cli-weird", None, None, None, None),
+        ]
+        assert "idx_claims_custody" in self._indexes(path)
+        with db.connect() as conn:
+            version = conn.execute("SELECT MAX(version) FROM schema_version")
+            assert version.fetchone()[0] == SCHEMA_VERSION == 16
+
+    def test_backfill_gives_the_default_rule_continuity(self, tmp_path):
+        """A CLI user's pre-v16 claim is their custody under the default
+        rule, so their first claim after the upgrade has a baseline."""
+        from labctl.core import audit
+        from labctl.core.manager import ResourceManager
+
+        path = tmp_path / "labctl.db"
+        self._at_v15(path)
+        m = ResourceManager(get_database(path))
+        m.db.execute_modify(
+            "UPDATE claims SET released_at = datetime('now'),"
+            " release_reason = 'released' WHERE session_id = 'cli-weird'"
+        )
+        with audit.activity_context("cli:john", "cli"):
+            claim = m.claim_sbc("pi", "john", "cli-john@lab", "cli", 60, "r")
+        assert claim.custody_id == "cli:john"
+        block = m.get_custody("pi", "cli:john", full=True)
+        assert block["baseline"] == "2026-11-04T00:00:00.000000Z"
+
+    def test_rerun_is_a_no_op(self, tmp_path):
+        from labctl.core.database import _migrate_v16_custody
+
+        path = tmp_path / "labctl.db"
+        self._at_v15(path)
+        Database(path).initialize()
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "UPDATE claims SET custody_id = 'chosen' WHERE session_id = 'web:bob'"
+        )
+        conn.commit()
+        before = self._rows(path)
+        schema = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'claims'"
+        ).fetchone()
+        _migrate_v16_custody(conn)  # as a second process starting would
+        conn.commit()
+        assert (
+            conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'claims'"
+            ).fetchone()
+            == schema
+        )
+        conn.close()
+        assert self._rows(path) == before
+        assert self._claims_columns(path).count("custody_id") == 1
+
+    def test_database_without_a_claims_table(self, tmp_path):
+        path = tmp_path / "labctl.db"
+        Database(path).initialize()
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            DROP TABLE claim_requests;
+            DROP TABLE claims;
+            DELETE FROM schema_version;
+            INSERT INTO schema_version (version) VALUES (15);
+            """)
+        conn.commit()
+        conn.close()
+        db = Database(path)
+        db.initialize()
+        with db.connect() as conn:
+            assert (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = 'claims'"
+                ).fetchone()
+                is None
+            )
+            version = conn.execute("SELECT MAX(version) FROM schema_version")
+            assert version.fetchone()[0] == SCHEMA_VERSION
+
+    def test_hand_made_table_missing_columns(self, tmp_path):
+        """A claims table without session_kind or sbc_id: the columns are
+        added; the backfill and the index that need the missing ones are
+        skipped."""
+        path = tmp_path / "labctl.db"
+        Database(path).initialize()
+        conn = sqlite3.connect(path)
+        conn.executescript("""
+            DROP TABLE claim_requests;
+            DROP TABLE claims;
+            CREATE TABLE claims (id INTEGER PRIMARY KEY, session_id TEXT,
+                                 release_reason TEXT);
+            INSERT INTO claims (session_id, release_reason)
+                VALUES ('s', 'released');
+            DELETE FROM schema_version;
+            INSERT INTO schema_version (version) VALUES (15);
+            """)
+        conn.commit()
+        conn.close()
+        Database(path).initialize()
+        columns = self._claims_columns(path)
+        for column in self.COLUMNS:
+            assert column in columns
+        assert "idx_claims_custody" not in self._indexes(path)
+        conn = sqlite3.connect(path)
+        row = conn.execute("SELECT custody_id, release_functional FROM claims")
+        assert row.fetchone() == (None, "unknown")
+        conn.close()
+
+    def test_some_columns_already_there(self, tmp_path):
+        """Some v16 columns present (another process, a pre-release build):
+        the rest are added and only NULLs are backfilled."""
+        path = tmp_path / "labctl.db"
+        self._at_v15(path)
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE claims ADD COLUMN custody_id TEXT")
+        conn.execute(
+            "UPDATE claims SET custody_id = 'kept' WHERE session_id = 'web:bob'"
+        )
+        conn.commit()
+        conn.close()
+        Database(path).initialize()
+        rows = {r[0]: r[1] for r in self._rows(path)}
+        assert rows["web:bob"] == "kept"
+        assert rows["cli-john@lab"] == "cli:john"
+        for column in self.COLUMNS:
+            assert column in self._claims_columns(path)

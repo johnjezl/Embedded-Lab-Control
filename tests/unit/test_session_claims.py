@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from labctl.core.config import ClaimsConfig, Config
-from labctl.core.database import get_database
+from labctl.core.database import SCHEMA_VERSION, get_database
 from labctl.core.manager import ResourceManager
 from labctl.core.models import (
     ClaimActor,
@@ -86,7 +86,7 @@ class TestHoldColumn:
         m = ResourceManager(get_database(path))
         assert m.get_active_claim("pi-1").hold == "fixed"
         row = m.db.execute_one("SELECT MAX(version) AS v FROM schema_version")
-        assert row["v"] == 15
+        assert row["v"] == SCHEMA_VERSION
         indexes = {
             r["name"]
             for r in m.db.execute(
@@ -814,7 +814,9 @@ class TestMcpLapseWarning:
         clock.advance(11 * 60)
         if swept:
             manager.expire_stale_claims(grace_seconds=0)
-        clock.advance(mcp.LAPSE_NOTICE_SECONDS)
+        # A swept claim lapsed when the sweep released it (released_at is
+        # on labctl's clock since v16): a day and a second after that.
+        clock.advance(mcp.LAPSE_NOTICE_SECONDS + 1)
         assert _call(mcp, "list_claims")[1] == {}
         assert _call(mcp, "get_claim", sbc_name="pi-1")[1] == {}
 
