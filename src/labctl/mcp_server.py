@@ -49,10 +49,15 @@ class _LabctlMCPServer(MCPServer):
     """The SDK's server, registering every tool with its claim notices
     (#73, _with_claim_notices): over MCP a tool's result carries them as
     a second content block; calling the tool function directly returns
-    its own result unchanged."""
+    its own result unchanged. A tool registered with
+    ``structured_output=False`` (sdwire_cat) has no structured copy of its
+    result at all."""
 
     def add_tool(self, fn, *args, **kwargs):
-        return super().add_tool(_with_claim_notices(fn), *args, **kwargs)
+        structured = kwargs.get("structured_output") is not False
+        return super().add_tool(
+            _with_claim_notices(fn, structured=structured), *args, **kwargs
+        )
 
 
 mcp = _LabctlMCPServer(
@@ -885,14 +890,19 @@ def _claim_notices(boards: list) -> dict:
     return notices
 
 
-def _with_claim_notices(fn):
+def _with_claim_notices(fn, structured: bool = True):
     """Register ``fn`` as a tool whose result carries this call's claim
     notices (see above). With notices, the result is the tool's own text
     as the first content block (and the structured ``result``) and the
     notices, a JSON object, as the second, and also in the structured
     result as ``claim_notices`` for clients that read only that (the
     output schema doesn't forbid extra keys). Without, it is unchanged.
-    Never fails the call over them."""
+    Never fails the call over them.
+
+    ``structured=False`` is for a tool registered without structured
+    output: its result is sent once, as text, so the notices are only
+    the second content block (#79 review 7: sdwire_cat's result would
+    otherwise go out twice)."""
 
     @wraps(fn)
     def noted(*args, **kwargs):
@@ -916,7 +926,9 @@ def _with_claim_notices(fn):
                 TextContent(type="text", text=result),
                 TextContent(type="text", text=json.dumps(notices, indent=2)),
             ],
-            structured_content={"result": result, "claim_notices": notices},
+            structured_content=(
+                {"result": result, "claim_notices": notices} if structured else None
+            ),
         )
 
     return noted
@@ -1314,17 +1326,37 @@ def _sdwire_max_read_bytes(encoding: str, result_limit: int) -> int:
     return result_limit // 4 * 3
 
 
+def _binary_content_message(path: str, offset: int, length: int | None) -> str:
+    """binary_content's message: a range can cut a UTF-8 character, which
+    fails as invalid UTF-8 although the file is text."""
+    if offset == 0 and length is None:
+        return f"File is not valid UTF-8: {path}"
+    return (
+        f"Range is not valid UTF-8: {path} (the file may be text: a range "
+        "that starts or ends inside a UTF-8 character fails this way; read "
+        "it in parts with encoding='base64')"
+    )
+
+
 def _sdwire_size_error(
     message: str,
     encoding: str,
     result_limit: int,
     length: int | None,
     max_bytes: int,
+    requested_max_bytes: int | None = None,
 ) -> str:
     """sdwire_cat's size_limit_exceeded: what to do next depends on
     whether the caller already asked for a range, and on whether
-    max_bytes can still go up."""
+    max_bytes can still go up. ``requested_max_bytes`` is the caller's
+    max_bytes when it was lowered to the limit, so the message doesn't
+    quote a value the caller never sent."""
     cap = _sdwire_max_read_bytes(encoding, result_limit)
+    if requested_max_bytes is not None and requested_max_bytes != max_bytes:
+        message += (
+            f" (max_bytes {requested_max_bytes} was lowered to this server's "
+            f"limit, {max_bytes} with encoding='{encoding}')"
+        )
     if length is not None and length <= cap:
         suggestion = (
             f"Pass max_bytes={length} with this length (max_bytes can be up "
@@ -2747,7 +2779,9 @@ def sdwire_ls(
     return response
 
 
-@mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_cat"])
+# Unstructured: the SDK would otherwise send the result twice (text and
+# structured content), and mcp.max_read_mb counts one copy (#79 review 7).
+@mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_cat"], structured_output=False)
 @_with_mcp_activity
 def sdwire_cat(
     sbc_name: str,
@@ -2808,6 +2842,7 @@ def sdwire_cat(
     # Arguments are checked before the card is touched.
     result_limit = _get_config().mcp.max_read_mb << 20
     cap = _sdwire_max_read_bytes(encoding, result_limit)
+    requested_max_bytes = max_bytes
     if max_bytes is None:
         # The default never trips the limit, however low it is set. A
         # length over 1 MiB is the request: it needs no max_bytes too, up
@@ -2826,7 +2861,9 @@ def sdwire_cat(
     except SDWireArgumentError as e:
         if e.code != "size_limit_exceeded":
             return _sdwire_read_error(e.code, str(e))
-        return _sdwire_size_error(str(e), encoding, result_limit, length, max_bytes)
+        return _sdwire_size_error(
+            str(e), encoding, result_limit, length, max_bytes, requested_max_bytes
+        )
     sbc = manager.get_sbc_by_name(sbc_name)
     if not sbc:
         return _sdwire_read_error("sbc_not_found", f"SBC '{sbc_name}' not found")
@@ -2895,7 +2932,7 @@ def sdwire_cat(
     except SDWireArgumentError as e:
         if e.code == "size_limit_exceeded":
             response = _sdwire_size_error(
-                str(e), encoding, result_limit, length, max_bytes
+                str(e), encoding, result_limit, length, max_bytes, requested_max_bytes
             )
         else:
             response = _sdwire_read_error(e.code, str(e))
@@ -2903,7 +2940,7 @@ def sdwire_cat(
         if str(e) == "binary_content":
             response = _sdwire_read_error(
                 "binary_content",
-                f"File is not valid UTF-8: {path}",
+                _binary_content_message(path, offset, length),
                 suggestion="Retry with encoding='base64'",
             )
         else:
@@ -2923,12 +2960,18 @@ def sdwire_cat(
     except OSError as e:  # e.g. EIO from the card reader
         response = _sdwire_read_error("read_failed", f"Read failed: {path}: {e}")
     finally:
-        if host_switched:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
-        keepalive.stop()
+        # stop() runs even when the switch back raises something other
+        # than RuntimeError (a USBError from the sdwire library): left
+        # running, the keepalive would renew the claim until the server
+        # stopped (#79 review 6).
+        try:
+            if host_switched:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            keepalive.stop()
 
     if cleanup_error:
         return _sdwire_read_error(
@@ -2969,6 +3012,9 @@ def sdwire_hash(
     ("algorithm_unavailable": the host's
     Python can't compute it, e.g. md5 in FIPS mode; use sha256). Your
     claim on the board is kept alive while it runs.
+    Like every tool here it holds the server's hardware lock, so other
+    tool calls wait until it finishes: a multi-GB file over a slow reader
+    takes minutes (hash a range with offset/length to keep it short).
 
     Args:
         sbc_name: Name of the SBC with an assigned SDWire device
@@ -3057,12 +3103,18 @@ def sdwire_hash(
     except OSError as e:  # e.g. EIO from the card reader
         response = _sdwire_read_error("read_failed", f"Read failed: {path}: {e}")
     finally:
-        if host_switched:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
-        keepalive.stop()
+        # stop() runs even when the switch back raises something other
+        # than RuntimeError (a USBError from the sdwire library): left
+        # running, the keepalive would renew the claim until the server
+        # stopped (#79 review 6).
+        try:
+            if host_switched:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            keepalive.stop()
 
     if cleanup_error:
         return _sdwire_read_error(

@@ -1444,7 +1444,8 @@ class TestRangeReadAndHash:
 
     def test_growth_after_stat_counts_from_offset(self, card):
         # The file grew between the stat and the read: the message counts
-        # the bytes from the offset, not the offset plus them.
+        # the bytes from the offset, not the offset plus them, and gives
+        # the size as read, not max_bytes + 1 (#79 review 7).
         ctrl, root = card
         (root / "f.bin").write_bytes(b"0123")  # 4 at stat time
         real_open = ctrl._open_regular_file
@@ -1456,7 +1457,11 @@ class TestRangeReadAndHash:
 
         with patch.object(ctrl, "_open_regular_file", open_then_grow):
             with pytest.raises(
-                ValueError, match=r"offset 2 exceeds max_bytes \(5 > 4\)"
+                ValueError,
+                match=(
+                    r"offset 2 exceeds max_bytes \(98 > 4\) "
+                    r"\(it grew while being read\)"
+                ),
             ):
                 ctrl.read_file(partition=1, path="/f.bin", max_bytes=4, offset=2)
 
@@ -1626,6 +1631,30 @@ class TestRangeReadAndHash:
 
         assert result["digest"] == hashlib.sha256(data[7:3008]).hexdigest()
         assert result["bytes_hashed"] == 3001
+
+    def test_range_of_growing_file_reads_up_to_length(self, card):
+        # Grew between the stat and the read: the range isn't cut at the
+        # old end (#79 review 6).
+        ctrl, root = card
+        target = root / "f.log"
+        target.write_bytes(b"a" * 10)
+        real_open = open
+
+        def open_after_growth(path, *args, **kwargs):
+            if str(path).endswith("f.log"):
+                with real_open(path, "ab") as f:
+                    f.write(b"b" * 10)
+            return real_open(path, *args, **kwargs)
+
+        with patch("builtins.open", open_after_growth):
+            result = ctrl.read_file(
+                partition=1, path="/f.log", encoding="text", offset=10, length=8
+            )
+
+        assert result["content"] == "b" * 8
+        assert result["bytes_read"] == 8
+        assert result["truncated"] is True
+        assert result["size"] == 20
 
     def test_hash_unchanged_file_not_flagged(self, card):
         ctrl, root = card

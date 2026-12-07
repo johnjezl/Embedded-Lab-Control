@@ -786,11 +786,16 @@ class SDWireController:
                     # Ask only for what the file holds: max_bytes and
                     # length can be far larger than the file (the CLI
                     # doesn't cap them) and read() allocates what it is
-                    # asked for. Without a length, one byte past the stat
-                    # catches a file that grew since; then read on up to
-                    # one byte past max_bytes to tell whether it still fits.
+                    # asked for. With a length, one byte past the stat
+                    # tells a file that grew since: then read on up to
+                    # length, so a range of a growing file isn't cut at
+                    # the old size (#79 review 6). Without one, the same
+                    # byte leads to reading on up to one byte past
+                    # max_bytes, to tell whether it still fits.
                     if length is not None:
-                        data = f.read(span)
+                        data = f.read(min(span + 1, length))
+                        if len(data) > span:
+                            data += f.read(length - len(data))
                     else:
                         data = f.read(span + 1)
                         if len(data) > span:
@@ -804,9 +809,16 @@ class SDWireController:
                 raise PermissionError(path) from e
 
             if len(data) > max_bytes:
-                # Grew since the stat: len(data) is max_bytes + 1, a lower
-                # bound on what is now there from the offset.
-                raise _too_big(offset, len(data), max_bytes)
+                # Grew since the stat. len(data) is only max_bytes + 1:
+                # report the size from the fstat after the read, so the
+                # message doesn't suggest raising max_bytes by one byte
+                # (#79 review 7).
+                grown = max(stat_result.st_size - offset, len(data))
+                raise SDWireArgumentError(
+                    "size_limit_exceeded",
+                    f"{_too_big(offset, grown, max_bytes)} (it grew while "
+                    "being read)",
+                )
 
             metadata = _serialize_stat(stat_result, owner_mount=False)
 
