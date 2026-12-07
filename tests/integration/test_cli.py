@@ -2774,8 +2774,24 @@ class TestSdwireLargeFiles:
         with patch("labctl.cli._sdwire_read_keepalive", keepalive):
             result = self._run(runner, command)
 
-        assert result.exit_code != 0
+        assert result.exit_code == 1
+        # Reported as a failed restore, not a traceback (#79 review 8).
+        assert "Failed to restore SD card to DUT mode" in result.output
         keepalive.return_value.stop.assert_called_once()
+
+    @pytest.mark.parametrize("command", ["cat", "hash"])
+    def test_warns_when_card_not_readable_then_reads(self, runner, ctrl, command):
+        # Without the sudo dd rule the probe can miss a card that reads
+        # fine: warn, then read anyway (#79 review 8).
+        ctrl.wait_for_host.return_value = None
+        ctrl.read_file.return_value = {"content": "x"}
+        ctrl.hash_file.return_value = {"digest": "00"}
+
+        result = self._run(runner, command)
+
+        assert result.exit_code == 0, result.output
+        assert "not readable on the host within 10 s" in result.output
+        ctrl.switch_to_dut.assert_called_once()
 
     @pytest.mark.parametrize(
         "args, expected",

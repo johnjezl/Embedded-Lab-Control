@@ -16,12 +16,12 @@
 
 ## Last Session
 
-- **Date**: 2026-11-17, review rounds 5 to 7 on 2026-12-06
-- **Branch**: `feat/sdwire-large-files-78` (#78), PR #79 open (seven
+- **Date**: 2026-11-17, review rounds 5 to 8 on 2026-12-06
+- **Branch**: `feat/sdwire-large-files-78` (#78), PR #79 open (eight
   review rounds fixed); review follow-ups filed as #80 (shared SD read
   round trip), #81 (CLI `--length` needs `--max-bytes`), #89 (switch
-  OSErrors reported as `Read failed`) and #90 (python-kasa 0.13 breaks
-  the Kasa strip tests)
+  OSErrors reported as `Read failed`), #90 (python-kasa 0.13 breaks
+  the Kasa strip tests) and #91 (sdwire_hash holds the hardware lock)
 - **Completed**:
   - #78: `sdwire_cat` `offset`/`length` (CLI `--offset`/`--length`);
     new `sdwire_hash` MCP tool and `labctl sdwire hash` (sha256, sha1,
