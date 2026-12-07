@@ -2587,3 +2587,125 @@ class TestEndSessionClaims:
         assert pj.release_reason == ReleaseReason.EXPIRED
         [pi] = manager.list_claim_history("pi")
         assert pi.release_reason == ReleaseReason.SESSION_LOST
+
+
+def _audit_context(actor):
+    from labctl.core import audit
+
+    return audit.activity_context(actor, "cli")
+
+
+class TestCustodyActivityQuery:
+    """ResourceManager._custody_activity names no index: the planner picks
+    the audit_log indexes on its own, and a database missing them still
+    answers."""
+
+    @staticmethod
+    def _populate(manager, path, rows=20_000):
+        import sqlite3
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        target = manager.create_sbc(name="target")
+        for i in range(20):
+            manager.create_sbc(name=f"b{i:02d}")
+        now = timeutil.now()
+        data = []
+        for i in range(rows):
+            offset = i % 20
+            data.append(
+                (
+                    "power_cycle",
+                    "sbc",
+                    target.id + 1 + offset,
+                    f"b{offset:02d}",
+                    timeutil.to_db_ms(now - timedelta(seconds=i * 6)),
+                    "cli:x",
+                    "cli",
+                    "ok",
+                )
+            )
+        for i in range(rows // 4):
+            data.append(
+                (
+                    "pre_power_apply",
+                    "binding",
+                    7,
+                    f"target:strap{i % 3}",
+                    timeutil.to_db_ms(now - timedelta(seconds=i * 3)),
+                    "daemon",
+                    "daemon",
+                    "ok",
+                )
+            )
+        conn = sqlite3.connect(path)
+        conn.executemany(
+            "INSERT INTO audit_log (action, entity_type, entity_id, entity_name,"
+            " logged_at, actor, source, result) VALUES (?,?,?,?,?,?,?,?)",
+            data,
+        )
+        conn.commit()
+        conn.close()
+        manager.claim_sbc(
+            "target", "me", "s-me", "mcp-stdio", 600, "r", custody_id="me"
+        )
+        manager.release_claim("target", "s-me")
+
+    @staticmethod
+    def _custody_sql(manager, custody_id):
+        from unittest.mock import patch
+
+        captured = []
+        real = manager.db.execute
+
+        def spy(sql, params=()):
+            if "binding_ranges" in sql:
+                captured.append((sql, params))
+            return real(sql, params)
+
+        with patch.object(manager.db, "execute", side_effect=spy):
+            manager.get_custody("target", custody_id, full=True)
+        [(sql, params)] = captured
+        return sql, params
+
+    @pytest.mark.parametrize("analyze", [False, True], ids=["no-stats", "analyzed"])
+    @pytest.mark.parametrize("custody_id", ["me", "stranger"])
+    def test_plan_uses_the_indexes(self, tmp_path, analyze, custody_id):
+        import sqlite3
+
+        path = tmp_path / "big.db"
+        manager = get_manager(path)
+        self._populate(manager, path)
+        sql, params = self._custody_sql(manager, custody_id)
+        assert "INDEXED BY" not in sql
+        conn = sqlite3.connect(path)
+        if analyze:
+            conn.execute("ANALYZE")
+        plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
+        conn.close()
+        about_log = [d for d in plan if "audit_log" in d]
+        assert about_log and not any(d.startswith("SCAN audit_log") for d in plan)
+        assert any("idx_audit_log_entity_time" in d for d in about_log), plan
+        assert any("idx_audit_log_entity_name_time" in d for d in about_log), plan
+
+    def test_answers_without_the_indexes(self, tmp_path):
+        """A database whose custody indexes are gone (dropped, or a copy
+        made without them): the same answer, read the slow way."""
+        import sqlite3
+
+        path = tmp_path / "big.db"
+        manager = get_manager(path)
+        self._populate(manager, path, rows=2_000)
+        with _audit_context("cli:bob"):
+            manager.update_sbc(manager.get_sbc_by_name("target").id, description="x")
+        before = manager.get_custody("target", "me", full=True)
+        assert before["actions_since"] == [
+            {"actor": "cli:bob", "counts": {"update_sbc": 1}}
+        ]
+        conn = sqlite3.connect(path)
+        conn.execute("DROP INDEX idx_audit_log_entity_time")
+        conn.execute("DROP INDEX idx_audit_log_entity_name_time")
+        conn.commit()
+        conn.close()
+        assert manager.get_custody("target", "me", full=True) == before

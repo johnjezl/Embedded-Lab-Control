@@ -233,8 +233,16 @@ def _claim(server, manager, token=None, **arguments):
     assert result["status"] == "claimed", result
     claim = manager.get_active_claim("pi")
     assert claim.session_id.startswith("mcp-http:")
-    assert claim.custody_id.endswith(f"#{session}")
+    assert claim.custody_id.endswith(f"#{_digest(session)}")
+    assert session not in claim.custody_id
     return claim
+
+
+def _digest(transport_session: str) -> str:
+    """The HTTP custody ID's stand-in for a transport session."""
+    import hashlib
+
+    return hashlib.sha256(transport_session.encode()).hexdigest()[:16]
 
 
 def _session_lost_actors(manager) -> list:

@@ -4,6 +4,7 @@ REST API endpoints for lab controller.
 
 import threading
 import time
+from urllib.parse import parse_qs
 
 from flask import Blueprint, g, jsonify, request
 
@@ -798,33 +799,50 @@ def _json_body() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _claim_request_body() -> dict | None:
-    """The body of a claim or release request (#85), one rule for both.
+_FORM = "application/x-www-form-urlencoded"
+_MULTIPART = "multipart/form-data"
+# The fields a release statement has (#84 §2).
+_STATEMENT_FIELDS = ("summary", "functional_state", "functional", "fingerprint")
 
-    It is parsed as JSON whatever its content type (curl's ``-d`` sends
-    JSON as a form). An empty body, ``null`` or ``{}`` gives ``{}``: no
-    fields. Anything else that isn't a JSON object (a form, a JSON array,
-    text) gives None: the caller refuses it, so the fields in it (a
-    custody_id, a release statement) are never silently dropped."""
+
+def _claim_request_body(form_fields: tuple) -> tuple[dict | None, str]:
+    """The body of a claim or release request (#85), one rule for both:
+    ``(fields, "")``, or ``(None, why)`` when the request is refused.
+
+    A JSON body is read whatever its content type (curl's ``-d`` sends
+    JSON as a form). An empty body, ``null`` or ``{}`` gives no fields.
+    A form (urlencoded or multipart) that isn't JSON is not read, as
+    before #85, so it gives no fields too, unless it carries one of
+    ``form_fields`` (a custody_id, a release statement): that would be
+    silently dropped, so it is refused (``why`` ``"form"``). Anything else
+    that isn't a JSON object (a JSON array, string or number, other text)
+    is refused (``why`` ``"not_object"``)."""
+    if request.mimetype == _MULTIPART:
+        keys = set(request.form) | set(request.files)
+        return (None, "form") if keys & set(form_fields) else ({}, "")
     raw = request.get_data(cache=True).strip()
     if not raw:
-        return {}
+        return {}, ""
     data = request.get_json(force=True, silent=True)
-    if data is None:
-        return {} if raw == b"null" else None
-    return data if isinstance(data, dict) else None
+    if isinstance(data, dict):
+        return data, ""
+    if data is None and raw == b"null":
+        return {}, ""
+    if data is None and request.mimetype == _FORM:
+        keys = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+        return (None, "form") if set(keys) & set(form_fields) else ({}, "")
+    return None, "not_object"
 
 
-def _body_not_an_object(error: str, nothing_done: str):
+def _refused_body(error: str, why: str, fields: str, nothing_done: str):
     """The 400 for a body _claim_request_body refuses."""
+    if why == "form":
+        message = f"Send {fields} as JSON: a form body is not read."
+    else:
+        message = "The body must be a JSON object (or empty)."
     return (
         jsonify(
-            {
-                "error": error,
-                "field": "body",
-                "message": "The body must be a JSON object (or empty). "
-                f"{nothing_done}",
-            }
+            {"error": error, "field": "body", "message": f"{message} {nothing_done}"}
         ),
         400,
     )
@@ -843,8 +861,10 @@ def create_claim(sbc_name: str):
     the board since that identity's last claim on it ended.
 
     The body is read as JSON whatever its content type; empty, ``null``
-    or ``{}`` means the defaults. A body that isn't a JSON object is
-    ``400 invalid_request`` (``field`` ``body``) and nothing is claimed.
+    or ``{}`` means the defaults. A form body is not read (as before
+    #85: the defaults), but one carrying ``custody_id`` is refused. Those
+    and any other body that isn't a JSON object are ``400
+    invalid_request`` (``field`` ``body``), and nothing is claimed.
     """
     from labctl.actuators.runtime import ChannelBusyError
     from labctl.core.models import (
@@ -854,9 +874,11 @@ def create_claim(sbc_name: str):
         validate_custody_id,
     )
 
-    data = _claim_request_body()
+    data, why = _claim_request_body(("custody_id",))
     if data is None:
-        return _body_not_an_object("invalid_request", "Nothing was claimed.")
+        return _refused_body(
+            "invalid_request", why, "custody_id", "Nothing was claimed."
+        )
     # Checked first: an invalid custody_id claims nothing.
     try:
         custody_id = validate_custody_id(data.get("custody_id"))
@@ -995,7 +1017,9 @@ def release_claim(sbc_name: str):
     invalid_release_statement`` (with ``field``) and nothing is released;
     so is a body that isn't a JSON object (``field`` ``body``). The body
     is read as JSON whatever its content type; empty, ``null`` or ``{}``
-    releases with no statement.
+    releases with no statement. A form body is not read (as before #85:
+    it releases with no statement), unless it carries a statement field:
+    that is refused (send the statement as JSON).
     """
     from labctl.core.models import (
         ClaimNotFoundError,
@@ -1005,9 +1029,14 @@ def release_claim(sbc_name: str):
         UnknownSBCError,
     )
 
-    data = _claim_request_body()
+    data, why = _claim_request_body(_STATEMENT_FIELDS)
     if data is None:
-        return _body_not_an_object("invalid_release_statement", "Nothing was released.")
+        return _refused_body(
+            "invalid_release_statement",
+            why,
+            "the release statement",
+            "Nothing was released.",
+        )
     try:
         statement = ReleaseStatement(
             summary=data.get("summary"),

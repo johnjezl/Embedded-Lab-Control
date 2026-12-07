@@ -349,8 +349,13 @@ released) and answers with `statement` and `observed`. `GET
 (`404` unknown board, `400` `invalid_since`/`invalid_custody_id`).
 Custody shows only activity recorded through labctl. Both `POST`s read
 the body as JSON whatever its content type (so `curl -d '{...}'`
-works); an empty body, `null` or `{}` means no fields, and a body that
-isn't a JSON object is `400` (`"invalid_request"` on a claim,
+works); an empty body, `null` or `{}` means no fields. A form body
+(urlencoded or multipart) isn't read, as before #85: a claim uses its
+defaults and a release records no statement. A form carrying a field
+that would be dropped (`custody_id` on a claim; `summary`,
+`functional_state`, `functional` or `fingerprint` on a release) is
+refused: send it as JSON. That and any other body that isn't a JSON
+object is `400` (`"invalid_request"` on a claim,
 `"invalid_release_statement"` on a release, both with `field: "body"`)
 and changes nothing.
 
