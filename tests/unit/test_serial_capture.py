@@ -570,3 +570,79 @@ class TestResolveSendPacing:
             _resolve_send_pacing(None, -1, 50.0)
         with pytest.raises(SystemExit):
             _resolve_send_pacing(None, 16, 0.0)
+
+
+class TestSharedSerialEchoes:
+    """A send is also recorded on the boards with a port on the same
+    serial device (port_target's sharers), once connected and about to
+    write; a refused connection records nothing on them. Never the data."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.database import get_database
+        from labctl.core.manager import ResourceManager
+
+        return ResourceManager(get_database(tmp_path / "lab.db"))
+
+    def _ports(self, manager, port):
+        from labctl.core.models import PortType
+
+        for name, alias, tcp in (("pi-1", "a", 4100), ("pi-2", "b", port)):
+            manager.assign_serial_port(
+                manager.create_sbc(name=name).id,
+                PortType.CONSOLE,
+                "/dev/lab/shared",
+                alias=alias,
+                tcp_port=tcp,
+            )
+        manager.create_sbc(name="pi-3")  # no serial port
+        return manager.get_sbc_by_name("pi-2")
+
+    @staticmethod
+    def _rows(manager):
+        import json
+
+        rows = manager.db.execute(
+            "SELECT entity_name, result, details FROM audit_log"
+            " WHERE action = 'serial_send' ORDER BY id"
+        )
+        return [
+            (r["entity_name"], r["result"], json.loads(r["details"] or "{}"))
+            for r in rows
+        ]
+
+    def test_real_send_recorded_on_the_sharer(self, manager):
+        from labctl.serial.capture import port_target
+
+        server = RecordingTCPServer()
+        server.start()
+        try:
+            pi2 = self._ports(manager, server.port)
+            send_serial_data(
+                "localhost",
+                server.port,
+                "secret",
+                target=port_target(manager, pi2.console_port),
+            )
+        finally:
+            server.stop()
+        assert server.received == b"secret\r\n"
+        assert self._rows(manager) == [
+            ("pi-2", "ok", {"port": "b", "bytes_sent": 8}),
+            ("pi-1", "ok", {"via": "pi-2", "via_id": pi2.id}),
+        ]
+        assert "secret" not in str(manager.db.execute("SELECT * FROM audit_log"))
+
+    def test_refused_connection_records_nothing_on_sharers(self, manager):
+        from labctl.serial.capture import port_target
+
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+        s.close()
+        pi2 = self._ports(manager, dead)
+        with pytest.raises(RuntimeError, match="Cannot connect"):
+            send_serial_data(
+                "127.0.0.1", dead, "x", target=port_target(manager, pi2.console_port)
+            )
+        assert [r[:2] for r in self._rows(manager)] == [("pi-2", "error")]

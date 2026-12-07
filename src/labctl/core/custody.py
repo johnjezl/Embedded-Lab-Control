@@ -94,8 +94,9 @@ _RELAY = frozenset({"relay"})
 #:
 #: - Power and the recovery composites switch the plug outlet. (A
 #:   composite's relay press is recorded as its own binding row.)
-#: - boot_test power-cycles, reads the console, and may first deploy an
-#:   image through the SDWire.
+#: - boot_test power-cycles and may first deploy an image through the
+#:   SDWire. It only reads the console, which changes nothing on a board
+#:   sharing the serial device.
 #: - A binding verb or a raw channel write drives a relay channel.
 #:
 #: A test checks that every hardware label has an entry.
@@ -110,7 +111,7 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
     "sdwire_update": _SDWIRE,
     "flash_image": _SDWIRE,
     "serial_send": _SERIAL,
-    "boot_test": _PLUG | _SDWIRE | _SERIAL,
+    "boot_test": _PLUG | _SDWIRE,
     "actuate": _RELAY,
     "press": _RELAY,
     "release_binding": _RELAY,
@@ -570,8 +571,10 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
       the board it was done on (:func:`labctl.core.audit.record_on_sharers`;
       a raw channel write: the channel, with ``details.channel_id``). An
       echo counts on its own board only (a board that was affected has
-      its own). It is dropped while the original row counts here: ``via`` is this
-      board or still shares the hardware the action uses (the channel is
+      its own). It is dropped while the original row counts here: the
+      origin board (``details.via_id``, so a rename doesn't matter; by
+      ``via`` name for an echo without one) is this board or still shares
+      the hardware the action uses (the channel is
       still on this board's relays), so one action counts once. Once the
       hardware stops being shared (unassigned, port removed, unbound) the
       original row no longer counts here and the echo does.
@@ -607,10 +610,14 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
         via = via if isinstance(via, str) else None
         channel_id = details.get("channel_id")
         channel_id = channel_id if isinstance(channel_id, int) else None
+        # The origin board by id (it may have been renamed since), by name
+        # for an echo without one.
+        via_id = details.get("via_id")
+        origin = board_map.ids.get(via_id) if isinstance(via_id, int) else via
         if via is not None and (
             board not in boards  # another board's echo: this one has its own
-            or via == board
-            or shared(via, uses)
+            or origin == board
+            or (origin is not None and shared(origin, uses))
             or channel_id in board_map.channels
         ):
             continue

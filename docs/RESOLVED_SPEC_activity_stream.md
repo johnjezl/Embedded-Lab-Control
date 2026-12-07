@@ -355,11 +355,13 @@ hardware was actually touched (a refusal before that records nothing on
 the sharers): SDWire switches, flashes and file updates on the other
 boards assigned that SDWire; a serial send on the boards with a port on
 the same serial device; a boot test, once it power-cycles or deploys, on
-the boards sharing its outlet, SDWire or serial device; a binding's
+the boards sharing its outlet or SDWire (it only reads the console); a
+binding's
 actuate/press/release on the other boards bound to that relay channel
 (recorded there as `actuate`/`press`/`release_binding`), and a raw
 `actuator_set` on every board bound to the channel (`via` the channel,
-with `channel_id`). The echo records who was affected when it happened,
+with `channel_id`). Echoes carry `via_id`, the origin board's id, so a
+rename doesn't break the match. The echo records who was affected when it happened,
 so device custody still counts it after the hardware stops being shared
 (`custody.counted_rows`). Results: `ok`, `error`,
 `forbidden` (a claim refusal, `claim_refused`), `interrupted` (cut short,

@@ -306,23 +306,37 @@ def record_on_sharers(
     result: str,
     *,
     via: Optional[str],
-    **details: Any,
+    via_id: Optional[int] = None,
+    details: Optional[dict] = None,
+    **reserved: Any,
 ) -> None:
     """Record ``action`` (with ``result``) on each of ``boards``, the
-    boards sharing hardware another board's action touched, with
-    ``via=<that board>`` (#57). Every kind of shared hardware is recorded
-    this way when it is touched: plug outlets, SDWires, serial devices
-    and relay channels. The row says who was affected when it happened,
-    whatever the configuration is later; device custody counts it on
-    its own board (and drops it while ``via`` still shares the hardware,
-    when the original row already counts there). Call it only once the
-    hardware was touched: a refusal before that affected nobody else.
-    Never raises."""
-    for board in boards:
-        try:
-            Target(db, board).record(action, result, via=via, **details)
-        except Exception:  # noqa: BLE001 - recording must not break the action
-            logger.debug("recording %s on %r failed", action, board, exc_info=True)
+    boards sharing hardware another board's action touched (#57). Every
+    kind of shared hardware is recorded this way when it is touched: plug
+    outlets, SDWires, serial devices and relay channels. Call it only once
+    the hardware was touched: a refusal before that affected nobody else.
+
+    Each row has ``details`` (a dict) plus ``via`` (the board it was done
+    on, or what it was done through), ``via_id`` (that board's id, when
+    it is one) and the ``reserved`` keys (such as ``for`` or
+    ``channel_id``); those win over a detail of the same name, so a
+    caller's details can't collide with them. The row says who was
+    affected when it happened, whatever the configuration is later:
+    device custody counts it on its own board, and drops it while the
+    board ``via_id`` names (by name, without one) still shares the
+    hardware, when the original row already counts there.
+
+    Never raises: the hardware has already acted, and a failure to
+    record must not change the action's outcome."""
+    try:
+        merged = {**(details or {}), "via": via, "via_id": via_id, **reserved}
+        for board in boards:
+            try:
+                Target(db, board)._emit(action, result, merged)
+            except Exception:  # noqa: BLE001 - never fail a done action
+                logger.debug("recording %s on %r failed", action, board, exc_info=True)
+    except Exception:  # noqa: BLE001
+        logger.debug("recording %s on sharers failed", action, exc_info=True)
 
 
 class Target:
@@ -396,9 +410,12 @@ class Target:
         calls ``touching()`` just before it first touches the hardware.
         From then on the boards ``sharers()`` returns (default: the
         target's ``sharers``; anything with ``id`` and ``name``; this board
-        is left out) were affected too, and are
-        recorded with the same result (:func:`record_on_sharers`). A refusal
-        before that records nothing on them."""
+        is left out) were affected too, and are recorded with the same
+        result, this call's details and the error, if any (not the
+        summary), and ``for: action`` with ``sharer_action``
+        (:func:`record_on_sharers`). A refusal before that records
+        nothing on them. Recording on them never changes the outcome:
+        the value is returned, or the exception raised, as without it."""
         touched: list = []
 
         def boards() -> list:
@@ -410,20 +427,28 @@ class Target:
                 return []
 
         def emit_shared(act: str, result: str, more: dict) -> None:
-            self._emit(act, result, more)
-            if touched and self.db is not None:
-                # The sharers get the details and the error, not the summary.
-                error = {"error": more["error"]} if "error" in more else {}
+            try:
+                self._emit(act, result, more)
+            except Exception:  # noqa: BLE001 - never fail a done action
+                logger.debug("recording %s failed", act, exc_info=True)
+            if not touched or self.db is None:
+                return
+            try:
+                echo = dict(details)
+                if "error" in more and result != "ok":
+                    echo["error"] = more["error"]
                 record_on_sharers(
                     self.db,
                     boards(),
                     sharer_action or act,
                     result,
                     via=self.sbc_name,
+                    via_id=self.sbc_id if self.entity_type == "sbc" else None,
+                    details=echo,
                     **({"for": act} if sharer_action else {}),
-                    **details,
-                    **error,
                 )
+            except Exception:  # noqa: BLE001 - never fail a done action
+                logger.debug("echo of %s failed", act, exc_info=True)
 
         return self._run(
             action,

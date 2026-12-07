@@ -207,13 +207,14 @@ def _touching(fn, touched):
 
 
 def _boot_test_sharers(target) -> list:
-    """The boards sharing the hardware a boot test uses with ``target``'s
-    board: its plug outlet, SDWire and serial devices."""
+    """The boards sharing the hardware a boot test changes with
+    ``target``'s board: its plug outlet and SDWire. It only reads the
+    console, so a board sharing just the serial device isn't affected."""
     from labctl.core.manager import ResourceManager
 
     manager = ResourceManager(target.db)
     shared = manager.hardware_sharers(target.sbc_name)
-    names = sorted(shared["plug"] | shared["sdwire"] | shared["serial"])
+    names = sorted(shared["plug"] | shared["sdwire"])
     boards = (manager.get_sbc_by_name(n) for n in names)
     return [b for b in boards if b is not None]
 
@@ -243,7 +244,7 @@ def run_boot_test(
     runs (failed boots are an outcome, in the counts). Its power cycles,
     deploy and card switches are recorded by the code that does them.
     Once it first deploys or power-cycles, the boards sharing the plug
-    outlet, SDWire or serial device are affected too and get the event
+    outlet or SDWire are affected too and get the event
     with ``via=<sbc>`` (:meth:`Target.run_shared`)."""
     if target is not None:
         touched = []

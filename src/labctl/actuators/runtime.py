@@ -276,7 +276,8 @@ def _audit_actuator_event(
                 _ECHOED_VERBS[action],
                 result,
                 via=binding.sbc_name,
-                **details,
+                via_id=binding.sbc_id,
+                details=details,
             )
     except Exception as e:  # noqa: BLE001
         logger.warning(
@@ -326,8 +327,8 @@ def _audit_raw_actuator_set(
             "actuator_set",
             result,
             via=name,
+            details=details,
             channel_id=channel.id,
-            **details,
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(

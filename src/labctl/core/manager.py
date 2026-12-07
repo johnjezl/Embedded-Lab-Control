@@ -3181,22 +3181,24 @@ class ResourceManager:
         and the row may come after it (the caller's own rows there are
         under its own claim, and are dropped later).
 
-        The query is a UNION ALL of lookups on idx_audit_log_entity_time
-        (entity_type, entity_id, logged_at), one per kind of row, so it
-        reads the rows about these boards, not the lab's whole window:
+        The query is a UNION ALL of index lookups, one per kind of row,
+        each bounded by ``start`` in the index, so it reads the rows about
+        these boards in the window, not the lab's:
 
-        - ``sbc`` rows by the boards' ids, from ``start`` on; rows with no
-          entity id by name;
-        - ``serial_port`` rows by the boards' port ids (a removal, with no
-          entity id, by name), and ``actuator_channel`` rows by the
-          channel ids on this board's relays, from ``start`` on;
-        - ``power_plug``, ``network_address``, ``sdwire`` and ``binding``
-          rows by kind, filtered on the boards' names (``binding``:
-          ``<board>:`` prefixes). The index narrows these to the kind
-          only, so every row of the kind in the lab is read: they are
-          configuration changes and relay verbs (``binding`` also has the
-          ``pre_power_apply`` rows, read and dropped), far fewer than the
-          hardware actions, and pruned with the rest.
+        - on idx_audit_log_entity_time (entity_type, entity_id,
+          logged_at): ``sbc`` rows by the boards' ids (rows with no entity
+          id by name), ``serial_port`` rows by the boards' port ids (a
+          removal, with no entity id, by name), and ``actuator_channel``
+          rows by the channel ids on this board's relays;
+        - on idx_audit_log_entity_name_time (entity_type, entity_name,
+          logged_at): ``power_plug``, ``network_address`` and ``sdwire``
+          rows by the boards' names, and ``binding`` rows by their names
+          (``<board>:<purpose>``). Every board's ``pre_power_apply`` rows
+          are binding rows, as many as its power-ons, so the binding
+          names are found first: the ``binding_names`` CTE steps through
+          the distinct names in each ``<board>:`` range of the index, one
+          seek per name (MIN over the range above the last name found),
+          and the rows are then read by exact name from ``start`` on.
 
         :func:`labctl.core.custody.counted_rows` places each row exactly.
         """
@@ -3208,40 +3210,54 @@ class ResourceManager:
         def marks(values) -> str:
             return ", ".join("?" * len(values))
 
-        def lookup(kind: str, where: str, values) -> None:
+        def lookup(kind: str, where: str, values, index: str) -> None:
             actions = sorted({a for a, t in CUSTODY_ACTIONS if t == kind})
             branches.append(
                 "SELECT action, entity_type, entity_id, entity_name, details,"
-                " logged_at, actor FROM audit_log"
-                " INDEXED BY idx_audit_log_entity_time"
+                f" logged_at, actor FROM audit_log INDEXED BY {index}"
                 f" WHERE entity_type = ? AND {where} AND logged_at >= ?"
                 f" AND result != 'forbidden' AND action IN ({marks(actions)})"
             )
             params.extend([kind, *values, start_ms, *actions])
 
-        def by_id(kind: str, ids) -> None:
+        by_id = "idx_audit_log_entity_time"
+        by_name = "idx_audit_log_entity_name_time"
+        for kind, ids in (
+            ("sbc", board_map.ids),
+            ("serial_port", board_map.ports),
+            ("actuator_channel", board_map.channels),
+        ):
             if ids:
-                lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids))
-
-        by_id("sbc", board_map.ids)
-        lookup("sbc", f"entity_id IS NULL AND entity_name IN ({marks(names)})", names)
-        by_id("serial_port", board_map.ports)
-        # A removal (_audit_removal) names the board, with no entity id.
-        lookup(
-            "serial_port",
-            f"entity_id IS NULL AND entity_name IN ({marks(names)})",
-            names,
-        )
-        by_id("actuator_channel", board_map.channels)
+                lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids), by_id)
+        # A board's rows with no entity id (a removal: _audit_removal) by name.
+        for kind in ("sbc", "serial_port"):
+            where = f"entity_id IS NULL AND entity_name IN ({marks(names)})"
+            lookup(kind, where, names, by_id)
         for kind in ("power_plug", "network_address", "sdwire"):
-            lookup(kind, f"entity_name IN ({marks(names)})", names)
-        prefixes = " OR ".join(["substr(entity_name, 1, ?) = ?"] * len(names))
+            lookup(kind, f"entity_name IN ({marks(names)})", names, by_name)
         lookup(
             "binding",
-            f"({prefixes})",
-            [v for n in names for v in (len(n) + 1, f"{n}:")],
+            "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)",
+            [],
+            by_name,
         )
-        return self.db.execute(" UNION ALL ".join(branches), tuple(params))
+        # "<board>:" <= name < "<board>;" (";" follows ":"): the board's
+        # binding names, whatever the purpose.
+        ranges = [v for n in names for v in (f"{n}:", f"{n};")]
+        step = (
+            f"(SELECT MIN(entity_name) FROM audit_log INDEXED BY {by_name}"
+            " WHERE entity_type = 'binding' AND entity_name {} AND entity_name < {})"
+        )
+        first = step.format(">= lo", "hi")
+        after = step.format("> binding_names.name", "binding_names.hi")
+        cte = (
+            "WITH RECURSIVE binding_ranges(lo, hi) AS"
+            f" (VALUES {', '.join(['(?, ?)'] * len(names))}),"
+            f" binding_names(name, hi) AS (SELECT {first}, hi FROM binding_ranges"
+            f" UNION ALL SELECT {after}, hi FROM binding_names"
+            " WHERE name IS NOT NULL) "
+        )
+        return self.db.execute(cte + " UNION ALL ".join(branches), (*ranges, *params))
 
     def get_custody(
         self,

@@ -995,9 +995,12 @@ class Claim:
 
     @property
     def lapsed_at(self) -> Optional[datetime]:
-        """When a lapsed claim ended: its release, or its deadline if the
-        sweep hasn't released it yet."""
-        return self.released_at or self.expires_at
+        """When a lapsed claim ended: an expired one at its deadline,
+        swept or not (as :meth:`lapse_text` says, and custody reports),
+        otherwise at its release."""
+        if self.released_at is None or self.release_reason == ReleaseReason.EXPIRED:
+            return self.expires_at
+        return self.released_at
 
     def lapse_text(self) -> str:
         """How this (lapsed) claim ended, addressed to its holder: "your
