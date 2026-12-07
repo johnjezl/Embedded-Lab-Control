@@ -716,6 +716,14 @@ class TestReleaseWithStatement:
         _release(manager, fingerprint=fp)
         assert _custody(manager, "x", full=True)["last_fingerprint"] == fp
 
+    def test_claim_past_its_deadline_cant_be_released_with_a_statement(
+        self, manager, clock
+    ):
+        _claim(manager, custody="me", seconds=60)
+        clock.advance(120)
+        with pytest.raises(ClaimNotFoundError):
+            _release(manager, summary="x")
+
 
 class TestReleasedAtPrecision:
     def test_every_end_is_stored_to_the_microsecond(self, manager, clock):
@@ -935,6 +943,28 @@ class TestObservedState:
         _act(manager, "pi-1", MCP_A, "flash_image", image="a.img", bytes_written=9)
         flashed = _release(manager).release_observed["image_flashed"]
         assert (flashed["image"], flashed["sha256"]) == ("a.img", None)
+
+    def test_flash_through_a_sharing_board_is_this_boards_image(self, manager, clock):
+        """A flash through a shared SDWire writes this board's card too."""
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for name in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(name).id, sw.id)
+        claim = _claim(manager, custody="me")
+        clock.advance(5)
+        _act(manager, "pi-2", MCP_A, "flash_image", image="x.img")
+        clock.advance(5)
+        released = _release(manager)
+        assert released.release_observed["sdwire"]["position"] == "host"
+        flashed = released.release_observed["image_flashed"]
+        assert flashed["image"] == "x.img"
+        # Before this claim, or before pi-2 was given the SDWire: not counted.
+        assert (
+            manager.observed_state(
+                manager.get_sbc_by_name("pi-1"),
+                since=claim.acquired_at + timedelta(seconds=6),
+            )["image_flashed"]
+            is None
+        )
 
 
 class TestUploadedImageSha256:
@@ -1961,93 +1991,6 @@ class TestActorHoldsClaim:
         assert not actor_holds_claim(actor, self._c(cli_session_id("john"), "cli"))
 
 
-class TestClaimActorForActivity:
-    """One rule ties an activity-log actor to a claim: the ClaimActor its
-    front end builds for claim checks."""
-
-    @pytest.mark.parametrize(
-        "actor, session, owner",
-        [
-            ("mcp-stdio:1-1", "mcp-stdio:1-1", None),
-            ("mcp-http:1-1", "mcp-http:1-1", None),
-            ("mcp-http:1-1:alice", "mcp-http:1-1:alice", "alice"),
-            ("api:alice", "web:alice", "alice"),
-            ("web:alice", "web:alice", "alice"),
-            ("api:anonymous", "web:anonymous", None),
-            ("internal", "internal", None),
-            ("daemon:monitor", "daemon:monitor", None),
-            ("", "", None),
-            (None, "", None),
-        ],
-    )
-    def test_per_surface(self, actor, session, owner):
-        assert ClaimActor.for_activity(actor) == ClaimActor(session, owner)
-
-    def test_cli(self):
-        assert ClaimActor.for_activity("cli:john") == ClaimActor(cli_session_id("john"))
-        assert cli_session_id("john", "lab") == "cli-john@lab"
-
-    def test_cli_claim_from_another_host_is_not_matched(self):
-        """The actor has no host: a CLI claim counts as the CLI user's on
-        this host only, as the CLI's own claim checks do."""
-        claim = Claim(session_id="cli-john@elsewhere", session_kind="cli")
-        assert not actor_holds_claim("cli:john", claim)
-
-    def test_agrees_with_the_cli(self):
-        from labctl import cli
-
-        built = cli._cli_claim_actor()
-        recorded = f"cli:{cli._cli_user()}"  # cli.main's audit context
-        derived = ClaimActor.for_activity(recorded)
-        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
-
-    @pytest.mark.parametrize(
-        "session_id, user",
-        [("mcp-stdio:9-9", None), ("mcp-http:9-9", None), ("mcp-http:9-9", "alice")],
-    )
-    def test_agrees_with_mcp(self, monkeypatch, session_id, user):
-        mcp_server = pytest.importorskip("labctl.mcp_server")
-        monkeypatch.setattr(mcp_server, "_SESSION_ID", session_id)
-        monkeypatch.setattr(mcp_server, "_authenticated_user", lambda: user)
-        built = mcp_server._caller_actor()
-        # mcp_server records each tool call as _get_session_id().
-        derived = ClaimActor.for_activity(mcp_server._get_session_id())
-        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
-
-    @pytest.mark.parametrize(
-        "auth, path, headers, login",
-        [
-            (True, "/api/sbcs", {"X-API-Key": "alice-key-0123456789"}, None),
-            (True, "/", {}, "alice"),
-            (False, "/api/sbcs", {}, None),
-        ],
-    )
-    def test_agrees_with_rest_and_web(self, tmp_path, auth, path, headers, login):
-        pytest.importorskip("flask")
-        from flask import session
-
-        from labctl.core.config import AuthConfig, Config, UserConfig
-        from labctl.web.app import create_app
-        from labctl.web.claims import web_actor
-
-        users = [UserConfig(username="alice", api_key="alice-key-0123456789")]
-        config = Config(
-            database_path=tmp_path / "web.db",
-            auth=AuthConfig(enabled=auth, secret_key="s", users=users),
-        )
-        app = create_app(config)
-        with app.test_request_context(path, headers=headers):
-            if login:
-                session["user"] = login
-            app.preprocess_request()
-            try:
-                built = web_actor()
-                derived = ClaimActor.for_activity(audit.current_actor())
-            finally:
-                app.do_teardown_request()
-        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
-
-
 class TestMcpHttpSessionsUnderOneUser:
     """Two MCP HTTP connections under one user share one claim session ID
     (D015). The MCP surface passes each connection its own default
@@ -2309,6 +2252,121 @@ class TestAttributionScale:
         ]
 
 
+class TestBusyLab:
+    """Custody and the observed state read only the rows they need: the
+    logged_at window, narrowed to the board and its sharers in SQL, and a
+    board's latest event through (entity_type, entity_id, logged_at)."""
+
+    def _fill(self, manager, rows=20000, boards=20):
+        ids = [manager.create_sbc(name=f"b{i}").id for i in range(boards)]
+        now = timeutil.now()
+        span = 30 * 86400
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source, result)"
+                " VALUES (?, 'sbc', ?, ?, ?, 'cli:x', 'cli', 'ok')",
+                [
+                    (
+                        ("serial_send", "power_cycle", "flash_image")[j % 3],
+                        ids[j % boards],
+                        f"b{j % boards}",
+                        timeutil.to_db_ms(now - timedelta(seconds=span * j / rows)),
+                    )
+                    for j in range(rows)
+                ],
+            )
+
+    def _spy(self, manager, monkeypatch):
+        returned = []
+        real = manager._custody_activity
+
+        def spy(start, board_map):
+            rows = real(start, board_map)
+            returned.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(manager, "_custody_activity", spy)
+        return returned
+
+    def _plans(self, manager, run, marker):
+        """EXPLAIN QUERY PLAN of each query containing ``marker`` that
+        ``run`` sends."""
+        seen = []
+        db = manager.db
+
+        def wrap(real):
+            def spy(sql, params=()):
+                if marker in sql:
+                    seen.append((sql, params))
+                return real(sql, params)
+
+            return spy
+
+        db.execute, db.execute_one = wrap(db.execute), wrap(db.execute_one)
+        try:
+            run()
+        finally:
+            del db.execute, db.execute_one
+        assert seen
+        return [
+            [r[-1] for r in db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+            for sql, params in seen
+        ]
+
+    def test_only_this_boards_rows_reach_python(self, manager, clock, monkeypatch):
+        self._fill(manager)
+        manager.assign_power_plug(
+            manager.get_sbc_by_name("pi-1").id, PlugType.KASA, "10.0.0.5", 3
+        )
+        manager.assign_power_plug(
+            manager.get_sbc_by_name("pi-2").id, PlugType.KASA, "10.0.0.5", 3
+        )
+        clock.advance(1)
+        _act(manager, "pi-2", "cli:eve", "power_off")
+        _act(manager, "pi-1", "cli:eve", "serial_send")
+        returned = self._spy(manager, monkeypatch)
+        block = _custody(manager, "nobody", full=True)
+        # The two actions and the two plug assignments; none of the lab's.
+        assert returned == [4]
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"serial_send": 1}},
+            {"actor": "cli:eve", "counts": {"power_off": 1}, "via": "pi-2"},
+            {"actor": "internal", "counts": {"assign_power_plug": 1}},
+        ]
+
+    def test_recent_baseline_reads_only_its_window(self, manager, clock, monkeypatch):
+        self._fill(manager)
+        clock.advance(1)
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(60)
+        returned = self._spy(manager, monkeypatch)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        assert returned == [0]
+
+    def test_activity_query_reads_the_logged_at_range(self, manager):
+        plans = self._plans(
+            manager, lambda: _custody(manager, "me"), "WHERE logged_at >= ?"
+        )
+        for plan in plans:
+            text = " | ".join(plan)
+            assert "USING INDEX idx_audit_log_logged_at" in text, text
+            assert not any(p.startswith("SCAN audit_log") for p in plan), text
+
+    def test_latest_board_event_reads_the_entity_time_index(self, manager, clock):
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
+        _claim(manager)
+        plans = self._plans(manager, lambda: _release(manager), "UNION ALL")
+        assert len(plans) >= 3  # power, SD card position, flash
+        for plan in plans:
+            text = " | ".join(plan)
+            assert text.count("USING INDEX idx_audit_log_entity_time") >= 2, text
+            assert not any(p.startswith("SCAN audit_log") for p in plan), text
+
+
 # ---------------------------------------------------------------------------
 # Shared hardware and configuration
 # ---------------------------------------------------------------------------
@@ -2519,6 +2577,29 @@ class TestSharedHardware:
             "serial": set(),
             "relay": set(),
         }
+
+    def test_outlet_echo_kept_when_the_sharer_moves_outlet(self, manager, clock):
+        """pi-1 and pi-2 share an outlet and a serial adapter. pi-2 is
+        cycled (a copy is recorded on pi-1, via pi-2), then moves to another
+        outlet. pi-2's own row no longer counts here (power needs the
+        outlet), so the copy does: pi-1's power was switched."""
+        for name, alias, port in (("pi-1", "a", 4100), ("pi-2", "b", 4101)):
+            sbc = manager.get_sbc_by_name(name)
+            manager.assign_power_plug(sbc.id, PlugType.KASA, "10.0.0.9", 2)
+            manager.assign_serial_port(
+                sbc.id, PortType.CONSOLE, "/dev/lab/shared", alias=alias, tcp_port=port
+            )
+        self._released(manager, clock)
+        _cycle(manager, "pi-2", "cli:john")
+        clock.advance(5)
+        pi2 = manager.get_sbc_by_name("pi-2").id
+        manager.remove_power_plug(pi2)
+        manager.assign_power_plug(pi2, PlugType.KASA, "10.0.0.9", 5)
+        block = _custody(manager, "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:john", "counts": {"power_cycle": 1}, "via": "pi-2"}
+        ]
 
 
 class TestConfigurationOfASharingBoard:
@@ -2963,6 +3044,39 @@ class TestCompactSize:
         assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
         assert block["actions_more"].startswith("+")
         assert len(json.dumps(block, ensure_ascii=False).encode()) <= 1600
+
+    def test_random_texts_fit(self, manager, clock):
+        import random
+
+        rng = random.Random(7)
+        alphabet = 'aé中😀"\\\n'
+
+        def text(n):
+            return "".join(rng.choice(alphabet) for _ in range(n))
+
+        _claim(manager, custody="me")
+        _release(manager)
+        for i in range(12):
+            session = f"mcp-stdio:{500 + i}-1"
+            _claim(
+                manager,
+                session=session,
+                custody=text(60).replace("\n", "x") or "z",
+                agent=text(rng.randint(1, 300)),
+                reason=text(rng.randint(0, 900)),
+            )
+            if i % 3:
+                _release(
+                    manager,
+                    session=session,
+                    summary=text(400) or None,
+                    functional="no",
+                    functional_state=text(200) or None,
+                )
+            else:
+                manager.force_release_claim("pi-1", "test", "x")
+            clock.advance(1)
+            assert _size(_custody(manager, "me")) <= CUSTODY_COMPACT_MAX_BYTES
 
 
 class TestCompactWorstCase:
@@ -3502,13 +3616,13 @@ class TestCustodyAllowlist:
 
 
 # ---------------------------------------------------------------------------
-# One read transaction
+# One read transaction (custody's reads)
 # ---------------------------------------------------------------------------
 
 
-class TestSnapshot:
-    """get_custody reads claims, the board's hardware and the activity rows
-    in one read transaction."""
+class TestCustodyReadsOneSnapshot:
+    """get_custody reads claims, the board's hardware and the activity
+    rows in one read transaction (Database.snapshot)."""
 
     def test_a_write_between_its_queries_is_not_half_seen(
         self, manager, clock, monkeypatch
@@ -3536,41 +3650,11 @@ class TestSnapshot:
             ResourceManager, "_board_claims", then_another_process_writes
         )
         assert _custody(manager, "me", full=True)["actions_since"] == []
-        monkeypatch.undo()
+        # Put back only this patch (undo() would also lift conftest guards).
+        monkeypatch.setattr(ResourceManager, "_board_claims", board_claims)
         assert _custody(manager, "me", full=True)["actions_since"] == [
             {"actor": "cli:eve", "counts": {"power_off": 1}}
         ]
-
-    def test_snapshot_is_read_only_and_nests(self, manager):
-        with manager.db.snapshot() as outer:
-            with manager.db.snapshot() as inner, manager.db.connect() as conn:
-                assert inner is outer and conn is outer
-            assert manager.get_sbc_by_name("pi-1") is not None
-            with pytest.raises(sqlite3.OperationalError, match="readonly"):
-                manager.db.execute_modify("UPDATE sbcs SET name = 'x'")
-        # Outside, connections are their own again.
-        assert manager.db.execute_modify("UPDATE sbcs SET status = status") == 2
-
-    def test_other_thread_writes_while_snapshot_open(self, manager):
-        db = manager.db
-        opened, written = threading.Event(), threading.Event()
-        seen = {}
-
-        def reader():
-            with db.snapshot():
-                seen["before"] = db.execute_one("SELECT COUNT(*) FROM sbcs")[0]
-                opened.set()
-                written.wait(10)
-                seen["after"] = db.execute_one("SELECT COUNT(*) FROM sbcs")[0]
-
-        t = threading.Thread(target=reader)
-        t.start()
-        assert opened.wait(10)
-        manager.create_sbc(name="pi-9")  # same Database, other thread
-        written.set()
-        t.join(10)
-        assert seen == {"before": 2, "after": 2}
-        assert db.execute_one("SELECT COUNT(*) FROM sbcs")[0] == 3
 
     def test_snapshot_while_other_thread_holds_write_lock(self, manager):
         db = manager.db
@@ -3592,12 +3676,6 @@ class TestSnapshot:
         assert blk["history_complete"] is False
         done.set()
         t.join(10)
-
-    def test_exception_inside_snapshot_unpins(self, manager):
-        with pytest.raises(RuntimeError):
-            with manager.db.snapshot():
-                raise RuntimeError("boom")
-        manager.create_sbc(name="pi-x")
 
     def test_many_threads_custody_and_writes(self, manager, clock):
         _claim(manager, custody="me")
@@ -3625,37 +3703,3 @@ class TestSnapshot:
         for t in ts:
             t.join(60)
         assert errs == []
-
-    def test_snapshot_pin_is_not_shared_across_asyncio_tasks(self, manager):
-        """A snapshot held across an await: another task on the same thread
-        writes through the same Database. The write succeeds (it doesn't
-        land on the read-only snapshot connection), and the snapshot
-        doesn't see it."""
-        import asyncio
-
-        seen = {}
-
-        async def main():
-            gate, written = asyncio.Event(), asyncio.Event()
-
-            async def snap():
-                with manager.db.snapshot():
-                    seen["before"] = manager.db.execute_one(
-                        "SELECT COUNT(*) FROM sbcs"
-                    )[0]
-                    gate.set()
-                    await written.wait()
-                    seen["after"] = manager.db.execute_one("SELECT COUNT(*) FROM sbcs")[
-                        0
-                    ]
-
-            async def write():
-                await gate.wait()
-                manager.create_sbc(name="pi-async")
-                written.set()
-
-            await asyncio.gather(snap(), write())
-
-        asyncio.run(main())
-        assert seen == {"before": 2, "after": 2}
-        assert manager.get_sbc_by_name("pi-async") is not None

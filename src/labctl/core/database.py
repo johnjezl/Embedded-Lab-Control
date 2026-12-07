@@ -296,6 +296,8 @@ CREATE INDEX IF NOT EXISTS idx_sdwire_assignments_sbc ON sdwire_assignments(sbc_
 CREATE INDEX IF NOT EXISTS idx_status_log_sbc ON status_log(sbc_id);
 CREATE INDEX IF NOT EXISTS idx_status_log_logged_at ON status_log(logged_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_entity ON audit_log(entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS idx_audit_log_entity_time
+    ON audit_log(entity_type, entity_id, logged_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_logged_at ON audit_log(logged_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_actor ON audit_log(actor, logged_at DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_log_source ON audit_log(source, logged_at DESC);
@@ -1123,6 +1125,8 @@ def _migrate_v16_custody(conn: sqlite3.Connection) -> None:
     ``api:<user>``), and ``release_functional = 'unknown'`` on claims their holder
     released (a release by a client that passed no statement says
     "unknown"). Only NULLs are filled, so running it twice changes nothing.
+    It also adds idx_audit_log_entity_time, which the observed state at
+    release reads a board's latest event through.
     A database without a claims table has nothing to migrate; a hand-made
     table lacking a column the backfill or the index reads skips that step.
     """
@@ -1165,6 +1169,14 @@ def _migrate_v16_custody(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_claims_custody"
             " ON claims(sbc_id, custody_id)"
+        )
+    # A board's latest event of a kind (observed state at release) reads
+    # newest first within (entity_type, entity_id).
+    audit_cols = {r[1] for r in conn.execute("PRAGMA table_info(audit_log)")}
+    if {"entity_type", "entity_id", "logged_at"} <= audit_cols:
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_log_entity_time"
+            " ON audit_log(entity_type, entity_id, logged_at)"
         )
 
 

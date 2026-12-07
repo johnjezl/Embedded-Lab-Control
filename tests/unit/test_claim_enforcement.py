@@ -9,14 +9,17 @@ import pytest
 
 from labctl.core import audit
 from labctl.core.config import ROLE_AGENT, ROLE_OPERATOR, Config
+from labctl.core.custody import actor_holds_claim
 from labctl.core.database import SCHEMA_VERSION, get_database
 from labctl.core.manager import ResourceManager
 from labctl.core.models import (
+    Claim,
     ClaimActor,
     ClaimConflict,
     ClaimRequiredError,
     NotClaimantError,
     NotOperatorError,
+    cli_session_id,
 )
 
 
@@ -264,6 +267,93 @@ class TestClaimActorHolds:
         claim = _claim(manager, owner=None)
         assert not ClaimActor("other-session", owner=None).holds(claim)
         assert not ClaimActor("other-session", owner="").holds(claim)
+
+
+class TestClaimActorForActivity:
+    """One rule ties an activity-log actor to a claim: the ClaimActor its
+    front end builds for claim checks."""
+
+    @pytest.mark.parametrize(
+        "actor, session, owner",
+        [
+            ("mcp-stdio:1-1", "mcp-stdio:1-1", None),
+            ("mcp-http:1-1", "mcp-http:1-1", None),
+            ("mcp-http:1-1:alice", "mcp-http:1-1:alice", "alice"),
+            ("api:alice", "web:alice", "alice"),
+            ("web:alice", "web:alice", "alice"),
+            ("api:anonymous", "web:anonymous", None),
+            ("internal", "internal", None),
+            ("daemon:monitor", "daemon:monitor", None),
+            ("", "", None),
+            (None, "", None),
+        ],
+    )
+    def test_per_surface(self, actor, session, owner):
+        assert ClaimActor.for_activity(actor) == ClaimActor(session, owner)
+
+    def test_cli(self):
+        assert ClaimActor.for_activity("cli:john") == ClaimActor(cli_session_id("john"))
+        assert cli_session_id("john", "lab") == "cli-john@lab"
+
+    def test_cli_claim_from_another_host_is_not_matched(self):
+        """The actor has no host: a CLI claim counts as the CLI user's on
+        this host only, as the CLI's own claim checks do."""
+        claim = Claim(session_id="cli-john@elsewhere", session_kind="cli")
+        assert not actor_holds_claim("cli:john", claim)
+
+    def test_agrees_with_the_cli(self):
+        from labctl import cli
+
+        built = cli._cli_claim_actor()
+        recorded = f"cli:{cli._cli_user()}"  # cli.main's audit context
+        derived = ClaimActor.for_activity(recorded)
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
+
+    @pytest.mark.parametrize(
+        "session_id, user",
+        [("mcp-stdio:9-9", None), ("mcp-http:9-9", None), ("mcp-http:9-9", "alice")],
+    )
+    def test_agrees_with_mcp(self, monkeypatch, session_id, user):
+        mcp_server = pytest.importorskip("labctl.mcp_server")
+        monkeypatch.setattr(mcp_server, "_SESSION_ID", session_id)
+        monkeypatch.setattr(mcp_server, "_authenticated_user", lambda: user)
+        built = mcp_server._caller_actor()
+        # mcp_server records each tool call as _get_session_id().
+        derived = ClaimActor.for_activity(mcp_server._get_session_id())
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
+
+    @pytest.mark.parametrize(
+        "auth, path, headers, login",
+        [
+            (True, "/api/sbcs", {"X-API-Key": "alice-key-0123456789"}, None),
+            (True, "/", {}, "alice"),
+            (False, "/api/sbcs", {}, None),
+        ],
+    )
+    def test_agrees_with_rest_and_web(self, tmp_path, auth, path, headers, login):
+        pytest.importorskip("flask")
+        from flask import session
+
+        from labctl.core.config import AuthConfig, Config, UserConfig
+        from labctl.web.app import create_app
+        from labctl.web.claims import web_actor
+
+        users = [UserConfig(username="alice", api_key="alice-key-0123456789")]
+        config = Config(
+            database_path=tmp_path / "web.db",
+            auth=AuthConfig(enabled=auth, secret_key="s", users=users),
+        )
+        app = create_app(config)
+        with app.test_request_context(path, headers=headers):
+            if login:
+                session["user"] = login
+            app.preprocess_request()
+            try:
+                built = web_actor()
+                derived = ClaimActor.for_activity(audit.current_actor())
+            finally:
+                app.do_teardown_request()
+        assert (derived.session_id, derived.owner) == (built.session_id, built.owner)
 
 
 class TestCheckClaim:
