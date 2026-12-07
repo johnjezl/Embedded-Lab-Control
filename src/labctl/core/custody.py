@@ -61,6 +61,11 @@ _HARDWARE_ACTIONS = {
     ("press", "binding"): "press",
     ("release", "binding"): "release_binding",
     ("actuator_set", "actuator_channel"): "actuator_set",
+    # A relay verb recorded on another board bound to the channel (#57).
+    ("actuate", "sbc"): "actuate",
+    ("press", "sbc"): "press",
+    ("release_binding", "sbc"): "release_binding",
+    ("actuator_set", "sbc"): "actuator_set",
 }
 _CONFIG_ACTIONS = {
     ("update", "sbc"): "update_sbc",
@@ -559,14 +564,26 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     - A row on the board counts.
     - A configuration change counts on the board itself only
       (CUSTODY_CONFIG_ACTIONS).
-    - A hardware action on a sharing board counts only if it uses hardware
-      the two share (HARDWARE_USED). ``via`` names that board.
-    - A shared-outlet action is recorded on every board on the outlet
-      (_run_on_outlet); the copies carry ``details.via``, the board it was
-      done on. A copy is dropped when that board's own row counts here (it
-      is this board, or still shares the hardware the action uses), so one
-      action counts once. Otherwise the copy is the only record left, and
-      counts.
+    - Echoes: an action on shared hardware (plug outlet, SDWire, serial
+      device, relay channel) is also recorded, once the hardware was
+      touched, on each board sharing it then, with ``details.via`` naming
+      the board it was done on (:func:`labctl.core.audit.record_on_sharers`;
+      a raw channel write: the channel, with ``details.channel_id``). An
+      echo counts on its own board only (a board that was affected has
+      its own). It is dropped while the original row counts here: ``via`` is this
+      board or still shares the hardware the action uses (the channel is
+      still on this board's relays), so one action counts once. Once the
+      hardware stops being shared (unassigned, port removed, unbound) the
+      original row no longer counts here and the echo does.
+    - Fallback, for rows from before echoes were recorded: a hardware
+      action on a sharing board counts if it uses hardware the two share
+      now (HARDWARE_USED), with ``via`` naming that board. The placement
+      is by the current configuration, so it can count a row from before
+      the boards shared that hardware (another board's power cycle before
+      it moved onto this board's outlet). That is a false positive, in
+      the safe direction: the warning says the board may have changed.
+      (A new row is still placed this way; its echo, if any, is dropped
+      while that board shares the hardware, so it isn't counted twice.)
     """
     board = board_map.board
 
@@ -585,9 +602,17 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
             boards = {b for b in boards if shared(b, uses)}
             if not boards:
                 continue
-        via = (json_object(row["details"]) or {}).get("via")
+        details = json_object(row["details"]) or {}
+        via = details.get("via")
         via = via if isinstance(via, str) else None
-        if via is not None and (via == board or shared(via, uses)):
+        channel_id = details.get("channel_id")
+        channel_id = channel_id if isinstance(channel_id, int) else None
+        if via is not None and (
+            board not in boards  # another board's echo: this one has its own
+            or via == board
+            or shared(via, uses)
+            or channel_id in board_map.channels
+        ):
             continue
         counted.append(
             Row(

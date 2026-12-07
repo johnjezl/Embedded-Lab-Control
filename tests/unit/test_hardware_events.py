@@ -144,6 +144,39 @@ class TestRobustness:
         assert t.run("b", lambda: {"action": 1, "result": 2}, summary=dict)
         assert [e["result"] for e in _events(manager, "a", "b")] == ["ok", "ok"]
 
+    def test_run_shared_echoes_once_touched(self, manager, board):
+        """Every kind of shared hardware goes through run_shared: the
+        sharers get the result, details and error (not the summary), with
+        ``via``, once ``touching()`` was called; before that, nothing."""
+        other = manager.create_sbc(name="pi-b")
+        t = audit.Target(manager.db, board, sharers=lambda: [board, other])
+
+        def refuse(touching):
+            raise ValueError("refused")
+
+        def fail(touching):
+            touching()
+            raise OSError("gone")
+
+        with pytest.raises(ValueError):
+            t.run_shared("a", refuse, x=1)
+        with pytest.raises(OSError):
+            t.run_shared("b", fail, x=1)
+        assert t.run_shared(
+            "c", lambda touching: touching() or {"n": 2}, summary=dict, x=1
+        ) == {"n": 2}
+        events = [
+            (e["action"], e["entity_name"], e["result"], _details(e))
+            for e in _events(manager, "a", "b", "c")
+        ]
+        assert events == [
+            ("a", "pi", "error", {"x": 1, "error": "refused"}),
+            ("b", "pi", "error", {"x": 1, "error": "gone"}),
+            ("b", "pi-b", "error", {"via": "pi", "x": 1, "error": "gone"}),
+            ("c", "pi", "ok", {"n": 2, "x": 1}),
+            ("c", "pi-b", "ok", {"via": "pi", "x": 1}),
+        ]
+
     def test_refusal_before_switching_leaves_sharers_alone(self, manager, board):
         from labctl.actuators.runtime import ActuationError, enter_recovery
 

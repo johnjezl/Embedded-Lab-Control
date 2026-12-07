@@ -28,7 +28,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
 
 from labctl.core import timeutil
 
@@ -299,6 +299,32 @@ def emit(
         logger.warning("audit.emit failed for action=%s: %s", action, e)
 
 
+def record_on_sharers(
+    db: Optional["Database"],
+    boards: Iterable[Any],
+    action: str,
+    result: str,
+    *,
+    via: Optional[str],
+    **details: Any,
+) -> None:
+    """Record ``action`` (with ``result``) on each of ``boards``, the
+    boards sharing hardware another board's action touched, with
+    ``via=<that board>`` (#57). Every kind of shared hardware is recorded
+    this way when it is touched: plug outlets, SDWires, serial devices
+    and relay channels. The row says who was affected when it happened,
+    whatever the configuration is later; device custody counts it on
+    its own board (and drops it while ``via`` still shares the hardware,
+    when the original row already counts there). Call it only once the
+    hardware was touched: a refusal before that affected nobody else.
+    Never raises."""
+    for board in boards:
+        try:
+            Target(db, board).record(action, result, via=via, **details)
+        except Exception:  # noqa: BLE001 - recording must not break the action
+            logger.debug("recording %s on %r failed", action, board, exc_info=True)
+
+
 class Target:
     """The board a hardware action is recorded against.
 
@@ -313,9 +339,12 @@ class Target:
         db: Optional["Database"],
         sbc: Any,
         entity_type: str = "sbc",
+        *,
+        sharers=None,
         **defaults: Any,
     ):
         self.db = db
+        self.sharers = sharers  # the boards sharing its hardware (run_shared)
         self.sbc_id = getattr(sbc, "id", None)
         self.sbc_name = getattr(sbc, "name", None)
         self.entity_type = entity_type
@@ -350,15 +379,70 @@ class Target:
         when the hardware may already have changed; ``ok`` otherwise, with
         ``summary(value)`` (a dict) added to the details. A summary that
         fails is left out: the action itself succeeded."""
+        return self._run(action, fn, summary, failed, details, self._emit)
+
+    def run_shared(
+        self,
+        action: str,
+        fn,
+        sharers=None,
+        *,
+        sharer_action: Optional[str] = None,
+        summary=None,
+        failed=None,
+        **details: Any,
+    ):
+        """:meth:`run` for hardware other boards may share. ``fn(touching)``
+        calls ``touching()`` just before it first touches the hardware.
+        From then on the boards ``sharers()`` returns (default: the
+        target's ``sharers``; anything with ``id`` and ``name``; this board
+        is left out) were affected too, and are
+        recorded with the same result (:func:`record_on_sharers`). A refusal
+        before that records nothing on them."""
+        touched: list = []
+
+        def boards() -> list:
+            try:
+                found = (sharers or self.sharers or list)()
+                return [b for b in found if b.name != self.sbc_name]
+            except Exception:  # noqa: BLE001 - recording must not break the action
+                logger.debug("sharers of %s unknown", self.sbc_name, exc_info=True)
+                return []
+
+        def emit_shared(act: str, result: str, more: dict) -> None:
+            self._emit(act, result, more)
+            if touched and self.db is not None:
+                # The sharers get the details and the error, not the summary.
+                error = {"error": more["error"]} if "error" in more else {}
+                record_on_sharers(
+                    self.db,
+                    boards(),
+                    sharer_action or act,
+                    result,
+                    via=self.sbc_name,
+                    **({"for": act} if sharer_action else {}),
+                    **details,
+                    **error,
+                )
+
+        return self._run(
+            action,
+            lambda: fn(lambda: touched.append(True)),
+            summary,
+            failed,
+            details,
+            emit_shared,
+        )
+
+    @staticmethod
+    def _run(action, fn, summary, failed, details, emit_fn):
         try:
             value = fn()
         except Exception as e:
-            self._emit(
-                action, "error", {**details, "error": str(e) or type(e).__name__}
-            )
+            emit_fn(action, "error", {**details, "error": str(e) or type(e).__name__})
             raise
         except BaseException as e:
-            self._emit(action, "interrupted", {**details, "error": type(e).__name__})
+            emit_fn(action, "interrupted", {**details, "error": type(e).__name__})
             raise
         extra: dict = {}
         if summary is not None and value is not False:
@@ -372,5 +456,5 @@ class Target:
                 bad = bool(failed(value))
             except Exception:  # noqa: BLE001
                 logger.debug("audit outcome for %s failed", action, exc_info=True)
-        self._emit(action, "error" if bad else "ok", {**extra, **details})
+        emit_fn(action, "error" if bad else "ok", {**extra, **details})
         return value

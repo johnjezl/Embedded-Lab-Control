@@ -9,10 +9,11 @@ import threading
 import time
 from datetime import timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from labctl.actuators.runtime import _ECHOED_VERBS
 from labctl.core import audit, timeutil
 from labctl.core.custody import (
     CUSTODY_ACTIONS,
@@ -494,6 +495,22 @@ class TestDerivedCustodyIds:
 
 
 class TestReleaseStatementValidation:
+    @pytest.mark.parametrize("key", [" a", "a ", "\ta", "a\n"])
+    def test_fingerprint_key_with_surrounding_whitespace_refused(self, key):
+        """ " a" and "a" would read as one key but compare as two."""
+        assert ReleaseStatement(fingerprint={"a": "1"}).fingerprint == {"a": "1"}
+        with pytest.raises(InvalidReleaseStatementError) as exc:
+            ReleaseStatement(fingerprint={key: "1"})
+        assert exc.value.field == "fingerprint"
+        assert "leading or trailing whitespace" in str(exc.value)
+        with pytest.raises(InvalidReleaseStatementError):
+            ReleaseStatement(fingerprint={"a": "1", key: "2"})
+
+    def test_fingerprint_key_with_inner_space_kept(self):
+        assert ReleaseStatement(fingerprint={"boot order": "1"}).fingerprint == {
+            "boot order": "1"
+        }
+
     def test_defaults(self):
         s = ReleaseStatement()
         assert (s.summary, s.functional_state, s.functional, s.fingerprint) == (
@@ -618,6 +635,49 @@ class TestReleaseStatementValidation:
 
 
 class TestReleaseWithStatement:
+    def test_observed_state_read_in_the_release_transaction(self, manager):
+        """The claim check, the observed state and the UPDATE share one
+        write transaction (BEGIN IMMEDIATE): nothing recorded between the
+        read and the release is missing from the observed state."""
+        _claim(manager)
+        seen = []
+        real = manager.observed_state
+
+        def spy(sbc, since=None):
+            conn = manager.db._snapshot.get()
+            seen.append(conn is not None and conn.in_transaction)
+            # Another connection can't write meanwhile.
+            other = sqlite3.connect(manager.db.db_path, timeout=0)
+            try:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    other.execute("BEGIN IMMEDIATE")
+            finally:
+                other.close()
+            return real(sbc, since=since)
+
+        manager.observed_state = spy
+        try:
+            _release(manager)
+        finally:
+            del manager.observed_state
+        assert seen == [True]
+        assert manager.db._snapshot.get() is None
+
+    def test_failed_observed_state_releases_nothing(self, manager):
+        _claim(manager)
+
+        def boom(sbc, since=None):
+            raise RuntimeError("boom")
+
+        manager.observed_state = boom
+        try:
+            with pytest.raises(RuntimeError, match="boom"):
+                _release(manager)
+        finally:
+            del manager.observed_state
+        assert manager.get_active_claim("pi-1") is not None
+        assert manager.db._snapshot.get() is None
+
     def test_statement_stored_and_returned(self, manager):
         _claim(manager)
         released = _release(
@@ -668,26 +728,6 @@ class TestReleaseWithStatement:
             assert claim.release_functional is None
             assert claim.release_observed is None
             assert "statement" not in claim.to_dict()
-
-    def test_released_meanwhile_is_not_overwritten(self, manager, monkeypatch):
-        claim = _claim(manager)
-        real = manager.observed_state
-
-        def expire_first(sbc, since=None):
-            # A sweep ends the claim between the check and the UPDATE.
-            manager.db.execute_modify(
-                "UPDATE claims SET released_at = '2000-01-01 00:00:00',"
-                " release_reason = 'expired' WHERE id = ?",
-                (claim.id,),
-            )
-            return real(sbc, since)
-
-        monkeypatch.setattr(manager, "observed_state", expire_first)
-        with pytest.raises(ClaimNotFoundError):
-            _release(manager, summary="done")
-        stored = manager._get_claim_by_id(claim.id)
-        assert stored.release_reason.value == "expired"
-        assert stored.release_summary is None
 
     def test_oversized_summary_refused(self, manager, clock):
         _claim(manager)
@@ -1123,7 +1163,7 @@ class TestActivitySinceYourRelease:
             "sn-1", sbc=manager.get_sbc_by_name("pi-2"), db=manager.db
         )
         with audit.activity_context("api:alice", "api"):
-            ctrl._run("sdwire_to_host", lambda: None)
+            ctrl._run("sdwire_to_host", lambda touching: touching())
         block = _custody(manager, "task-1")
         assert block["activity_since_your_release"] is True
         assert block["actions_since"] == [
@@ -2253,9 +2293,10 @@ class TestAttributionScale:
 
 
 class TestBusyLab:
-    """Custody and the observed state read only the rows they need: the
-    logged_at window, narrowed to the board and its sharers in SQL, and a
-    board's latest event through (entity_type, entity_id, logged_at)."""
+    """Custody and the observed state read only the rows they need: each
+    kind of row about the board and its sharers through (entity_type,
+    entity_id, logged_at), never the lab's whole window, and a board's
+    latest event through the same index."""
 
     def _fill(self, manager, rows=20000, boards=20):
         ids = [manager.create_sbc(name=f"b{i}").id for i in range(boards)]
@@ -2346,14 +2387,84 @@ class TestBusyLab:
         assert _custody(manager, "me")["activity_since_your_release"] is False
         assert returned == [0]
 
-    def test_activity_query_reads_the_logged_at_range(self, manager):
-        plans = self._plans(
-            manager, lambda: _custody(manager, "me"), "WHERE logged_at >= ?"
+    def _share_everything(self, manager):
+        """pi-1 and pi-2 share a plug outlet, an SDWire, a serial device
+        and a relay channel: every kind of lookup is in the query."""
+        pi1, pi2 = (manager.get_sbc_by_name(n) for n in ("pi-1", "pi-2"))
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for board, port, record in ((pi1, 4100, "relay-a"), (pi2, 4101, "relay-b")):
+            # Two records for one relay board: the same channel, shared.
+            relay = manager.create_actuator(
+                record, DriverName.LCUS1_SERIAL, device_path="/dev/relay0"
+            )
+            channel = manager.add_actuator_channel(relay.id, 1)
+            manager.assign_power_plug(board.id, PlugType.KASA, "10.0.0.5", 3)
+            manager.assign_sdwire(board.id, sw.id)
+            manager.assign_serial_port(
+                board.id, PortType.CONSOLE, "/dev/lab/shared", tcp_port=port
+            )
+            manager.create_binding(
+                board.id,
+                "recovery_mode",
+                channel.id,
+                shape_mode=ShapeMode.LATCH,
+                shape_active=ChannelState.CLOSED,
+            )
+
+    def test_no_baseline_query_reads_only_the_entity_time_index(self, manager):
+        """A fresh custody id has no baseline: the query covers the whole
+        retention window, by per-entity lookups only."""
+        self._share_everything(manager)
+        (plan,) = self._plans(
+            manager,
+            lambda: _custody(manager, "never-claimed"),
+            "INDEXED BY idx_audit_log_entity_time",
         )
-        for plan in plans:
-            text = " | ".join(plan)
-            assert "USING INDEX idx_audit_log_logged_at" in text, text
-            assert not any(p.startswith("SCAN audit_log") for p in plan), text
+        text = " | ".join(plan)
+        reads = [p for p in plan if "audit_log" in p]
+        # sbc by id and by name, serial_port by id and by name, channels,
+        # and the four kinds filtered on name.
+        assert len(reads) == 9, text
+        assert all(
+            p.startswith("SEARCH audit_log USING INDEX idx_audit_log_entity_time")
+            for p in reads
+        ), text
+        assert "idx_audit_log_logged_at" not in text, text
+        assert not any(p.startswith("SCAN audit_log") for p in plan), text
+        by_entity = [p for p in reads if "entity_id=?" in p]
+        assert len(by_entity) == 5, text
+        assert all("logged_at>?" in p for p in by_entity), text
+
+    def test_no_baseline_returns_only_its_boards_rows(
+        self, manager, clock, monkeypatch
+    ):
+        """20000 rows on 20 other boards (and their bindings) in the 30-day
+        window; a fresh custody id gets only pi-1's and its sharer's rows."""
+        self._fill(manager)
+        self._share_everything(manager)
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source, result)"
+                " VALUES ('press', 'binding', ?, ?, ?, 'cli:x', 'cli', 'ok')",
+                [
+                    (1000 + j, f"b{j % 20}:reset", timeutil.to_db_ms(timeutil.now()))
+                    for j in range(500)
+                ],
+            )
+        clock.advance(1)
+        _act(manager, "pi-2", "cli:eve", "power_off")
+        _act(manager, "pi-1", "cli:eve", "serial_send")
+        total = manager.db.execute_one("SELECT COUNT(*) AS n FROM audit_log")["n"]
+        returned = self._spy(manager, monkeypatch)
+        block = _custody(manager, "never-claimed", full=True)
+        # At most the rows that aren't the other boards': the two boards'
+        # configuration and the two actions.
+        (n,) = returned
+        assert 2 < n <= total - 20500
+        assert {"actor": "cli:eve", "counts": {"serial_send": 1}} in block[
+            "actions_since"
+        ]
 
     def test_latest_board_event_reads_the_entity_time_index(self, manager, clock):
         sw = manager.create_sdwire_device(name="sw", serial_number="sn")
@@ -2600,6 +2711,319 @@ class TestSharedHardware:
         assert block["actions_since"] == [
             {"actor": "cli:john", "counts": {"power_cycle": 1}, "via": "pi-2"}
         ]
+
+
+class TestEchoesOutliveSharing:
+    """An action on shared hardware is recorded, once the hardware was
+    touched, on each board sharing it then (``via``: the board it was done
+    on; audit.record_on_sharers). So it still counts after the hardware
+    stops being shared, once while it is shared, and a refusal before the
+    hardware was touched records nothing on the sharers."""
+
+    _outlet = TestSharedHardware._outlet
+    _released = TestSharedHardware._released
+    _bind = TestSharedHardware._bind
+
+    @staticmethod
+    def _total(block):
+        return sum(sum(a["counts"].values()) for a in block["actions_since"])
+
+    @staticmethod
+    def _rows(manager, sbc, action):
+        return manager.db.execute(
+            "SELECT result, details FROM audit_log"
+            " WHERE action = ? AND entity_type = 'sbc' AND entity_name = ?",
+            (action, sbc),
+        )
+
+    # --- SDWire --------------------------------------------------------
+
+    def _sdwire(self, manager):
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for n in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(n).id, sw.id)
+
+    def _controller(self, manager, sbc="pi-2"):
+        from labctl.sdwire.controller import SDWireController
+
+        return SDWireController("sn", sbc=manager.get_sbc_by_name(sbc), db=manager.db)
+
+    def _flash(self, manager):
+        from labctl.sdwire.controller import SDWireController
+
+        def fake(*args):  # (image, bs, timeout, name, fd, touching)
+            args[-1]()
+            return {"bytes_written": 1}
+
+        with patch.object(SDWireController, "_flash_image", side_effect=fake):
+            with audit.activity_context("cli:eve", "cli"):
+                self._controller(manager).flash_image("/img/evil.img")
+
+    def test_flash_via_other_board_then_unassigned(self, manager, clock):
+        self._sdwire(manager)
+        self._released(manager, clock)
+        self._flash(manager)
+        (echo,) = self._rows(manager, "pi-1", "flash_image")
+        assert json.loads(echo["details"]) == {"via": "pi-2", "image": "evil.img"}
+        clock.advance(1)
+        manager.unassign_sdwire(manager.get_sbc_by_name("pi-2").id)
+        block = _custody(manager, "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"flash_image": 1}, "via": "pi-2"}
+        ]
+
+    def test_flash_counts_once_while_shared(self, manager, clock):
+        self._sdwire(manager)
+        self._released(manager, clock)
+        self._flash(manager)
+        block = _custody(manager, "me", full=True)
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"flash_image": 1}, "via": "pi-2"}
+        ]
+
+    def test_flash_refused_before_the_card_records_nothing_on_sharers(
+        self, manager, clock
+    ):
+        self._sdwire(manager)
+        ctrl = self._controller(manager)
+        with patch.object(type(ctrl), "get_block_device", return_value=None):
+            with pytest.raises(RuntimeError, match="block device"):
+                ctrl.flash_image("/img/evil.img")
+        ((row,),) = [self._rows(manager, "pi-2", "flash_image")]
+        assert row["result"] == "error"
+        assert self._rows(manager, "pi-1", "flash_image") == []
+
+    def test_switch_echoed_and_refusal_not(self, manager, clock):
+        self._sdwire(manager)
+        ctrl = self._controller(manager)
+        with patch.object(type(ctrl), "_get_device", side_effect=RuntimeError("gone")):
+            with pytest.raises(RuntimeError):
+                ctrl.switch_to_host()
+        assert self._rows(manager, "pi-1", "sdwire_to_host") == []
+        with patch.object(type(ctrl), "_get_device", return_value=MagicMock()):
+            ctrl.switch_to_host()
+        (echo,) = self._rows(manager, "pi-1", "sdwire_to_host")
+        assert (echo["result"], json.loads(echo["details"])) == ("ok", {"via": "pi-2"})
+
+    def test_update_refused_before_mounting_records_nothing_on_sharers(
+        self, manager, clock
+    ):
+        self._sdwire(manager)
+        ctrl = self._controller(manager)
+        with patch.object(type(ctrl), "get_block_device", return_value="/dev/sdz"):
+            with patch.object(
+                type(ctrl), "host_mount", side_effect=RuntimeError("mount failed")
+            ):
+                with pytest.raises(RuntimeError):
+                    ctrl.update_files(1, [])
+        assert self._rows(manager, "pi-1", "sdwire_update") == []
+
+    # --- serial --------------------------------------------------------
+
+    def _serial(self, manager):
+        for name, alias, port in (("pi-1", "a", 4100), ("pi-2", "b", 4101)):
+            manager.assign_serial_port(
+                manager.get_sbc_by_name(name).id,
+                PortType.CONSOLE,
+                "/dev/lab/shared",
+                alias=alias,
+                tcp_port=port,
+            )
+
+    def _send(self, manager, touch=True):
+        from labctl.serial.capture import SendResult, port_target, send_serial_data
+
+        def fake(*args, touching=None):
+            if not touch:
+                raise RuntimeError("Cannot connect to serial port")
+            touching()
+            return SendResult(sent=True, bytes_sent=3)
+
+        port = manager.get_sbc_by_name("pi-2").console_port
+        with patch("labctl.serial.capture._send_serial_data", side_effect=fake):
+            with audit.activity_context("cli:eve", "cli"):
+                send_serial_data(
+                    "localhost", 4101, "ls", target=port_target(manager, port)
+                )
+
+    def test_serial_write_via_other_board_then_port_removed(self, manager, clock):
+        self._serial(manager)
+        self._released(manager, clock)
+        self._send(manager)
+        (echo,) = self._rows(manager, "pi-1", "serial_send")
+        assert json.loads(echo["details"]) == {"via": "pi-2"}  # no data, no size
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"serial_send": 1}, "via": "pi-2"}
+        ]  # once while shared
+        clock.advance(1)
+        manager.remove_serial_port(manager.get_sbc_by_name("pi-2").id, PortType.CONSOLE)
+        block = _custody(manager, "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert [a for a in block["actions_since"] if a["actor"] == "cli:eve"] == [
+            {"actor": "cli:eve", "counts": {"serial_send": 1}, "via": "pi-2"}
+        ]
+
+    def test_serial_refused_before_writing_records_nothing_on_sharers(
+        self, manager, clock
+    ):
+        self._serial(manager)
+        with pytest.raises(RuntimeError):
+            self._send(manager, touch=False)
+        assert [r["result"] for r in self._rows(manager, "pi-2", "serial_send")] == [
+            "error"
+        ]
+        assert self._rows(manager, "pi-1", "serial_send") == []
+
+    # --- relay ---------------------------------------------------------
+
+    def _press(self, manager, binding_id, record, action="press"):
+        from labctl.actuators.runtime import _audit_actuator_event
+
+        a = manager.get_actuator_by_name(record)
+        with audit.activity_context("cli:eve", "cli"):
+            _audit_actuator_event(
+                manager,
+                action,
+                manager.get_binding(binding_id),
+                a,
+                a.channels[0],
+                ChannelState.CLOSED,
+                ok=True,
+            )
+
+    def test_relay_press_via_other_board_then_unbound(self, manager, clock):
+        self._bind(manager, "pi-1", "relay-a", 1, "recovery_mode")
+        other = self._bind(manager, "pi-2", "relay-b", 1, "recovery_mode")
+        self._released(manager, clock)
+        self._press(manager, other.id, "relay-b")
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"press": 1}, "via": "pi-2"}
+        ]  # once while shared
+        clock.advance(1)
+        with audit.activity_context("cli:eve", "cli"):
+            manager.delete_binding(other.id)
+        block = _custody(manager, "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"press": 1}, "via": "pi-2"}
+        ]
+
+    def test_relay_release_echo_is_release_binding(self, manager, clock):
+        self._bind(manager, "pi-1", "relay-a", 1, "recovery_mode")
+        other = self._bind(manager, "pi-2", "relay-b", 1, "recovery_mode")
+        self._press(manager, other.id, "relay-b", action="release")
+        (echo,) = self._rows(manager, "pi-1", "release_binding")
+        assert json.loads(echo["details"])["via"] == "pi-2"
+        assert self._rows(manager, "pi-1", "release") == []  # not a claim release
+
+    def test_relay_verb_refused_before_driving_records_nothing(self, manager, clock):
+        from labctl.actuators.runtime import BindingShapeError, press_binding
+
+        self._bind(manager, "pi-1", "relay-a", 1, "recovery_mode")
+        other = self._bind(manager, "pi-2", "relay-b", 1, "recovery_mode")
+        with pytest.raises(BindingShapeError):  # a latch binding can't be pressed
+            press_binding(manager, manager.get_binding(other.id))
+        assert self._rows(manager, "pi-1", "press") == []
+
+    def test_raw_channel_write_counts_once_then_after_unbinding(self, manager, clock):
+        from labctl.actuators.runtime import _audit_raw_actuator_set
+
+        mine = self._bind(manager, "pi-1", "relay-a", 1, "recovery_mode")
+        self._released(manager, clock)
+        a = manager.get_actuator_by_name("relay-a")
+        with audit.activity_context("cli:eve", "cli"):
+            _audit_raw_actuator_set(
+                manager, a, a.channels[0], ChannelState.CLOSED, ok=True
+            )
+        (echo,) = self._rows(manager, "pi-1", "actuator_set")
+        details = json.loads(echo["details"])
+        assert (details["via"], details["channel_id"]) == (
+            "relay-a[1]",
+            a.channels[0].id,
+        )
+        counts = [
+            a["counts"] for a in _custody(manager, "me", full=True)["actions_since"]
+        ]
+        assert counts == [{"actuator_set": 1}]
+        clock.advance(1)
+        manager.delete_binding(mine.id)
+        block = _custody(manager, "me", full=True)
+        assert {"actor": "cli:eve", "counts": {"actuator_set": 1}} in [
+            {k: v for k, v in a.items() if k != "via"} for a in block["actions_since"]
+        ]
+
+    # --- boot test -----------------------------------------------------
+
+    def _boot_test(self, manager, power_cycles):
+        from labctl.serial.boot_test import BootTestResult, run_boot_test
+
+        def fake(**kwargs):
+            if not power_cycles:
+                raise RuntimeError("no console")
+            kwargs["power_cycle_fn"]()
+            return BootTestResult(
+                sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
+            )
+
+        with patch("labctl.serial.boot_test._run_boot_test", side_effect=fake):
+            run_boot_test(
+                "pi-2",
+                "x",
+                "localhost",
+                4101,
+                lambda: True,
+                runs=1,
+                target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
+            )
+
+    def test_boot_test_echoed_once_it_power_cycles(self, manager, clock):
+        self._outlet(manager, "pi-1", "pi-2")
+        with pytest.raises(RuntimeError):
+            self._boot_test(manager, power_cycles=False)
+        assert self._rows(manager, "pi-1", "boot_test") == []
+        self._boot_test(manager, power_cycles=True)
+        (echo,) = self._rows(manager, "pi-1", "boot_test")
+        assert json.loads(echo["details"]) == {"via": "pi-2", "runs": 1}
+
+    # --- every kind ----------------------------------------------------
+
+    def test_three_boards_on_an_outlet_count_once_after_one_leaves(
+        self, manager, clock
+    ):
+        """pi-3 cycles the outlet it shares with pi-1 and pi-2, then
+        leaves it: pi-1 counts its own echo, not pi-2's as well."""
+        manager.create_sbc(name="pi-3")
+        self._outlet(manager, "pi-1", "pi-2", "pi-3")
+        self._released(manager, clock)
+        _cycle(manager, "pi-3", "cli:eve")
+        clock.advance(1)
+        manager.remove_power_plug(manager.get_sbc_by_name("pi-3").id)
+        block = _custody(manager, "me", full=True)
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"power_cycle": 1}, "via": "pi-3"}
+        ]
+
+    def test_hardware_shared_later_is_a_documented_false_positive(self, manager, clock):
+        """custody.counted_rows: a row from before the boards shared the
+        hardware is placed by the current configuration, so it counts (the
+        safe direction). pi-2 cycled its own outlet, then moved onto
+        pi-1's."""
+        manager.assign_power_plug(
+            manager.get_sbc_by_name("pi-1").id, PlugType.KASA, "10.0.0.5", 3
+        )
+        pi2 = manager.get_sbc_by_name("pi-2").id
+        manager.assign_power_plug(pi2, PlugType.KASA, "10.0.0.9", 1)
+        self._released(manager, clock)
+        _cycle(manager, "pi-2", "cli:eve")
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        clock.advance(1)
+        manager.remove_power_plug(pi2)
+        manager.assign_power_plug(pi2, PlugType.KASA, "10.0.0.5", 3)
+        block = _custody(manager, "me", full=True)
+        assert {"actor": "cli:eve", "counts": {"power_cycle": 1}, "via": "pi-2"} in (
+            block["actions_since"]
+        )
 
 
 class TestConfigurationOfASharingBoard:
@@ -3450,10 +3874,13 @@ class TestCustodyAllowlist:
         "_audit_actuator_event": (1, ("fixed", "binding")),
         "_run_on_outlet": (2, ("fixed", "sbc")),
         "_recovery": (5, ("fixed", "sbc")),
-        # audit.Target.record / .run and sdwire's _run record on a board
-        # (entity "sbc", or the Target's literal entity type, below).
+        # The echoes on boards sharing the hardware (#57).
+        "record_on_sharers": (2, ("fixed", "sbc")),
+        # audit.Target.record / .run / .run_shared and sdwire's _run record
+        # on a board (entity "sbc", or the Target's literal entity type).
         "record": (0, "target"),
         "run": (0, "target"),
+        "run_shared": (0, "target"),
         "_run": (0, "target"),
     }
     # _run is SDWireController's; other classes have unrelated _run methods.
@@ -3506,6 +3933,13 @@ class TestCustodyAllowlist:
         for child in ast.iter_child_nodes(node):
             self._walk(child, rel, stack, target_types, found, problems)
 
+    @staticmethod
+    def _is_echoed_verb(expr) -> bool:
+        return (
+            isinstance(expr, ast.Subscript)
+            and getattr(expr.value, "id", None) == "_ECHOED_VERBS"
+        )
+
     def _params(self, fn):
         a = fn.args
         return {x.arg for x in a.posonlyargs + a.args + a.kwonlyargs}
@@ -3530,7 +3964,7 @@ class TestCustodyAllowlist:
             return
         if name == "emit" and not any(k.arg == "action" for k in call.keywords):
             return  # socket.io's emit, not the activity log's
-        if name in ("record", "run") and not (
+        if name in ("record", "run", "run_shared") and not (
             isinstance(func, ast.Attribute) and self._is_target(func)
         ):
             return
@@ -3538,8 +3972,11 @@ class TestCustodyAllowlist:
             return
         action_spec, entity_spec = self.RECORDERS[name]
         actions = [self._arg(call, action_spec)]
-        if name == "_run_on_outlet":
+        if name in ("_run_on_outlet", "run_shared"):
             actions.append(self._arg(call, "sharer_action"))
+        if self._is_echoed_verb(actions[0]):
+            # A relay verb's echo: each of runtime._ECHOED_VERBS.
+            actions = [ast.Constant(v) for v in sorted(set(_ECHOED_VERBS.values()))]
         if entity_spec == "target":
             entities = [ast.Constant(t) for t in sorted(target_types)]
         else:

@@ -436,7 +436,9 @@ class ReleaseStatement:
             1024 bytes).
         functional: A :class:`Functional` value.
         fingerprint: String pairs the next holder can compare with the
-            board: at most 32 keys, keys non-empty, values strings (numbers,
+            board: at most 32 keys, keys non-empty and without leading or
+            trailing whitespace (``" a"`` and ``"a"`` would read as one
+            key but compare as two), values strings (numbers,
             booleans and None are refused, not converted), at most 2048
             bytes as compact JSON.
     """
@@ -498,6 +500,12 @@ class ReleaseStatement:
                 raise InvalidReleaseStatementError(
                     "fingerprint",
                     f"fingerprint keys must be non-empty strings: {key!r}",
+                )
+            if key != key.strip():
+                raise InvalidReleaseStatementError(
+                    "fingerprint",
+                    f"fingerprint key {key!r} has leading or trailing "
+                    "whitespace; remove it",
                 )
             if not isinstance(item, str):
                 raise InvalidReleaseStatementError(

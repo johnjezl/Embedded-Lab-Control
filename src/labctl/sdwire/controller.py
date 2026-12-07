@@ -144,7 +144,8 @@ class SDWireController:
     ):
         """With ``sbc`` and ``db``, what it does to the card (switch,
         flash, file updates) is recorded in the activity stream against
-        ``sbc`` (#57); every front end builds it so."""
+        ``sbc``, and on the other boards assigned this SDWire with
+        ``via=<sbc>`` (#57); every front end builds it so."""
         self.serial_number = serial_number
         self.device_type = device_type
         self._target = None
@@ -154,10 +155,26 @@ class SDWireController:
             self._target = Target(db, sbc)
 
     def _run(self, action: str, fn, **kwargs):
-        """``fn()``, recorded as ``action`` when bound to a board."""
+        """``fn(touching)``, recorded as ``action`` when bound to a board.
+        ``fn`` calls ``touching()`` just before it first switches the mux
+        or writes the card: from then on the boards sharing this SDWire
+        were affected too (:meth:`Target.run_shared`)."""
         if self._target is None:
-            return fn()
-        return self._target.run(action, fn, **kwargs)
+            return fn(lambda: None)
+        return self._target.run_shared(action, fn, self._sharers, **kwargs)
+
+    def _sharers(self) -> list:
+        """The boards assigned this SDWire (by serial number)."""
+        from types import SimpleNamespace
+
+        rows = self._target.db.execute(
+            "SELECT s.id, s.name FROM sdwire_devices d"
+            " JOIN sdwire_assignments a ON a.sdwire_device_id = d.id"
+            " JOIN sbcs s ON s.id = a.sbc_id"
+            " WHERE d.serial_number = ? ORDER BY s.name",
+            (self.serial_number,),
+        )
+        return [SimpleNamespace(id=r["id"], name=r["name"]) for r in rows]
 
     def _get_device(self):
         """Find and return the sdwire device object by serial number."""
@@ -197,9 +214,11 @@ class SDWireController:
     def switch_to_dut(self) -> None:
         """Switch SD card to the DUT (target SBC boots from it)."""
 
-        def run():
+        def run(touching):
             logger.debug("Switching SDWire %s to DUT", self.serial_number)
-            self._get_device().switch_dut()
+            device = self._get_device()
+            touching()
+            device.switch_dut()
             logger.debug("SDWire %s switched to DUT", self.serial_number)
 
         self._run("sdwire_to_dut", run)
@@ -207,9 +226,11 @@ class SDWireController:
     def switch_to_host(self) -> None:
         """Switch SD card to the host (dev machine can read/write it)."""
 
-        def run():
+        def run(touching):
             logger.debug("Switching SDWire %s to host", self.serial_number)
-            self._get_device().switch_ts()
+            device = self._get_device()
+            touching()
+            device.switch_ts()
             logger.debug("SDWire %s switched to host", self.serial_number)
 
         self._run("sdwire_to_host", run)
@@ -343,8 +364,8 @@ class SDWireController:
         recorded as ``flash_image``."""
         return self._run(
             "flash_image",
-            lambda: self._flash_image(
-                image_path, block_size, timeout, format_name, image_fd
+            lambda touching: self._flash_image(
+                image_path, block_size, timeout, format_name, image_fd, touching
             ),
             summary=lambda r: {"bytes_written": r.get("bytes_written")},
             image=os.path.basename(format_name or image_path),
@@ -357,6 +378,7 @@ class SDWireController:
         timeout: int = 1800,
         format_name: Optional[str] = None,
         image_fd: Optional[int] = None,
+        touching=None,
     ) -> dict:
         """Write an image to the SD card.
 
@@ -376,6 +398,8 @@ class SDWireController:
                 and ``image_path`` is only used for messages, so nothing
                 re-opens the path after the caller's check, and root (dd)
                 never opens a host path at all.
+            touching: Called once the checks passed, just before the card
+                is written (:meth:`_run`).
 
         Returns:
             Dict with bytes_written and elapsed_seconds.
@@ -408,6 +432,8 @@ class SDWireController:
             self.serial_number,
         )
 
+        if touching is not None:
+            touching()
         start = time_mod.monotonic()
 
         try:
@@ -514,8 +540,8 @@ class SDWireController:
         :meth:`_update_files`), recorded as ``sdwire_update``."""
         return self._run(
             "sdwire_update",
-            lambda: self._update_files(
-                partition, file_pairs, renames, deletes, source_names
+            lambda touching: self._update_files(
+                partition, file_pairs, renames, deletes, source_names, touching
             ),
             summary=lambda r: dict(r),
             partition=partition,
@@ -528,6 +554,7 @@ class SDWireController:
         renames: list[tuple[str, str]] | None = None,
         deletes: list[str] | None = None,
         source_names: list[str] | None = None,
+        touching=None,
     ) -> dict[str, list[str]]:
         """Copy, rename, and/or delete files on a partition on the SD card.
 
@@ -546,6 +573,8 @@ class SDWireController:
                 directory the copy is named after this instead of the
                 source path, so a caller that resolved a symlink (e.g.
                 ``Image`` -> ``Image-6.1.55``) still gets ``Image``.
+            touching: Called once the partition is mounted read-write,
+                before anything is changed (:meth:`_run`).
 
         Returns:
             Dict with keys "copied", "renamed", "deleted", each a list of strings.
@@ -562,6 +591,8 @@ class SDWireController:
 
         result = {"copied": [], "renamed": [], "deleted": []}
         with self.host_mount(partition, mode="rw", owner_mount=True) as mount:
+            if touching is not None:
+                touching()
             # 1. Copies
             for i, (src, dest_relative) in enumerate(file_pairs):
                 dest = mount.resolve_path(dest_relative)

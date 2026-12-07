@@ -950,6 +950,28 @@ class Database:
                 self._snapshot.reset(token)
                 conn.rollback()
 
+    @contextmanager
+    def write_transaction(self) -> Generator[sqlite3.Connection, None, None]:
+        """One write transaction (``BEGIN IMMEDIATE``: the write lock from
+        the start), committed when the block ends and rolled back if it
+        raises. As in :meth:`snapshot`, every query made through this
+        Database inside the block, in the same thread or asyncio task,
+        uses its connection, so what the block reads stays true until it
+        writes. It can't be opened inside a snapshot or another one.
+
+        Yields:
+            The transaction's connection.
+        """
+        if self._snapshot.get() is not None:
+            raise RuntimeError("write_transaction inside a snapshot or transaction")
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            token = self._snapshot.set(conn)
+            try:
+                yield conn
+            finally:
+                self._snapshot.reset(token)
+
     def execute(
         self,
         sql: str,
