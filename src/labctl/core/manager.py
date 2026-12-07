@@ -15,17 +15,11 @@ from pathlib import Path
 from typing import Iterable, NamedTuple, Optional, Union
 
 from labctl.core import audit, timeutil
-from labctl.core.custody import (  # noqa: F401 - re-exported
+from labctl.core.custody import (
     ACTIVITY_RETENTION_DAYS,
     CUSTODY_ACTIONS,
-    CUSTODY_COMPACT_MAX_BYTES,
-    CUSTODY_COMPACT_MAX_HOLDERS,
     CUSTODY_CONFIG_ACTIONS,
-    CUSTODY_IGNORED_ACTIONS,
-    CUSTODY_NO_STATEMENT_NOTE,
-    CUSTODY_UNCHANGED_MAX_CHARS,
     FULL_CAPS,
-    actor_holds_claim,
     claim_end,
     compact_block,
     group_actions,
@@ -54,7 +48,6 @@ from labctl.core.models import (
     ClaimRequiredError,
     DesiredState,
     DriverName,
-    InvalidCustodyIdError,
     NetworkAddress,
     NotClaimantError,
     NotOperatorError,
@@ -71,6 +64,7 @@ from labctl.core.models import (
     ShapeMode,
     Status,
     UnknownSBCError,
+    custody_key,
     derived_custody_id,
     fingerprint_json,
     validate_custody_id,
@@ -2040,6 +2034,8 @@ class ResourceManager:
         owner: Optional[str] = None,
         hold: str = ClaimHold.FIXED.value,
         custody_id: Optional[str] = None,
+        *,
+        default_custody_id: Optional[str] = None,
     ) -> Claim:
         """Acquire an exclusive claim on an SBC.
 
@@ -2049,9 +2045,14 @@ class ResourceManager:
 
         ``custody_id`` (#84 §1) is the holder's self-asserted identity for
         custody (:meth:`get_custody`) only: it grants no claim rights and no
-        claim check reads it. It is checked first (InvalidCustodyIdError
-        before anything is claimed); None or blank gives the default (see
-        :meth:`_default_custody_id`).
+        claim check reads it. It is what the caller supplied, checked first
+        (InvalidCustodyIdError before anything is claimed: at most
+        CUSTODY_ID_MAX_CHARS). None or blank gives ``default_custody_id``,
+        the identity the surface derives for its caller (the MCP server's
+        ``<session_id>#<mcp-session-id>``): not length-limited, as it holds
+        a session ID or username of any length, but non-blank and without
+        control characters (:func:`custody_key`). Without either, the
+        core's fallback (:meth:`_default_custody_id`).
 
         Runs an expire-stale sweep inside the acquisition transaction so
         the partial unique index can't block a legitimate caller behind a
@@ -2062,9 +2063,11 @@ class ResourceManager:
         Snapshot check only; ownership across the claim's lifetime is
         enforced by the DB-backed claim row.
         """
-        custody_id = validate_custody_id(custody_id) or self._default_custody_id(
-            session_id, session_kind, owner
-        )
+        custody_id = validate_custody_id(custody_id)
+        if custody_id is None and default_custody_id is not None:
+            custody_id = custody_key(default_custody_id, "default_custody_id")
+        if custody_id is None:
+            custody_id = self._default_custody_id(session_id, session_kind, owner)
         sbc_id = self._require_sbc_id(sbc_name)
 
         # Phase 6 gate: no actuator-channel verb in flight on bound channels.
@@ -2167,11 +2170,12 @@ class ResourceManager:
         MCP claims get their session ID. Over MCP HTTP that ID is per
         server process and user (D015), so two connections under one API
         key share it; #84 wants them to be different custody holders, so
-        the MCP surface passes ``custody_id=f"{session_id}#<mcp-session-id>"``
-        itself and this default only applies when it can't (no transport
-        session). Other claims get the activity-log actor of the calling
-        front end (``cli:<user>``, ``api:<user>``); with no front end's
-        actor set (a direct call), the identity worked out from the claim
+        the MCP surface passes
+        ``default_custody_id=f"{session_id}#<mcp-session-id>"`` itself and
+        this fallback only applies when it can't (no transport session).
+        Other claims get the activity-log actor of the calling front end
+        (``cli:<user>``, ``api:<user>``); with no front end's actor set (a
+        direct call), the identity worked out from the claim
         (:func:`derived_custody_id`).
         """
         if session_kind in (SessionKind.MCP_STDIO.value, SessionKind.MCP_HTTP.value):
@@ -3036,8 +3040,11 @@ class ResourceManager:
                 return parsed
         raise ValueError(f"since: not a timestamp: {since!r}")
 
-    def _board_claims(self, sbc_id: int) -> list[Claim]:
-        """Every claim on record for a board, oldest first."""
+    def _board_claims(self, sbc_id: int) -> tuple[list[Claim], set[tuple[int, str]]]:
+        """Every claim on record for a board, oldest first, and the (claim
+        id, column) of each ``released_at`` / ``expires_at`` stored to the
+        second: written before schema v16 by CURRENT_TIMESTAMP, which drops
+        the fraction (``_fmt_ts`` always writes one)."""
         rows = self.db.execute(
             """
             SELECT c.*, s.name AS sbc_name
@@ -3047,7 +3054,13 @@ class ResourceManager:
             """,
             (sbc_id,),
         )
-        return [Claim.from_row(r) for r in rows]
+        to_the_second = {
+            (r["id"], column)
+            for r in rows
+            for column in ("released_at", "expires_at")
+            if r[column] and "." not in str(r[column])
+        }
+        return [Claim.from_row(r) for r in rows], to_the_second
 
     def _custody_board_map(self, sbc: SBC) -> _BoardMap:
         """How to place an activity row on ``sbc`` or a board sharing its
@@ -3201,7 +3214,13 @@ class ResourceManager:
               claim (the caller's own work: dropped) or a listed holder's
               claim (that holder's); counted per (actor, via). An action by
               the caller between claims counts: labctl can't tie an
-              unclaimed action to a custody id.
+              unclaimed action to a custody id. An action is tied to a
+              claim by its actor, with the claim checks' rule
+              (ClaimActor.for_activity), not by custody id: two MCP HTTP
+              sessions under one user share one session ID (D015), so
+              while session A holds a claim, session B's action on the
+              board is credited to A's claim, and isn't activity for A
+              (nor for B, if B's custody id is A's).
             - ``activity_since_your_release`` = any holder, any action, or
               incomplete history.
             - ``last_fingerprint``: of the board's most recent release.
@@ -3210,7 +3229,10 @@ class ResourceManager:
 
         Args:
             sbc_name: The board.
-            custody_id: The custody identity to report for.
+            custody_id: The custody identity to report for: a lookup key,
+                any non-blank string without control characters (a
+                derived default may be longer than an id a caller
+                supplies).
             since: An ISO-8601 timestamp (with an offset, or UTC) or a
                 datetime to use as the baseline instead.
             full: Everything, untruncated (False: the compact block).
@@ -3230,45 +3252,64 @@ class ResourceManager:
 
         Raises:
             UnknownSBCError: no such board.
-            InvalidCustodyIdError: ``custody_id`` invalid or blank.
+            InvalidCustodyIdError: ``custody_id`` not a string, blank, or
+                with a control character.
             ValueError: ``since`` is not a timestamp.
         """
-        custody = validate_custody_id(custody_id)
-        if custody is None:
-            raise InvalidCustodyIdError("custody_id is required")
+        custody = custody_key(custody_id)
         since_at = self._parse_since(since)
-        sbc = self.get_sbc_by_name(sbc_name)
-        if sbc is None:
-            raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
-        now = timeutil.now()
-        horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+        # One read transaction: the claims, the board's hardware and the
+        # activity rows are one consistent picture (a claim or action
+        # recorded meanwhile is either wholly in it or not at all).
+        with self.db.snapshot():
+            sbc = self.get_sbc_by_name(sbc_name)
+            if sbc is None:
+                raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
+            now = timeutil.now()
+            horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+            claims, to_the_second = self._board_claims(sbc.id)
+            ends = {c.id: claim_end(c, now) for c in claims}
+            own = [c for c in claims if c.custody_id == custody]
+            others = [c for c in claims if c.custody_id != custody]
+            ended_own = [c for c in own if ends[c.id] is not None]
+            baseline_claim = max(ended_own, key=lambda c: c.id, default=None)
 
-        claims = self._board_claims(sbc.id)
-        ends = {c.id: claim_end(c, now) for c in claims}
-        own = [c for c in claims if c.custody_id == custody]
-        others = [c for c in claims if c.custody_id != custody]
-        ended_own = [c for c in own if ends[c.id] is not None]
-        baseline_claim = max(ended_own, key=lambda c: c.id, default=None)
+            if since_at is not None:
+                baseline = since_at
+                holders = [
+                    c for c in others if ends[c.id] is None or ends[c.id] > since_at
+                ]
+            elif baseline_claim is not None:
+                baseline = ends[baseline_claim.id]
+                holders = [c for c in others if c.id > baseline_claim.id]
+            else:
+                baseline = None
+                holders = [
+                    c for c in others if ends[c.id] is None or ends[c.id] > horizon
+                ]
+            holders.sort(key=lambda c: c.id, reverse=True)
+            start = baseline if baseline is not None else horizon
+            history_complete = baseline is not None and baseline >= horizon
+            rows = self._custody_rows(sbc, start)
 
-        if since_at is not None:
-            baseline = since_at
-            holders = [c for c in others if ends[c.id] is None or ends[c.id] > since_at]
-        elif baseline_claim is not None:
-            baseline = ends[baseline_claim.id]
-            holders = [c for c in others if c.id > baseline_claim.id]
-        else:
-            baseline = None
-            holders = [c for c in others if ends[c.id] is None or ends[c.id] > horizon]
-        holders.sort(key=lambda c: c.id, reverse=True)
-        start = baseline if baseline is not None else horizon
-        history_complete = baseline is not None and baseline >= horizon
+        def until(claim: Claim) -> datetime:
+            # Up to when the holder's own actions were under ``claim``: its
+            # end, or now while held; an end stored to the second (before
+            # v16) was somewhere in that second, so its whole second.
+            end = ends[claim.id]
+            if end is None:
+                return now
+            column = "released_at" if end == claim.released_at else "expires_at"
+            if (claim.id, column) in to_the_second:
+                return end + timedelta(seconds=1) - timedelta(microseconds=1)
+            return end
 
         actions = group_actions(
             [
                 (actor, via, label)
-                for actor, at, label, via in self._custody_rows(sbc, start)
-                if not any(under_claim(actor, at, c, now) for c in own)
-                and not any(under_claim(actor, at, c, now) for c in holders)
+                for actor, at, label, via in rows
+                if not any(under_claim(actor, at, c, until(c)) for c in own)
+                and not any(under_claim(actor, at, c, until(c)) for c in holders)
             ]
         )
         activity = bool(holders) or bool(actions) or not history_complete
