@@ -542,11 +542,12 @@ it has none. The result names the board it came from.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`) |
-| `release_sbc` | `sbc_name` | Release your claim (this session, or your user over authenticated HTTP) |
+| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)) |
+| `release_sbc` | `sbc_name`, `summary`, `functional_state`, `functional` (`yes`/`no`/`unknown`), `fingerprint` (all optional) | Release your claim (this session, or your user over authenticated HTTP), with a release statement for the next holder ([below](#custody)). The result adds `statement` and `observed` |
 | `renew_sbc_claim` | `sbc_name`, `duration_minutes` | Extend an active claim's deadline. A session claim is only heartbeated: `duration_minutes` is not applied (the result's `note` says so) |
 | `list_claims` | — | List all active claims across the lab |
 | `get_claim` | `sbc_name` | Get the current claim on an SBC. When your own claim on it lapsed, the result's claim notices say how ([below](#claim-status-and-warnings-in-results)) |
+| `get_custody` | `sbc_name`, `custody_id` (default: yours), `since` (ISO-8601) | The full custody record of an SBC ([below](#custody)) |
 | `request_sbc_release` | `sbc_name`, `reason` | Politely ask the claimant to release |
 | `force_release_sbc` | `sbc_name`, `reason` | Operator override — forcibly release (operators only, D013) |
 
@@ -702,6 +703,47 @@ it (`your claim on '<sbc>' (claimed by '<agent>' at <time>) expired at
 <time>`, or was force-released, or its session ended) and carries it as
 `lapsed_claim`. This is the strict mode #73 asked for: a lapse ends in a
 refusal instead of a call on an unprotected board.
+
+#### Custody
+
+Custody says what labctl recorded about a board since your last claim on
+it ended (#84): who held it since, what they said when they released it,
+and actions on it (or on hardware it shares) outside their claims.
+
+- **Custody identity.** `claim_sbc(..., custody_id="...")` (at most 128
+  characters) names you for custody; it grants no claim rights. The
+  default is your session: over stdio the session ID; over HTTP the
+  session ID plus the client's MCP session (`<session>#<mcp-session-id>`),
+  so two agents sharing one API key are different holders while claim
+  checks still treat them as one user. After a reconnect your own
+  earlier work shows as activity; pass the same `custody_id` each time to
+  keep one identity. A bad `custody_id` is refused
+  (`invalid_custody_id`) and nothing is claimed. Re-claiming a board you
+  hold keeps the claim's `custody_id` (a `note` says so if you passed
+  another).
+- **`claim_sbc`'s `custody`.** `activity_since_your_release`,
+  `baseline` (when your last claim ended) and `history_complete` (false
+  without such a claim, or when it is older than the history kept:
+  assume anything happened); with activity also `holders_since` (at
+  most 5), `actions_since`, `last_fingerprint` and a `warning` when the
+  last holder left the board broken or ended without a statement. It is
+  kept under 1.5 KB; `get_custody` has everything.
+- **Release statement.** `release_sbc` takes `summary` (at most 2048
+  bytes), `functional_state` (what the board does at power-on, 1024),
+  `functional` (`yes`, `no` or `unknown`, the default) and `fingerprint`
+  (string keys and values the next holder can check: at most 32 keys,
+  2048 bytes). labctl adds the state it recorded (power, relays, SD card
+  position, image flashed; nothing is probed). A bad statement is refused
+  (`invalid_release_statement`, with `field`) and nothing is released.
+- **`get_custody`** returns the full record, plus `sbc_name`. Errors:
+  `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
+  (`labctl custody <sbc> [--json]`) and REST (`GET
+  /api/claims/<sbc>/custody`) show the same record.
+
+Custody reports only activity recorded through labctl: not changes over
+SSH to the board's OS, direct ser2net connections, or at the bench.
+"No activity" means none on record; compare the last fingerprint with
+the board before relying on what you remember.
 
 ### Tool Return Values
 

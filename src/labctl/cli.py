@@ -5598,6 +5598,14 @@ def _refuse_own_claim(sbc_name: str, claim) -> None:
 @click.option(
     "--name", "-n", "agent_name", default=None, help="Agent identifier (default: $USER)"
 )
+@click.option(
+    "--custody-id",
+    default=None,
+    help=(
+        "Who you are for custody, at most 128 characters (default: "
+        "cli:<user>). It grants no claim rights."
+    ),
+)
 @click.pass_context
 def claim_cmd(
     ctx: click.Context,
@@ -5605,9 +5613,25 @@ def claim_cmd(
     duration: str | None,
     reason: str,
     agent_name: str | None,
+    custody_id: str | None,
 ) -> None:
-    """Reserve an SBC for exclusive access."""
-    from labctl.core.models import ClaimConflict, UnknownSBCError
+    """Reserve an SBC for exclusive access.
+
+    Then prints what labctl recorded about the board since your last
+    claim on it ended (see 'labctl custody').
+    """
+    from labctl.core.models import (
+        ClaimConflict,
+        InvalidCustodyIdError,
+        UnknownSBCError,
+        validate_custody_id,
+    )
+
+    # Checked first: an invalid custody ID claims nothing.
+    try:
+        custody_id = validate_custody_id(custody_id)
+    except InvalidCustodyIdError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--custody-id'")
 
     config: Config = ctx.obj["config"]
     manager = _get_manager(ctx)
@@ -5650,6 +5674,8 @@ def claim_cmd(
             duration_seconds=duration_seconds,
             reason=reason,
             grace_seconds=config.claims.grace_period_seconds,
+            custody_id=custody_id,
+            default_custody_id=_cli_custody_id(),
         )
     except UnknownSBCError as exc:
         click.echo(f"Error: {exc}", err=True)
@@ -5667,22 +5693,301 @@ def claim_cmd(
         f"Claimed '{sbc_name}' as '{claim.agent_name}' until {expires} "
         f"({_format_remaining(int(claim.time_remaining.total_seconds()))} from now)"
     )
+    block = manager.get_custody(
+        sbc_name,
+        claim.custody_id,
+        full=True,
+        retention_days=config.claims.auto_prune_released_after_days,
+    )
+    _print_claim_custody(sbc_name, block)
+
+
+# --- Custody (#84) ---
+
+# What every full custody display says: "no activity" is "none on record".
+_CUSTODY_RECORDED_ONLY = (
+    "Custody shows only activity recorded through labctl, not changes over "
+    "SSH to the board's OS, direct ser2net connections, or at the bench. "
+    "Compare the last fingerprint with the board before relying on memory."
+)
+# How many holders and actors the claim notice lists ('labctl custody'
+# lists them all).
+_CLAIM_CUSTODY_LINES = 5
+
+
+def _cli_custody_id() -> str:
+    """The CLI user's custody identity when they name none (#84 §1): the
+    activity-log actor of their commands, ``cli:<user>``."""
+    return f"cli:{_cli_user()}"
+
+
+def _custody_holder_line(holder: dict) -> str:
+    """One ``holders_since`` entry on a line: agent, custody ID, window,
+    how it ended, functional."""
+    end = holder.get("ended_at")
+    window = (
+        f"{timeutil.db_local(holder.get('acquired_at'))} → "
+        f"{timeutil.db_local(end) if end else 'now'}"
+    )
+    statement = holder.get("statement")
+    if statement is not None:
+        how = f"{holder.get('ended')}, functional: {statement.get('functional')}"
+    elif holder.get("ended") == "active":
+        how = "holds it now"
+    else:
+        how = holder.get("note") or str(holder.get("ended"))
+    return f"{holder.get('agent_name')} [{holder.get('custody_id')}] {window}: {how}"
+
+
+def _custody_actions_line(entry: dict) -> str:
+    """One ``actions_since`` entry on a line: the actor and its counts."""
+    counts = ", ".join(
+        f"{label} x{count}" for label, count in (entry.get("counts") or {}).items()
+    )
+    via = f" (on '{entry['via']}', which shares hardware)" if entry.get("via") else ""
+    return f"{entry.get('actor')}: {counts}{via}"
+
+
+def _custody_since_text(block: dict, since: str | None = None) -> str:
+    """Where the custody record starts, for people."""
+    baseline = block.get("baseline")
+    if since is not None:
+        text = f"since {timeutil.db_local(baseline)}"
+    elif baseline:
+        text = f"since your release at {timeutil.db_local(baseline)}"
+    else:
+        return "(no earlier claim of yours on record)"
+    if not block.get("history_complete"):
+        text += " (before the history labctl keeps: anything may have happened)"
+    return text
+
+
+def _print_custody_lists(block: dict, limit: int | None) -> None:
+    """The holders, then the actions outside their claims: ``limit`` of
+    each (None: all), then how many more."""
+    holders = block.get("holders_since") or []
+    for holder in holders[:limit]:
+        click.echo(f"  held by {_custody_holder_line(holder)}")
+    if limit is not None and len(holders) > limit:
+        click.echo(f"  +{len(holders) - limit} more holder(s)")
+    actions = block.get("actions_since") or []
+    for entry in actions[:limit]:
+        click.echo(f"  outside those claims, {_custody_actions_line(entry)}")
+    if limit is not None and len(actions) > limit:
+        click.echo(f"  +{len(actions) - limit} more actor(s)")
+
+
+def _print_claim_custody(sbc_name: str, block: dict) -> None:
+    """The custody notice after a claim: one line without activity; with
+    activity, also the holders and actors (at most _CLAIM_CUSTODY_LINES of
+    each). Then the warning, if any."""
+    if not block["activity_since_your_release"]:
+        click.echo(
+            "Custody: no activity recorded since your release at "
+            f"{timeutil.db_local(block.get('baseline'))}."
+        )
+    else:
+        click.echo(f"Custody: activity recorded {_custody_since_text(block)}")
+        _print_custody_lists(block, _CLAIM_CUSTODY_LINES)
+        click.echo(f"  Details: labctl custody {sbc_name}")
+    if block.get("warning"):
+        click.echo(f"  Warning: {block['warning']}")
+
+
+def _observed_text(observed) -> str:
+    """The state labctl recorded at a release, on one line."""
+    if not isinstance(observed, dict):
+        return "nothing"
+    parts = []
+    power = observed.get("power")
+    if isinstance(power, dict):
+        parts.append(f"power {power.get('state')}")
+    sdwire = observed.get("sdwire")
+    if isinstance(sdwire, dict):
+        parts.append(f"SD card on {sdwire.get('position') or 'unknown'}")
+    image = observed.get("image_flashed")
+    if isinstance(image, dict):
+        parts.append(f"flashed {image.get('image')}")
+    for relay in observed.get("relays") or []:
+        if isinstance(relay, dict):
+            parts.append(f"{relay.get('purpose')} {relay.get('state') or 'unknown'}")
+    return ", ".join(parts) or "nothing"
+
+
+def _print_custody(
+    sbc_name: str, custody_id: str, since: str | None, block: dict
+) -> None:
+    """'labctl custody' as text: the full block."""
+    activity = "Activity" if block["activity_since_your_release"] else "No activity"
+    click.echo(f"Custody of '{sbc_name}' for {custody_id}")
+    click.echo(f"  {activity} recorded {_custody_since_text(block, since)}")
+    if block.get("warning"):
+        click.echo(f"  Warning: {block['warning']}")
+    holders = block.get("holders_since") or []
+    click.echo(f"Holders since: {len(holders) or 'none'}")
+    for holder in holders:
+        click.echo(f"  {_custody_holder_line(holder)}")
+        if holder.get("reason"):
+            click.echo(f"      reason: {holder['reason']}")
+        statement = holder.get("statement") or {}
+        if statement.get("summary"):
+            click.echo(f"      summary: {statement['summary']}")
+        if statement.get("functional_state"):
+            click.echo(f"      at power-on: {statement['functional_state']}")
+        if "observed" in holder:
+            click.echo(
+                f"      recorded at release: {_observed_text(holder['observed'])}"
+            )
+    actions = block.get("actions_since") or []
+    click.echo(f"Actions outside those claims: {len(actions) or 'none'}")
+    for entry in actions:
+        click.echo(f"  {_custody_actions_line(entry)}")
+    fingerprint = block.get("last_fingerprint")
+    click.echo(f"Last fingerprint: {'' if fingerprint else 'none'}".rstrip())
+    for key, value in (fingerprint or {}).items():
+        click.echo(f"  {key} = {value}")
+    click.echo(_CUSTODY_RECORDED_ONLY)
+
+
+@main.command("custody")
+@click.argument("sbc_name")
+@click.option(
+    "--since",
+    default=None,
+    help=(
+        "Report from this ISO-8601 time (with an offset, or UTC) instead "
+        "of your last release"
+    ),
+)
+@click.option(
+    "--custody-id",
+    default=None,
+    help="Whose custody to report (default: yours, cli:<user>)",
+)
+@click.option("--json", "json_out", is_flag=True, help="Print the record as JSON")
+@click.pass_context
+def custody_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    since: str | None,
+    custody_id: str | None,
+    json_out: bool,
+) -> None:
+    """Show what labctl recorded about an SBC since your last claim ended.
+
+    The holders since then (with their release statements), actions
+    outside their claims, the last fingerprint and any warning. Only
+    activity recorded through labctl is shown, not changes over SSH to the
+    board's OS, direct ser2net connections, or at the bench.
+    """
+    from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
+
+    config: Config = ctx.obj["config"]
+    if custody_id is None or not custody_id.strip():
+        custody_id = _cli_custody_id()
+    manager = _get_manager(ctx)
+    try:
+        block = manager.get_custody(
+            sbc_name,
+            custody_id,
+            since=since,
+            full=True,
+            retention_days=config.claims.auto_prune_released_after_days,
+        )
+    except UnknownSBCError as exc:
+        click.echo(f"Error: {exc}", err=True)
+        sys.exit(1)
+    except InvalidCustodyIdError as exc:  # a ValueError: caught first
+        raise click.BadParameter(str(exc), param_hint="'--custody-id'")
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="'--since'")
+    if json_out:
+        click.echo(json.dumps({"sbc_name": sbc_name, **block}, indent=2))
+        return
+    _print_custody(sbc_name, custody_id, since, block)
+
+
+def _parse_fingerprint(pairs: tuple[str, ...]) -> dict | None:
+    """``--fingerprint KEY=VALUE`` options as a dict (None without any).
+    The key ends at the first ``=``. A pair without one, an empty key or
+    a key given twice is a usage error."""
+    if not pairs:
+        return None
+    fingerprint: dict[str, str] = {}
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            raise click.BadParameter(
+                f"{pair!r} is not KEY=VALUE", param_hint="'--fingerprint'"
+            )
+        if key in fingerprint:
+            raise click.BadParameter(
+                f"key {key!r} is given twice", param_hint="'--fingerprint'"
+            )
+        fingerprint[key] = value
+    return fingerprint
 
 
 @main.command("release")
 @click.argument("sbc_name")
+@click.option("--summary", default=None, help="What you did to the board")
+@click.option(
+    "--functional-state", default=None, help="What the board does now at power-on"
+)
+@click.option(
+    "--functional",
+    type=click.Choice(["yes", "no", "unknown"], case_sensitive=False),
+    default=None,
+    help="Whether the board works as you leave it (default: unknown)",
+)
+@click.option(
+    "--fingerprint",
+    "fingerprint_pairs",
+    multiple=True,
+    metavar="KEY=VALUE",
+    help=(
+        "A fact the next holder can check against the board, e.g. "
+        "'kernel=6.6.1' (repeatable)"
+    ),
+)
 @click.pass_context
-def release_cmd(ctx: click.Context, sbc_name: str) -> None:
-    """Release a claim on an SBC."""
+def release_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    summary: str | None,
+    functional_state: str | None,
+    functional: str | None,
+    fingerprint_pairs: tuple[str, ...],
+) -> None:
+    """Release a claim on an SBC.
+
+    The release statement (--summary, --functional-state, --functional,
+    --fingerprint) is shown to the board's next holder. An invalid one is
+    refused and nothing is released.
+    """
     from labctl.core.models import (
         ClaimNotFoundError,
+        InvalidReleaseStatementError,
         NotClaimantError,
+        ReleaseStatement,
         UnknownSBCError,
     )
 
+    try:
+        statement = ReleaseStatement(
+            summary=summary,
+            functional_state=functional_state,
+            functional=functional,
+            fingerprint=_parse_fingerprint(fingerprint_pairs),
+        )
+    except InvalidReleaseStatementError as exc:
+        option = "--" + exc.field.replace("_", "-")
+        click.echo(f"Error: {option}: {exc}. Nothing was released.", err=True)
+        sys.exit(1)
+
     manager = _get_manager(ctx)
     try:
-        manager.release_claim(sbc_name, _cli_session_id())
+        manager.release_claim(sbc_name, _cli_session_id(), statement=statement)
     except (ClaimNotFoundError, NotClaimantError, UnknownSBCError) as exc:
         if isinstance(exc, NotClaimantError):
             manager.record_not_claimant(sbc_name, _labctl_command(ctx))

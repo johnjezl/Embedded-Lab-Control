@@ -28,7 +28,7 @@ from datetime import timedelta
 from functools import wraps
 from typing import Optional
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from labctl import __version__
@@ -141,6 +141,7 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "renew_sbc_claim": ("Renew SBC claim", False, False, False, False),
     "list_claims": ("List claims", True, False, True, False),
     "get_claim": ("Get claim", True, False, True, False),
+    "get_custody": ("Get custody", True, False, True, False),
     "request_sbc_release": ("Request claim release", False, False, False, False),
     "force_release_sbc": ("Force-release SBC claim", False, True, True, False),
     # Actuators. actuator_probe only records last_probe_* bookkeeping.
@@ -470,6 +471,68 @@ def _set_transport(transport: str) -> None:
 def _get_session_id() -> str:
     user = _authenticated_user()
     return f"{_SESSION_ID}:{user}" if user else _SESSION_ID
+
+
+# --- Custody identity (#84 §1) ---
+#
+# Custody (who held a board, and what was done to it since your release)
+# is keyed by a custody identity, not by the claim session: the claim
+# session decides claim rights, the custody identity only what custody
+# reports. A caller may name its own (claim_sbc's custody_id); otherwise
+# it is _default_custody_id's.
+
+# The streamable-HTTP transport's session header. The SDK issues its value
+# (a random uuid) to each client session at initialize, refuses a request
+# that presents an unknown one, and binds it to the authenticated user
+# (streamable_http_manager), so a client can't take another's.
+_TRANSPORT_SESSION_HEADER = "mcp-session-id"
+
+
+def _transport_session_id(ctx: Context | None) -> str | None:
+    """This call's streamable-HTTP transport session (the
+    ``mcp-session-id`` header), or None: over stdio, for a direct call of
+    the tool function (no ``ctx``), and for a request without one."""
+    if ctx is None:
+        return None
+    try:
+        headers = ctx.headers
+    except ValueError:  # a Context outside a request
+        return None
+    if not headers:
+        return None
+    value = headers.get(_TRANSPORT_SESSION_HEADER)  # case-insensitive
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+def _default_custody_id(ctx: Context | None = None) -> str:
+    """The caller's custody identity when it names none (#84 §1).
+
+    - stdio: the session ID. One server process serves one client.
+    - HTTP: ``<session ID>#<transport session>``. The claim session ID is
+      per server process and user (D015), so two MCP sessions under one
+      API key share it and are one claimant. They are different agents,
+      though, and custody must tell them apart: each sees the other's
+      work as activity. Without a transport session (a request without
+      the header), the session ID.
+
+    A client that reconnects gets a new transport session, and so a new
+    custody identity: it sees its own earlier work as activity, the safe
+    direction. An agent that wants continuity across sessions passes the
+    same ``custody_id`` each time.
+
+    claim_sbc and get_custody both use it, so a bare get_custody reports
+    for the identity a bare claim_sbc records.
+    """
+    session_id = _get_session_id()
+    transport = _transport_session_id(ctx)
+    return f"{session_id}#{transport}" if transport else session_id
+
+
+def _custody_retention_days() -> int:
+    """How long released claims are kept (get_custody's retention_days)."""
+    return _get_config().claims.auto_prune_released_after_days
 
 
 def _given_agent_name() -> str | None:
@@ -4264,6 +4327,8 @@ def claim_sbc(
     agent_name: str | None = None,
     context: dict | None = None,
     hold: str = "fixed",
+    custody_id: str | None = None,
+    ctx: Context | None = None,
 ) -> str:
     """Claim exclusive access to an SBC, for a duration or for this session.
 
@@ -4272,6 +4337,16 @@ def claim_sbc(
     (each one extends it) or renewal, and lapses if there is none for that
     long, e.g. while you work over SSH or on the host. For a task of
     unknown length, use hold="session".
+
+    The result's "custody" says what labctl recorded about the board since
+    your last claim on it ended: activity_since_your_release, and when
+    true the holders since (with what they said when releasing), actions
+    outside any claim, last_fingerprint, and a warning if the last holder
+    left it broken or ended without a statement. get_custody has the full
+    record. Custody reports only activity recorded through labctl, not
+    changes over SSH to the board's OS, direct ser2net connections, or at
+    the bench: "no activity" means none on record, so compare the last
+    fingerprint with the board before relying on what you remember.
 
     Args:
         sbc_name: Name of the SBC to claim
@@ -4296,14 +4371,31 @@ def claim_sbc(
             authenticated name, else "unnamed-..."; a lab with
             claims.require_agent_name refuses an unnamed claim.
         context: Optional metadata (git branch, ticket, etc.)
+        custody_id: Who you are for custody, at most 128 characters
+            (optional). Custody compares it with the holders of earlier
+            claims; it grants no claim rights. Default: this MCP session
+            (over HTTP, this client connection), so after a reconnect your
+            own earlier work shows as activity. Pass the same value each
+            time to keep one identity across sessions. Claiming a board you
+            already hold keeps the claim's custody_id.
     """
     from labctl.core.models import (
         ClaimConflict,
         ClaimError,
         ClaimNotFoundError,
+        InvalidCustodyIdError,
         NotClaimantError,
         UnknownSBCError,
+        validate_custody_id,
     )
+
+    # Checked first: an invalid custody_id claims (and remembers) nothing.
+    try:
+        custody_id = validate_custody_id(custody_id)
+    except InvalidCustodyIdError as exc:
+        return json.dumps(
+            {"error": "invalid_custody_id", "message": f"{exc}. Nothing was claimed."}
+        )
 
     call_name = agent_name.strip() if isinstance(agent_name, str) else ""
     if call_name:
@@ -4381,16 +4473,35 @@ def claim_sbc(
         grace_seconds=config.claims.grace_period_seconds,
         owner=_authenticated_user(),
         hold=hold,
+        custody_id=custody_id,
+        default_custody_id=_default_custody_id(ctx),
     )
 
     def claimed(status: str, claim, **extra) -> str:
-        """The success result: the claim, and for a session claim how it
-        is kept."""
+        """The success result: the claim, its custody block, and for a
+        session claim how it is kept."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
+        payload["custody"] = manager.get_custody(
+            sbc_name,
+            claim.custody_id,
+            retention_days=_custody_retention_days(),
+        )
         if claim.session_held:
             payload["session_hold"] = _session_hold_text()
-        payload.update(notes)
+        kept = []
+        if notes:
+            kept.append(notes["note"])
+        if custody_id is not None and custody_id != claim.custody_id:
+            # Re-claiming your own claim keeps its custody_id, as it keeps
+            # its reason.
+            kept.append(
+                f"custody_id {custody_id!r} was not applied: your claim keeps "
+                f"its custody_id {claim.custody_id!r}. Release it and claim "
+                "again to change it."
+            )
+        if kept:
+            payload["note"] = " ".join(kept)
         return json.dumps(payload)
 
     def shared_hardware_refusal():
@@ -4496,28 +4607,74 @@ def _session_hold_text() -> str:
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["release_sbc"])
 @_with_mcp_activity
-def release_sbc(sbc_name: str) -> str:
+def release_sbc(
+    sbc_name: str,
+    summary: str | None = None,
+    functional_state: str | None = None,
+    functional: str | None = None,
+    fingerprint: dict | None = None,
+) -> str:
     """Release a claim held by the calling session.
 
     Only the claimant can release it via this tool: the session that
     created the claim or, over authenticated HTTP, the same user.
 
+    Say what you leave behind: the next holder's claim_sbc shows it in
+    its custody block. labctl also records the state it knows (power,
+    relays, SD card position, image flashed) without probing the board.
+    Custody reports only activity recorded through labctl, not changes
+    over SSH to the board's OS, direct ser2net connections, or at the
+    bench, so a fingerprint the next holder can check against the board
+    is worth more than a summary.
+
     Args:
         sbc_name: Name of the SBC to release
+        summary: What you did to the board (optional; at most 2048 bytes
+            as UTF-8)
+        functional_state: What the board does now at power-on (optional;
+            at most 1024 bytes)
+        functional: "yes", "no" (you know you left it broken) or
+            "unknown" (default)
+        fingerprint: Facts the next holder can check, as string keys and
+            string values, e.g. {"uname -r": "6.6.1", "/etc/os-release
+            VERSION_ID": "12"} (optional; at most 32 keys and 2048 bytes as
+            compact JSON)
+
+    An invalid statement is refused (invalid_release_statement, naming
+    the field) and nothing is released: fix it and call again.
     """
     from labctl.core.models import (
         ClaimNotFoundError,
+        InvalidReleaseStatementError,
         NotClaimantError,
+        ReleaseStatement,
         UnknownSBCError,
     )
 
+    try:
+        statement = ReleaseStatement(
+            summary=summary,
+            functional_state=functional_state,
+            functional=functional,
+            fingerprint=fingerprint,
+        )
+    except InvalidReleaseStatementError as exc:
+        return json.dumps(
+            {
+                "error": "invalid_release_statement",
+                "field": exc.field,
+                "message": f"{exc}. Nothing was released.",
+            }
+        )
+
     manager = _get_manager()
     try:
-        manager.release_claim(
+        released = manager.release_claim(
             sbc_name,
             _get_session_id(),
             owner=_authenticated_user(),
             released_by=_get_agent_name(),
+            statement=statement,
         )
     except UnknownSBCError:
         return json.dumps(
@@ -4540,7 +4697,14 @@ def release_sbc(sbc_name: str) -> str:
             }
         )
 
-    return json.dumps({"status": "released", "sbc_name": sbc_name})
+    return json.dumps(
+        {
+            "status": "released",
+            "sbc_name": sbc_name,
+            "statement": released.statement_dict(),
+            "observed": released.release_observed,
+        }
+    )
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["renew_sbc_claim"])
@@ -4662,6 +4826,64 @@ def get_claim(sbc_name: str) -> str:
     if claim is None:
         return json.dumps({"sbc_name": sbc_name, "claimed": False})
     return json.dumps({"sbc_name": sbc_name, "claimed": True, "claim": claim.to_dict()})
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["get_custody"])
+@_with_mcp_activity
+def get_custody(
+    sbc_name: str,
+    custody_id: str | None = None,
+    since: str | None = None,
+    ctx: Context | None = None,
+) -> str:
+    """What labctl recorded about an SBC since your last claim on it ended.
+
+    The full custody record that claim_sbc's "custody" summarizes:
+    activity_since_your_release; baseline (when your last claim on it
+    ended, or since); history_complete (false when there is no such claim,
+    or it is older than the history labctl keeps: assume anything
+    happened); holders_since (every claim by someone else since, newest
+    first, with how it ended, its release statement and the state labctl
+    recorded at the release); actions_since (actions on the board, or on
+    hardware it shares, made outside those claims, counted per actor);
+    last_fingerprint (from the board's most recent release); and a
+    warning when the last holder left it broken or ended without a
+    statement.
+
+    Custody reports only activity recorded through labctl, not changes
+    over SSH to the board's OS, direct ser2net connections, or at the
+    bench: "no activity" means none on record, so compare the last
+    fingerprint with the board before relying on what you remember.
+
+    Args:
+        sbc_name: Name of the SBC
+        custody_id: Whose custody to report (default: yours, as claim_sbc
+            records it without a custody_id)
+        since: ISO-8601 timestamp (with an offset, or UTC) to report from
+            instead of your last release
+    """
+    from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
+
+    _note_claim_board(sbc_name)
+    if custody_id is None or (isinstance(custody_id, str) and not custody_id.strip()):
+        custody_id = _default_custody_id(ctx)
+    try:
+        block = _get_manager().get_custody(
+            sbc_name,
+            custody_id,
+            since=since,
+            full=True,
+            retention_days=_custody_retention_days(),
+        )
+    except UnknownSBCError:
+        return json.dumps(
+            {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
+        )
+    except InvalidCustodyIdError as exc:  # a ValueError: caught first
+        return json.dumps({"error": "invalid_custody_id", "message": str(exc)})
+    except ValueError as exc:
+        return json.dumps({"error": "invalid_since", "message": str(exc)})
+    return json.dumps({"sbc_name": sbc_name, **block})
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["request_sbc_release"])
