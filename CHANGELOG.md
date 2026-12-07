@@ -82,6 +82,11 @@ labctl that shares it together, and reconnect stdio MCP agents.
 
 ### Fixed
 
+- The test suite passes with python-kasa 0.13.0, which CI started
+  installing on Python 3.11+ (#90). 0.13 reads the protocol's config to
+  size IOT update queries (about 2 KiB per request over KLAP); the Kasa
+  strip tests' fake protocol had none. Test-only: labctl works with 0.13
+  unchanged.
 - `sdwire_cat` / `sdwire_hash` and `labctl sdwire cat` / `hash`: a USB
   error (an OSError such as `usb.core.USBError`) while switching the card
   back to the DUT is reported as `cleanup_failed` / "Failed to restore SD
