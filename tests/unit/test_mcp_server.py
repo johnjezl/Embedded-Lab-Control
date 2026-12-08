@@ -6869,6 +6869,68 @@ class TestMcpClaimCustody:
         assert "'Y' was not applied" in theirs["note"]
         assert theirs["custody"] == claims_env.get_custody("test-sbc-1", "Y")
 
+    def test_two_connections_round_trip(self, claims_env):
+        """Connection A claims as task-a and releases it broken; B's bare
+        claim sees task-a with the warning; A's bare claim reuses task-a
+        and sees B; bare get_custody on each reports for its own."""
+        from starlette.datastructures import Headers
+
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        a = _FakeContext(Headers({"Mcp-Session-Id": "conn-a"}))
+        b = _FakeContext(Headers({"Mcp-Session-Id": "conn-b"}))
+        board = "test-sbc-1"
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:5-5"),
+            patch("labctl.mcp_server._authenticated_user", return_value="alice"),
+        ):
+            first = json.loads(claim_sbc(board, reason="a", custody_id="task-a", ctx=a))
+            assert first["claim"]["custody_id"] == "task-a"
+            release_sbc(board, functional="no", functional_state="no boot")
+            by_b = json.loads(claim_sbc(board, reason="b", ctx=b))
+            assert [h["custody_id"] for h in by_b["custody"]["holders_since"]] == [
+                "task-a"
+            ]
+            assert "not functional" in by_b["custody"]["warning"]
+            assert by_b["claim"]["custody_id"] == (
+                "mcp-http:5-5:alice#" + _digest("conn-b")
+            )
+            release_sbc(board, summary="b was here")
+            by_a = json.loads(claim_sbc(board, reason="a again", ctx=a))
+            assert by_a["claim"]["custody_id"] == "task-a"
+            holders = by_a["custody"]["holders_since"]
+            assert [h["statement"]["summary"] for h in holders] == ["b was here"]
+            on_a = json.loads(get_custody(board, ctx=a))
+            on_b = json.loads(get_custody(board, ctx=b))
+        # A holds it as task-a: B, since task-a's release, is the holder.
+        assert [h["statement"]["summary"] for h in on_a["holders_since"]] == [
+            "b was here"
+        ]
+        assert on_b["history_complete"] is True
+        assert [(h["custody_id"], h["ended"]) for h in on_b["holders_since"]] == [
+            ("task-a", "active")
+        ]
+
+    def test_unapplied_custody_id_is_not_remembered(self, claims_env):
+        """Re-claiming your claim with another custody_id doesn't make it
+        yours: later bare calls use the claim's."""
+        from labctl.mcp_server import claim_sbc, get_custody, release_sbc
+
+        claim_sbc("test-sbc-1", reason="r", custody_id="A")
+        again = json.loads(claim_sbc("test-sbc-1", reason="r", custody_id="B"))
+        assert "not applied" in again["note"]
+        release_sbc("test-sbc-1")
+        bare = json.loads(get_custody("test-sbc-1"))
+        assert bare["activity_since_your_release"] is False
+        assert claims_env.get_custody("test-sbc-1", "A")["baseline"] == (
+            bare["baseline"]
+        )
+        assert (
+            json.loads(claim_sbc("test-sbc-1", reason="r"))["claim"]["custody_id"]
+            == "A"
+        )
+
     def test_custody_failure_after_claim_is_reported_not_raised(self, claims_env):
         """The claim is made: a failing custody lookup is reported in
         ``custody``, not as a tool error."""

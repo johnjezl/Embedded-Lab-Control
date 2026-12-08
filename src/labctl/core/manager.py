@@ -12,15 +12,17 @@ import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Sequence, Union
 
 from labctl.core import audit, timeutil
 from labctl.core.audit import ACTIVITY_RETENTION_DAYS
 from labctl.core.custody import (
     CUSTODY_ACTIONS,
     BoardMap,
+    claim_end,
     counted_rows,
     custody_block,
+    custody_horizon,
     parse_since,
     select_claims,
 )
@@ -2378,7 +2380,9 @@ class ResourceManager:
         # Re-fetch fresh state so callers see released_at populated.
         return self._get_claim_by_id(claim.id)
 
-    def _release_checked(self, sbc_name, session_id, owner) -> Claim:
+    def _release_checked(
+        self, sbc_name: str, session_id: str, owner: Optional[str]
+    ) -> Claim:
         """The active claim on ``sbc_name``, if the caller holds it."""
         claim = self.get_active_claim(sbc_name)
         if claim is None:
@@ -2389,7 +2393,13 @@ class ResourceManager:
             )
         return claim
 
-    def _store_release(self, claim, statement, observed, released_by) -> None:
+    def _store_release(
+        self,
+        claim: Claim,
+        statement: ReleaseStatement,
+        observed: Optional[dict],
+        released_by: Optional[str],
+    ) -> None:
         """Release ``claim`` with ``statement`` and ``observed``."""
         # Conditional on the claim still being open (belt and braces: the
         # caller's write transaction already holds the lock).
@@ -3076,7 +3086,11 @@ class ResourceManager:
         ]
 
     def _latest_card_event(
-        self, sbc: SBC, actions: Iterable[str], extra: str = "", params=()
+        self,
+        sbc: SBC,
+        actions: Iterable[str],
+        extra: str = "",
+        params: tuple = (),
     ) -> Optional[sqlite3.Row]:
         """The latest event of these actions on ``sbc``'s SD card.
 
@@ -3164,23 +3178,86 @@ class ResourceManager:
         )
         return row["sha256"] if row else None
 
-    def _board_claims(self, sbc_id: int) -> tuple[list[Claim], set[tuple[int, str]]]:
-        """Every claim on record for a board, oldest first.
+    def _custody_baseline_claim(
+        self, sbc_id: int, custody: str, now: datetime
+    ) -> Optional[sqlite3.Row]:
+        """``custody``'s latest ended claim on the board (id and ends),
+        found on idx_claims_custody; None without one. A claim ended when
+        it was released or its deadline passed (claim_end)."""
+        return self.db.execute_one(
+            "SELECT id, released_at, expires_at FROM claims"
+            " WHERE sbc_id = ? AND custody_id = ?"
+            " AND (released_at IS NOT NULL OR expires_at < ?)"
+            " ORDER BY id DESC LIMIT 1",
+            (sbc_id, custody, self._fmt_ts(now)),
+        )
+
+    def _board_claims(
+        self,
+        sbc_id: int,
+        custody: str,
+        *,
+        since: Optional[datetime],
+        now: datetime,
+        retention_days: int,
+    ) -> tuple[list[Claim], set[tuple[int, str]]]:
+        """The claims on a board that custody for ``custody`` can use,
+        oldest first (select_claims picks from them).
+
+        Those are the claims after ``custody``'s baseline claim (its latest
+        ended one, found on idx_claims_custody) and every claim ending in
+        or after the start (``since``; else that claim's end; else the
+        horizon) or still open, plus the last claim ended (the warning)
+        and the last one released (the fingerprint). Older claims can't
+        change the block, and a busy board has tens of thousands.
 
         Also returns the ends stored to the second, as (claim id, column)
         for ``released_at`` and ``expires_at``. Before schema v16 these
         were written by CURRENT_TIMESTAMP, which has no fraction.
         ``_fmt_ts`` always writes one.
         """
-        rows = self.db.execute(
-            """
-            SELECT c.*, s.name AS sbc_name
-            FROM claims c JOIN sbcs s ON s.id = c.sbc_id
-            WHERE c.sbc_id = ?
-            ORDER BY c.id
-            """,
-            (sbc_id,),
+        after_id = None
+        if since is not None:
+            start = since
+        else:
+            baseline = self._custody_baseline_claim(sbc_id, custody, now)
+            if baseline is not None:
+                after_id = baseline["id"]
+                start = claim_end(
+                    Claim(
+                        released_at=timeutil.from_db(baseline["released_at"]),
+                        expires_at=timeutil.from_db(baseline["expires_at"]),
+                    ),
+                    now,
+                )
+            else:
+                start = custody_horizon(now, retention_days)
+        # A second earlier: an end stored to the second (before v16) sorts
+        # before the same second with a fraction, and covers all of it.
+        floor = self._fmt_ts(start - timedelta(seconds=1))
+        select = (
+            "SELECT c.*, s.name AS sbc_name"
+            " FROM claims c JOIN sbcs s ON s.id = c.sbc_id WHERE c.sbc_id = ?"
         )
+        parts = [
+            (
+                select + " AND c.expires_at >= ?"
+                " AND (c.released_at IS NULL OR c.released_at >= ?)",
+                (sbc_id, floor, floor),
+            ),
+            (select + " ORDER BY c.id DESC LIMIT 2", (sbc_id,)),
+            (
+                select + " AND c.release_reason = ? ORDER BY c.id DESC LIMIT 1",
+                (sbc_id, ReleaseReason.RELEASED.value),
+            ),
+        ]
+        if after_id is not None:
+            parts.append((select + " AND c.id >= ?", (sbc_id, after_id)))
+        found: dict[int, sqlite3.Row] = {}
+        for sql, params in parts:
+            for row in self.db.execute(sql, params):
+                found[row["id"]] = row
+        rows = [found[i] for i in sorted(found)]
         to_the_second = {
             (r["id"], column)
             for r in rows
@@ -3277,10 +3354,10 @@ class ResourceManager:
         branches: list[str] = []
         params: list = []
 
-        def marks(values) -> str:
+        def marks(values: Sequence[object]) -> str:
             return ", ".join("?" * len(values))
 
-        def lookup(kind: str, where: str, values) -> None:
+        def lookup(kind: str, where: str, values: Sequence[object]) -> None:
             actions = sorted({a for a, t in CUSTODY_ACTIONS if t == kind})
             branches.append(
                 "SELECT action, entity_type, entity_id, entity_name, details,"
@@ -3434,13 +3511,20 @@ class ResourceManager:
             sbc = self.get_sbc_by_name(sbc_name)
             if sbc is None:
                 raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
-            claims, to_the_second = self._board_claims(sbc.id)
+            now = timeutil.now()
+            claims, to_the_second = self._board_claims(
+                sbc.id,
+                custody,
+                since=since_at,
+                now=now,
+                retention_days=retention_days,
+            )
             selection = select_claims(
                 claims,
                 to_the_second,
                 custody,
                 since=since_at,
-                now=timeutil.now(),
+                now=now,
                 retention_days=retention_days,
             )
             board_map = self._custody_board_map(sbc)

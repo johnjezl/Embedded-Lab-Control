@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
 
@@ -214,7 +214,7 @@ class SDWireController:
     def switch_to_dut(self) -> None:
         """Switch SD card to the DUT (target SBC boots from it)."""
 
-        def run(touching):
+        def run(touching: Callable[[], None]) -> None:
             logger.debug("Switching SDWire %s to DUT", self.serial_number)
             device = self._get_device()
             touching()
@@ -226,7 +226,7 @@ class SDWireController:
     def switch_to_host(self) -> None:
         """Switch SD card to the host (dev machine can read/write it)."""
 
-        def run(touching):
+        def run(touching: Callable[[], None]) -> None:
             logger.debug("Switching SDWire %s to host", self.serial_number)
             device = self._get_device()
             touching()

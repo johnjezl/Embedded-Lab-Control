@@ -1034,6 +1034,40 @@ class TestRestCustody:
         same = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
         assert "note" not in same.get_json()
 
+    def test_pre_v16_release_is_the_rest_users_baseline(self, tmp_path):
+        """A REST user's release stored before v16 (to the second, no
+        custody_id) is its baseline after the upgrade: no activity."""
+        import sqlite3
+
+        from labctl.core import timeutil
+        from labctl.web.app import create_app
+
+        db = tmp_path / "test.db"
+        schema = Path(__file__).resolve().parents[1] / "fixtures" / "schema_v15.sql"
+        conn = sqlite3.connect(db)
+        conn.executescript(schema.read_text())
+        conn.execute("INSERT INTO sbcs (name) VALUES ('pi')")
+        stamp = timeutil.to_db_s(timeutil.now())
+        conn.execute(
+            "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+            " owner, reason, acquired_at, duration_seconds, last_activity,"
+            " expires_at, released_at, release_reason, released_by)"
+            " VALUES (1, 'bot', 'web:bot', 'web', 'bot', 'r', ?, 600, ?, ?, ?,"
+            " 'released', 'bot')",
+            (stamp, stamp, stamp, stamp),
+        )
+        conn.commit()
+        conn.close()
+        app = create_app(_config(tmp_path))
+        app.config["TESTING"] = True
+        resp = app.test_client().post(
+            "/api/claims/pi", json={"reason": "again"}, headers=BOT
+        )
+        assert resp.status_code == 201, resp.data
+        custody = resp.get_json()["custody"]
+        assert custody["activity_since_your_release"] is False, custody
+        assert custody["baseline"] is not None
+
     def test_own_action_is_not_activity_another_users_is(self, lab, power):
         """The caller's own power action under its claim is not activity
         at its next claim; another user's action on a board sharing the

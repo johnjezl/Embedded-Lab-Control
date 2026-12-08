@@ -24,8 +24,8 @@ from labctl.core.custody import (
     CUSTODY_UNCHANGED_MAX_CHARS,
     HARDWARE_USED,
     Row,
-    actor_holds_claim,
     compact_block,
+    custody_identity,
     floor_ms,
     select_claims,
     truncate,
@@ -148,6 +148,47 @@ def _size(block):
 # ---------------------------------------------------------------------------
 # Custody identity
 # ---------------------------------------------------------------------------
+
+
+class TestCustodyIdentityRule:
+    """labctl.core.custody.custody_identity: the identity every surface
+    reports custody for, and the note about an unapplied custody_id."""
+
+    HELD = Claim(session_id="s", session_kind="mcp-stdio", custody_id="Y")
+    OWN_NOTE = (
+        "custody_id 'X' was not applied: your claim keeps its custody_id "
+        "'Y'. Release it and claim again to change it."
+    )
+    OTHER_NOTE = (
+        "custody_id 'X' was not applied: the held claim (another session of "
+        "yours) keeps custody_id 'Y'; this report is for 'X'."
+    )
+
+    @pytest.mark.parametrize(
+        "held, own, given, expected",
+        [
+            # No open claim: the given id, else the fallback.
+            (None, False, None, ("F", None)),
+            (None, False, "X", ("X", None)),
+            # Your own claim: its custody_id, whatever you give.
+            (HELD, True, None, ("Y", None)),
+            (HELD, True, "Y", ("Y", None)),
+            (HELD, True, "X", ("Y", OWN_NOTE)),
+            # Another session's claim of yours: the given id, else the
+            # fallback; the held claim keeps its own.
+            (HELD, False, None, ("F", None)),
+            (HELD, False, "Y", ("Y", None)),
+            (HELD, False, "X", ("X", OTHER_NOTE)),
+        ],
+    )
+    def test_rule(self, held, own, given, expected):
+        assert custody_identity(held, own, given, "F") == expected
+
+    def test_own_claim_without_custody_id_uses_the_rest(self):
+        """A claim with no custody_id (none is stored before v16 for some
+        sessions) can't name you: the given id, else the fallback."""
+        held = Claim(session_id="s", session_kind="cli", custody_id=None)
+        assert custody_identity(held, True, None, "F") == ("F", None)
 
 
 class TestClaimCustodyId:
@@ -1814,54 +1855,6 @@ class TestAttribution:
         assert blk["actions_since"] == []
 
 
-class TestActorHoldsClaim:
-    def _c(self, session, kind, owner=None):
-        return Claim(session_id=session, session_kind=kind, owner=owner)
-
-    def test_mcp_stdio(self):
-        claim = self._c("mcp-stdio:1-1", "mcp-stdio")
-        assert actor_holds_claim("mcp-stdio:1-1", claim)
-        assert not actor_holds_claim("mcp-stdio:1-2", claim)
-
-    def test_mcp_http_session_and_owner(self):
-        claim = self._c("mcp-http:1-1:alice", "mcp-http", owner="alice")
-        assert actor_holds_claim("mcp-http:1-1:alice", claim)
-        assert actor_holds_claim("mcp-http:2-2:alice", claim)
-        assert actor_holds_claim("api:alice", claim)
-        assert actor_holds_claim("web:alice", claim)
-        assert not actor_holds_claim("mcp-http:2-2:bob", claim)
-        assert not actor_holds_claim("cli:alice", claim)  # CLI has no owner
-
-    def test_mcp_http_unauthenticated(self):
-        claim = self._c("mcp-http:1-1", "mcp-http")
-        assert actor_holds_claim("mcp-http:1-1", claim)
-        assert not actor_holds_claim("mcp-http:2-2", claim)
-        assert not actor_holds_claim("api:anonymous", claim)
-
-    def test_rest_owned(self):
-        claim = self._c("web:alice", "web", owner="alice")
-        assert actor_holds_claim("api:alice", claim)
-        assert actor_holds_claim("web:alice", claim)
-        assert actor_holds_claim("mcp-http:3-3:alice", claim)
-        assert not actor_holds_claim("api:bob", claim)
-
-    def test_rest_unauthenticated(self):
-        claim = self._c("web:anonymous", "web")
-        assert actor_holds_claim("api:anonymous", claim)
-        assert not actor_holds_claim("mcp-http:1-1:anonymous", claim)
-
-    def test_cli(self):
-        claim = self._c(cli_session_id("john"), "cli")
-        assert actor_holds_claim("cli:john", claim)
-        assert not actor_holds_claim("cli:jo", claim)
-        assert not actor_holds_claim("cli:john@lab", claim)
-        assert not actor_holds_claim("api:john", claim)
-
-    @pytest.mark.parametrize("actor", ["", None, "internal", "system", "daemon:x"])
-    def test_others(self, actor):
-        assert not actor_holds_claim(actor, self._c(cli_session_id("john"), "cli"))
-
-
 class TestMcpHttpSessionsUnderOneUser:
     """Two MCP HTTP connections under one user share one claim session ID
     (D015). The MCP surface passes each connection its own default
@@ -2009,7 +2002,7 @@ class TestAttributionScale:
         t0 = timeutil.now()
         clock.advance(1)
         sessions = self._claims(manager, clock, 40)
-        claims, _ = manager._board_claims(manager.get_sbc_by_name("pi-1").id)
+        claims, _ = _every_claim(manager, manager.get_sbc_by_name("pi-1").id)
         # Each holder acts under its claim (dropped) and after it (counted).
         after = timeutil.now()
         rows = []
@@ -2081,7 +2074,7 @@ class TestAttributionScale:
             actors += [s] + ([actor] if actor else [])
         now = timeutil.now()
         sbc = manager.get_sbc_by_name("pi-1")
-        claims, to_the_second = manager._board_claims(sbc.id)
+        claims, to_the_second = _every_claim(manager, sbc.id)
         selection = select_claims(
             claims, to_the_second, "k3", since=t0, now=now, retention_days=30
         )
@@ -2101,7 +2094,7 @@ class TestAttributionScale:
             for r in rows
             if not any(
                 floor_ms(c.acquired_at) <= r.at <= selection.until(c)
-                and actor_holds_claim(r.actor, c)
+                and ClaimActor.for_activity(r.actor).holds(c)
                 for c in candidates
             )
         ]
@@ -3007,6 +3000,100 @@ class TestBindingRowsOfColonBoards:
         manager.delete_binding(binding.id)
         manager.delete_sbc(manager.get_sbc_by_name("pi-1:b").id)
         assert self._presses(manager) == 1
+
+
+@pytest.fixture
+def outlet_lab(tmp_path, clock):
+    """Boards a and b on one plug outlet, c apart."""
+    m = ResourceManager(get_database(tmp_path / "outlet.db"))
+    for name in ("a", "b", "c"):
+        m.create_sbc(name=name)
+    for name in ("a", "b"):
+        m.assign_power_plug(m.get_sbc_by_name(name).id, PlugType.TASMOTA, "10.0.0.5", 1)
+    return m
+
+
+class TestSharedOutletUnderAnotherBoardsClaim:
+    def test_cycle_under_a_claim_on_the_sharing_board_counts_once(
+        self, outlet_lab, clock
+    ):
+        """X claims only b and power-cycles it: a (on the same outlet)
+        cycles too. For a's last holder that is one action, via b, and X
+        is not a holder of a."""
+        m = outlet_lab
+        _claim(m, sbc="a", session="mcp-stdio:me-1", custody="me")
+        clock.advance(1)
+        _release(m, sbc="a", session="mcp-stdio:me-1")
+        clock.advance(1)
+        _claim(m, sbc="b", session="mcp-stdio:x-1", custody="x")
+        clock.advance(1)
+        _cycle(m, "b", "mcp-stdio:x-1")
+        clock.advance(1)
+        _release(m, sbc="b", session="mcp-stdio:x-1")
+        clock.advance(1)
+        block = m.get_custody("a", "me", full=True)
+        assert block["activity_since_your_release"] is True
+        assert block["holders_since"] == []
+        assert block["actions_since"] == [
+            {"actor": "mcp-stdio:x-1", "counts": {"power_cycle": 1}, "via": "b"}
+        ]
+
+    def test_own_cycle_through_the_sharing_board_while_holding_both(
+        self, outlet_lab, clock
+    ):
+        m = outlet_lab
+        _claim(m, sbc="a", session="mcp-stdio:me-1", custody="me")
+        _claim(m, sbc="b", session="mcp-stdio:me-1", custody="me")
+        clock.advance(1)
+        _cycle(m, "b", "mcp-stdio:me-1")
+        clock.advance(1)
+        _release(m, sbc="b", session="mcp-stdio:me-1")
+        _release(m, sbc="a", session="mcp-stdio:me-1")
+        clock.advance(1)
+        assert m.get_custody("a", "me")["activity_since_your_release"] is False
+
+
+class TestSessionLostThenReclaim:
+    def test_unchanged_block_with_a_long_id_and_session_lost(self, outlet_lab, clock):
+        """Your own claim ended session-lost, with a 125-character
+        custody_id: the block without activity still fits its bound."""
+        m = outlet_lab
+        custody = "task-" + "z" * 120
+        _claim(
+            m,
+            sbc="c",
+            session="mcp-http:9-9:alice",
+            kind="mcp-http",
+            owner="alice",
+            custody=custody,
+        )
+        clock.advance(1)
+        assert len(m.end_session_claims("mcp-http:9-9")) == 1
+        clock.advance(1)
+        block = m.get_custody("c", custody)
+        assert block["activity_since_your_release"] is False
+        assert block["warning"].startswith("your last claim")
+        assert "session-lost" in block["warning"]
+        assert len(json.dumps(block)) < CUSTODY_UNCHANGED_MAX_CHARS
+
+
+class TestSinceBetweenHolders:
+    def test_since_drops_the_earlier_holder(self, outlet_lab, clock):
+        m = outlet_lab
+        _claim(m, sbc="c", session="s1", custody="one")
+        clock.advance(10)
+        _release(m, sbc="c", session="s1")
+        clock.advance(10)
+        middle = timeutil.iso(timeutil.now())
+        clock.advance(10)
+        _claim(m, sbc="c", session="s2", custody="two")
+        clock.advance(10)
+        _release(m, sbc="c", session="s2", functional="no", summary="bad")
+        clock.advance(1)
+        block = m.get_custody("c", "me", since=middle, full=True)
+        assert [h["custody_id"] for h in block["holders_since"]] == ["two"]
+        assert block["history_complete"] is True
+        assert "not functional" in block["warning"]
 
 
 class TestConfigurationOfASharingBoard:
@@ -4147,6 +4234,174 @@ class TestCustodyAllowlist:
 # ---------------------------------------------------------------------------
 
 
+def _every_claim(m, sbc_id, *args, **kwargs):
+    """The board's claims, every one (as _board_claims loaded them before
+    it narrowed to those that can matter): the reference."""
+    rows = m.db.execute(
+        "SELECT c.*, s.name AS sbc_name FROM claims c"
+        " JOIN sbcs s ON s.id = c.sbc_id WHERE c.sbc_id = ? ORDER BY c.id",
+        (sbc_id,),
+    )
+    seconds = {
+        (r["id"], column)
+        for r in rows
+        for column in ("released_at", "expires_at")
+        if r[column] and "." not in str(r[column])
+    }
+    return [Claim.from_row(r) for r in rows], seconds
+
+
+class TestBoardClaimsWindow:
+    """get_custody loads only the claims that can change the block: the
+    result is the one every claim gives."""
+
+    CUSTODY_IDS = ["me", "you", "them", "ci-1", "ci-2"]
+
+    def _history(self, manager, clock, seed):
+        """A seeded mix: releases with and without statements, expiries
+        (ended at the deadline, swept later or not at all), force releases,
+        pre-v16 ends to the second, actions in and out of claims, and a
+        board sharing pi-1's outlet with its own holders."""
+        import random
+
+        rng = random.Random(seed)
+        TestSharedHardware._outlet(None, manager, "pi-1", "pi-2")
+        for i in range(60):
+            sbc = rng.choice(["pi-1", "pi-1", "pi-2"])
+            custody = rng.choice(self.CUSTODY_IDS)
+            session = f"mcp-stdio:{i}-1"
+            c = _claim(manager, sbc=sbc, session=session, custody=custody, seconds=60)
+            clock.advance(rng.choice([0.3, 1, 5]))
+            if rng.random() < 0.5:
+                _cycle(manager, sbc, rng.choice([session, "cli:eve"]))
+            clock.advance(rng.choice([0.2, 2, 10]))
+            how = rng.choice(["release", "plain", "expire", "force", "second"])
+            if how == "release":
+                _release(manager, sbc=sbc, session=session, functional="no")
+            elif how == "plain":
+                manager.release_claim(sbc, session)
+            elif how == "expire":
+                clock.advance(61)
+                if rng.random() < 0.5:
+                    manager.expire_stale_claims(grace_seconds=0)
+                else:
+                    # Unswept: ends at its deadline; free it for the next.
+                    clock.advance(1)
+                    manager.expire_stale_claims(grace_seconds=0)
+            elif how == "force":
+                manager.force_release_claim(sbc, "x")
+            else:
+                manager.release_claim(sbc, session)
+                manager.db.execute_modify(
+                    "UPDATE claims SET released_at = substr(released_at, 1, 19)"
+                    " WHERE id = ?",
+                    (c.id,),
+                )
+            clock.advance(rng.choice([0.1, 1, 30]))
+            if rng.random() < 0.3:
+                _act(manager, "pi-1", "cli:eve", "power_on")
+        # One claim still open, and one past its deadline nobody swept.
+        _claim(manager, sbc="pi-2", session="mcp-stdio:999-1", custody="you", seconds=5)
+        clock.advance(10)
+        _claim(manager, sbc="pi-1", session="mcp-stdio:998-1", custody="them")
+
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_same_block_as_every_claim(self, manager, clock, seed):
+        self._history(manager, clock, seed)
+        sinces = [None, clock.now - timedelta(seconds=200), clock.now]
+        for sbc in ("pi-1", "pi-2"):
+            for custody in [*self.CUSTODY_IDS, "nobody"]:
+                for since in sinces:
+                    for full in (False, True):
+                        for retention in (30, 1):
+                            kwargs = dict(
+                                since=since, full=full, retention_days=retention
+                            )
+                            got = manager.get_custody(sbc, custody, **kwargs)
+                            with patch.object(
+                                manager,
+                                "_board_claims",
+                                side_effect=lambda i, *a, **k: _every_claim(manager, i),
+                            ):
+                                want = manager.get_custody(sbc, custody, **kwargs)
+                            assert got == want, (sbc, custody, kwargs)
+
+    def test_baseline_lookup_uses_the_custody_index(self, manager):
+        """The baseline claim is found on idx_claims_custody, not by
+        reading the board's claims."""
+        captured = []
+        real = manager.db.execute_one
+
+        def spy(sql, params=()):
+            if "custody_id = ?" in sql:
+                captured.append((sql, params))
+            return real(sql, params)
+
+        _claim(manager, custody="me")
+        _release(manager)
+        with patch.object(manager.db, "execute_one", side_effect=spy):
+            manager.get_custody("pi-1", "me")
+        assert captured
+        sql, params = captured[0]
+        for analyze in (False, True):
+            with manager.db.connect() as conn:
+                if analyze:
+                    conn.execute("ANALYZE")
+                plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            details = " ".join(row[-1] for row in plan)
+            assert "USING INDEX idx_claims_custody" in details, details
+
+    def test_20k_claims_on_a_board(self, manager, clock):
+        """A board claimed every two minutes for four weeks, each run with
+        its own custody id: a run's custody reads a handful of claims.
+        Generous bound: the plan test is the guard."""
+        sbc_id = manager.get_sbc_by_name("pi-1").id
+        end = clock.now
+        rows = []
+        for k in range(20_000):
+            released = end - timedelta(seconds=120 * (20_000 - k))
+            acquired = released - timedelta(seconds=60)
+            rows.append(
+                (
+                    sbc_id,
+                    f"ci-{k}",
+                    f"mcp-stdio:{k}-1",
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired + timedelta(seconds=600)),
+                    timeutil.to_db(released),
+                    f"ci-run-{k}",
+                )
+            )
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO claims (sbc_id, agent_name, session_id,"
+                " session_kind, reason, acquired_at, duration_seconds,"
+                " last_activity, expires_at, released_at, release_reason,"
+                " released_by, custody_id, release_functional)"
+                " VALUES (?, ?, ?, 'mcp-stdio', 'ci run', ?, 600, ?, ?, ?,"
+                " 'released', 'ci', ?, 'yes')",
+                rows,
+            )
+        loaded = []
+        real = manager._board_claims
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            loaded.append(len(result[0]))
+            return result
+
+        with patch.object(manager, "_board_claims", side_effect=spy):
+            started = time.perf_counter()
+            block = manager.get_custody("pi-1", "ci-run-19990", full=True)
+            elapsed = time.perf_counter() - started
+        assert [h["custody_id"] for h in block["holders_since"]] == [
+            f"ci-run-{k}" for k in range(19_999, 19_990, -1)
+        ]
+        assert loaded == [10]
+        assert elapsed < 10, elapsed
+
+
 class TestCustodyReadsOneSnapshot:
     """get_custody reads claims, the board's hardware and the activity
     rows in one read transaction (Database.snapshot)."""
@@ -4160,8 +4415,8 @@ class TestCustodyReadsOneSnapshot:
         clock.advance(1)
         board_claims = ResourceManager._board_claims
 
-        def then_another_process_writes(self, sbc_id):
-            result = board_claims(self, sbc_id)
+        def then_another_process_writes(self, sbc_id, *args, **kwargs):
+            result = board_claims(self, sbc_id, *args, **kwargs)
             conn = sqlite3.connect(self.db.db_path)
             conn.execute(
                 "INSERT INTO audit_log (action, entity_type, entity_id,"
@@ -4184,7 +4439,13 @@ class TestCustodyReadsOneSnapshot:
         ]
 
     def test_snapshot_while_other_thread_holds_write_lock(self, manager):
+        """A writer holding the write lock doesn't block custody's read
+        snapshot. The reader waits at most 0.2 s for a lock, so a blocked
+        snapshot raises instead of passing slowly."""
+        from labctl.core.database import Database
+
         db = manager.db
+        reader = ResourceManager(Database(db.db_path, timeout_seconds=0.2))
         locked, done = threading.Event(), threading.Event()
 
         def writer():
@@ -4197,9 +4458,7 @@ class TestCustodyReadsOneSnapshot:
         t = threading.Thread(target=writer)
         t.start()
         assert locked.wait(10)
-        start = time.monotonic()
-        blk = manager.get_custody("pi-1", "me")
-        assert time.monotonic() - start < 2
+        blk = reader.get_custody("pi-1", "me")
         assert blk["history_complete"] is False
         done.set()
         t.join(10)

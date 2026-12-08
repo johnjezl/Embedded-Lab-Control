@@ -2923,8 +2923,10 @@ class TestClaimCustodyNotice:
             _released_by_other(manager, agent=f"agent-{i}")
         result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
         assert result.exit_code == 0, result.output
-        assert result.output.count("  held by ") == 5
-        assert "  +2 more holder(s)" in result.output
+        # The compact block: at most 5, fewer if they don't fit its size.
+        shown = result.output.count("  held by ")
+        assert 1 <= shown <= 5
+        assert f"  +{7 - shown} more holder(s)" in result.output
         assert "agent-6" in result.output  # newest first
         assert "agent-0" not in result.output
 
@@ -3261,6 +3263,34 @@ class TestClaimHeldBoard:
         assert again.exit_code == 1
         assert "Custody unavailable: database is locked" in again.output
         assert "Error: you already hold the claim on 'pi-5-1'" in again.output
+
+
+class TestClaimCustodyNoticeIsCompact:
+    def test_notice_uses_the_compact_block(self, claim_runner):
+        """The notice after a claim reads the compact block (it shows at
+        most 5 holders) and counts the ones it leaves out."""
+        from labctl.core.manager import ResourceManager
+
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        _cli(runner, config, "release", "pi-5-1")
+        for i in range(8):
+            session = f"mcp-stdio:{i}-1"
+            manager.claim_sbc("pi-5-1", f"w{i}", session, "mcp-stdio", 600, "r")
+            manager.release_claim("pi-5-1", session)
+        calls = []
+        real = ResourceManager.get_custody
+
+        def spy(self, *args, **kwargs):
+            calls.append(kwargs.get("full", False))
+            return real(self, *args, **kwargs)
+
+        with patch.object(ResourceManager, "get_custody", spy):
+            result = _cli(runner, config, "claim", "pi-5-1", "-r", "r")
+        assert result.exit_code == 0, result.output
+        assert calls == [False]
+        assert result.output.count("  held by ") == 5
+        assert "  +3 more holder(s)" in result.output
 
 
 class TestCustodyBlankSince:

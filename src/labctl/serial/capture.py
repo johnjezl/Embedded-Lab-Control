@@ -11,7 +11,7 @@ import select
 import socket
 import time
 from dataclasses import dataclass
-from typing import Optional, Union
+from typing import Any, Callable, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ def port_target(manager, port):
 
     from labctl.core.audit import Target
 
-    def sharers():
+    def sharers() -> list:
         return manager.sbcs_sharing(
             serial_device_path=port.device_path,
             serial_device_id=getattr(port, "serial_device_id", None),
@@ -294,7 +294,7 @@ def send_serial_data(
     the serial device once the data is written. Only the size is recorded,
     never the data (it can be a password typed at a login prompt)."""
 
-    def run(touching=None):
+    def run(touching: Optional[Callable[[], None]] = None) -> Any:
         return _send_serial_data(
             tcp_host,
             tcp_port,

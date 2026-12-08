@@ -7,7 +7,8 @@ import threading
 import time
 from urllib.parse import parse_qs
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request
+from flask.typing import ResponseReturnValue
 
 from labctl import __version__
 from labctl.actuators.runtime import (
@@ -710,7 +711,7 @@ def get_claim_history(sbc_name: str):
 
 
 @api_bp.route("/claims/<sbc_name>/custody", methods=["GET"])
-def get_custody(sbc_name: str):
+def get_custody(sbc_name: str) -> ResponseReturnValue:
     """What labctl recorded about an SBC since a custody holder's last
     claim on it ended (#84 §5): the full custody block, plus ``sbc_name``.
 
@@ -851,7 +852,9 @@ def _claim_request_body(form_fields: tuple) -> tuple[dict | None, str]:
     return None, "not_object"
 
 
-def _refused_body(error: str, why: str, fields: str, nothing_done: str):
+def _refused_body(
+    error: str, why: str, fields: str, nothing_done: str
+) -> tuple[Response, int]:
     """The 400 for a body _claim_request_body refuses."""
     if why == "form":
         message = f"Send {fields} as JSON: a form body is not read."
@@ -944,6 +947,14 @@ def create_claim(sbc_name: str):
     grace = config.claims.grace_period_seconds
 
     def already_claimed(claim):
+        from labctl.core.custody import custody_identity
+
+        identity, note = custody_identity(
+            claim,
+            claim.session_id == actor.session_id,
+            custody_id,
+            audit.current_actor(),
+        )
         body = {
             "error": "already_claimed",
             "sbc_name": sbc_name,
@@ -952,33 +963,12 @@ def create_claim(sbc_name: str):
                 f"with POST /api/claims/{sbc_name}/renew"
             ),
             "claim": claim.to_dict(),
-            # The caller's own claim (the same claim session) is reported
-            # for its custody_id, whatever custody_id was asked for: your
-            # own claim is never another holder to you. Another session's
-            # claim of the same user (D015) is reported for the given
-            # custody_id, else the caller's default.
-            "custody": _claim_custody(
-                sbc_name,
-                (
-                    claim.custody_id
-                    if claim.session_id == actor.session_id and claim.custody_id
-                    else custody_id
-                ),
-            ),
+            # The caller's own claim is the same claim session's
+            # (custody_identity has the rule and the note).
+            "custody": _claim_custody(sbc_name, identity),
         }
-        if custody_id is not None and custody_id != claim.custody_id:
-            if claim.session_id == actor.session_id:
-                body["note"] = (
-                    f"custody_id {custody_id!r} was not applied: your claim "
-                    f"keeps its custody_id {claim.custody_id!r}. Release it "
-                    "and claim again to change it."
-                )
-            else:
-                body["note"] = (
-                    f"custody_id {custody_id!r} was not applied: the held "
-                    "claim (another session of yours) keeps custody_id "
-                    f"{claim.custody_id!r}; this report is for {custody_id!r}."
-                )
+        if note:
+            body["note"] = note
         return jsonify(body), 409
 
     try:

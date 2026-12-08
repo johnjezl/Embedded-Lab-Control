@@ -28,7 +28,7 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional
 
 from labctl.core import timeutil
 
@@ -385,7 +385,15 @@ class Target:
             or None,
         )
 
-    def run(self, action: str, fn, *, summary=None, failed=None, **details: Any):
+    def run(
+        self,
+        action: str,
+        fn: Callable[[], Any],
+        *,
+        summary: Optional[Callable[[Any], Optional[dict]]] = None,
+        failed: Optional[Callable[[Any], bool]] = None,
+        **details: Any,
+    ) -> Any:
         """Call ``fn()`` and record ``action``, then return what it
         returned. The result is ``error`` (with the message) if it raises,
         which is re-raised, returns False, or ``failed(value)`` is true;
@@ -398,14 +406,14 @@ class Target:
     def run_shared(
         self,
         action: str,
-        fn,
-        sharers=None,
+        fn: Callable[[Callable[[], None]], Any],
+        sharers: Optional[Callable[[], Iterable[Any]]] = None,
         *,
         sharer_action: Optional[str] = None,
-        summary=None,
-        failed=None,
+        summary: Optional[Callable[[Any], Optional[dict]]] = None,
+        failed: Optional[Callable[[Any], bool]] = None,
         **details: Any,
-    ):
+    ) -> Any:
         """:meth:`run` for hardware other boards may share. ``fn(touching)``
         calls ``touching()`` just before it first touches the hardware.
         From then on the boards ``sharers()`` returns (default: the
@@ -460,7 +468,14 @@ class Target:
         )
 
     @staticmethod
-    def _run(action, fn, summary, failed, details, emit_fn):
+    def _run(
+        action: str,
+        fn: Callable[[], Any],
+        summary: Optional[Callable[[Any], Optional[dict]]],
+        failed: Optional[Callable[[Any], bool]],
+        details: dict,
+        emit_fn: Callable[[str, str, dict], None],
+    ) -> Any:
         try:
             value = fn()
         except Exception as e:

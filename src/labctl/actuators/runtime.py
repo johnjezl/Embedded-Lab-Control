@@ -24,7 +24,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from labctl.actuators import get_driver
 from labctl.actuators.base import (
@@ -46,6 +46,10 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
+
+if TYPE_CHECKING:
+    from labctl.core.manager import ResourceManager
+    from labctl.core.models import SBC
 
 logger = logging.getLogger(__name__)
 
@@ -205,7 +209,11 @@ def _drive(
 _ECHOED_VERBS = {"actuate": "actuate", "press": "press", "release": "release_binding"}
 
 
-def _relay_sharers(manager, channel: ActuatorChannel, origin=None) -> list:
+def _relay_sharers(
+    manager: "ResourceManager",
+    channel: ActuatorChannel,
+    origin: Optional[SBC] = None,
+) -> list:
     """The boards (other than ``origin``) bound to ``channel`` or to the
     same channel of another record for its relay board."""
     bindings = manager.list_bindings(
@@ -1021,7 +1029,7 @@ def _run_on_outlet(
     with ``via=<sbc>`` (#57, :meth:`Target.run_shared`). A refusal before
     that records nothing on them: their power was never touched."""
 
-    def sharers():
+    def sharers() -> list[SBC]:
         return [b for b in boards_on_plug(manager, sbc) if b.name not in skip_sharers]
 
     return _target(manager, sbc).run_shared(

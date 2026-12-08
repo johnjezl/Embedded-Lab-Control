@@ -27,7 +27,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import timedelta
 from functools import wraps
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -35,6 +35,9 @@ from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from labctl import __version__
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
+
+if TYPE_CHECKING:
+    from labctl.core.models import Claim
 
 # All logging must go to stderr (stdout is the JSON-RPC channel for stdio transport)
 logging.basicConfig(
@@ -602,7 +605,7 @@ def _custody_identity(
     ctx: Context | None = None,
     *,
     custody_id: str | None = None,
-    claim=_NOT_LOOKED_UP,
+    claim: Any = _NOT_LOOKED_UP,
 ) -> str:
     """The caller's custody identity on ``sbc_name`` (#84 §1, §5): the one
     rule claim_sbc's custody block and get_custody's default both follow.
@@ -618,36 +621,33 @@ def _custody_identity(
     ``claim`` is the board's open claim when the caller has it (claim_sbc
     does); otherwise it is looked up.
     """
+    return _custody_identity_and_note(
+        sbc_name, ctx, custody_id=custody_id, claim=claim
+    )[0]
+
+
+def _custody_identity_and_note(
+    sbc_name: str,
+    ctx: Context | None = None,
+    *,
+    custody_id: str | None = None,
+    claim: Any = _NOT_LOOKED_UP,
+) -> tuple[str, str | None]:
+    """_custody_identity, and the note about a ``custody_id`` the held
+    claim didn't take (labctl.core.custody.custody_identity)."""
+    from labctl.core.custody import custody_identity
+
     if claim is _NOT_LOOKED_UP:
         try:
             claim = _get_manager().get_open_claim(sbc_name)
         except Exception:  # an unknown board: get_custody reports it
             claim = None
-    if claim is not None and _is_callers_own_claim(claim, ctx):
-        return claim.custody_id
-    if custody_id:
-        return custody_id
-    return _given_custody_id(ctx, sbc_name) or _default_custody_id(ctx)
+    own = claim is not None and _is_callers_own_claim(claim, ctx)
+    fallback = _given_custody_id(ctx, sbc_name) or _default_custody_id(ctx)
+    return custody_identity(claim, own, custody_id or None, fallback)
 
 
-def _custody_id_not_applied(custody_id: str, claim, identity: str) -> str:
-    """The note when claim_sbc's custody_id differs from the held claim's:
-    on your own claim the report is for the claim's custody_id; on another
-    session's claim of yours (D015) it is for the one you gave."""
-    if identity == claim.custody_id:
-        return (
-            f"custody_id {custody_id!r} was not applied: your claim keeps "
-            f"its custody_id {claim.custody_id!r}. Release it and claim "
-            "again to change it."
-        )
-    return (
-        f"custody_id {custody_id!r} was not applied: the held claim (another "
-        f"session of yours) keeps custody_id {claim.custody_id!r}; this report "
-        f"is for {custody_id!r}."
-    )
-
-
-def _custody_block(sbc_name: str, identity: str, **kwargs) -> dict:
+def _custody_block(sbc_name: str, identity: str, **kwargs: Any) -> dict:
     """get_custody for a claim result. The claim is already made: if the
     custody lookup fails, the result still reports it, with ``custody``
     saying why there is no block instead of failing the call."""
@@ -664,7 +664,7 @@ def _custody_block(sbc_name: str, identity: str, **kwargs) -> dict:
         return {"error": "custody_unavailable", "message": str(exc)}
 
 
-def _is_callers_own_claim(claim, ctx: Context | None) -> bool:
+def _is_callers_own_claim(claim: "Claim", ctx: Context | None) -> bool:
     """True when ``claim`` was made by this very caller, not by another
     session of the same user (D015): over stdio, by this process's
     session; over HTTP, also by this client connection, whose claim
@@ -4644,7 +4644,9 @@ def claim_sbc(
         it is missing."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
-        identity = _custody_identity(sbc_name, ctx, custody_id=custody_id, claim=claim)
+        identity, not_applied = _custody_identity_and_note(
+            sbc_name, ctx, custody_id=custody_id, claim=claim
+        )
         default = _default_custody_id(ctx)
         _remember_custody_id(ctx, sbc_name, None if identity == default else identity)
         payload["custody"] = _custody_block(sbc_name, identity)
@@ -4653,10 +4655,10 @@ def claim_sbc(
         kept = []
         if notes:
             kept.append(notes["note"])
-        if custody_id is not None and custody_id != claim.custody_id:
+        if not_applied:
             # Re-claiming a held claim keeps its custody_id, as it keeps its
             # reason.
-            kept.append(_custody_id_not_applied(custody_id, claim, identity))
+            kept.append(not_applied)
         if kept:
             payload["note"] = " ".join(kept)
         return json.dumps(payload)
@@ -5007,6 +5009,11 @@ def get_custody(
     last_fingerprint (from the board's most recent release); and a
     warning when the last holder left it broken or ended without a
     statement.
+
+    It lists every holder since your baseline, or since the retention
+    horizon (30 days unless configured) without one: on a busy board
+    with no earlier claim of yours that can be thousands. Pass since to
+    narrow it; there is no paging.
 
     Custody reports only activity recorded through labctl, not changes
     over SSH to the board's OS, direct ser2net connections, or at the

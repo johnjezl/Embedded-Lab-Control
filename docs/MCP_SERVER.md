@@ -768,7 +768,10 @@ and actions on it (or on hardware it shares) outside their claims.
   2048 bytes). labctl adds the state it recorded (power, relays, SD card
   position, image flashed; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
-- **`get_custody`** returns the full record, plus `sbc_name`. Without a
+- **`get_custody`** returns the full record, plus `sbc_name`: every
+  holder since your baseline, or since the retention horizon without
+  one (thousands on a busy board you never claimed; pass `since` to
+  narrow it, there is no paging). Without a
   `custody_id` (or with a blank one) it reports by the rule above
   (steps 1, 3 and 4; a refused claim, or a claim on another board,
   changes nothing remembered). An
