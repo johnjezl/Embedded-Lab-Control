@@ -1242,6 +1242,28 @@ class TestActivitySinceYourRelease:
         (entry,) = block["actions_since"]
         assert entry == {"actor": "cli:john", "counts": {"assign_serial_port": 1}}
 
+    def test_plug_and_address_updates_log_their_own_ids(self, manager, tmp_path):
+        """Re-assigning a plug or address updates its row: the activity row
+        carries its real id, not lastrowid (0 on a fresh connection)."""
+        from labctl.core.models import AddressType
+
+        sbc = manager.get_sbc_by_name("pi-1")
+        plug = manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.1")
+        addr = manager.set_network_address(sbc.id, AddressType.ETHERNET, "10.0.1.1")
+        other = ResourceManager(get_database(tmp_path / "lab.db"))
+        other.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.2")
+        other.set_network_address(sbc.id, AddressType.ETHERNET, "10.0.1.2")
+        rows = manager.db.execute(
+            "SELECT entity_type, entity_id FROM audit_log"
+            " WHERE entity_type IN ('power_plug', 'network_address') ORDER BY id"
+        )
+        assert [(r["entity_type"], r["entity_id"]) for r in rows] == [
+            ("power_plug", plug.id),
+            ("network_address", addr.id),
+            ("power_plug", plug.id),
+            ("network_address", addr.id),
+        ]
+
     def test_assign_to_a_port_since_removed(self, manager, clock):
         """An assign row whose port is gone is found by the board's name."""
         sbc = manager.get_sbc_by_name("pi-1")

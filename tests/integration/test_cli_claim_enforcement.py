@@ -336,6 +336,31 @@ class TestActuators:
         assert "'pi-a' is claimed" in result.output
         get_driver.assert_not_called()
 
+    def test_actuator_set_write_raising_is_recorded(self, lab, relay):
+        """An unbound channel (no claim involved): the driver opened, then
+        the write raised, so the raw set is recorded as an error."""
+        from labctl.actuators.base import DriverError
+        from labctl.actuators.mock import MockRelayDriver
+
+        run, manager, _ = lab
+        driver = MockRelayDriver(channel_count=2)
+
+        def fail(index, *, closed):
+            raise DriverError("serial write failed")
+
+        driver.set_channel = fail
+        with patch("labctl.actuators.get_driver", return_value=driver):
+            result = run("actuator", "set", "relay-1", "2", "closed", "--yes")
+        assert result.exit_code == 1
+        assert "Error: serial write failed" in result.output
+        rows = manager.db.execute(
+            "SELECT entity_name, result FROM audit_log"
+            " WHERE action = 'actuator_set' AND entity_type = 'actuator_channel'"
+        )
+        assert [(r["entity_name"], r["result"]) for r in rows] == [
+            ("relay-1[2]", "error")
+        ]
+
     def test_actuator_set_refuses_before_asking(self, lab, relay, monkeypatch):
         run, _, _ = lab
         monkeypatch.setattr("labctl.cli._stdin_is_tty", lambda: True)

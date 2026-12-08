@@ -887,7 +887,7 @@ class ResourceManager:
             raise ValueError(f"SBC with ID {sbc_id} not found")
 
         # Atomic upsert
-        addr_id = self.db.execute_insert(
+        self.db.execute_insert(
             """
             INSERT INTO network_addresses
                 (sbc_id, address_type, ip_address, mac_address, hostname)
@@ -900,20 +900,20 @@ class ResourceManager:
             (sbc_id, address_type.value, ip_address, mac_address, hostname),
         )
 
-        self._audit_log(
-            "set",
-            "network_address",
-            addr_id,
-            sbc.name,
-            f"Set {address_type.value} address {ip_address} for {sbc.name}",
-        )
-
         row = self.db.execute_one(
             "SELECT * FROM network_addresses WHERE sbc_id = ? AND address_type = ?",
             (sbc_id, address_type.value),
         )
         if not row:
             raise RuntimeError(f"Failed to retrieve network address for {sbc.name}")
+        # The address's own id, read back: on an update lastrowid isn't it.
+        self._audit_log(
+            "set",
+            "network_address",
+            row["id"],
+            sbc.name,
+            f"Set {address_type.value} address {ip_address} for {sbc.name}",
+        )
         return NetworkAddress.from_row(row)
 
     def remove_network_address(self, sbc_id: int, address_type: AddressType) -> bool:
@@ -951,7 +951,7 @@ class ResourceManager:
             raise ValueError(f"SBC with ID {sbc_id} not found")
 
         # Atomic upsert
-        plug_id = self.db.execute_insert(
+        self.db.execute_insert(
             """
             INSERT INTO power_plugs (sbc_id, plug_type, address, plug_index)
             VALUES (?, ?, ?, ?)
@@ -963,19 +963,20 @@ class ResourceManager:
             (sbc_id, plug_type.value, address, plug_index),
         )
 
-        self._audit_log(
-            "assign",
-            "power_plug",
-            plug_id,
-            sbc.name,
-            f"Assigned {plug_type.value} plug {address} to {sbc.name}",
-        )
-
         row = self.db.execute_one(
             "SELECT * FROM power_plugs WHERE sbc_id = ?", (sbc_id,)
         )
         if not row:
             raise RuntimeError(f"Failed to retrieve power plug for {sbc.name}")
+        # The plug's own id, read back: on an update lastrowid isn't it (0
+        # on a fresh connection), as for serial ports.
+        self._audit_log(
+            "assign",
+            "power_plug",
+            row["id"],
+            sbc.name,
+            f"Assigned {plug_type.value} plug {address} to {sbc.name}",
+        )
         return PowerPlug.from_row(row)
 
     def remove_power_plug(self, sbc_id: int) -> bool:
