@@ -1061,9 +1061,10 @@ class TestPowerReadingEndpoint:
         assert data["plug"] == {"type": "kasa", "address": "192.168.4.140", "index": 3}
 
     def test_unknown_board(self, client):
-        response, _ = self._get(client, _FakeMeteringPlug(), name="nope")
+        response, data = self._get(client, _FakeMeteringPlug(), name="nope")
 
         assert response.status_code == 404
+        assert data["code"] == "sbc_not_found"
 
     def test_board_without_a_plug(self, client, sample_sbc):
         response, data = self._get(client, _FakeMeteringPlug())

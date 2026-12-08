@@ -670,18 +670,33 @@ class KasaController(PowerController, PowerMeter):
         # Serialized with switching and state reads on the same host, so a
         # read never adds a concurrent handshake to the strip.
         with _get_host_lock(self.address):
-            return self._run_async(factory, "read_power")
+            # One retry, not two: a read holds this lock (and over MCP the
+            # hardware lock) while it retries, and a reading is cheap to
+            # ask for again.
+            return self._run_async(factory, "read_power", retries=1)
 
     async def _read_iot_meter(self, device) -> PowerReading:
         """read_power for an IOT device: sysinfo, then the outlet's
         realtime reading (a ``context.child_ids`` request for a strip
         outlet: the device answers for the first id only, so one outlet
-        per request)."""
+        per request).
+
+        The sysinfo is always queried, even when discovery brought one:
+        the lab's HS300 (firmware 1.1.2) lists its outlets in discovery
+        with short ids ("00".."05") that it then refuses in a
+        ``child_ids`` context ("entry not exist"); the queried sysinfo has
+        the full ids. A response without the expected shape raises
+        RuntimeError, which the retry loop doesn't retry: a malformed
+        answer comes back the same, and a retry would hold the strip's
+        lock (and MCP's hardware lock) for nothing.
+        """
         from kasa.device_factory import GET_SYSINFO_QUERY
         from kasa.emeterstatus import EmeterStatus
 
-        info = await device.protocol.query(GET_SYSINFO_QUERY)
-        sysinfo = info["system"]["get_sysinfo"]
+        where = f"The Kasa device at {self.address} [{self.plug_index}]"
+        sysinfo = _sysinfo_of(await device.protocol.query(GET_SYSINFO_QUERY))
+        if sysinfo is None:
+            raise RuntimeError(f"{where} returned no sysinfo")
         model = sysinfo.get("model", "unknown model")
         if "ENE" not in str(sysinfo.get("feature", "")).split(":"):
             raise MeteringNotSupportedError(
@@ -690,6 +705,8 @@ class KasaController(PowerController, PowerMeter):
             )
         request: dict = {"emeter": {"get_realtime": {}}}
         children = sysinfo.get("children") or []
+        if not isinstance(children, list):
+            raise RuntimeError(f"{where} returned a malformed outlet list")
         if children:
             idx = self.plug_index - 1
             if idx < 0 or idx >= len(children):
@@ -698,8 +715,11 @@ class KasaController(PowerController, PowerMeter):
                     f"(device has {len(children)} outlets)"
                 )
             child = children[idx]
+            if not isinstance(child, dict) or not child.get("id"):
+                raise RuntimeError(f"{where} returned an outlet without an id")
             request["context"] = {"child_ids": [child["id"]]}
-            outlet_on = bool(child.get("state"))
+            state = child.get("state")
+            outlet_on = None if state is None else bool(state)
         else:
             if self.plug_index > 1:
                 raise RuntimeError(
@@ -710,22 +730,28 @@ class KasaController(PowerController, PowerMeter):
             outlet_on = None if relay is None else bool(relay)
 
         response = await device.protocol.query(request)
-        realtime = response.get("emeter", {}).get("get_realtime", {})
-        if realtime.get("err_code", 0) != 0:
-            raise RuntimeError(
-                f"The Kasa device at {self.address} [{self.plug_index}] "
-                f"refused the meter read: {realtime.get('err_msg', realtime)}"
-            )
+        emeter = response.get("emeter") if isinstance(response, dict) else None
+        if not isinstance(emeter, dict):
+            raise RuntimeError(f"{where} returned no meter response")
+        # The device may refuse the whole module or just the method.
+        _raise_if_refused(where, emeter)
+        realtime = emeter.get("get_realtime")
+        if not isinstance(realtime, dict):
+            raise RuntimeError(f"{where} returned no realtime reading")
+        _raise_if_refused(where, realtime)
         status = EmeterStatus(realtime)
-        if status.power is None:
-            raise RuntimeError(
-                f"The Kasa device at {self.address} [{self.plug_index}] "
-                "returned no power reading"
-            )
+        try:
+            watts = None if status.power is None else round(float(status.power), 3)
+            volts = _rounded(status.voltage)
+            amps = _rounded(status.current)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(f"{where} returned a malformed reading: {e}") from e
+        if watts is None:
+            raise RuntimeError(f"{where} returned no power reading")
         return PowerReading(
-            watts=round(float(status.power), 3),
-            volts=_rounded(status.voltage),
-            amps=_rounded(status.current),
+            watts=watts,
+            volts=volts,
+            amps=amps,
             measured_at=timeutil.now(),
             outlet_on=outlet_on,
         )
@@ -754,6 +780,24 @@ class KasaController(PowerController, PowerMeter):
             measured_at=timeutil.now(),
             outlet_on=bool(target.is_on),
         )
+
+
+def _sysinfo_of(info) -> dict | None:
+    """The sysinfo dict in a ``get_sysinfo`` response
+    (``{"system": {"get_sysinfo": {...}}}``), or None when it has none."""
+    if not isinstance(info, dict):
+        return None
+    system = info.get("system")
+    sysinfo = system.get("get_sysinfo") if isinstance(system, dict) else None
+    return sysinfo if isinstance(sysinfo, dict) and sysinfo else None
+
+
+def _raise_if_refused(where: str, part: dict) -> None:
+    """Raise RuntimeError (not retried) with the device's own message when
+    a response part carries a nonzero ``err_code``."""
+    if part.get("err_code", 0) != 0:
+        reason = part.get("err_msg") or f"err_code {part.get('err_code')}"
+        raise RuntimeError(f"{where} refused the meter read: {reason}")
 
 
 def _rounded(value) -> float | None:
