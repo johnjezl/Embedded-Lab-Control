@@ -254,15 +254,20 @@ def get_power_reading(name: str):
     """
     from labctl.power.metering import error_code, read_sbc_power
 
+    def error(code: str, message: str, status: int):
+        # The REST API's convention: "error" is the message, and the code
+        # MCP and the CLI give as "error" is "code" here.
+        body = {"error": message, "code": code, "sbc_name": name}
+        return jsonify(body), status
+
     sbc = g.manager.get_sbc_by_name(name)
     if not sbc:
-        message = f"SBC '{name}' not found"
-        return jsonify({"error": message, "code": "sbc_not_found"}), 404
+        return error("sbc_not_found", f"SBC '{name}' not found", 404)
     try:
         return jsonify(read_sbc_power(g.manager, sbc))
     except Exception as e:  # always JSON, as the other power routes are
         code, status = error_code(e)
-        return jsonify({"error": str(e), "code": code}), status
+        return error(code, str(e), status)
 
 
 @api_bp.route("/sbcs/<name>/power", methods=["POST"])

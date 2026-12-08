@@ -27,7 +27,10 @@ agents.
   optional `PowerMeter` interface; other plugs report `not_metering`.
   A read sends the strip two requests (sysinfo and the outlet's realtime
   reading), not a full device update.
-  Read-only: never refused for a claim, no activity recorded. Windowed
+  Read-only: never refused for a claim, no activity recorded, and over
+  MCP it skips the server-wide hardware lock (the strip's own lock still
+  orders it with switching), so it never waits out another board's
+  boot_test (D017). Windowed
   sampling and the dashboard column follow in later parts.
 - Session claims (#73): MCP `claim_sbc(..., hold="session")` keeps a
   claim for as long as the MCP session lasts, however far apart its calls

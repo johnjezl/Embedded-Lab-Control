@@ -1065,12 +1065,15 @@ class TestPowerReadingEndpoint:
 
         assert response.status_code == 404
         assert data["code"] == "sbc_not_found"
+        assert data["sbc_name"] == "nope"
 
     def test_board_without_a_plug(self, client, sample_sbc):
         response, data = self._get(client, _FakeMeteringPlug())
 
         assert response.status_code == 400
         assert data["code"] == "no_power_plug"
+        assert data["sbc_name"] == "test-pi"
+        assert "No power plug" in data["error"]
 
     def test_plug_without_a_meter(self, client, manager, sample_sbc):
         from labctl.power.base import MeteringNotSupportedError
