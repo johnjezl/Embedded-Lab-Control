@@ -6,9 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-**Upgrading**: the database migrates itself to schema v15 (`claims.hold`)
-on first use; after that an older labctl refuses it, so upgrade every
-labctl that shares it together, and reconnect stdio MCP agents.
+**Upgrading**: the database migrates itself to schema v16 (v15 adds
+`claims.hold`; v16 adds the custody columns `claims.custody_id`,
+`release_summary`, `release_functional_state`, `release_functional`,
+`release_fingerprint` and `release_observed`, three indexes, and a
+backfill of `custody_id` for existing claims) on first use. After that an
+older labctl refuses the database, so rolling back means restoring a
+backup taken before the upgrade. Upgrade and restart every labctl that
+shares it together (CLI, web, MCP services), and reconnect stdio MCP
+agents.
 
 ### Added
 
@@ -53,8 +59,62 @@ labctl that shares it together, and reconnect stdio MCP agents.
   that cuts a UTF-8 character says so. A range of a file that grew since
   it was opened reads up to `length`, not the old end.
 
+- Device custody, Phase 1 (#85, spec #84): what labctl recorded about a
+  board since your last claim on it ended. Informative only; it never
+  blocks a claim.
+  - Claiming reports it: MCP `claim_sbc`, `labctl claim` and `POST
+    /api/claims/<sbc>` take an optional `custody_id` (who you are for
+    custody, at most 128 characters; it grants no claim rights) and
+    return `custody`: `activity_since_your_release`, `baseline`,
+    `history_complete`, and with activity the holders since (at most
+    5), actions outside their claims, the last fingerprint and a
+    `warning` when the last holder left the board broken or ended
+    without a statement (expired, force-released, `session-lost`).
+  - Release statements: MCP `release_sbc` takes `summary`,
+    `functional_state`, `functional` (`yes`/`no`/`unknown`) and
+    `fingerprint`; `labctl release` takes `--summary`,
+    `--functional-state`, `--functional` and `--fingerprint KEY=VALUE`
+    (repeatable); `POST /api/claims/<sbc>/release` takes the same fields
+    in its JSON body. labctl adds the state it recorded (`observed`:
+    power, relays, SD card position, image flashed; nothing is probed).
+    A bad statement is refused and nothing is released.
+  - The full record: MCP `get_custody`, `labctl custody <sbc> [--json]
+    [--since] [--custody-id]` and `GET /api/claims/<sbc>/custody`.
+  - Default identity: stdio MCP its session ID; HTTP MCP the session ID
+    plus a digest of the connection's mcp-session-id; CLI `cli:<user>`;
+    REST `api:<user>`. Your own open claim's `custody_id` wins on every
+    surface; MCP also remembers your last `custody_id` per board
+    (docs/MCP_SERVER.md, "Custody").
+  - Actions on hardware a board shares (an SDWire, serial port or relay
+    channel) are recorded on every board that shares it, so they show in
+    each board's custody. Boot tests are recorded too.
+  - Only activity recorded through labctl is reported, not SSH to the
+    board, direct ser2net connections or work at the bench.
+
 ### Changed
 
+- REST claim responses gain `custody`, release responses `statement` and
+  `observed`; `Claim.to_dict` (claims in every surface's JSON) gains
+  `custody_id`, `statement` and `observed` (#85).
+- `POST /api/claims/<sbc>` and `.../release` read the body as JSON
+  whatever its content type. A body that is JSON but not an object is
+  now `400`; a form body is still ignored unless it carries a custody or
+  statement field, which is `400` with `field: "body"` instead of being
+  dropped (#85).
+- Claim ends are now stored to the microsecond, and `Claim.lapsed_at` is
+  the deadline of an expired claim rather than when the sweep noticed it
+  (#85).
+- MCP: when the server exits (stdio: the agent going away; HTTP: a
+  normal exit or SIGINT) its sessions' open claims end as `session-lost`
+  with actor `daemon:mcp`, so the next holder's custody says so. An HTTP
+  server stopped with SIGTERM leaves them open, as before: with API keys
+  the same user's next call adopts them; without, they hold until they
+  expire or `force_release_sbc` (#85).
+- `force_release_claim` raises `ClaimNotFoundError` when the claim was
+  released meanwhile, instead of releasing nothing silently; deleting an
+  actuator records `delete binding` for each binding it removes (#85).
+- The CLI's audit context (actor and resource of recorded actions) is
+  scoped to one invocation (#85).
 - `sdwire_cat` limits what one call returns to the new `mcp.max_read_mb`
   (default 4 MiB of content as encoded: `max_bytes` up to 3 MiB with
   text or base64, 2 MiB with hex; a larger `max_bytes` is lowered to
