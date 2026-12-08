@@ -769,7 +769,7 @@ class ResourceManager:
                 raise ValueError(f"TCP port {tcp_port} is already in use")
 
         # Atomic upsert
-        port_id = self.db.execute_insert(
+        self.db.execute_insert(
             """
             INSERT INTO serial_ports
                 (sbc_id, port_type, device_path, tcp_port, baud_rate, alias, serial_device_id)
@@ -792,17 +792,20 @@ class ResourceManager:
             ),
         )
 
-        details = f"Assigned {port_type.value} port {device_path} to {sbc.name}"
-        if alias:
-            details += f" (alias: {alias})"
-        self._audit_log("assign", "serial_port", port_id, sbc.name, details)
-
         row = self.db.execute_one(
             "SELECT * FROM serial_ports WHERE sbc_id = ? AND port_type = ?",
             (sbc_id, port_type.value),
         )
         if not row:
             raise RuntimeError(f"Failed to retrieve serial port for {sbc.name}")
+
+        # The port's own id, read back: when the upsert updated an existing
+        # port, lastrowid is not its id (0 on a fresh connection), and
+        # custody finds a board's port rows by id.
+        details = f"Assigned {port_type.value} port {device_path} to {sbc.name}"
+        if alias:
+            details += f" (alias: {alias})"
+        self._audit_log("assign", "serial_port", row["id"], sbc.name, details)
         return SerialPort.from_row(row)
 
     def remove_serial_port(self, sbc_id: int, port_type: PortType) -> bool:
@@ -3192,10 +3195,12 @@ class ResourceManager:
         """
         if not isinstance(image, str) or not image:
             return None
-        # uploaded_at is to the second, logged_at to the millisecond: as
-        # text, an upload in the flash's second sorts before it.
+        # uploaded_at is to the second, logged_at to the millisecond: an
+        # upload in the flash's second may have come before or after it,
+        # so only an upload in an earlier second counts (else unknown).
         row = self.db.execute_one(
-            "SELECT sha256 FROM images WHERE name = ? AND uploaded_at <= ?",
+            "SELECT sha256 FROM images WHERE name = ?"
+            " AND uploaded_at < substr(?, 1, 19)",
             (image, flashed_at),
         )
         return row["sha256"] if row else None
@@ -3205,11 +3210,14 @@ class ResourceManager:
     ) -> Optional[sqlite3.Row]:
         """``custody``'s latest ended claim on the board (id and ends),
         found on idx_claims_custody; None without one. A claim ended when
-        it was released or its deadline passed (claim_end)."""
+        it was released or its deadline passed (claim_end); a deadline
+        stored to the second (before v16) is padded to compare as its
+        time, as claim_end compares it."""
         return self.db.execute_one(
             "SELECT id, released_at, expires_at FROM claims"
             " WHERE sbc_id = ? AND custody_id = ?"
-            " AND (released_at IS NOT NULL OR expires_at < ?)"
+            " AND (released_at IS NOT NULL OR (CASE WHEN length(expires_at) = 19"
+            " THEN expires_at || '.000000' ELSE expires_at END) < ?)"
             " ORDER BY id DESC LIMIT 1",
             (sbc_id, custody, self._fmt_ts(now)),
         )
@@ -3232,13 +3240,11 @@ class ResourceManager:
         baseline = self._custody_baseline_claim(sbc_id, custody, now)
         if baseline is None:
             return custody_horizon(now, retention_days), None
-        end = claim_end(
-            Claim(
-                released_at=timeutil.from_db(baseline["released_at"]),
-                expires_at=timeutil.from_db(baseline["expires_at"]),
-            ),
-            now,
-        )
+        released_at = timeutil.from_db(baseline["released_at"])
+        expires_at = timeutil.from_db(baseline["expires_at"])
+        end = claim_end(Claim(released_at=released_at, expires_at=expires_at), now)
+        if end is None:  # not expected: the SQL above pads as claim_end compares
+            return custody_horizon(now, retention_days), None
         return end, baseline["id"]
 
     def _custody_holders_where(
@@ -3485,9 +3491,18 @@ class ResourceManager:
             if ids:
                 lookup(kind, f"entity_id IN ({marks(ids)})", sorted(ids))
         # A board's rows with no entity id (a removal: _audit_removal) by name.
-        for kind in ("sbc", "serial_port"):
-            where = f"entity_id IS NULL AND entity_name IN ({marks(names)})"
-            lookup(kind, where, names)
+        lookup("sbc", f"entity_id IS NULL AND entity_name IN ({marks(names)})", names)
+        # Port rows by the board's name too, whatever their id: an assign
+        # to a port since removed (or logged before its id was read back)
+        # names the board. row_boards places them by name as well. Rows
+        # the id lookup above finds are left out (UNION ALL).
+        where = f"entity_name IN ({marks(names)})"
+        values: list[object] = list(names)
+        if board_map.ports:
+            ports = sorted(board_map.ports)
+            where += f" AND (entity_id IS NULL OR entity_id NOT IN ({marks(ports)}))"
+            values.extend(ports)
+        lookup("serial_port", where, values)
         for kind in ("power_plug", "network_address", "sdwire"):
             lookup(kind, f"entity_name IN ({marks(names)})", names)
         lookup(
