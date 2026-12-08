@@ -198,13 +198,15 @@ class Caps:
 
 
 #: Full mode shows everything as recorded. Only the warning's quote of the
-#: state is cut, to 120 bytes (#84 §3); the holder's statement has it all.
+#: state is cut, to 120 bytes (labctl's choice, so the warning stays a
+#: line); the holder's statement has it all.
 FULL_CAPS = Caps(warning_state=120)
 
-#: Compact mode. Every text is capped. So a block of one holder (with its
-#: compact observed state), one actor and the fingerprint's key count
-#: always fits CUSTODY_COMPACT_MAX_BYTES. Each step of compact_block can
-#: stop there.
+#: Compact mode. Every text is capped. These caps are labctl's choices,
+#: picked so that the block stays within #84's size (~1.5 KB): a block of
+#: one holder (with its compact observed state), one actor and the
+#: fingerprint's key count always fits CUSTODY_COMPACT_MAX_BYTES. Each
+#: step of compact_block can stop there.
 #:
 #: The worst case, in bytes. Every text fills its cap exactly, as ASCII
 #: does. Timestamps are 27 characters. Counts have 10 digits, ``other``
@@ -221,9 +223,8 @@ FULL_CAPS = Caps(warning_state=120)
 #: - ``last_fingerprint``, as "32 keys: get_custody":                 41
 #: - braces and commas:                                               10
 #:
-#: Total 1514 of 1536. #84 §3 lists summary 200,
-#: functional_state 120 and reason 80. It says characters; these are
-#: bytes, which is the same for ASCII text.
+#: Total 1514 of 1536. The caps are in bytes, not characters: the same
+#: for ASCII text, and what bounds the block's size.
 COMPACT_CAPS = Caps(
     agent_name=28,
     custody_id=34,
@@ -268,7 +269,7 @@ def _json_len(text: str) -> int:
     return len(json.dumps(text)) - 2
 
 
-def _fit(chars, budget: int) -> list[str]:
+def _fit(chars: Iterable[str], budget: int) -> list[str]:
     """The leading characters of ``chars`` whose JSON form fits ``budget``."""
     kept = []
     for ch in chars:
@@ -340,11 +341,49 @@ def claim_ended(claim: Claim, end: Optional[datetime]) -> str:
     return "active" if end is None else ReleaseReason.EXPIRED.value
 
 
-def actor_holds_claim(actor: Optional[str], claim: Claim) -> bool:
-    """Whether activity recorded as ``actor`` was made by ``claim``'s
-    holder. This is the claim checks' own rule
-    (:meth:`ClaimActor.for_activity`, then :meth:`ClaimActor.holds`)."""
-    return bool(actor) and ClaimActor.for_activity(actor).holds(claim)
+def custody_identity(
+    held: Optional[Claim],
+    own: bool,
+    custody_id: Optional[str],
+    fallback: str,
+) -> tuple[str, Optional[str]]:
+    """The caller's custody identity on a board, and the note to show
+    with it: the one rule every surface follows (#84 §1, §5).
+
+    ``held`` is the board's open claim, if any; ``own`` whether it is the
+    caller's own (each surface decides: the same claim session, and over
+    MCP HTTP the same connection); ``custody_id`` the one the caller gave
+    (None: none); ``fallback`` the caller's identity without one (over MCP
+    the one it last used on the board, else its default).
+
+    1. The caller's own claim: its custody_id, whatever ``custody_id``
+       says, so your own claim is never another holder to you.
+    2. Else ``custody_id``.
+    3. Else ``fallback``.
+
+    The note is None unless ``custody_id`` differs from the held claim's,
+    which keeps its own: it says so, and for another session's claim of
+    the same user (D015) that the report is for ``custody_id``.
+    """
+    if held is not None and own and held.custody_id:
+        identity = held.custody_id
+    else:
+        identity = custody_id or fallback
+    note = None
+    if held is not None and custody_id is not None and custody_id != held.custody_id:
+        if identity == held.custody_id:
+            note = (
+                f"custody_id {custody_id!r} was not applied: your claim keeps "
+                f"its custody_id {held.custody_id!r}. Release it and claim "
+                "again to change it."
+            )
+        else:
+            note = (
+                f"custody_id {custody_id!r} was not applied: the held claim "
+                f"(another session of yours) keeps custody_id "
+                f"{held.custody_id!r}; this report is for {custody_id!r}."
+            )
+    return identity, note
 
 
 def parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
@@ -397,6 +436,12 @@ class Selection:
         return end
 
 
+def custody_horizon(now: datetime, retention_days: int) -> datetime:
+    """How far back custody reports without a baseline: the activity log's
+    retention, or the claims' if shorter."""
+    return now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+
+
 def select_claims(
     claims: list[Claim],
     to_the_second: Iterable[tuple[int, str]],
@@ -408,8 +453,10 @@ def select_claims(
 ) -> Selection:
     """Pick the baseline and the holders (the definitions are in
     :meth:`ResourceManager.get_custody`). ``claims`` are the board's, oldest
-    first."""
-    horizon = now - timedelta(days=min(retention_days, ACTIVITY_RETENTION_DAYS))
+    first: every one that can matter (:meth:`ResourceManager._board_claims`
+    leaves out claims that ended before the start, other than the last
+    one ended and the last one released)."""
+    horizon = custody_horizon(now, retention_days)
     ends = {c.id: claim_end(c, now) for c in claims}
     own = [c for c in claims if c.custody_id == custody]
     others = [c for c in claims if c.custody_id != custody]
@@ -453,8 +500,9 @@ def unattributed(
     rows: list[Row], claims: Iterable[Claim], selection: Selection
 ) -> list[Row]:
     """``rows`` not made under any of ``claims``: by the claim's holder
-    (:func:`actor_holds_claim`), from its start (to the millisecond, as
-    rows are logged) up to ``selection.until(claim)``.
+    (the claim checks' own rule: :meth:`ClaimActor.for_activity`, then
+    :meth:`ClaimActor.holds`, through the same keys), from its start (to
+    the millisecond, as rows are logged) up to ``selection.until(claim)``.
 
     Claim windows are indexed by holder identity
     (:meth:`ClaimActor.claim_keys`) and bisected, so the cost grows with

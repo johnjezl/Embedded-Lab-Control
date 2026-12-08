@@ -9,6 +9,7 @@ import functools
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -5583,23 +5584,20 @@ def _refuse_own_claim(
     """Exit 1: the caller already holds ``claim`` on ``sbc_name``.
 
     First the custody notice, as after a claim, for the caller's custody
-    identity, by the rule MCP and REST follow: the claim's own custody_id
+    identity, by the rule MCP and REST follow
+    (labctl.core.custody.custody_identity): the claim's own custody_id
     when the claim is this caller's (made from the CLI by the same user:
-    the same claim session), so its own claim is never another holder to
-    it, whatever ``custody_id`` was asked for; else ``custody_id`` when
-    given; else ``cli:<user>``. The claim keeps its own custody_id; if
-    the caller asked for another, a note says so (as MCP and REST do)."""
-    if claim.session_id == _cli_session_id() and claim.custody_id:
-        identity = claim.custody_id
-    else:
-        identity = custody_id or _cli_custody_id()
+    the same claim session); else ``custody_id``; else ``cli:<user>``.
+    The claim keeps its own custody_id; if the caller asked for another,
+    a note says so."""
+    from labctl.core.custody import custody_identity
+
+    identity, note = custody_identity(
+        claim, claim.session_id == _cli_session_id(), custody_id, _cli_custody_id()
+    )
     _show_claim_custody(manager, config, sbc_name, identity)
-    if custody_id is not None and custody_id != claim.custody_id:
-        click.echo(
-            f"Note: custody_id {custody_id!r} was not applied: your claim "
-            f"keeps its custody_id {claim.custody_id!r}. Release it and claim "
-            "again to change it."
-        )
+    if note:
+        click.echo(f"Note: {note}")
     remaining = (
         int(claim.time_remaining.total_seconds())
         if claim.time_remaining is not None
@@ -5796,32 +5794,44 @@ def _custody_since_text(block: dict, since: str | None = None) -> str:
     return text
 
 
+def _more_count(more: object) -> int:
+    """How many entries a compact block left out: its ``holders_more`` or
+    ``actions_more`` ("+N more: get_custody"); 0 without one."""
+    found = re.match(r"\+(\d+) ", more) if isinstance(more, str) else None
+    return int(found.group(1)) if found else 0
+
+
 def _print_custody_lists(block: dict, limit: int | None) -> None:
     """The holders, then the actions outside their claims: ``limit`` of
-    each (None: all), then how many more."""
+    each (None: all), then how many more (with those a compact block left
+    out)."""
     holders = block.get("holders_since") or []
     for holder in holders[:limit]:
         click.echo(f"  held by {_custody_holder_line(holder)}")
-    if limit is not None and len(holders) > limit:
-        click.echo(f"  +{len(holders) - limit} more holder(s)")
+    hidden = len(holders[limit:] if limit is not None else [])
+    hidden += _more_count(block.get("holders_more"))
+    if hidden:
+        click.echo(f"  +{hidden} more holder(s)")
     actions = block.get("actions_since") or []
     for entry in actions[:limit]:
         click.echo(f"  outside those claims, {_custody_actions_line(entry)}")
-    if limit is not None and len(actions) > limit:
-        click.echo(f"  +{len(actions) - limit} more actor(s)")
+    hidden = len(actions[limit:] if limit is not None else [])
+    hidden += _more_count(block.get("actions_more"))
+    if hidden:
+        click.echo(f"  +{hidden} more actor(s)")
 
 
 def _show_claim_custody(
     manager: ResourceManager, config: Config, sbc_name: str, custody_id: str
 ) -> None:
-    """The custody notice after a claim, for ``custody_id``. The claim
-    is already made (or held): a failed custody lookup is a one-line
-    notice, not a failed command."""
+    """The custody notice after a claim, for ``custody_id``: the compact
+    block, which has as much as the notice shows. The claim is already
+    made (or held): a failed custody lookup is a one-line notice, not a
+    failed command."""
     try:
         block = manager.get_custody(
             sbc_name,
             custody_id,
-            full=True,
             retention_days=config.claims.auto_prune_released_after_days,
         )
     except Exception as exc:  # the claim stands; say why custody is missing

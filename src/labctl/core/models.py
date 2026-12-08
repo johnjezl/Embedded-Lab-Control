@@ -387,7 +387,7 @@ class InvalidReleaseStatementError(ValueError):
     names the offending field. Nothing is released: the caller fixes the
     statement and releases again."""
 
-    def __init__(self, field: str, message: str):
+    def __init__(self, field: str, message: str) -> None:
         super().__init__(message)
         self.field = field
 
@@ -800,7 +800,7 @@ def _parse_timestamp(value) -> Optional[datetime]:
     return timeutil.from_db(value)
 
 
-def json_object(text) -> Optional[dict]:
+def json_object(text: Optional[str]) -> Optional[dict]:
     """A stored JSON object, or None (NULL, unparseable, not an object)."""
     if not text:
         return None

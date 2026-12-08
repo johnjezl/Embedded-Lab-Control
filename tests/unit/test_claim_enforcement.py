@@ -9,7 +9,6 @@ import pytest
 
 from labctl.core import audit
 from labctl.core.config import ROLE_AGENT, ROLE_OPERATOR, Config
-from labctl.core.custody import actor_holds_claim
 from labctl.core.database import SCHEMA_VERSION, get_database
 from labctl.core.manager import ResourceManager
 from labctl.core.models import (
@@ -299,7 +298,7 @@ class TestClaimActorForActivity:
         """The actor has no host: a CLI claim counts as the CLI user's on
         this host only, as the CLI's own claim checks do."""
         claim = Claim(session_id="cli-john@elsewhere", session_kind="cli")
-        assert not actor_holds_claim("cli:john", claim)
+        assert not ClaimActor.for_activity("cli:john").holds(claim)
 
     def test_agrees_with_the_cli(self):
         from labctl import cli

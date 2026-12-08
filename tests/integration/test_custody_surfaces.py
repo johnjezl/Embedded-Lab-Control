@@ -608,7 +608,11 @@ class TestSizeOnClaimSurfaces:
         self._crowd(manager)
         res = _run_cli(cfg, "claim", "c", "-r", "x", "--custody-id", "T")
         assert res.exit_code == 0, res.output
-        assert "+3 more holder(s)" in res.output
+        # The compact block: at most 5 holders, fewer when they don't fit
+        # its size; the rest are counted.
+        shown = res.output.count("  held by ")
+        assert 1 <= shown <= 5
+        assert f"+{8 - shown} more holder(s)" in res.output
 
 
 class TestSessionExitEnd:

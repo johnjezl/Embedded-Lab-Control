@@ -4,9 +4,12 @@ normalize_custody_key and ReleaseStatement (labctl.core.models)."""
 import pytest
 
 from labctl.core.models import (
+    Claim,
+    ClaimActor,
     InvalidCustodyIdError,
     InvalidReleaseStatementError,
     ReleaseStatement,
+    cli_session_id,
     custody_key,
     normalize_custody_key,
     validate_custody_id,
@@ -192,3 +195,59 @@ class TestReleaseStatementValidation:
         assert ReleaseStatement(fingerprint={"k": v}).fingerprint == {"k": v}
         with pytest.raises(InvalidReleaseStatementError):
             ReleaseStatement(fingerprint={"k": v + "a"})
+
+
+class TestClaimActorHolds:
+    """Whether activity recorded as an actor was made by a claim's holder:
+    ClaimActor.for_activity, then holds (the claim checks' own rule, which
+    custody's unattributed applies through the same keys)."""
+
+    @staticmethod
+    def _holds(actor, claim):
+        return ClaimActor.for_activity(actor).holds(claim)
+
+    def _c(self, session, kind, owner=None):
+        return Claim(session_id=session, session_kind=kind, owner=owner)
+
+    def test_mcp_stdio(self):
+        claim = self._c("mcp-stdio:1-1", "mcp-stdio")
+        assert self._holds("mcp-stdio:1-1", claim)
+        assert not self._holds("mcp-stdio:1-2", claim)
+
+    def test_mcp_http_session_and_owner(self):
+        claim = self._c("mcp-http:1-1:alice", "mcp-http", owner="alice")
+        assert self._holds("mcp-http:1-1:alice", claim)
+        assert self._holds("mcp-http:2-2:alice", claim)
+        assert self._holds("api:alice", claim)
+        assert self._holds("web:alice", claim)
+        assert not self._holds("mcp-http:2-2:bob", claim)
+        assert not self._holds("cli:alice", claim)  # CLI has no owner
+
+    def test_mcp_http_unauthenticated(self):
+        claim = self._c("mcp-http:1-1", "mcp-http")
+        assert self._holds("mcp-http:1-1", claim)
+        assert not self._holds("mcp-http:2-2", claim)
+        assert not self._holds("api:anonymous", claim)
+
+    def test_rest_owned(self):
+        claim = self._c("web:alice", "web", owner="alice")
+        assert self._holds("api:alice", claim)
+        assert self._holds("web:alice", claim)
+        assert self._holds("mcp-http:3-3:alice", claim)
+        assert not self._holds("api:bob", claim)
+
+    def test_rest_unauthenticated(self):
+        claim = self._c("web:anonymous", "web")
+        assert self._holds("api:anonymous", claim)
+        assert not self._holds("mcp-http:1-1:anonymous", claim)
+
+    def test_cli(self):
+        claim = self._c(cli_session_id("john"), "cli")
+        assert self._holds("cli:john", claim)
+        assert not self._holds("cli:jo", claim)
+        assert not self._holds("cli:john@lab", claim)
+        assert not self._holds("api:john", claim)
+
+    @pytest.mark.parametrize("actor", ["internal", "system", "daemon:x"])
+    def test_others(self, actor):
+        assert not self._holds(actor, self._c(cli_session_id("john"), "cli"))

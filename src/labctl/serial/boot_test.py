@@ -10,9 +10,12 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from labctl.serial.capture import capture_serial_output
+
+if TYPE_CHECKING:
+    from labctl.core.audit import Target
 
 logger = logging.getLogger(__name__)
 
@@ -192,13 +195,15 @@ class BootTestResult:
         return "\n".join(lines)
 
 
-def _touching(fn, touched):
+def _touching(
+    fn: Optional[Callable[..., Any]], touched: list[Callable[[], None]]
+) -> Optional[Callable[..., Any]]:
     """``fn`` (None stays None), calling the boot test's ``touching()``
     (the first item of ``touched`` once it runs) before each call."""
     if fn is None:
         return None
 
-    def wrapped(*args, **kwargs):
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
         if touched:
             touched[0]()
         return fn(*args, **kwargs)
@@ -206,7 +211,7 @@ def _touching(fn, touched):
     return wrapped
 
 
-def _boot_test_sharers(target) -> list:
+def _boot_test_sharers(target: "Target") -> list:
     """The boards sharing the hardware a boot test changes with
     ``target``'s board: its plug outlet and SDWire. It only reads the
     console, so a board sharing just the serial device isn't affected."""
@@ -270,7 +275,7 @@ def run_boot_test(
     if target is None:
         return _run_boot_test(**kwargs)
 
-    def run(touching):
+    def run(touching: Callable[[], None]) -> BootTestResult:
         touched.append(touching)
         return _run_boot_test(**kwargs)
 
