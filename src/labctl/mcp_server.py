@@ -1457,9 +1457,45 @@ def _with_mcp_activity(func):
         with _HARDWARE_LOCK:
             return func(*args, **kwargs)
 
-    confirmed = _with_confirmation(locked)
+    return _attributed(func, _with_confirmation(locked))
 
-    @wraps(confirmed)
+
+# Read-only tools whose hardware access has its own, narrower lock, so
+# they needn't queue behind every other MCP hardware call (D017).
+_UNLOCKED_READ_TOOLS = frozenset({"power_read"})
+
+
+def _with_mcp_read_activity(func):
+    """_with_mcp_activity without the hardware lock, for the read-only
+    tools in _UNLOCKED_READ_TOOLS (D017).
+
+    The lock serializes calls that change hardware. A meter read changes
+    nothing, and its plug's own lock (the per-strip Kasa lock) keeps it
+    from overlapping switching on the same strip from any thread or
+    process; under _HARDWARE_LOCK it would wait out another board's
+    minutes-long boot_test, which skews the ``server_time`` an agent
+    brackets a workload with. The database opens a connection per call
+    (WAL), as the CLI, web and daemon processes already share it.
+    Attribution and the claim heartbeat are as for every tool.
+    """
+    name = func.__name__
+    annotations = TOOL_ANNOTATIONS[name]
+    if (
+        name not in _UNLOCKED_READ_TOOLS
+        or not annotations.read_only_hint
+        or annotations.destructive_hint
+    ):
+        raise ValueError(f"{name} must run under the hardware lock")
+    wrapper = _attributed(func, func)
+    wrapper.labctl_unlocked_read = True  # tests pin which tools skip the lock
+    return wrapper
+
+
+def _attributed(func, call):
+    """``call`` (``func``, wrapped), scoped to the caller's MCP session for
+    audit attribution, with the session claims' heartbeat."""
+
+    @wraps(call)
     def attributed(*args, **kwargs):
         # The session ID names the user over authenticated HTTP; the agent
         # is the name the caller gave (claim_sbc agent_name), if any.
@@ -1469,7 +1505,7 @@ def _with_mcp_activity(func):
                 _get_session_id(), "mcp", agent=_given_agent_name()
             ):
                 _heartbeat_caller_session_claims()
-                return confirmed(*args, **kwargs)
+                return call(*args, **kwargs)
         finally:
             _CURRENT_TOOL.reset(token)
 
@@ -2020,7 +2056,7 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_read"])
-@_with_mcp_activity
+@_with_mcp_read_activity
 def power_read(sbc_name: str) -> str:
     """Read the power an SBC draws now, at its plug outlet (read-only).
 

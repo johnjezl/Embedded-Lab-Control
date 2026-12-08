@@ -7851,3 +7851,70 @@ class TestPowerReadingErrorCodes:
         from labctl.power import metering
 
         assert metering.error_code(make_error(metering)) == expected
+
+
+class TestPowerReadSkipsTheHardwareLock:
+    """power_read doesn't queue behind other MCP hardware calls (D017)."""
+
+    def test_runs_while_another_tool_holds_the_lock(self, mock_manager):
+        import threading
+
+        from labctl.mcp_server import _HARDWARE_LOCK, power_read
+
+        done = threading.Event()
+        results = []
+
+        def read():
+            plug = _MeteringPlug()
+            with patch(
+                "labctl.power.base.PowerController.from_plug", return_value=plug
+            ):
+                results.append(json.loads(power_read(sbc_name="test-sbc-1")))
+            done.set()
+
+        with _HARDWARE_LOCK:  # a long boot_test on another board
+            t = threading.Thread(target=read)
+            t.start()
+            assert done.wait(5), "power_read waited for the hardware lock"
+        t.join()
+        assert results[0]["watts"] == 6.023
+
+    def test_still_runs_as_an_mcp_activity(self, claims_env):
+        """Attributed to the session and a sign of life for its session
+        claims, as every tool is."""
+        from labctl.mcp_server import claim_sbc, power_read
+
+        claim_sbc(sbc_name="test-sbc-1", reason="r", hold="session")
+        with (
+            patch("labctl.mcp_server._heartbeat_caller_session_claims") as heartbeat,
+            patch(
+                "labctl.power.base.PowerController.from_plug",
+                return_value=_MeteringPlug(),
+            ),
+        ):
+            power_read(sbc_name="test-sbc-1")
+        heartbeat.assert_called_once()
+
+    def test_only_listed_read_only_tools_skip_the_lock(self):
+        """Every other registered tool takes the lock: pin the set."""
+        import anyio
+
+        import labctl.mcp_server as server
+
+        unlocked = {
+            t.name
+            for t in anyio.run(server.mcp.list_tools)
+            if getattr(getattr(server, t.name), "labctl_unlocked_read", False)
+        }
+        assert unlocked == {"power_read"} == set(server._UNLOCKED_READ_TOOLS)
+
+    @pytest.mark.parametrize("name", ["power_on", "power_off", "get_claim"])
+    def test_decorator_refuses_other_tools(self, name):
+        from labctl.mcp_server import _with_mcp_read_activity
+
+        def tool():
+            pass
+
+        tool.__name__ = name
+        with pytest.raises(ValueError, match="must run under the hardware lock"):
+            _with_mcp_read_activity(tool)

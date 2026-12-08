@@ -380,9 +380,13 @@ What the numbers mean:
   those `server_time` values, not your own machine's clock, which may
   differ from labctl's.
 
-Each `power_read` connects to the plug once, as a switch does, and waits
-for any switching on the same strip. On a Kasa IOT device (HS300, KP115) it
-then sends two requests: the sysinfo (always queried: the HS300's discovery
+Each `power_read` connects to the plug once, as a switch does. Unlike the
+other tools it doesn't take the server's hardware lock (D017): it changes
+nothing, so it doesn't wait for another MCP hardware call on another board
+(a `boot_test` or `flash_image` can take minutes), and its `server_time`
+isn't skewed by one. It does wait for switching on the same strip, from
+any labctl process, through the strip's own lock. On a Kasa IOT device
+(HS300, KP115) it then sends two requests: the sysinfo (always queried: the HS300's discovery
 reply lists its outlets by short ids it refuses in a request) and the one
 outlet's realtime reading (about 0.3–1 s in all on the lab's HS300), not the full device update, which costs a strip a
 request per outlet plus usage statistics. A failed read is retried once. Sampling

@@ -31,13 +31,21 @@ import time
 from datetime import datetime, timezone
 
 
+def positive(text):
+    """argparse type: a number above zero."""
+    value = float(text)
+    if not value > 0:
+        raise argparse.ArgumentTypeError(f"must be above zero, not {text}")
+    return value
+
+
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("address", help="strip IP address")
     p.add_argument(
         "--outlets", default="all", help="1-based outlet indexes, e.g. 3,6 (or all)"
     )
-    p.add_argument("--hz", type=float, default=2.0, help="polls per second")
+    p.add_argument("--hz", type=positive, default=2.0, help="polls per second")
     p.add_argument("--seconds", type=float, default=120.0, help="run length")
     p.add_argument("--csv", help="write every reading here")
     return p.parse_args()
