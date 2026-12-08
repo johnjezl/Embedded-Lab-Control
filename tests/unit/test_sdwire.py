@@ -1,6 +1,7 @@
 """Unit tests for SDWire controller."""
 
 import json
+import os
 import subprocess
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
@@ -1847,6 +1848,29 @@ class TestSharedSDWireEchoes:
         assert rows[0][2] == {"bytes_written": 42, "image": "os.img"}
         assert rows[1][2]["image"] == "os.img"
         assert "bytes_written" not in rows[1][2]
+
+    def test_flash_records_the_file_identity(self, manager, tmp_path):
+        """The flashed file's identity (images.file_id), from the open
+        descriptor when there is one, so custody can match an upload."""
+        from labctl.core.images import file_id
+
+        image = tmp_path / "os.img"
+        image.write_bytes(b"x" * 16)
+
+        def fake(*args):
+            args[-1]()
+            return {"bytes_written": 16}
+
+        with patch.object(SDWireController, "_flash_image", side_effect=fake):
+            self._ctrl(manager).flash_image(str(image))
+            fd = os.open(image, os.O_RDONLY)
+            try:
+                self._ctrl(manager).flash_image("/elsewhere/os.img", image_fd=fd)
+            finally:
+                os.close(fd)
+        expected = file_id(os.stat(image))
+        rows = [r for r in self._rows(manager, "flash_image") if r[0] == "pi-2"]
+        assert [r[2]["file_id"] for r in rows] == [expected, expected]
 
     def test_flash_refused_before_the_card_records_nothing_on_sharers(self, manager):
         """The real _flash_image: no block device, so dd never ran."""
