@@ -1470,9 +1470,9 @@ def _with_mcp_read_activity(func):
     tools in _UNLOCKED_READ_TOOLS (D017).
 
     The lock serializes calls that change hardware. A meter read changes
-    nothing, and its plug's own lock (the per-strip Kasa lock) keeps it
-    from overlapping switching on the same strip from any thread or
-    process; under _HARDWARE_LOCK it would wait out another board's
+    nothing, and its plug's own lock (the per-strip Kasa lock, per
+    process) keeps it from overlapping this server's switching on the
+    same strip; under _HARDWARE_LOCK it would wait out another board's
     minutes-long boot_test, which skews the ``server_time`` an agent
     brackets a workload with. The database opens a connection per call
     (WAL), as the CLI, web and daemon processes already share it.

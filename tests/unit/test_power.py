@@ -1535,14 +1535,53 @@ class TestKasaReadPowerRequests:
 
         assert controller.read_power().outlet_on is None
 
-    def test_meter_module_refused_reports_the_devices_message(self):
+    def test_meter_module_unsupported_is_not_metering(self):
+        """Lists ENE, then refuses the emeter module (err_code -1): the
+        outlet can't be metered, not a failed read (#102 review 4)."""
+        from labctl.power.base import MeteringNotSupportedError
+
         fixture = self._single_plug()
         del fixture["root"]["emeter"]  # the fake answers "module not support"
         controller, _ = self._controller(fixture)
 
-        with pytest.raises(RuntimeError, match="refused the meter read: module not"):
+        with pytest.raises(MeteringNotSupportedError, match="module not support"):
             controller.read_power()
         assert self._discover.await_count == 1  # not retried
+
+    def test_meter_module_refused_otherwise_reports_the_devices_message(self):
+        from labctl.power.base import MeteringNotSupportedError
+
+        fixture = self._single_plug()
+        controller, protocol = self._controller(fixture)
+        real_query = protocol.query
+
+        async def query(request):
+            if "emeter" in request:
+                return {"emeter": {"err_code": -3, "err_msg": "busy"}}
+            return await real_query(request)
+
+        protocol.query = query
+
+        with pytest.raises(RuntimeError, match="refused the meter read: busy") as e:
+            controller.read_power()
+        assert not isinstance(e.value, MeteringNotSupportedError)
+        assert self._discover.await_count == 1
+
+    def test_a_failing_disconnect_keeps_the_reads_own_error(self):
+        from labctl.power.base import MeteringNotSupportedError
+
+        fixture = self._single_plug(feature="TIM")
+        controller, _ = self._controller(fixture)
+        device = self._discover.return_value
+
+        async def broken_disconnect():
+            raise OSError("transport closed")
+
+        device.disconnect = broken_disconnect
+
+        with pytest.raises(MeteringNotSupportedError):
+            controller.read_power()
+        assert self._discover.await_count == 1
 
     def test_malformed_sysinfo_fails_without_retrying(self):
         fixture = self._single_plug()
