@@ -1527,3 +1527,83 @@ class TestKasaReadPowerRequests:
         assert reading.outlet_on is True
         device.update.assert_awaited_once()
         device.disconnect.assert_awaited_once()
+
+    def test_outlet_without_a_state_is_unknown(self):
+        fixture = TestKasaReadPower._fixture()
+        del fixture["root"]["system"]["get_sysinfo"]["children"][2]["state"]
+        controller, _ = self._controller(fixture, plug_index=3)
+
+        assert controller.read_power().outlet_on is None
+
+    def test_meter_module_refused_reports_the_devices_message(self):
+        fixture = self._single_plug()
+        del fixture["root"]["emeter"]  # the fake answers "module not support"
+        controller, _ = self._controller(fixture)
+
+        with pytest.raises(RuntimeError, match="refused the meter read: module not"):
+            controller.read_power()
+        assert self._discover.await_count == 1  # not retried
+
+    def test_malformed_sysinfo_fails_without_retrying(self):
+        fixture = self._single_plug()
+        fixture["root"]["system"] = {"get_sysinfo": "nonsense"}
+        controller, _ = self._controller(fixture)
+
+        with pytest.raises(RuntimeError, match="returned no sysinfo"):
+            controller.read_power()
+        assert self._discover.await_count == 1
+
+    def test_outlet_without_an_id_fails_without_retrying(self):
+        fixture = TestKasaReadPower._fixture()
+        del fixture["root"]["system"]["get_sysinfo"]["children"][2]["id"]
+        controller, _ = self._controller(fixture, plug_index=3)
+
+        with pytest.raises(RuntimeError, match="outlet without an id"):
+            controller.read_power()
+        assert self._discover.await_count == 1
+
+    def test_malformed_reading_fails_without_retrying(self):
+        fixture = self._single_plug()
+        fixture["root"]["emeter"]["get_realtime"]["power_mw"] = "lots"
+        controller, _ = self._controller(fixture)
+
+        with pytest.raises(RuntimeError, match="malformed reading"):
+            controller.read_power()
+        assert self._discover.await_count == 1
+
+    def test_read_failures_are_retried_once(self):
+        """A failing read holds the strip's lock while it retries: one
+        retry, not the switches' two."""
+        from unittest.mock import AsyncMock
+
+        controller, _ = self._controller(self._single_plug())
+        with patch.object(controller, "_discover", AsyncMock()) as discover:
+            discover.side_effect = OSError("no route to host")
+            with pytest.raises(RuntimeError, match="after 2 attempts"):
+                controller.read_power()
+        assert discover.await_count == 2
+
+    def test_discovery_sysinfo_is_not_reused(self):
+        """The lab's HS300 lists its outlets in discovery by short ids
+        ("00".."05") and refuses them in a child_ids context ("entry not
+        exist", seen 2026-12-08): the read queries the sysinfo for the
+        full ids, whatever discovery brought."""
+        import copy
+
+        from kasa.iot import IotStrip
+
+        fixture = TestKasaReadPower._fixture()
+        discovered = copy.deepcopy(fixture["root"]["system"])
+        for child in discovered["get_sysinfo"]["children"]:
+            child["id"] = child["id"][-2:]
+        protocol = _FakeKasaIotProtocol(fixture)
+        device = IotStrip("192.168.1.100", protocol=protocol)
+        device._discovery_info = {"system": discovered}
+        controller, _ = self._controller(fixture, plug_index=3, device=device)
+
+        reading = controller.read_power()
+
+        assert reading.watts == 6.023
+        outlet_3 = sorted(fixture["children"])[2]
+        assert protocol.requests[-1]["context"] == {"child_ids": [outlet_3]}
+        assert len(protocol.requests) == 2

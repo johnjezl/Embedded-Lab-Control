@@ -85,13 +85,24 @@ async def reconnect(address, deadline):
 async def main():
     args = parse_args()
     device = await connect(args.address)
+
+    async def give_up(message):
+        await device.disconnect()  # close the session before exiting
+        sys.exit(message)
+
     children = device.sys_info.get("children", [])
     if not children:
-        sys.exit(f"{args.address} reports no child outlets")
+        await give_up(f"{args.address} reports no child outlets")
     if args.outlets == "all":
         idxs = list(range(1, len(children) + 1))
     else:
         idxs = [int(x) for x in args.outlets.split(",")]
+        bad = [i for i in idxs if not 1 <= i <= len(children)]
+        if bad:
+            await give_up(
+                f"outlet index {bad} out of range: {args.address} has "
+                f"outlets 1-{len(children)}"
+            )
     targets = {i: children[i - 1]["id"] for i in idxs}
     print(f"strip {device.alias} ({device.model}), outlets {idxs}", flush=True)
     for i in idxs:

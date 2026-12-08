@@ -247,7 +247,8 @@ def get_power_reading(name: str):
     """Read the power an SBC draws now, at its plug outlet (#94).
 
     The same fields as the MCP power_read tool. Errors carry a ``code``
-    (labctl.power.metering.error_code): no_power_plug (400), not_metering
+    (labctl.power.metering.error_code): sbc_not_found (404),
+    no_power_plug (400), not_metering
     (409: the plug can't report power), missing_extra (500), read_failed
     (502: the plug didn't answer), internal_error (500).
     """
@@ -255,7 +256,8 @@ def get_power_reading(name: str):
 
     sbc = g.manager.get_sbc_by_name(name)
     if not sbc:
-        return jsonify({"error": f"SBC '{name}' not found"}), 404
+        message = f"SBC '{name}' not found"
+        return jsonify({"error": message, "code": "sbc_not_found"}), 404
     try:
         return jsonify(read_sbc_power(g.manager, sbc))
     except Exception as e:  # always JSON, as the other power routes are

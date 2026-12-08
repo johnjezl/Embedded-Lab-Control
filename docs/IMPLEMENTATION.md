@@ -984,7 +984,9 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   - ⏸️ #88 Deferred: post-release health check and serial capture
 - Power readings (#94, D017):
   - ✅ Part 1: `PowerMeter` interface and `PowerReading`; Kasa meters
-    (HS300 outlets, KP115, EP25) via python-kasa's Energy module; MCP
+    (HS300 outlets, KP115: sysinfo `feature` and a direct
+    `emeter.get_realtime`; SMART devices such as the EP25: python-kasa's
+    Energy module); MCP
     `power_read`, `labctl power read`, `GET /api/sbcs/<name>/power/reading`
     with `server_time` and `outlet_shared_with`; hardware test script
     `scripts/power-meter-spike.py`

@@ -382,9 +382,10 @@ What the numbers mean:
 
 Each `power_read` connects to the plug once, as a switch does, and waits
 for any switching on the same strip. On a Kasa IOT device (HS300, KP115) it
-then sends two requests: the sysinfo and the one outlet's realtime reading
-(about 0.3–1 s in all on the lab's HS300), not the full device update,
-which costs a strip a request per outlet plus usage statistics. Sampling
+then sends two requests: the sysinfo (always queried: the HS300's discovery
+reply lists its outlets by short ids it refuses in a request) and the one
+outlet's realtime reading (about 0.3–1 s in all on the lab's HS300), not the full device update, which costs a strip a
+request per outlet plus usage statistics. A failed read is retried once. Sampling
 over a window (`power_samples`, with energy in joules) is planned (#94).
 
 ### Health Monitoring
