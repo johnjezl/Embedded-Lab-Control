@@ -6,10 +6,11 @@ useDefault = true
 [allowlist]
 description = "The ignore file lists finding fingerprints, which look like keys; fake test keys"
 paths = ['''^\.gitleaksignore$''']
-# Fake API keys in tests/integration/test_web_claim_enforcement.py and
-# tests/unit/test_images.py. Matched by value, not fingerprint: a
-# rebase-merge gives the commit a new hash.
+# Fake API keys in tests/integration/test_web_claim_enforcement.py,
+# tests/unit/test_images.py and tests/unit/test_custody.py (#85).
+# Matched by value, not fingerprint: a rebase-merge gives the commit a
+# new hash.
 regexes = [
   '''^(operator|agent2?)-key-0123456789$''',
-  '''^(alice|bot2?)-key-0123456789abcdefg?h?$''',
+  '''^(alice|bot2?)-key-0123456789(abcdefg?h?)?$''',
 ]
