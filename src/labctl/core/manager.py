@@ -2704,8 +2704,13 @@ class ResourceManager:
         claims = [Claim.from_row(r) for r in rows]
         if since is None:
             return claims
-        # Past its deadline but not swept yet: it ended at its deadline.
-        return [c for c in claims if c.is_active or c.lapsed_at >= since]
+        # The notice window runs from when the lapse became known: its
+        # release (a sweep that came late still makes it news), or its
+        # deadline while no sweep has reached it. Not lapsed_at, which
+        # dates an expired claim by its deadline however late the sweep.
+        return [
+            c for c in claims if c.is_active or (c.released_at or c.expires_at) >= since
+        ]
 
     def lapsed_claim(
         self, sbc_name: str, actor: ClaimActor, since: Optional[datetime] = None

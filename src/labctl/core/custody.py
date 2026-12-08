@@ -61,11 +61,16 @@ _HARDWARE_ACTIONS = {
     ("press", "binding"): "press",
     ("release", "binding"): "release_binding",
     ("actuator_set", "actuator_channel"): "actuator_set",
+    # A pre_power strap a power action drove: counts on the other boards
+    # bound to the channel, not on its own board (counted_rows), whose
+    # power action counts.
+    ("pre_power_apply", "binding"): "pre_power_apply",
     # A relay verb recorded on another board bound to the channel (#57).
     ("actuate", "sbc"): "actuate",
     ("press", "sbc"): "press",
     ("release_binding", "sbc"): "release_binding",
     ("actuator_set", "sbc"): "actuator_set",
+    ("pre_power_apply", "sbc"): "pre_power_apply",
 }
 _CONFIG_ACTIONS = {
     ("update", "sbc"): "update_sbc",
@@ -97,7 +102,8 @@ _RELAY = frozenset({"relay"})
 #: - boot_test power-cycles and may first deploy an image through the
 #:   SDWire. It only reads the console, which changes nothing on a board
 #:   sharing the serial device.
-#: - A binding verb or a raw channel write drives a relay channel.
+#: - A binding verb, a raw channel write or a pre_power strap drives a
+#:   relay channel.
 #:
 #: A test checks that every hardware label has an entry.
 HARDWARE_USED: dict[str, frozenset[str]] = {
@@ -116,12 +122,12 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
     "press": _RELAY,
     "release_binding": _RELAY,
     "actuator_set": _RELAY,
+    "pre_power_apply": _RELAY,
 }
 
 #: Actions the code records that deliberately don't count:
 #:
 #: - the claim lifecycle: claims are reported as holders instead;
-#: - ``pre_power_apply``: a side effect of a power action, which counts;
 #: - ``safe_drive``: daemon start-up, on no board;
 #: - image uploads and deletions: files on the host, not a board;
 #: - serial-adapter, SDWire and actuator inventory;
@@ -143,7 +149,6 @@ CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
         ("claim_override", "sbc"),
         ("release_request", "sbc"),
         ("session_lost", "sbc"),
-        ("pre_power_apply", "binding"),
         ("safe_drive", "daemon"),
         ("image_upload", "image"),
         ("image_delete", "image"),
@@ -690,6 +695,8 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
         # for an echo without one.
         via_id = details.get("via_id")
         origin = board_map.ids.get(via_id) if isinstance(via_id, int) else via
+        if label == "pre_power_apply" and board in boards and via is None:
+            continue  # the board's own strap: its power action counts
         if via is not None and (
             board not in boards  # another board's echo: this one has its own
             or origin == board

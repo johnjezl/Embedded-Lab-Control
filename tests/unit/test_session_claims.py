@@ -243,6 +243,31 @@ class TestLapsedClaim:
         _claim(manager)
         assert manager.lapsed_claim("pi-1", ALICE) is None
 
+    def test_swept_long_after_its_deadline_is_still_news(self, manager, clock):
+        """The server was down 30 h past the deadline: the sweep on restart
+        makes the lapse news (#73), though the deadline (what lapse_text
+        and custody report) is older than the notice window."""
+        from labctl.core import timeutil
+        from labctl.core.manager import LAPSE_NOTICE_SECONDS
+
+        claim = _claim(manager, seconds=60)
+        clock.advance(30 * 3600)
+        assert manager.expire_stale_claims(grace_seconds=60) == 1
+        since = timeutil.now() - timedelta(seconds=LAPSE_NOTICE_SECONDS)
+        lapsed = manager.lapsed_claim("pi-1", ALICE, since=since)
+        assert lapsed is not None
+        assert lapsed.lapsed_at == claim.expires_at
+        assert f"expired at {timeutil.iso(claim.expires_at)}" in lapsed.lapse_text()
+
+    def test_unswept_past_the_window_is_not_news(self, manager, clock):
+        from labctl.core import timeutil
+        from labctl.core.manager import LAPSE_NOTICE_SECONDS
+
+        _claim(manager, seconds=60)
+        clock.advance(30 * 3600)
+        since = timeutil.now() - timedelta(seconds=LAPSE_NOTICE_SECONDS)
+        assert manager.lapsed_claim("pi-1", ALICE, since=since) is None
+
     def test_latest_claims_of(self, manager, clock):
         _claim(manager, seconds=60)
         _claim(manager, sbc="pi-2", actor=BOB)
@@ -814,7 +839,10 @@ class TestMcpLapseWarning:
         clock.advance(11 * 60)
         if swept:
             manager.expire_stale_claims(grace_seconds=0)
-        clock.advance(mcp.LAPSE_NOTICE_SECONDS)
+        # Past the window from the sweep (when a swept lapse became news);
+        # releases are stored to the microsecond, so exactly the window
+        # would still be in it.
+        clock.advance(mcp.LAPSE_NOTICE_SECONDS + 1)
         assert _call(mcp, "list_claims")[1] == {}
         assert _call(mcp, "get_claim", sbc_name="pi-1")[1] == {}
 
