@@ -3293,6 +3293,47 @@ class TestClaimCustodyNoticeIsCompact:
         assert "  +3 more holder(s)" in result.output
 
 
+class TestCustodyDefaultIdentity:
+    def test_bare_custody_while_holding_own_claim(self, claim_runner):
+        """labctl claim --custody-id task, then a bare labctl custody: the
+        report is for "task", so the caller's own open claim is not
+        another holder (as the claim notice said)."""
+        runner, config, manager = claim_runner
+        _cli(runner, config, "claim", "pi-5-1", "-r", "w", "--custody-id", "task")
+        _cli(runner, config, "release", "pi-5-1")
+        claimed = _cli(
+            runner, config, "claim", "pi-5-1", "-r", "w", "--custody-id", "task"
+        )
+        assert "no activity recorded" in claimed.output, claimed.output
+        result = _cli(runner, config, "custody", "pi-5-1", "--json")
+        assert result.exit_code == 0, result.output
+        block = json.loads(result.output)
+        assert block["activity_since_your_release"] is False
+        assert "task" not in [h["custody_id"] for h in block["holders_since"]]
+        assert block == {
+            "sbc_name": "pi-5-1",
+            **manager.get_custody("pi-5-1", "task", full=True),
+        }
+        text = _cli(runner, config, "custody", "pi-5-1")
+        assert "for task" in text.output
+
+    def test_bare_custody_of_another_sessions_claim_is_cli_user(self, claim_runner):
+        """A claim held by another session is not yours: cli:<user>."""
+        from labctl import cli
+
+        runner, config, manager = claim_runner
+        manager.claim_sbc(
+            "pi-5-1", "w", "mcp-stdio:9-9", "mcp-stdio", 600, "r", custody_id="t"
+        )
+        result = _cli(runner, config, "custody", "pi-5-1", "--json")
+        block = json.loads(result.output)
+        assert block == {
+            "sbc_name": "pi-5-1",
+            **manager.get_custody("pi-5-1", cli._cli_custody_id(), full=True),
+        }
+        assert [h["custody_id"] for h in block["holders_since"]] == ["t"]
+
+
 class TestCustodyBlankSince:
     @pytest.mark.parametrize("since", ["", "  "])
     def test_blank_since_is_no_since(self, claim_runner, since):

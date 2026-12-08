@@ -18,7 +18,9 @@ from labctl.core import audit, timeutil
 from labctl.core.audit import ACTIVITY_RETENTION_DAYS
 from labctl.core.custody import (
     CUSTODY_ACTIONS,
+    CUSTODY_COMPACT_MAX_HOLDERS,
     BoardMap,
+    Row,
     claim_end,
     counted_rows,
     custody_block,
@@ -129,6 +131,26 @@ _SDWIRE_AFTER = {
     "sdwire_update": "host",
 }
 _SDWIRE_SWITCHES = ("sdwire_to_host", "sdwire_to_dut")
+
+
+#: The earliest time a datetime holds, as aware UTC (a ``since`` of year 1).
+_EARLIEST = datetime.min.replace(tzinfo=timeutil.UTC)
+
+#: The most claim keys (session ids and owners) the compact block names in
+#: SQL to load only the claims that can attribute its rows; past this it
+#: builds every claim in the window (SQLite caps bound parameters).
+_MAX_NAMED_KEYS = 500
+
+
+def _row_holder_keys(rows: Iterable[Row]) -> tuple[frozenset[str], frozenset[str]]:
+    """The session ids and owners the counted rows' actors hold claims by
+    (ClaimActor.keys): only claims of those can attribute a row."""
+    sessions: set[str] = set()
+    owners: set[str] = set()
+    for actor in {row.actor for row in rows if row.actor}:
+        for kind, value in ClaimActor.for_activity(actor).keys():
+            (sessions if kind == "session" else owners).add(value)
+    return frozenset(sessions), frozenset(owners)
 
 
 class ResourceManager:
@@ -3192,7 +3214,7 @@ class ResourceManager:
             (sbc_id, custody, self._fmt_ts(now)),
         )
 
-    def _board_claims(
+    def _custody_start(
         self,
         sbc_id: int,
         custody: str,
@@ -3200,50 +3222,110 @@ class ResourceManager:
         since: Optional[datetime],
         now: datetime,
         retention_days: int,
+    ) -> tuple[datetime, Optional[int]]:
+        """Where custody for ``custody`` starts, and its baseline claim's id
+        (None with ``since`` or without one): ``since``; else the end of
+        ``custody``'s latest ended claim (found on idx_claims_custody);
+        else the horizon. select_claims picks the same."""
+        if since is not None:
+            return since, None
+        baseline = self._custody_baseline_claim(sbc_id, custody, now)
+        if baseline is None:
+            return custody_horizon(now, retention_days), None
+        end = claim_end(
+            Claim(
+                released_at=timeutil.from_db(baseline["released_at"]),
+                expires_at=timeutil.from_db(baseline["expires_at"]),
+            ),
+            now,
+        )
+        return end, baseline["id"]
+
+    def _custody_holders_where(
+        self,
+        custody: str,
+        start: datetime,
+        after_id: Optional[int],
+        now: datetime,
+    ) -> tuple[str, tuple]:
+        """SQL for select_claims' holders: others' claims after the
+        baseline claim; else (``start`` is ``since`` or the horizon) those
+        still holding the board or ending after ``start``. An end stored
+        to the second (before v16) is padded to compare as its time."""
+        others = "(c.custody_id IS NULL OR c.custody_id != ?)"
+        if after_id is not None:
+            return f"{others} AND c.id > ?", (custody, after_id)
+
+        def at(column: str) -> str:
+            return (
+                f"(CASE WHEN length(c.{column}) = 19"
+                f" THEN c.{column} || '.000000' ELSE c.{column} END)"
+            )
+
+        x, n = self._fmt_ts(start), self._fmt_ts(now)
+        sql = (
+            f"{others} AND ((c.released_at IS NULL"
+            f" AND ({at('expires_at')} >= ? OR {at('expires_at')} > ?))"
+            f" OR (c.released_at IS NOT NULL AND {at('released_at')} > ?"
+            f" AND {at('expires_at')} > ?))"
+        )
+        return sql, (custody, n, x, x, x)
+
+    def _board_claims(
+        self,
+        sbc_id: int,
+        custody: str,
+        *,
+        start: datetime,
+        after_id: Optional[int],
+        now: datetime,
+        holders_of: Optional[tuple[frozenset[str], frozenset[str]]] = None,
     ) -> tuple[list[Claim], set[tuple[int, str]]]:
         """The claims on a board that custody for ``custody`` can use,
         oldest first (select_claims picks from them).
 
-        Those are the claims after ``custody``'s baseline claim (its latest
-        ended one, found on idx_claims_custody) and every claim ending in
-        or after the start (``since``; else that claim's end; else the
-        horizon) or still open, plus the last claim ended (the warning)
-        and the last one released (the fingerprint). Older claims can't
-        change the block, and a busy board has tens of thousands.
+        Those are the claims from ``custody``'s baseline claim
+        (``after_id``) on and every claim ending in or after ``start`` or
+        still open, plus the last claim ended (the warning) and the last
+        one released (the fingerprint). Older claims can't change the
+        block, and a busy board has tens of thousands.
+
+        With ``holders_of`` (session ids, owners) only those holders'
+        claims among them, plus the baseline claim and the newest
+        CUSTODY_COMPACT_MAX_HOLDERS holders: enough for the compact block,
+        whose holder count comes from SQL, when ``holders_of`` are the
+        keys of every counted row's actor (no other claim can attribute a
+        row: unattributed).
 
         Also returns the ends stored to the second, as (claim id, column)
         for ``released_at`` and ``expires_at``. Before schema v16 these
         were written by CURRENT_TIMESTAMP, which has no fraction.
         ``_fmt_ts`` always writes one.
         """
-        after_id = None
-        if since is not None:
-            start = since
-        else:
-            baseline = self._custody_baseline_claim(sbc_id, custody, now)
-            if baseline is not None:
-                after_id = baseline["id"]
-                start = claim_end(
-                    Claim(
-                        released_at=timeutil.from_db(baseline["released_at"]),
-                        expires_at=timeutil.from_db(baseline["expires_at"]),
-                    ),
-                    now,
-                )
-            else:
-                start = custody_horizon(now, retention_days)
         # A second earlier: an end stored to the second (before v16) sorts
         # before the same second with a fraction, and covers all of it.
-        floor = self._fmt_ts(start - timedelta(seconds=1))
+        floor = self._fmt_ts(
+            start - timedelta(seconds=1)
+            if start > _EARLIEST + timedelta(seconds=1)
+            else start
+        )
         select = (
             "SELECT c.*, s.name AS sbc_name"
             " FROM claims c JOIN sbcs s ON s.id = c.sbc_id WHERE c.sbc_id = ?"
         )
+        whose, whose_params = "", ()
+        if holders_of is not None:
+            sessions, owners = (sorted(keys) for keys in holders_of)
+            whose = (
+                f" AND (c.session_id IN ({', '.join('?' * len(sessions))})"
+                f" OR c.owner IN ({', '.join('?' * len(owners))}))"
+            )
+            whose_params = (*sessions, *owners)
         parts = [
             (
                 select + " AND c.expires_at >= ?"
-                " AND (c.released_at IS NULL OR c.released_at >= ?)",
-                (sbc_id, floor, floor),
+                " AND (c.released_at IS NULL OR c.released_at >= ?)" + whose,
+                (sbc_id, floor, floor, *whose_params),
             ),
             (select + " ORDER BY c.id DESC LIMIT 2", (sbc_id,)),
             (
@@ -3252,7 +3334,18 @@ class ResourceManager:
             ),
         ]
         if after_id is not None:
-            parts.append((select + " AND c.id >= ?", (sbc_id, after_id)))
+            parts.append(
+                (select + " AND c.id >= ?" + whose, (sbc_id, after_id, *whose_params))
+            )
+            parts.append((select + " AND c.id = ?", (sbc_id, after_id)))
+        if holders_of is not None:
+            where, params = self._custody_holders_where(custody, start, after_id, now)
+            parts.append(
+                (
+                    f"{select} AND {where} ORDER BY c.id DESC LIMIT ?",
+                    (sbc_id, *params, CUSTODY_COMPACT_MAX_HOLDERS),
+                )
+            )
         found: dict[int, sqlite3.Row] = {}
         for sql, params in parts:
             for row in self.db.execute(sql, params):
@@ -3265,6 +3358,23 @@ class ResourceManager:
             if r[column] and "." not in str(r[column])
         }
         return [Claim.from_row(r) for r in rows], to_the_second
+
+    def _custody_holder_count(
+        self,
+        sbc_id: int,
+        custody: str,
+        start: datetime,
+        after_id: Optional[int],
+        now: datetime,
+    ) -> int:
+        """How many holders select_claims would find (the compact block's
+        count, without building them)."""
+        where, params = self._custody_holders_where(custody, start, after_id, now)
+        row = self.db.execute_one(
+            f"SELECT COUNT(*) AS n FROM claims c WHERE c.sbc_id = ? AND {where}",
+            (sbc_id, *params),
+        )
+        return int(row["n"]) if row else 0
 
     def _custody_board_map(self, sbc: SBC) -> BoardMap:
         """How to place an activity row on ``sbc`` or on a board sharing
@@ -3512,12 +3622,25 @@ class ResourceManager:
             if sbc is None:
                 raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
             now = timeutil.now()
-            claims, to_the_second = self._board_claims(
+            start, after_id = self._custody_start(
                 sbc.id,
                 custody,
                 since=since_at,
                 now=now,
                 retention_days=retention_days,
+            )
+            board_map = self._custody_board_map(sbc)
+            rows = counted_rows(self._custody_activity(start, board_map), board_map)
+            holders_of = None if full else _row_holder_keys(rows)
+            if holders_of is not None and sum(map(len, holders_of)) > _MAX_NAMED_KEYS:
+                holders_of = None  # too many actors to name: build them all
+            claims, to_the_second = self._board_claims(
+                sbc.id,
+                custody,
+                start=start,
+                after_id=after_id,
+                now=now,
+                holders_of=holders_of,
             )
             selection = select_claims(
                 claims,
@@ -3527,10 +3650,14 @@ class ResourceManager:
                 now=now,
                 retention_days=retention_days,
             )
-            board_map = self._custody_board_map(sbc)
-            rows = counted_rows(
-                self._custody_activity(selection.start, board_map), board_map
-            )
+            if holders_of is not None:
+                # Compact: only the newest holders were built; count them all.
+                selection = replace(
+                    selection,
+                    holders_total=self._custody_holder_count(
+                        sbc.id, custody, start, after_id, now
+                    ),
+                )
         return custody_block(selection, rows, full=full)
 
     # --- Actuator Operations ---

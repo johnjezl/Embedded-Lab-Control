@@ -15,6 +15,8 @@ from labctl.core.database import (
     Database,
     get_database,
 )
+from labctl.core.manager import ResourceManager
+from tests.unit.test_custody import MCP_A, _act, _claim, _custody, _release
 
 SCHEMA_V15 = Path(__file__).resolve().parents[1] / "fixtures" / "schema_v15.sql"
 
@@ -1586,6 +1588,102 @@ class TestSnapshot:
         asyncio.run(main())
         assert seen == {"before": 2, "after": 2}
         assert manager.get_sbc_by_name("pi-async") is not None
+
+
+class TestCustodyReadsOneSnapshot:
+    """get_custody reads claims, the board's hardware and the activity
+    rows in one read transaction (Database.snapshot)."""
+
+    @pytest.fixture
+    def manager(self, tmp_path, clock):
+        m = ResourceManager(get_database(tmp_path / "lab.db"))
+        m.create_sbc(name="pi-1")
+        m.create_sbc(name="pi-2")
+        return m
+
+    def test_a_write_between_its_queries_is_not_half_seen(
+        self, manager, clock, monkeypatch
+    ):
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        board_claims = ResourceManager._board_claims
+
+        def then_another_process_writes(self, sbc_id, *args, **kwargs):
+            result = board_claims(self, sbc_id, *args, **kwargs)
+            conn = sqlite3.connect(self.db.db_path)
+            conn.execute(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source)"
+                " VALUES ('power_off', 'sbc', ?, 'pi-1', ?, 'cli:eve', 'cli')",
+                (sbc_id, timeutil.to_db_ms(timeutil.now())),
+            )
+            conn.commit()
+            conn.close()
+            return result
+
+        monkeypatch.setattr(
+            ResourceManager, "_board_claims", then_another_process_writes
+        )
+        assert _custody(manager, "me", full=True)["actions_since"] == []
+        # Put back only this patch (undo() would also lift conftest guards).
+        monkeypatch.setattr(ResourceManager, "_board_claims", board_claims)
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"power_off": 1}}
+        ]
+
+    def test_snapshot_while_other_thread_holds_write_lock(self, manager):
+        """A writer holding the write lock doesn't block custody's read
+        snapshot. The reader waits at most 0.2 s for a lock, so a blocked
+        snapshot raises instead of passing slowly."""
+        from labctl.core.database import Database
+
+        db = manager.db
+        reader = ResourceManager(Database(db.db_path, timeout_seconds=0.2))
+        locked, done = threading.Event(), threading.Event()
+
+        def writer():
+            with db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("UPDATE sbcs SET status = 'x'")
+                locked.set()
+                done.wait(10)
+
+        t = threading.Thread(target=writer)
+        t.start()
+        assert locked.wait(10)
+        blk = reader.get_custody("pi-1", "me")
+        assert blk["history_complete"] is False
+        done.set()
+        t.join(10)
+
+    def test_many_threads_custody_and_writes(self, manager, clock):
+        _claim(manager, custody="me")
+        manager.release_claim("pi-1", MCP_A)
+        errs = []
+
+        def reader():
+            try:
+                for _ in range(20):
+                    manager.get_custody("pi-1", "me", full=True)
+            except Exception as e:  # noqa: BLE001
+                errs.append(repr(e))
+
+        def writer(i):
+            try:
+                for _ in range(20):
+                    _act(manager, "pi-1", f"cli:w{i}", "power_on")
+            except Exception as e:  # noqa: BLE001
+                errs.append(repr(e))
+
+        ts = [threading.Thread(target=reader) for _ in range(4)]
+        ts += [threading.Thread(target=writer, args=(i,)) for i in range(3)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(60)
+        assert errs == []
 
 
 class TestSnapshotIsolation:

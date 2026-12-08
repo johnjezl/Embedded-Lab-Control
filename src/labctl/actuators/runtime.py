@@ -212,10 +212,11 @@ _ECHOED_VERBS = {"actuate": "actuate", "press": "press", "release": "release_bin
 def _relay_sharers(
     manager: "ResourceManager",
     channel: ActuatorChannel,
-    origin: Optional[SBC] = None,
-) -> list:
-    """The boards (other than ``origin``) bound to ``channel`` or to the
-    same channel of another record for its relay board."""
+    origin: Optional[str] = None,
+) -> list[SBC]:
+    """The boards (other than the one named ``origin``) bound to
+    ``channel`` or to the same channel of another record for its relay
+    board."""
     bindings = manager.list_bindings(
         channel_ids=manager.channels_on_same_device({channel.id})
     )

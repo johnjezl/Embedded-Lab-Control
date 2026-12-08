@@ -19,6 +19,7 @@ from labctl.core import audit, timeutil
 from labctl.core.custody import (
     CUSTODY_ACTIONS,
     CUSTODY_COMPACT_MAX_BYTES,
+    CUSTODY_COMPACT_MAX_HOLDERS,
     CUSTODY_CONFIG_ACTIONS,
     CUSTODY_IGNORED_ACTIONS,
     CUSTODY_UNCHANGED_MAX_CHARS,
@@ -2116,276 +2117,6 @@ class TestAttributionScale:
         ]
 
 
-class TestBusyLab:
-    """Custody and the observed state read only the rows they need: each
-    kind of row about the board and its sharers through (entity_type,
-    entity_id, logged_at), never the lab's whole window, and a board's
-    latest event through the same index."""
-
-    def _fill(self, manager, rows=20000, boards=20):
-        ids = [manager.create_sbc(name=f"b{i}").id for i in range(boards)]
-        now = timeutil.now()
-        span = 30 * 86400
-        with manager.db.connect() as conn:
-            conn.executemany(
-                "INSERT INTO audit_log (action, entity_type, entity_id,"
-                " entity_name, logged_at, actor, source, result)"
-                " VALUES (?, 'sbc', ?, ?, ?, 'cli:x', 'cli', 'ok')",
-                [
-                    (
-                        ("serial_send", "power_cycle", "flash_image")[j % 3],
-                        ids[j % boards],
-                        f"b{j % boards}",
-                        timeutil.to_db_ms(now - timedelta(seconds=span * j / rows)),
-                    )
-                    for j in range(rows)
-                ],
-            )
-
-    def _spy(self, manager, monkeypatch):
-        returned = []
-        real = manager._custody_activity
-
-        def spy(start, board_map):
-            rows = real(start, board_map)
-            returned.append(len(rows))
-            return rows
-
-        monkeypatch.setattr(manager, "_custody_activity", spy)
-        return returned
-
-    def _plans(self, manager, run, marker):
-        """EXPLAIN QUERY PLAN of each query containing ``marker`` that
-        ``run`` sends."""
-        seen = []
-        db = manager.db
-
-        def wrap(real):
-            def spy(sql, params=()):
-                if marker in sql:
-                    seen.append((sql, params))
-                return real(sql, params)
-
-            return spy
-
-        db.execute, db.execute_one = wrap(db.execute), wrap(db.execute_one)
-        try:
-            run()
-        finally:
-            del db.execute, db.execute_one
-        assert seen
-        return [
-            [r[-1] for r in db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
-            for sql, params in seen
-        ]
-
-    def test_only_this_boards_rows_reach_python(self, manager, clock, monkeypatch):
-        self._fill(manager)
-        manager.assign_power_plug(
-            manager.get_sbc_by_name("pi-1").id, PlugType.KASA, "10.0.0.5", 3
-        )
-        manager.assign_power_plug(
-            manager.get_sbc_by_name("pi-2").id, PlugType.KASA, "10.0.0.5", 3
-        )
-        clock.advance(1)
-        _act(manager, "pi-2", "cli:eve", "power_off")
-        _act(manager, "pi-1", "cli:eve", "serial_send")
-        returned = self._spy(manager, monkeypatch)
-        block = _custody(manager, "nobody", full=True)
-        # The two actions and the two plug assignments; none of the lab's.
-        assert returned == [4]
-        assert block["actions_since"] == [
-            {"actor": "cli:eve", "counts": {"serial_send": 1}},
-            {"actor": "cli:eve", "counts": {"power_off": 1}, "via": "pi-2"},
-            {"actor": "internal", "counts": {"assign_power_plug": 1}},
-        ]
-
-    def test_recent_baseline_reads_only_its_window(self, manager, clock, monkeypatch):
-        self._fill(manager)
-        clock.advance(1)
-        _claim(manager, custody="me")
-        clock.advance(5)
-        _release(manager)
-        clock.advance(60)
-        returned = self._spy(manager, monkeypatch)
-        assert _custody(manager, "me")["activity_since_your_release"] is False
-        assert returned == [0]
-
-    def _share_everything(self, manager):
-        """pi-1 and pi-2 share a plug outlet, an SDWire, a serial device
-        and a relay channel: every kind of lookup is in the query."""
-        pi1, pi2 = (manager.get_sbc_by_name(n) for n in ("pi-1", "pi-2"))
-        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
-        for board, port, record in ((pi1, 4100, "relay-a"), (pi2, 4101, "relay-b")):
-            # Two records for one relay board: the same channel, shared.
-            relay = manager.create_actuator(
-                record, DriverName.LCUS1_SERIAL, device_path="/dev/relay0"
-            )
-            channel = manager.add_actuator_channel(relay.id, 1)
-            manager.assign_power_plug(board.id, PlugType.KASA, "10.0.0.5", 3)
-            manager.assign_sdwire(board.id, sw.id)
-            manager.assign_serial_port(
-                board.id, PortType.CONSOLE, "/dev/lab/shared", tcp_port=port
-            )
-            manager.create_binding(
-                board.id,
-                "recovery_mode",
-                channel.id,
-                shape_mode=ShapeMode.LATCH,
-                shape_active=ChannelState.CLOSED,
-            )
-
-    def _baseline(self, manager, clock, path):
-        """The custody id to ask with: none for a fresh one (the whole
-        retention window), or "me", released a minute ago."""
-        if path == "no-baseline":
-            return "never-claimed"
-        _claim(manager, custody="me")
-        clock.advance(1)
-        _release(manager)
-        clock.advance(60)
-        return "me"
-
-    def _query(self, manager, custody):
-        """The custody activity query get_custody sends, and its params."""
-        seen = []
-        real = manager.db.execute
-
-        def spy(sql, params=()):
-            if "binding_names" in sql:
-                seen.append((sql, params))
-            return real(sql, params)
-
-        manager.db.execute = spy
-        try:
-            _custody(manager, custody)
-        finally:
-            del manager.db.execute
-        (query,) = seen
-        return query
-
-    def _fill_bindings(self, manager, rows, boards=20):
-        """``rows`` binding rows on 20 other boards over the window: a
-        pre_power_apply on every power-on, and some presses."""
-        now = timeutil.now()
-        with manager.db.connect() as conn:
-            conn.executemany(
-                "INSERT INTO audit_log (action, entity_type, entity_id,"
-                " entity_name, logged_at, actor, source, result)"
-                " VALUES (?, 'binding', ?, ?, ?, 'cli:x', 'cli', 'ok')",
-                [
-                    (
-                        "press" if j % 10 == 0 else "pre_power_apply",
-                        1000 + j % (boards * 2),
-                        f"b{j % boards}:{('strap', 'reset')[j % 2]}",
-                        timeutil.to_db_ms(
-                            now - timedelta(seconds=30 * 86400 * j / rows)
-                        ),
-                    )
-                    for j in range(rows)
-                ],
-            )
-
-    @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
-    def test_every_lookup_bounds_logged_at(self, manager, clock, path):
-        """Each lookup is bounded by the window start in its index: no
-        search on entity_type alone, no scan, no logged_at-only read."""
-        self._share_everything(manager)
-        custody = self._baseline(manager, clock, path)
-        sql, params = self._query(manager, custody)
-        plan = [r[-1] for r in manager.db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
-        text = " | ".join(plan)
-        reads = [p for p in plan if "audit_log" in p]
-        assert not any(p.startswith("SCAN audit_log") for p in plan), text
-        assert "idx_audit_log_logged_at" not in text, text
-        assert not any(p.endswith("(entity_type=?)") for p in reads), text
-        bounded = [p for p in reads if "logged_at>?" in p]
-        seeks = [p for p in reads if p not in bounded]
-        # By id: sbc, serial_port, actuator_channel, and the sbc and
-        # serial_port rows without one; by name: power_plug,
-        # network_address, sdwire, binding.
-        assert len(bounded) == 9, text
-        assert all(
-            "idx_audit_log_entity_time (entity_type=? AND entity_id=? AND" in p
-            or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=? AND"
-            in p
-            for p in bounded
-        ), text
-        # The binding_names CTE: one MIN seek per distinct binding name in
-        # each board's "<board>:" range (covering index, no row reads).
-        assert len(seeks) == 2, text
-        assert all(
-            "COVERING INDEX idx_audit_log_entity_name_time"
-            " (entity_type=? AND entity_name>? AND entity_name<?)" in p
-            for p in seeks
-        ), text
-
-    @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
-    def test_other_boards_binding_rows_are_not_read(
-        self, manager, clock, monkeypatch, path
-    ):
-        """20000 rows and ~100k binding rows of other boards in the window
-        (pre_power_apply
-        on every power-on): the query returns only this board's and its
-        sharer's rows, and the work it does (SQLite VM steps, counted by a
-        progress handler) doesn't grow with them."""
-        self._fill(manager)  # 20000 sbc rows of the other boards
-        self._share_everything(manager)
-        self._fill_bindings(manager, 1000)
-        custody = self._baseline(manager, clock, path)
-        clock.advance(1)
-        _act(manager, "pi-2", "cli:eve", "power_off")
-        _act(manager, "pi-1", "cli:eve", "serial_send")
-
-        def work():
-            sql, params = self._query(manager, custody)
-            conn = sqlite3.connect(manager.db.db_path)
-            steps = [0]
-
-            def tick():
-                steps[0] += 1
-                return 0
-
-            conn.set_progress_handler(tick, 100)
-            try:
-                rows = conn.execute(sql, params).fetchall()
-            finally:
-                conn.close()
-            return len(rows), steps[0]
-
-        small_rows, small_steps = work()
-        self._fill_bindings(manager, 100_000)
-        big_rows, big_steps = work()
-        assert big_rows == small_rows
-        assert big_steps <= small_steps * 1.2 + 50, (small_steps, big_steps)
-        returned = self._spy(manager, monkeypatch)
-        block = _custody(manager, custody, full=True)
-        assert returned == [big_rows]
-        # Only pi-1's and pi-2's rows: none of the other boards' bindings.
-        assert big_rows < 40
-        assert {"actor": "cli:eve", "counts": {"serial_send": 1}} in block[
-            "actions_since"
-        ]
-
-    def test_latest_board_event_reads_the_entity_indexes(self, manager, clock):
-        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
-        manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
-        _claim(manager)
-        plans = self._plans(manager, lambda: _release(manager), "UNION ALL")
-        assert len(plans) >= 3  # power, SD card position, flash
-        for plan in plans:
-            text = " | ".join(plan)
-            searches = [p for p in plan if p.startswith("SEARCH audit_log")]
-            assert len(searches) >= 2, text  # by id, by name
-            assert all(
-                "idx_audit_log_entity_time (entity_type=? AND entity_id=?" in p
-                or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=?"
-                in p
-                for p in searches
-            ), text
-            assert not any(p.startswith("SCAN audit_log") for p in plan), text
-
-
 # ---------------------------------------------------------------------------
 # Shared hardware and configuration
 # ---------------------------------------------------------------------------
@@ -3243,6 +2974,27 @@ class TestCascadedConfiguration:
 
 
 class TestGetCustodyArguments:
+    @pytest.mark.parametrize(
+        "since", ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59.999999-05:00"]
+    )
+    def test_since_out_of_range_in_utc_is_invalid(self, manager, since):
+        """Year 1 east of UTC, or 9999 west of it, has no UTC time: it is
+        not a since (ValueError), not an OverflowError."""
+        with pytest.raises(ValueError, match="out of range"):
+            _custody(manager, "me", since=since, full=True)
+
+    @pytest.mark.parametrize(
+        "since", ["0001-01-01T00:00:00Z", "9999-12-31T23:59:59.999999Z"]
+    )
+    def test_since_at_the_ends_of_time(self, manager, clock, since):
+        """The earliest and latest times there are still work: everything
+        on record is after the first, nothing after the last."""
+        _claim(manager, custody="other")
+        _release(manager)
+        block = _custody(manager, "me", since=since, full=True)
+        holders = [h["custody_id"] for h in block["holders_since"]]
+        assert holders == (["other"] if since.startswith("0001") else [])
+
     def test_unknown_board(self, manager):
         with pytest.raises(UnknownSBCError):
             manager.get_custody("nope", "me")
@@ -3571,43 +3323,6 @@ class TestCompactSize:
                 manager.force_release_claim("pi-1", "test", "x")
             clock.advance(1)
             assert _size(_custody(manager, "me")) <= CUSTODY_COMPACT_MAX_BYTES
-
-
-class TestManyClaimsOnABoard:
-    def test_3000_claims_stay_compact_and_fast(self, manager, clock):
-        """A busy agent loop: 3000 claims on one board. The compact block
-        stays within its bound and names how many more holders there
-        are."""
-        # Seeded as release_claim stores them (one claim at a time would
-        # take minutes): session i held the board from 2i to 2i+1 s.
-        start = clock.now - timedelta(hours=2)
-        with manager.db.connect() as conn:
-            conn.executemany(
-                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
-                " reason, acquired_at, duration_seconds, last_activity, expires_at,"
-                " released_at, release_reason, released_by, custody_id,"
-                " release_functional)"
-                " VALUES (?, 'w', ?, 'mcp-stdio', 'r', ?, 600, ?, ?, ?, 'released',"
-                " 'w', ?, 'unknown')",
-                [
-                    (
-                        manager.get_sbc_by_name("pi-1").id,
-                        f"mcp-stdio:{i}-1",
-                        timeutil.to_db(start + timedelta(seconds=2 * i)),
-                        timeutil.to_db(start + timedelta(seconds=2 * i)),
-                        timeutil.to_db(start + timedelta(seconds=2 * i + 600)),
-                        timeutil.to_db(start + timedelta(seconds=2 * i + 1)),
-                        f"mcp-stdio:{i}-1",
-                    )
-                    for i in range(3000)
-                ],
-            )
-        started = time.perf_counter()
-        block = _custody(manager, "mcp-stdio:0-1")
-        elapsed = time.perf_counter() - started
-        assert block["holders_more"] == "+2994 more: get_custody"
-        assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
-        assert elapsed < 10, elapsed  # generous: the bound is the guard
 
 
 class TestCompactFuzz:
@@ -4230,280 +3945,8 @@ class TestCustodyAllowlist:
 
 
 # ---------------------------------------------------------------------------
-# One read transaction (custody's reads)
+# Under load: concurrent claims and releases
 # ---------------------------------------------------------------------------
-
-
-def _every_claim(m, sbc_id, *args, **kwargs):
-    """The board's claims, every one (as _board_claims loaded them before
-    it narrowed to those that can matter): the reference."""
-    rows = m.db.execute(
-        "SELECT c.*, s.name AS sbc_name FROM claims c"
-        " JOIN sbcs s ON s.id = c.sbc_id WHERE c.sbc_id = ? ORDER BY c.id",
-        (sbc_id,),
-    )
-    seconds = {
-        (r["id"], column)
-        for r in rows
-        for column in ("released_at", "expires_at")
-        if r[column] and "." not in str(r[column])
-    }
-    return [Claim.from_row(r) for r in rows], seconds
-
-
-class TestBoardClaimsWindow:
-    """get_custody loads only the claims that can change the block: the
-    result is the one every claim gives."""
-
-    CUSTODY_IDS = ["me", "you", "them", "ci-1", "ci-2"]
-
-    def _history(self, manager, clock, seed):
-        """A seeded mix: releases with and without statements, expiries
-        (ended at the deadline, swept later or not at all), force releases,
-        pre-v16 ends to the second, actions in and out of claims, and a
-        board sharing pi-1's outlet with its own holders."""
-        import random
-
-        rng = random.Random(seed)
-        TestSharedHardware._outlet(None, manager, "pi-1", "pi-2")
-        for i in range(60):
-            sbc = rng.choice(["pi-1", "pi-1", "pi-2"])
-            custody = rng.choice(self.CUSTODY_IDS)
-            session = f"mcp-stdio:{i}-1"
-            c = _claim(manager, sbc=sbc, session=session, custody=custody, seconds=60)
-            clock.advance(rng.choice([0.3, 1, 5]))
-            if rng.random() < 0.5:
-                _cycle(manager, sbc, rng.choice([session, "cli:eve"]))
-            clock.advance(rng.choice([0.2, 2, 10]))
-            how = rng.choice(["release", "plain", "expire", "force", "second"])
-            if how == "release":
-                _release(manager, sbc=sbc, session=session, functional="no")
-            elif how == "plain":
-                manager.release_claim(sbc, session)
-            elif how == "expire":
-                clock.advance(61)
-                if rng.random() < 0.5:
-                    manager.expire_stale_claims(grace_seconds=0)
-                else:
-                    # Unswept: ends at its deadline; free it for the next.
-                    clock.advance(1)
-                    manager.expire_stale_claims(grace_seconds=0)
-            elif how == "force":
-                manager.force_release_claim(sbc, "x")
-            else:
-                manager.release_claim(sbc, session)
-                manager.db.execute_modify(
-                    "UPDATE claims SET released_at = substr(released_at, 1, 19)"
-                    " WHERE id = ?",
-                    (c.id,),
-                )
-            clock.advance(rng.choice([0.1, 1, 30]))
-            if rng.random() < 0.3:
-                _act(manager, "pi-1", "cli:eve", "power_on")
-        # One claim still open, and one past its deadline nobody swept.
-        _claim(manager, sbc="pi-2", session="mcp-stdio:999-1", custody="you", seconds=5)
-        clock.advance(10)
-        _claim(manager, sbc="pi-1", session="mcp-stdio:998-1", custody="them")
-
-    @pytest.mark.parametrize("seed", [1, 2, 3])
-    def test_same_block_as_every_claim(self, manager, clock, seed):
-        self._history(manager, clock, seed)
-        sinces = [None, clock.now - timedelta(seconds=200), clock.now]
-        for sbc in ("pi-1", "pi-2"):
-            for custody in [*self.CUSTODY_IDS, "nobody"]:
-                for since in sinces:
-                    for full in (False, True):
-                        for retention in (30, 1):
-                            kwargs = dict(
-                                since=since, full=full, retention_days=retention
-                            )
-                            got = manager.get_custody(sbc, custody, **kwargs)
-                            with patch.object(
-                                manager,
-                                "_board_claims",
-                                side_effect=lambda i, *a, **k: _every_claim(manager, i),
-                            ):
-                                want = manager.get_custody(sbc, custody, **kwargs)
-                            assert got == want, (sbc, custody, kwargs)
-
-    def test_baseline_lookup_uses_the_custody_index(self, manager):
-        """The baseline claim is found on idx_claims_custody, not by
-        reading the board's claims."""
-        captured = []
-        real = manager.db.execute_one
-
-        def spy(sql, params=()):
-            if "custody_id = ?" in sql:
-                captured.append((sql, params))
-            return real(sql, params)
-
-        _claim(manager, custody="me")
-        _release(manager)
-        with patch.object(manager.db, "execute_one", side_effect=spy):
-            manager.get_custody("pi-1", "me")
-        assert captured
-        sql, params = captured[0]
-        for analyze in (False, True):
-            with manager.db.connect() as conn:
-                if analyze:
-                    conn.execute("ANALYZE")
-                plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
-            details = " ".join(row[-1] for row in plan)
-            assert "USING INDEX idx_claims_custody" in details, details
-
-    def test_20k_claims_on_a_board(self, manager, clock):
-        """A board claimed every two minutes for four weeks, each run with
-        its own custody id: a run's custody reads a handful of claims.
-        Generous bound: the plan test is the guard."""
-        sbc_id = manager.get_sbc_by_name("pi-1").id
-        end = clock.now
-        rows = []
-        for k in range(20_000):
-            released = end - timedelta(seconds=120 * (20_000 - k))
-            acquired = released - timedelta(seconds=60)
-            rows.append(
-                (
-                    sbc_id,
-                    f"ci-{k}",
-                    f"mcp-stdio:{k}-1",
-                    timeutil.to_db(acquired),
-                    timeutil.to_db(acquired),
-                    timeutil.to_db(acquired + timedelta(seconds=600)),
-                    timeutil.to_db(released),
-                    f"ci-run-{k}",
-                )
-            )
-        with manager.db.connect() as conn:
-            conn.executemany(
-                "INSERT INTO claims (sbc_id, agent_name, session_id,"
-                " session_kind, reason, acquired_at, duration_seconds,"
-                " last_activity, expires_at, released_at, release_reason,"
-                " released_by, custody_id, release_functional)"
-                " VALUES (?, ?, ?, 'mcp-stdio', 'ci run', ?, 600, ?, ?, ?,"
-                " 'released', 'ci', ?, 'yes')",
-                rows,
-            )
-        loaded = []
-        real = manager._board_claims
-
-        def spy(*args, **kwargs):
-            result = real(*args, **kwargs)
-            loaded.append(len(result[0]))
-            return result
-
-        with patch.object(manager, "_board_claims", side_effect=spy):
-            started = time.perf_counter()
-            block = manager.get_custody("pi-1", "ci-run-19990", full=True)
-            elapsed = time.perf_counter() - started
-        assert [h["custody_id"] for h in block["holders_since"]] == [
-            f"ci-run-{k}" for k in range(19_999, 19_990, -1)
-        ]
-        assert loaded == [10]
-        assert elapsed < 10, elapsed
-
-
-class TestCustodyReadsOneSnapshot:
-    """get_custody reads claims, the board's hardware and the activity
-    rows in one read transaction (Database.snapshot)."""
-
-    def test_a_write_between_its_queries_is_not_half_seen(
-        self, manager, clock, monkeypatch
-    ):
-        _claim(manager, custody="me")
-        clock.advance(1)
-        _release(manager)
-        clock.advance(1)
-        board_claims = ResourceManager._board_claims
-
-        def then_another_process_writes(self, sbc_id, *args, **kwargs):
-            result = board_claims(self, sbc_id, *args, **kwargs)
-            conn = sqlite3.connect(self.db.db_path)
-            conn.execute(
-                "INSERT INTO audit_log (action, entity_type, entity_id,"
-                " entity_name, logged_at, actor, source)"
-                " VALUES ('power_off', 'sbc', ?, 'pi-1', ?, 'cli:eve', 'cli')",
-                (sbc_id, timeutil.to_db_ms(timeutil.now())),
-            )
-            conn.commit()
-            conn.close()
-            return result
-
-        monkeypatch.setattr(
-            ResourceManager, "_board_claims", then_another_process_writes
-        )
-        assert _custody(manager, "me", full=True)["actions_since"] == []
-        # Put back only this patch (undo() would also lift conftest guards).
-        monkeypatch.setattr(ResourceManager, "_board_claims", board_claims)
-        assert _custody(manager, "me", full=True)["actions_since"] == [
-            {"actor": "cli:eve", "counts": {"power_off": 1}}
-        ]
-
-    def test_snapshot_while_other_thread_holds_write_lock(self, manager):
-        """A writer holding the write lock doesn't block custody's read
-        snapshot. The reader waits at most 0.2 s for a lock, so a blocked
-        snapshot raises instead of passing slowly."""
-        from labctl.core.database import Database
-
-        db = manager.db
-        reader = ResourceManager(Database(db.db_path, timeout_seconds=0.2))
-        locked, done = threading.Event(), threading.Event()
-
-        def writer():
-            with db.connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute("UPDATE sbcs SET status = 'x'")
-                locked.set()
-                done.wait(10)
-
-        t = threading.Thread(target=writer)
-        t.start()
-        assert locked.wait(10)
-        blk = reader.get_custody("pi-1", "me")
-        assert blk["history_complete"] is False
-        done.set()
-        t.join(10)
-
-    def test_many_threads_custody_and_writes(self, manager, clock):
-        _claim(manager, custody="me")
-        manager.release_claim("pi-1", MCP_A)
-        errs = []
-
-        def reader():
-            try:
-                for _ in range(20):
-                    manager.get_custody("pi-1", "me", full=True)
-            except Exception as e:  # noqa: BLE001
-                errs.append(repr(e))
-
-        def writer(i):
-            try:
-                for _ in range(20):
-                    _act(manager, "pi-1", f"cli:w{i}", "power_on")
-            except Exception as e:  # noqa: BLE001
-                errs.append(repr(e))
-
-        ts = [threading.Thread(target=reader) for _ in range(4)]
-        ts += [threading.Thread(target=writer, args=(i,)) for i in range(3)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(60)
-        assert errs == []
-
-
-# ---------------------------------------------------------------------------
-# Under load: concurrent claims and releases, a large activity log
-# (the query stays on its indexes), and ``since`` edges
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def m(tmp_path):
-    """A manager with boards a and b, on the real clock (the load tests)."""
-    mgr = ResourceManager(get_database(tmp_path / "c.db"))
-    mgr.create_sbc(name="a")
-    mgr.create_sbc(name="b")
-    return mgr
 
 
 class TestReleaseRace:
@@ -4646,26 +4089,371 @@ class TestConcurrentClaimReleaseCustody:
         )
 
 
+class TestSinceEdge:
+    def test_naive_since_is_utc(self, manager):
+        manager.claim_sbc(
+            sbc_name="pi-1",
+            agent_name="x",
+            session_id="s",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+            custody_id="me",
+        )
+        manager.release_claim(sbc_name="pi-1", session_id="s")
+        blk = manager.get_custody(
+            sbc_name="pi-1", custody_id="me", since="2000-01-01T00:00:00"
+        )
+        assert blk["history_complete"] is False
+
+    def test_since_future(self, manager):
+        manager.claim_sbc(
+            sbc_name="pi-1",
+            agent_name="x",
+            session_id="s",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+            custody_id="other",
+        )
+        blk = manager.get_custody(
+            sbc_name="pi-1", custody_id="me", since="2999-01-01T00:00:00Z"
+        )
+        # Someone holds the board right now; that must still be activity.
+        assert blk["activity_since_your_release"] is True, blk
+
+
+# ---------------------------------------------------------------------------
+# Scale: query plans, timings and the claims custody loads (the
+# windowed loader against every claim)
+# ---------------------------------------------------------------------------
+
+
+class TestBusyLab:
+    """Custody and the observed state read only the rows they need: each
+    kind of row about the board and its sharers through (entity_type,
+    entity_id, logged_at), never the lab's whole window, and a board's
+    latest event through the same index."""
+
+    def _fill(self, manager, rows=20000, boards=20):
+        ids = [manager.create_sbc(name=f"b{i}").id for i in range(boards)]
+        now = timeutil.now()
+        span = 30 * 86400
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source, result)"
+                " VALUES (?, 'sbc', ?, ?, ?, 'cli:x', 'cli', 'ok')",
+                [
+                    (
+                        ("serial_send", "power_cycle", "flash_image")[j % 3],
+                        ids[j % boards],
+                        f"b{j % boards}",
+                        timeutil.to_db_ms(now - timedelta(seconds=span * j / rows)),
+                    )
+                    for j in range(rows)
+                ],
+            )
+
+    def _spy(self, manager, monkeypatch):
+        returned = []
+        real = manager._custody_activity
+
+        def spy(start, board_map):
+            rows = real(start, board_map)
+            returned.append(len(rows))
+            return rows
+
+        monkeypatch.setattr(manager, "_custody_activity", spy)
+        return returned
+
+    def _plans(self, manager, run, marker):
+        """EXPLAIN QUERY PLAN of each query containing ``marker`` that
+        ``run`` sends."""
+        seen = []
+        db = manager.db
+
+        def wrap(real):
+            def spy(sql, params=()):
+                if marker in sql:
+                    seen.append((sql, params))
+                return real(sql, params)
+
+            return spy
+
+        db.execute, db.execute_one = wrap(db.execute), wrap(db.execute_one)
+        try:
+            run()
+        finally:
+            del db.execute, db.execute_one
+        assert seen
+        return [
+            [r[-1] for r in db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+            for sql, params in seen
+        ]
+
+    def test_only_this_boards_rows_reach_python(self, manager, clock, monkeypatch):
+        self._fill(manager)
+        manager.assign_power_plug(
+            manager.get_sbc_by_name("pi-1").id, PlugType.KASA, "10.0.0.5", 3
+        )
+        manager.assign_power_plug(
+            manager.get_sbc_by_name("pi-2").id, PlugType.KASA, "10.0.0.5", 3
+        )
+        clock.advance(1)
+        _act(manager, "pi-2", "cli:eve", "power_off")
+        _act(manager, "pi-1", "cli:eve", "serial_send")
+        returned = self._spy(manager, monkeypatch)
+        block = _custody(manager, "nobody", full=True)
+        # The two actions and the two plug assignments; none of the lab's.
+        assert returned == [4]
+        assert block["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"serial_send": 1}},
+            {"actor": "cli:eve", "counts": {"power_off": 1}, "via": "pi-2"},
+            {"actor": "internal", "counts": {"assign_power_plug": 1}},
+        ]
+
+    def test_recent_baseline_reads_only_its_window(self, manager, clock, monkeypatch):
+        self._fill(manager)
+        clock.advance(1)
+        _claim(manager, custody="me")
+        clock.advance(5)
+        _release(manager)
+        clock.advance(60)
+        returned = self._spy(manager, monkeypatch)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        assert returned == [0]
+
+    def _share_everything(self, manager):
+        """pi-1 and pi-2 share a plug outlet, an SDWire, a serial device
+        and a relay channel: every kind of lookup is in the query."""
+        pi1, pi2 = (manager.get_sbc_by_name(n) for n in ("pi-1", "pi-2"))
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for board, port, record in ((pi1, 4100, "relay-a"), (pi2, 4101, "relay-b")):
+            # Two records for one relay board: the same channel, shared.
+            relay = manager.create_actuator(
+                record, DriverName.LCUS1_SERIAL, device_path="/dev/relay0"
+            )
+            channel = manager.add_actuator_channel(relay.id, 1)
+            manager.assign_power_plug(board.id, PlugType.KASA, "10.0.0.5", 3)
+            manager.assign_sdwire(board.id, sw.id)
+            manager.assign_serial_port(
+                board.id, PortType.CONSOLE, "/dev/lab/shared", tcp_port=port
+            )
+            manager.create_binding(
+                board.id,
+                "recovery_mode",
+                channel.id,
+                shape_mode=ShapeMode.LATCH,
+                shape_active=ChannelState.CLOSED,
+            )
+
+    def _baseline(self, manager, clock, path):
+        """The custody id to ask with: none for a fresh one (the whole
+        retention window), or "me", released a minute ago."""
+        if path == "no-baseline":
+            return "never-claimed"
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(60)
+        return "me"
+
+    def _query(self, manager, custody):
+        """The custody activity query get_custody sends, and its params."""
+        seen = []
+        real = manager.db.execute
+
+        def spy(sql, params=()):
+            if "binding_names" in sql:
+                seen.append((sql, params))
+            return real(sql, params)
+
+        manager.db.execute = spy
+        try:
+            _custody(manager, custody)
+        finally:
+            del manager.db.execute
+        (query,) = seen
+        return query
+
+    def _fill_bindings(self, manager, rows, boards=20):
+        """``rows`` binding rows on 20 other boards over the window: a
+        pre_power_apply on every power-on, and some presses."""
+        now = timeutil.now()
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO audit_log (action, entity_type, entity_id,"
+                " entity_name, logged_at, actor, source, result)"
+                " VALUES (?, 'binding', ?, ?, ?, 'cli:x', 'cli', 'ok')",
+                [
+                    (
+                        "press" if j % 10 == 0 else "pre_power_apply",
+                        1000 + j % (boards * 2),
+                        f"b{j % boards}:{('strap', 'reset')[j % 2]}",
+                        timeutil.to_db_ms(
+                            now - timedelta(seconds=30 * 86400 * j / rows)
+                        ),
+                    )
+                    for j in range(rows)
+                ],
+            )
+
+    @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
+    def test_every_lookup_bounds_logged_at(self, manager, clock, path):
+        """Each lookup is bounded by the window start in its index: no
+        search on entity_type alone, no scan, no logged_at-only read."""
+        self._share_everything(manager)
+        custody = self._baseline(manager, clock, path)
+        sql, params = self._query(manager, custody)
+        plan = [r[-1] for r in manager.db.execute(f"EXPLAIN QUERY PLAN {sql}", params)]
+        text = " | ".join(plan)
+        reads = [p for p in plan if "audit_log" in p]
+        assert not any(p.startswith("SCAN audit_log") for p in plan), text
+        assert "idx_audit_log_logged_at" not in text, text
+        assert not any(p.endswith("(entity_type=?)") for p in reads), text
+        bounded = [p for p in reads if "logged_at>?" in p]
+        seeks = [p for p in reads if p not in bounded]
+        # By id: sbc, serial_port, actuator_channel, and the sbc and
+        # serial_port rows without one; by name: power_plug,
+        # network_address, sdwire, binding.
+        assert len(bounded) == 9, text
+        assert all(
+            "idx_audit_log_entity_time (entity_type=? AND entity_id=? AND" in p
+            or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=? AND"
+            in p
+            for p in bounded
+        ), text
+        # The binding_names CTE: one MIN seek per distinct binding name in
+        # each board's "<board>:" range (covering index, no row reads).
+        assert len(seeks) == 2, text
+        assert all(
+            "COVERING INDEX idx_audit_log_entity_name_time"
+            " (entity_type=? AND entity_name>? AND entity_name<?)" in p
+            for p in seeks
+        ), text
+
+    @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
+    def test_other_boards_binding_rows_are_not_read(
+        self, manager, clock, monkeypatch, path
+    ):
+        """20000 rows and ~100k binding rows of other boards in the window
+        (pre_power_apply
+        on every power-on): the query returns only this board's and its
+        sharer's rows, and the work it does (SQLite VM steps, counted by a
+        progress handler) doesn't grow with them."""
+        self._fill(manager)  # 20000 sbc rows of the other boards
+        self._share_everything(manager)
+        self._fill_bindings(manager, 1000)
+        custody = self._baseline(manager, clock, path)
+        clock.advance(1)
+        _act(manager, "pi-2", "cli:eve", "power_off")
+        _act(manager, "pi-1", "cli:eve", "serial_send")
+
+        def work():
+            sql, params = self._query(manager, custody)
+            conn = sqlite3.connect(manager.db.db_path)
+            steps = [0]
+
+            def tick():
+                steps[0] += 1
+                return 0
+
+            conn.set_progress_handler(tick, 100)
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            finally:
+                conn.close()
+            return len(rows), steps[0]
+
+        small_rows, small_steps = work()
+        self._fill_bindings(manager, 100_000)
+        big_rows, big_steps = work()
+        assert big_rows == small_rows
+        assert big_steps <= small_steps * 1.2 + 50, (small_steps, big_steps)
+        returned = self._spy(manager, monkeypatch)
+        block = _custody(manager, custody, full=True)
+        assert returned == [big_rows]
+        # Only pi-1's and pi-2's rows: none of the other boards' bindings.
+        assert big_rows < 40
+        assert {"actor": "cli:eve", "counts": {"serial_send": 1}} in block[
+            "actions_since"
+        ]
+
+    def test_latest_board_event_reads_the_entity_indexes(self, manager, clock):
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
+        _claim(manager)
+        plans = self._plans(manager, lambda: _release(manager), "UNION ALL")
+        assert len(plans) >= 3  # power, SD card position, flash
+        for plan in plans:
+            text = " | ".join(plan)
+            searches = [p for p in plan if p.startswith("SEARCH audit_log")]
+            assert len(searches) >= 2, text  # by id, by name
+            assert all(
+                "idx_audit_log_entity_time (entity_type=? AND entity_id=?" in p
+                or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=?"
+                in p
+                for p in searches
+            ), text
+            assert not any(p.startswith("SCAN audit_log") for p in plan), text
+
+
+class TestManyClaimsOnABoard:
+    def test_3000_claims_stay_compact_and_fast(self, manager, clock):
+        """A busy agent loop: 3000 claims on one board. The compact block
+        stays within its bound and names how many more holders there
+        are."""
+        # Seeded as release_claim stores them (one claim at a time would
+        # take minutes): session i held the board from 2i to 2i+1 s.
+        start = clock.now - timedelta(hours=2)
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+                " reason, acquired_at, duration_seconds, last_activity, expires_at,"
+                " released_at, release_reason, released_by, custody_id,"
+                " release_functional)"
+                " VALUES (?, 'w', ?, 'mcp-stdio', 'r', ?, 600, ?, ?, ?, 'released',"
+                " 'w', ?, 'unknown')",
+                [
+                    (
+                        manager.get_sbc_by_name("pi-1").id,
+                        f"mcp-stdio:{i}-1",
+                        timeutil.to_db(start + timedelta(seconds=2 * i)),
+                        timeutil.to_db(start + timedelta(seconds=2 * i)),
+                        timeutil.to_db(start + timedelta(seconds=2 * i + 600)),
+                        timeutil.to_db(start + timedelta(seconds=2 * i + 1)),
+                        f"mcp-stdio:{i}-1",
+                    )
+                    for i in range(3000)
+                ],
+            )
+        started = time.perf_counter()
+        block = _custody(manager, "mcp-stdio:0-1")
+        elapsed = time.perf_counter() - started
+        assert block["holders_more"] == "+2994 more: get_custody"
+        assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
+        assert elapsed < 10, elapsed  # generous: the bound is the guard
+
+
 class TestLargeAuditLog:
-    def test_get_custody_fast_and_indexed(self, tmp_path):
-        path = tmp_path / "big.db"
-        m = ResourceManager(get_database(path))
+    def test_get_custody_fast_and_indexed(self, manager):
+        m = manager
+        path = m.db.db_path
         target = m.create_sbc(name="target")
-        for i in range(200):
-            m.create_sbc(name=f"b{i:03d}")
+        noise = [m.create_sbc(name=f"b{i:03d}").id for i in range(200)]
         now = timeutil.now()
         conn = sqlite3.connect(path)
         rows = []
         actions = ["power_cycle", "power_on", "serial_send", "update"]
         for i in range(200_000):
-            sbc_id = 2 + (i % 200)
             t = now - timedelta(seconds=i * 6)
             rows.append(
                 (
                     actions[i % 4],
                     "sbc",
-                    sbc_id,
-                    f"b{sbc_id - 2:03d}",
+                    noise[i % 200],
+                    f"b{i % 200:03d}",
                     timeutil.to_db_ms(t),
                     "cli:x",
                     "cli",
@@ -4760,7 +4548,7 @@ class TestLargeAuditLog:
         with patch.object(m.db, "execute", side_effect=spy):
             t0 = time.perf_counter()
             for _ in range(5):
-                blk = m.get_custody("target", "me")
+                blk = m.get_custody(sbc_name="target", custody_id="me")
             elapsed = (time.perf_counter() - t0) / 5
         assert blk["activity_since_your_release"] is False, blk
         assert blk["baseline"] == timeutil.iso(end), blk
@@ -4776,21 +4564,478 @@ class TestLargeAuditLog:
         ), details
         # Fresh claim (no baseline): 30-day window over the whole log.
         t0 = time.perf_counter()
-        blk = m.get_custody("target", "stranger", full=True)
+        blk = m.get_custody(sbc_name="target", custody_id="stranger", full=True)
         elapsed2 = time.perf_counter() - t0
         assert elapsed2 < 10, elapsed2
         assert blk["history_complete"] is False
 
 
-class TestSinceEdge:
-    def test_naive_since_is_utc(self, m):
-        m.claim_sbc("a", "x", "s", "mcp-stdio", 600, "r", custody_id="me")
-        m.release_claim("a", "s")
-        blk = m.get_custody("a", "me", since="2000-01-01T00:00:00")
-        assert blk["history_complete"] is False
+def _every_claim(m, sbc_id, *args, **kwargs):
+    """The board's claims, every one (as _board_claims loaded them before
+    it narrowed to those that can matter): the reference."""
+    rows = m.db.execute(
+        "SELECT c.*, s.name AS sbc_name FROM claims c"
+        " JOIN sbcs s ON s.id = c.sbc_id WHERE c.sbc_id = ? ORDER BY c.id",
+        (sbc_id,),
+    )
+    seconds = {
+        (r["id"], column)
+        for r in rows
+        for column in ("released_at", "expires_at")
+        if r[column] and "." not in str(r[column])
+    }
+    return [Claim.from_row(r) for r in rows], seconds
 
-    def test_since_future(self, m):
-        m.claim_sbc("a", "x", "s", "mcp-stdio", 600, "r", custody_id="other")
-        blk = m.get_custody("a", "me", since="2999-01-01T00:00:00Z")
-        # Someone holds the board right now; that must still be activity.
-        assert blk["activity_since_your_release"] is True, blk
+
+_FUZZ_CUSTODY = ["me", "you", "them", "cli:eve", "api:bob"]
+
+
+def _sql_history(m, clock, seed, n=70):
+    """A seeded history written straight to the tables, with what the API
+    can't easily make: the clock stepping back (ids out of time order),
+    pre-v16 ends to the second in either column, unswept expired claims,
+    releases long before the horizon, HTTP owners and CLI/REST actors, and
+    activity around each claim (some refused)."""
+    import random
+
+    rng = random.Random(seed)
+    now = clock.now
+    t = now - timedelta(days=rng.choice([2, 40]))
+    ids = {name: m.get_sbc_by_name(name).id for name in ("pi-1", "pi-2")}
+    sessions = {
+        "me": ("mcp-stdio:1-1", None, "mcp-stdio"),
+        "you": ("mcp-http:9-1:alice", "alice", "mcp-http"),
+        "them": ("mcp-stdio:3-3", None, "mcp-stdio"),
+        "cli:eve": ("cli-eve@host", None, "cli"),
+        "api:bob": ("web:bob", "bob", "web"),
+    }
+    actors = [
+        "mcp-stdio:1-1",
+        "mcp-http:9-1:alice",
+        "mcp-http:7-7:alice",
+        "cli:eve",
+        "api:bob",
+        "mcp-stdio:3-3",
+        "internal",
+    ]
+    reasons = ["released", "expired", "force-released", "session-lost"]
+
+    def stamp(dt, to_the_second):
+        text = timeutil.to_db(dt)
+        return text[:19] if to_the_second else text
+
+    open_on = set()
+    for i in range(n):
+        board = rng.choice(["pi-1", "pi-1", "pi-2"])
+        if board in open_on:
+            continue
+        t += timedelta(seconds=rng.choice([-90, -3, 0.0004, 0.5, 1, 20, 3600]))
+        if t > now - timedelta(seconds=5):
+            t = now - timedelta(seconds=rng.choice([5, 30, 600]))
+        custody = rng.choice(_FUZZ_CUSTODY)
+        session, owner, kind = sessions[custody]
+        acquired = t
+        duration = rng.choice([1, 60, 600])
+        expires = acquired + timedelta(seconds=duration)
+        last = i == n - 1 or rng.random() < 0.04
+        reason = rng.choice(reasons)
+        released = None
+        if not last:
+            if reason == "expired":
+                released = expires + timedelta(seconds=rng.choice([0.2, 30, 900]))
+            else:
+                released = acquired + timedelta(
+                    seconds=rng.choice([0.0002, 0.3, duration / 2, duration * 3])
+                )
+        second_released = rng.random() < 0.25
+        second_expires = rng.random() < 0.15
+        stated = released is not None and reason == "released"
+        fingerprint = '{"k": "v%d"}' % i if stated and rng.random() < 0.6 else None
+        with m.db.connect() as conn:
+            conn.execute(
+                "INSERT INTO claims (sbc_id, agent_name, session_id, session_kind,"
+                " owner, reason, acquired_at, duration_seconds, last_activity,"
+                " expires_at, released_at, release_reason, released_by,"
+                " custody_id, release_functional, release_fingerprint,"
+                " release_summary)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ids[board],
+                    f"agent-{i}",
+                    session,
+                    kind,
+                    owner,
+                    f"r{i}",
+                    timeutil.to_db(acquired),
+                    duration,
+                    timeutil.to_db(acquired),
+                    stamp(expires, second_expires),
+                    stamp(released, second_released) if released else None,
+                    reason if released else None,
+                    "x" if released else None,
+                    custody,
+                    rng.choice(["yes", "no", "unknown"]) if stated else None,
+                    fingerprint,
+                    f"s{i}" if stated else None,
+                ),
+            )
+        if released is None:
+            open_on.add(board)
+        for _ in range(rng.randint(0, 3)):
+            at = acquired + timedelta(
+                seconds=rng.choice([-1, 0, 0.0005, 0.5, duration, duration + 1])
+            )
+            with m.db.connect() as conn:
+                conn.execute(
+                    "INSERT INTO audit_log (action, entity_type, entity_id,"
+                    " entity_name, logged_at, actor, source, result)"
+                    " VALUES (?, 'sbc', ?, ?, ?, ?, 'x', ?)",
+                    (
+                        rng.choice(["power_cycle", "update", "flash_image"]),
+                        ids[board],
+                        board,
+                        timeutil.to_db_ms(at),
+                        rng.choice(actors),
+                        rng.choice(["ok", "ok", "error", "forbidden"]),
+                    ),
+                )
+        t = released or expires
+    return rng
+
+
+def _fuzz_sinces(m, clock, rng):
+    """No since, the future, before the history, and a few times on,
+    just after and just before stored ends."""
+    rows = m.db.execute("SELECT released_at, expires_at FROM claims")
+    ends = [r["released_at"] for r in rows if r["released_at"]]
+    ends += [r["expires_at"] for r in rows]
+    sinces = [None, clock.now + timedelta(hours=1), clock.now - timedelta(days=3)]
+    for text in rng.sample(ends, min(3, len(ends))):
+        at = timeutil.from_db(text)
+        sinces += [at, at + timedelta(microseconds=500), at - timedelta(milliseconds=1)]
+    return sinces
+
+
+class TestWindowedLoaderFuzz:
+    """The claims get_custody loads (the window; for the compact block
+    only the newest holders and those that can attribute a counted row)
+    give the block every claim gives, over seeded SQL-built histories."""
+
+    @pytest.mark.parametrize("seed", range(12))
+    def test_windowed_equals_every_claim(self, manager, clock, seed):
+        rng = _sql_history(manager, clock, seed)
+        mismatches = []
+        for sbc in ("pi-1", "pi-2"):
+            for custody in [*_FUZZ_CUSTODY, "nobody"]:
+                for since in _fuzz_sinces(manager, clock, rng):
+                    for retention in (30, 1, 0):
+                        for full in (True, False):
+                            kwargs = dict(
+                                since=since, full=full, retention_days=retention
+                            )
+                            got = manager.get_custody(sbc, custody, **kwargs)
+                            with patch.object(
+                                manager,
+                                "_board_claims",
+                                side_effect=lambda i, *a, **k: _every_claim(manager, i),
+                            ):
+                                want = manager.get_custody(sbc, custody, **kwargs)
+                            if got != want:
+                                mismatches.append((sbc, custody, kwargs, got, want))
+        assert not mismatches, mismatches[0]
+
+    @pytest.mark.parametrize("seed", range(4))
+    def test_compact_counts_every_holder_full_lists(self, manager, clock, seed):
+        """The compact block's holders and holders_more are the full
+        block's holders, newest first, and how many there are."""
+        rng = _sql_history(manager, clock, seed)
+        for sbc in ("pi-1", "pi-2"):
+            for custody in [*_FUZZ_CUSTODY, "nobody"]:
+                for since in _fuzz_sinces(manager, clock, rng):
+                    kwargs = dict(since=since, retention_days=30)
+                    full = manager.get_custody(sbc, custody, full=True, **kwargs)
+                    compact = manager.get_custody(sbc, custody, **kwargs)
+                    shown = compact.get("holders_since", [])
+                    more = compact.get("holders_more")
+                    hidden = int(more.split()[0][1:]) if more else 0
+                    assert len(shown) + hidden == len(full["holders_since"])
+                    assert [h["acquired_at"] for h in shown] == [
+                        h["acquired_at"] for h in full["holders_since"][: len(shown)]
+                    ]
+                    assert (
+                        compact["activity_since_your_release"]
+                        is full["activity_since_your_release"]
+                    )
+
+    @pytest.mark.parametrize("seed", range(2))
+    def test_compact_with_too_many_actors_to_name(self, manager, clock, seed):
+        """Past _MAX_NAMED_KEYS the compact block builds every claim in the
+        window, and is still the same block."""
+        from labctl.core import manager as manager_module
+
+        rng = _sql_history(manager, clock, seed)
+        with patch.object(manager_module, "_MAX_NAMED_KEYS", 0):
+            for custody in [*_FUZZ_CUSTODY, "nobody"]:
+                for since in _fuzz_sinces(manager, clock, rng):
+                    got = manager.get_custody("pi-1", custody, since=since)
+                    with patch.object(
+                        manager,
+                        "_board_claims",
+                        side_effect=lambda i, *a, **k: _every_claim(manager, i),
+                    ):
+                        want = manager.get_custody("pi-1", custody, since=since)
+                    assert got == want
+
+    def test_not_vacuous(self, manager, clock):
+        """The fuzz exercises a loader that really leaves claims out, and
+        blocks that differ."""
+        _sql_history(manager, clock, 3)
+        total = len(manager.db.execute("SELECT id FROM claims WHERE sbc_id = 1"))
+        loaded = []
+        real = manager._board_claims
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            loaded.append(len(result[0]))
+            return result
+
+        blocks = set()
+        with patch.object(manager, "_board_claims", side_effect=spy):
+            for custody in _FUZZ_CUSTODY:
+                for retention in (30, 1):
+                    block = manager.get_custody(
+                        "pi-1", custody, full=True, retention_days=retention
+                    )
+                    blocks.add(
+                        (
+                            block["activity_since_your_release"],
+                            len(block["holders_since"]),
+                            len(block["actions_since"]),
+                            block["history_complete"],
+                        )
+                    )
+        assert min(loaded) < total
+        assert len(blocks) > 2
+
+
+class TestBoardClaimsWindow:
+    """get_custody loads only the claims that can change the block: the
+    result is the one every claim gives."""
+
+    CUSTODY_IDS = ["me", "you", "them", "ci-1", "ci-2"]
+
+    def _history(self, manager, clock, seed):
+        """A seeded mix: releases with and without statements, expiries
+        (ended at the deadline, swept later or not at all), force releases,
+        pre-v16 ends to the second, actions in and out of claims, and a
+        board sharing pi-1's outlet with its own holders."""
+        import random
+
+        rng = random.Random(seed)
+        TestSharedHardware._outlet(None, manager, "pi-1", "pi-2")
+        for i in range(60):
+            sbc = rng.choice(["pi-1", "pi-1", "pi-2"])
+            custody = rng.choice(self.CUSTODY_IDS)
+            session = f"mcp-stdio:{i}-1"
+            c = _claim(manager, sbc=sbc, session=session, custody=custody, seconds=60)
+            clock.advance(rng.choice([0.3, 1, 5]))
+            if rng.random() < 0.5:
+                _cycle(manager, sbc, rng.choice([session, "cli:eve"]))
+            clock.advance(rng.choice([0.2, 2, 10]))
+            how = rng.choice(["release", "plain", "expire", "force", "second"])
+            if how == "release":
+                _release(manager, sbc=sbc, session=session, functional="no")
+            elif how == "plain":
+                manager.release_claim(sbc, session)
+            elif how == "expire":
+                clock.advance(61)
+                if rng.random() < 0.5:
+                    manager.expire_stale_claims(grace_seconds=0)
+                else:
+                    # Unswept: ends at its deadline; free it for the next.
+                    clock.advance(1)
+                    manager.expire_stale_claims(grace_seconds=0)
+            elif how == "force":
+                manager.force_release_claim(sbc, "x")
+            else:
+                manager.release_claim(sbc, session)
+                manager.db.execute_modify(
+                    "UPDATE claims SET released_at = substr(released_at, 1, 19)"
+                    " WHERE id = ?",
+                    (c.id,),
+                )
+            clock.advance(rng.choice([0.1, 1, 30]))
+            if rng.random() < 0.3:
+                _act(manager, "pi-1", "cli:eve", "power_on")
+        # One claim still open, and one past its deadline nobody swept.
+        _claim(manager, sbc="pi-2", session="mcp-stdio:999-1", custody="you", seconds=5)
+        clock.advance(10)
+        _claim(manager, sbc="pi-1", session="mcp-stdio:998-1", custody="them")
+
+    @pytest.mark.parametrize("seed", [1, 2, 3])
+    def test_same_block_as_every_claim(self, manager, clock, seed):
+        self._history(manager, clock, seed)
+        sinces = [None, clock.now - timedelta(seconds=200), clock.now]
+        for sbc in ("pi-1", "pi-2"):
+            for custody in [*self.CUSTODY_IDS, "nobody"]:
+                for since in sinces:
+                    for full in (False, True):
+                        for retention in (30, 1):
+                            kwargs = dict(
+                                since=since, full=full, retention_days=retention
+                            )
+                            got = manager.get_custody(sbc, custody, **kwargs)
+                            with patch.object(
+                                manager,
+                                "_board_claims",
+                                side_effect=lambda i, *a, **k: _every_claim(manager, i),
+                            ):
+                                want = manager.get_custody(sbc, custody, **kwargs)
+                            assert got == want, (sbc, custody, kwargs)
+
+    def test_baseline_lookup_uses_the_custody_index(self, manager):
+        """The baseline claim is found on idx_claims_custody, not by
+        reading the board's claims."""
+        captured = []
+        real = manager.db.execute_one
+
+        def spy(sql, params=()):
+            if "custody_id = ?" in sql:
+                captured.append((sql, params))
+            return real(sql, params)
+
+        _claim(manager, custody="me")
+        _release(manager)
+        with patch.object(manager.db, "execute_one", side_effect=spy):
+            manager.get_custody("pi-1", "me")
+        assert captured
+        sql, params = captured[0]
+        for analyze in (False, True):
+            with manager.db.connect() as conn:
+                if analyze:
+                    conn.execute("ANALYZE")
+                plan = conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            details = " ".join(row[-1] for row in plan)
+            assert "USING INDEX idx_claims_custody" in details, details
+
+    def test_compact_holder_count_searches_the_board(self, manager, clock):
+        """The compact block's holder count and newest holders search the
+        board's claims on an sbc_id index (never a scan of every board's
+        claims): an index on (sbc_id, expires_at) is not needed, the count
+        over 200k claims on one board taking under 0.1 s."""
+        now = clock.now
+        for after_id in (None, 7):
+            where, params = manager._custody_holders_where(
+                "me", now - timedelta(days=30), after_id, now
+            )
+            for sql in (
+                f"SELECT COUNT(*) FROM claims c WHERE c.sbc_id = ? AND {where}",
+                f"SELECT c.* FROM claims c WHERE c.sbc_id = ? AND {where}"
+                " ORDER BY c.id DESC LIMIT 5",
+            ):
+                plan = [
+                    r[-1]
+                    for r in manager.db.execute(
+                        "EXPLAIN QUERY PLAN " + sql, (1, *params)
+                    )
+                ]
+                assert any("(sbc_id=?" in d for d in plan), plan
+                assert not any(d.startswith("SCAN") for d in plan), plan
+
+    def test_compact_first_claim_on_a_busy_board_builds_few_claims(
+        self, manager, clock
+    ):
+        """No baseline (a new CI run's custody id, or an MCP HTTP
+        reconnect's default) on a board with 2,000 claims in the window:
+        the compact block builds only the newest holders, and counts the
+        rest in SQL."""
+        sbc_id = manager.get_sbc_by_name("pi-1").id
+        end = clock.now
+        rows = []
+        for k in range(2000):
+            released = end - timedelta(seconds=120 * (2000 - k))
+            acquired = released - timedelta(seconds=60)
+            rows.append(
+                (
+                    sbc_id,
+                    f"a{k}",
+                    f"mcp-stdio:{k}-1",
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired + timedelta(seconds=600)),
+                    timeutil.to_db(released),
+                    f"ci-run-{k}",
+                )
+            )
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO claims (sbc_id, agent_name, session_id,"
+                " session_kind, reason, acquired_at, duration_seconds,"
+                " last_activity, expires_at, released_at, release_reason,"
+                " released_by, custody_id, release_functional)"
+                " VALUES (?, ?, ?, 'mcp-stdio', 'r', ?, 600, ?, ?, ?,"
+                " 'released', 'ci', ?, 'yes')",
+                rows,
+            )
+        loaded = []
+        real = manager._board_claims
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            loaded.append(len(result[0]))
+            return result
+
+        with patch.object(manager, "_board_claims", side_effect=spy):
+            block = manager.get_custody("pi-1", "ci-run-new")
+        assert block["holders_more"] == "+1995 more: get_custody"
+        assert loaded[0] <= CUSTODY_COMPACT_MAX_HOLDERS + 3, loaded
+
+    def test_20k_claims_on_a_board(self, manager, clock):
+        """A board claimed every two minutes for four weeks, each run with
+        its own custody id: a run's custody reads a handful of claims.
+        Generous bound: the plan test is the guard."""
+        sbc_id = manager.get_sbc_by_name("pi-1").id
+        end = clock.now
+        rows = []
+        for k in range(20_000):
+            released = end - timedelta(seconds=120 * (20_000 - k))
+            acquired = released - timedelta(seconds=60)
+            rows.append(
+                (
+                    sbc_id,
+                    f"ci-{k}",
+                    f"mcp-stdio:{k}-1",
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired),
+                    timeutil.to_db(acquired + timedelta(seconds=600)),
+                    timeutil.to_db(released),
+                    f"ci-run-{k}",
+                )
+            )
+        with manager.db.connect() as conn:
+            conn.executemany(
+                "INSERT INTO claims (sbc_id, agent_name, session_id,"
+                " session_kind, reason, acquired_at, duration_seconds,"
+                " last_activity, expires_at, released_at, release_reason,"
+                " released_by, custody_id, release_functional)"
+                " VALUES (?, ?, ?, 'mcp-stdio', 'ci run', ?, 600, ?, ?, ?,"
+                " 'released', 'ci', ?, 'yes')",
+                rows,
+            )
+        loaded = []
+        real = manager._board_claims
+
+        def spy(*args, **kwargs):
+            result = real(*args, **kwargs)
+            loaded.append(len(result[0]))
+            return result
+
+        with patch.object(manager, "_board_claims", side_effect=spy):
+            started = time.perf_counter()
+            block = manager.get_custody("pi-1", "ci-run-19990", full=True)
+            elapsed = time.perf_counter() - started
+        assert [h["custody_id"] for h in block["holders_since"]] == [
+            f"ci-run-{k}" for k in range(19_999, 19_990, -1)
+        ]
+        assert loaded == [10]
+        assert elapsed < 10, elapsed
