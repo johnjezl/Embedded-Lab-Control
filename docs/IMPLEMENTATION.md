@@ -997,8 +997,10 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     energy, coverage and gaps, a heartbeat for the `no_poller` error, and
     `power_watch` recorded off custody's list
   - ☐ Part 3: CLI and REST sampling, dashboard watts column, docs
-  - ☐ 30-minute soak at the chosen poll rate with power cycles on the
-    other outlets
+  - ✅ 30-minute soak at the chosen poll rate with power cycles on the
+    other outlets (2026-12-08, default rates, outlet 2 watched, outlet 6
+    switched 28 times: no switch failures, no poller errors, no gap over
+    15 s)
 - ☐ #2 Long calls keep the caller's claim alive (not merged yet):
   `ClaimKeepalive` (`labctl/core/claim_keepalive.py`) heartbeats a claim
   the caller already holds during MCP `boot_test`, `serial_capture`,
