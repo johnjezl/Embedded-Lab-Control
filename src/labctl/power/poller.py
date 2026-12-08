@@ -36,15 +36,16 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from labctl.core import timeutil
 from labctl.core.manager import outlet_key
+from labctl.extras import BrokenExtraError, MissingExtraError
 from labctl.power.base import MeteringNotSupportedError, PowerMeter, PowerReading
 from labctl.power.samples import (
     HEARTBEAT_SECONDS,
+    claim_heartbeat,
     clear_heartbeat,
     insert_samples,
     other_poller_running,
     prune_samples,
     watched_sbc_ids,
-    write_heartbeat,
 )
 
 if TYPE_CHECKING:
@@ -237,8 +238,6 @@ class DeviceWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001 - reported, then retried
-                from labctl.extras import BrokenExtraError, MissingExtraError
-
                 if isinstance(e, (MissingExtraError, BrokenExtraError)):
                     self._set_all("missing_extra", str(e))
                     await asyncio.sleep(RECHECK_SECONDS)
@@ -328,6 +327,8 @@ class DeviceWorker:
                 controllers[index] = ctl
             try:
                 return await asyncio.to_thread(ctl.read_power)
+            except (MeteringNotSupportedError, MissingExtraError, BrokenExtraError):
+                raise  # RuntimeErrors too, but they keep their meaning
             except (RuntimeError, ValueError) as e:
                 # read_power() retries on its own; a failure stays this
                 # outlet's (each read is its own connection).
@@ -378,6 +379,8 @@ class DeviceWorker:
             except MeteringNotSupportedError as e:
                 self.outlet_state[index] = ("not_metering", str(e))
                 self.scheduler.pause(index, time.monotonic() + RECHECK_SECONDS)
+            except (MissingExtraError, BrokenExtraError):
+                raise  # the device's library: run() reports it
             except (RuntimeError, _OutletFailed) as e:
                 # The device answered, but not with a reading (an outlet
                 # out of range, a refusal): this outlet waits.
@@ -415,6 +418,7 @@ class PowerPoller:
         self.config = config
         self.watched: set[int] = set()
         self.refused_by: Optional[str] = None
+        self._lost = False  # another poller took the heartbeat row
         self._buffer: list[tuple[int, PowerReading]] = []
         self._workers: dict[tuple[str, str], tuple[DeviceWorker, asyncio.Task]] = {}
         self._stop = threading.Event()
@@ -459,17 +463,34 @@ class PowerPoller:
     # -- the loop ----------------------------------------------------------
 
     async def run(self) -> None:
-        db = self.manager.db
-        # Another live poller (a second monitor daemon) would store every
-        # reading twice: wait until its heartbeat stops.
+        """Sample while this poller holds the heartbeat row; wait while
+        another live poller does (a second one would store every reading
+        twice)."""
         while not self._stop.is_set():
+            if not await self._take_heartbeat():
+                return  # stopped while waiting
+            await self._sample()
+            if self._lost:
+                logger.error(
+                    "power poller: another poller took over the heartbeat "
+                    "(this one stalled?); waiting"
+                )
+
+    async def _take_heartbeat(self) -> bool:
+        db = self.manager.db
+        while not self._stop.is_set():
+            self._started_at = timeutil.now()
             try:
+                if await asyncio.to_thread(
+                    claim_heartbeat, db, self._started_at, self.status()
+                ):
+                    self.refused_by = None
+                    return True
                 other = await asyncio.to_thread(other_poller_running, db)
             except Exception as e:  # noqa: BLE001 - the database may be busy
-                logger.warning("power poller: can't check for another: %s", e)
+                logger.warning("power poller: can't claim the heartbeat: %s", e)
                 other = "unknown"
-            if not other:
-                break
+            other = other or "unknown"
             if self.refused_by != other:
                 logger.error(
                     "power poller waiting: another is running (%s); only one "
@@ -478,10 +499,11 @@ class PowerPoller:
                 )
             self.refused_by = other
             await self._pause(HEARTBEAT_SECONDS)
-        if self._stop.is_set():
-            return
-        self.refused_by = None
-        self._started_at = timeutil.now()
+        return False
+
+    async def _sample(self) -> None:
+        db = self.manager.db
+        self._lost = False
         logger.info(
             "power poller: every %.1fs, watched %.1f Hz, %.1f queries/s a device",
             self.config.sample_interval_seconds,
@@ -490,7 +512,7 @@ class PowerPoller:
         )
         next_plan = next_beat = next_prune = 0.0
         try:
-            while not self._stop.is_set():
+            while not self._stop.is_set() and not self._lost:
                 now = time.monotonic()
                 if now >= next_plan:
                     next_plan = now + PLAN_SECONDS
@@ -511,10 +533,13 @@ class PowerPoller:
                 *(t for _, t in self._workers.values()), return_exceptions=True
             )
             self._workers.clear()
-            await self._step("store", self._flush)
-            await self._step(
-                "heartbeat", lambda: asyncio.to_thread(clear_heartbeat, db)
-            )
+            if self._lost:
+                self._buffer.clear()  # the other poller stores this time
+            else:
+                await self._step("store", self._flush)
+                await self._step(
+                    "heartbeat", lambda: asyncio.to_thread(clear_heartbeat, db)
+                )
             logger.info("power poller stopped")
 
     async def _pause(self, seconds: float) -> None:
@@ -577,9 +602,11 @@ class PowerPoller:
         }
 
     async def _heartbeat(self) -> None:
-        await asyncio.to_thread(
-            write_heartbeat, self.manager.db, self._started_at, self.status()
+        owned = await asyncio.to_thread(
+            claim_heartbeat, self.manager.db, self._started_at, self.status()
         )
+        if not owned:
+            self._lost = True
 
     async def _prune(self) -> None:
         deleted = await asyncio.to_thread(

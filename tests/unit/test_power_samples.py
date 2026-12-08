@@ -266,6 +266,20 @@ class TestStorage:
 
         assert prune_samples(manager.db, 0, now=at(1e8)) == 0
 
+    def test_a_deleted_boards_reading_is_skipped_not_the_batch(self, manager):
+        """#107 review: a reading buffered for a board deleted meanwhile
+        mustn't fail the batch (the foreign key) for every board."""
+        a, c = sbc(manager, "pi-a"), sbc(manager, "pi-c")
+        gone = a.id
+        manager.delete_sbc(a.id)
+
+        stored = insert_samples(
+            manager.db, [(gone, reading(1, 5.0)), (c.id, reading(1, 9.0))]
+        )
+
+        assert stored == 1
+        assert [s.watts for s in fetch_samples(manager.db, c.id, at(0), at(2))] == [9.0]
+
     def test_samples_go_with_their_board(self, manager):
         a = sbc(manager, "pi-a")
         insert_samples(manager.db, [(a.id, reading(0, 1.0))])
@@ -312,6 +326,28 @@ class TestHeartbeat:
         manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
         assert other_poller_running(manager.db) == f"elsewhere pid {os.getpid()}"
 
+    def test_claim_when_free_stale_or_own(self, manager):
+        from labctl.power.samples import claim_heartbeat
+
+        assert claim_heartbeat(manager.db, at(0), {}, now=at(0))  # absent
+        assert claim_heartbeat(manager.db, at(0), {}, now=at(1))  # own
+        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        assert not claim_heartbeat(manager.db, at(0), {}, now=at(10))  # fresh
+        assert claim_heartbeat(manager.db, at(0), {}, now=at(40))  # stale
+        assert poller_status(manager.db, now=at(40))["hostname"] != "elsewhere"
+
+    def test_claim_is_refused_while_another_holds_it(self, manager):
+        """Two pollers starting together: the second claim loses."""
+        from labctl.power.samples import claim_heartbeat
+
+        write_heartbeat(manager.db, timeutil.now(), {"boards": {"x": {}}})
+        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+
+        assert not claim_heartbeat(manager.db, timeutil.now(), {})
+        row = manager.db.execute_one("SELECT hostname, status_json FROM power_poller")
+        assert row["hostname"] == "elsewhere"  # untouched
+        assert "x" in row["status_json"]
+
     def test_a_dead_process_on_this_host_is_not_another_poller(self, manager):
         import subprocess
         import sys
@@ -327,6 +363,10 @@ class TestHeartbeat:
         manager.db.execute("UPDATE power_poller SET pid = ?", (dead,))
 
         assert other_poller_running(manager.db) is None
+
+        from labctl.power.samples import claim_heartbeat
+
+        assert claim_heartbeat(manager.db, timeutil.now(), {})
 
 
 class TestWatches:
@@ -445,6 +485,29 @@ class TestSbcWindow:
         with pytest.raises(NoPowerPlugError):
             self.window(manager, name="bare")
 
+    def test_coverage_uses_the_pollers_own_interval(self, manager):
+        """#107 review: the daemon samples every 20 s by its config; this
+        process's 5 s default would call every interval a gap."""
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in range(0, 101, 20)
+            ],
+        )
+        write_heartbeat(manager.db, now, {"config": {"sample_interval_seconds": 20.0}})
+
+        result = self.window(
+            manager,
+            since=timeutil.iso(now - timedelta(seconds=100)),
+            until=timeutil.iso(now),
+        )
+
+        assert result["coverage"] == 1.0
+        assert result["energy_joules"] == pytest.approx(500.0, abs=0.01)
+
     def test_until_clipped(self, manager):
         self.fill(manager)
         later = timeutil.iso(timeutil.now() + timedelta(hours=1))
@@ -498,7 +561,7 @@ class TestSbcWatch:
         ends = timeutil.from_db(result["until"])
         assert ends - timeutil.now() <= timedelta(minutes=120)
 
-    @pytest.mark.parametrize("minutes", [-1, "ten", True])
+    @pytest.mark.parametrize("minutes", [-1, "ten", True, float("nan"), float("inf")])
     def test_invalid_minutes(self, manager, minutes):
         with pytest.raises(InvalidWindowError):
             self.watch(manager, minutes)
@@ -510,6 +573,11 @@ class TestSbcWatch:
         write_heartbeat(manager.db, timeutil.now(), {})
 
         assert "warning" not in self.watch(manager, 5)
+
+    def test_watch_hz_is_the_pollers(self, manager):
+        write_heartbeat(manager.db, timeutil.now(), {"config": {"watch_hz": 2.0}})
+
+        assert self.watch(manager, 5)["watch_hz"] == 2.0
 
 
 class TestErrorCodes:

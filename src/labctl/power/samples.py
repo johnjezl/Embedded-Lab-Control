@@ -16,6 +16,7 @@ a window nobody drew power in.
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 from dataclasses import dataclass
@@ -65,7 +66,10 @@ class Sample:
 
 
 def insert_samples(db: "Database", rows: Iterable[tuple[int, PowerReading]]) -> int:
-    """Store readings, each as ``(sbc_id, reading)``. Returns the count."""
+    """Store readings, each as ``(sbc_id, reading)``. A reading of a board
+    deleted since it was taken is skipped (the poller re-reads the boards
+    every few seconds), so one stale row can't fail the whole batch.
+    Returns the count stored."""
     values = [
         (
             sbc_id,
@@ -74,19 +78,21 @@ def insert_samples(db: "Database", rows: Iterable[tuple[int, PowerReading]]) -> 
             r.volts,
             r.amps,
             None if r.outlet_on is None else int(r.outlet_on),
+            sbc_id,
         )
         for sbc_id, r in rows
     ]
     if not values:
         return 0
     with db.connect() as conn:
-        conn.executemany(
+        cursor = conn.executemany(
             "INSERT INTO power_samples"
             " (sbc_id, measured_at, watts, volts, amps, outlet_on)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
+            " SELECT ?, ?, ?, ?, ?, ?"
+            " WHERE EXISTS (SELECT 1 FROM sbcs WHERE id = ?)",
             values,
         )
-    return len(values)
+        return cursor.rowcount
 
 
 def prune_samples(
@@ -129,6 +135,38 @@ def write_heartbeat(
                 json.dumps(status, sort_keys=True),
             ),
         )
+
+
+def claim_heartbeat(
+    db: "Database",
+    started_at: datetime,
+    status: dict[str, Any],
+    now: Optional[datetime] = None,
+) -> bool:
+    """Write this process's heartbeat if the row is free: absent, stale,
+    already this process's, or left by a process on this host that no
+    longer exists. Checked and written in one write transaction, so two
+    pollers starting together can't both win. False: another live poller
+    holds it (the caller must not sample)."""
+    at = now or timeutil.now()
+    with db.write_transaction() as conn:
+        row = conn.execute(
+            "SELECT pid, hostname, heartbeat_at FROM power_poller WHERE id = 1"
+        ).fetchone()
+        if row is not None and not _heartbeat_is_free(row, at):
+            return False
+        write_heartbeat(db, started_at, status, now=at)
+    return True
+
+
+def _heartbeat_is_free(row, now: datetime) -> bool:
+    pid, host = row["pid"], row["hostname"]
+    if host == socket.gethostname() and (
+        pid == os.getpid() or (isinstance(pid, int) and not _pid_alive(pid))
+    ):
+        return True
+    beat = timeutil.from_db(row["heartbeat_at"])
+    return beat is None or (now - beat).total_seconds() > POLLER_STALE_SECONDS
 
 
 def clear_heartbeat(db: "Database") -> None:
@@ -460,8 +498,13 @@ def sbc_window(
     now = timeutil.now()
     start, end, clipped = parse_window(since, until, now)
     status = poller_status(manager.db, now)
+    # The poller that sampled may run with another config file than this
+    # process (the monitor daemon's): its heartbeat says what it used.
+    interval = _poller_config(status).get(
+        "sample_interval_seconds", sample_interval_seconds
+    )
     samples = fetch_samples(manager.db, sbc.id, start, end)
-    summary = summarize(samples, start, end, max_gap_seconds(sample_interval_seconds))
+    summary = summarize(samples, start, end, max_gap_seconds(interval))
     board_state = status.get("status", {}).get("boards", {}).get(sbc.name)
     if summary["sample_count"] == 0 and summary["covered_seconds"] == 0:
         if not status["running"]:
@@ -519,6 +562,19 @@ def sbc_window(
     return result
 
 
+def _poller_config(status: dict[str, Any]) -> dict[str, float]:
+    """The sampling config the poller's heartbeat reports (numbers above
+    zero only), or {} without one."""
+    config = status.get("status", {}).get("config")
+    if not isinstance(config, dict):
+        return {}
+    return {
+        k: float(v)
+        for k, v in config.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+    }
+
+
 def sbc_watch(
     manager: "ResourceManager",
     sbc: "SBC",
@@ -537,7 +593,11 @@ def sbc_watch(
 
     if sbc.power_plug is None:
         raise NoPowerPlugError(f"No power plug assigned to '{sbc.name}'")
-    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+    if (
+        isinstance(minutes, bool)
+        or not isinstance(minutes, (int, float))
+        or not math.isfinite(minutes)
+    ):
         raise InvalidWindowError("minutes must be a number")
     if minutes < 0:
         raise InvalidWindowError("minutes must be 0 (stop) or more")
@@ -568,7 +628,11 @@ def sbc_watch(
             entity_name=sbc.name,
             details={"minutes": granted, "until": timeutil.iso(ends)},
         )
-        result.update(watching=True, until=timeutil.iso(ends), watch_hz=watch_hz)
+        result.update(
+            watching=True,
+            until=timeutil.iso(ends),
+            watch_hz=_poller_config(status).get("watch_hz", watch_hz),
+        )
         if granted < minutes:
             result["note"] = f"watches last at most {max_minutes} minutes"
     result["server_time"] = timeutil.iso(timeutil.now())
