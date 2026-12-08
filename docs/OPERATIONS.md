@@ -59,6 +59,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `power_cycle` | destructive | yes | Sets pre_power relays like `power_on`, after power-off; `delay` 0-86400 s; default and minimum the largest stored cycle delay among the boards on the outlet (3.0 for one without) |
 | `power_off` | destructive | yes |  |
 | `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set |
+| `power_read` | read |  | Reads the plug outlet's energy meter; never claim-gated, records no activity (#94) |
 | `press` | destructive | yes |  |
 | `release` | destructive | yes |  |
 | `release_sbc` | db-write |  |  |
@@ -240,6 +241,7 @@ exactly like the commands they stand for.
 | `power cycle` | destructive | yes | `--dry-run`; the outlet's minimum (largest stored cycle delay among its boards, 3 s for one without) is the default and a floor; sets pre_power relays as `power on` |
 | `power off` | destructive | yes |  |
 | `power on` | hardware |  | Sets pre_power relays first, as MCP `power_on` |
+| `power read` | read |  | The plug outlet's energy meter now (#94) |
 | `power status` | read |  |  |
 | `power-all` | destructive | yes | Every SBC (or a project) at once; `on` sets pre_power relays as `power on` |
 | `proxy list` | read |  |  |

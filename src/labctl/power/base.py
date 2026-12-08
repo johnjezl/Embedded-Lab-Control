@@ -5,8 +5,10 @@ Defines abstract interface and factory for smart plug implementations.
 """
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from labctl.core.models import PlugType, PowerPlug
@@ -18,6 +20,63 @@ class PowerState(Enum):
     ON = "on"
     OFF = "off"
     UNKNOWN = "unknown"
+
+
+class MeteringNotSupportedError(RuntimeError):
+    """The plug can't report power: labctl has no metering for its type,
+    or the device itself has no energy meter (a Kasa HS103, say).
+
+    A RuntimeError so the controllers' retry loops re-raise it at once
+    instead of retrying (no retry gives a plug a meter), and so callers
+    that only know RuntimeError still report it; callers that care catch
+    it first, to report `not_metering` rather than "read failed".
+    """
+
+
+@dataclass(frozen=True)
+class PowerReading:
+    """One reading from a plug outlet's energy meter (#94).
+
+    It measures at the wall: the board's power supply, its loss, and
+    anything else on the same outlet.
+
+    Attributes:
+        watts: Real power, W. On a meter that reports power factor this is
+            not volts × amps.
+        volts: RMS voltage, V, when the meter reports it.
+        amps: RMS current, A, when the meter reports it.
+        measured_at: When labctl's read completed (aware UTC, labctl's
+            clock: the plug's own clock isn't used).
+        outlet_on: Whether the outlet's relay is on, when known: 0 W from
+            an outlet that is off is not a fault.
+    """
+
+    watts: float
+    volts: Optional[float]
+    amps: Optional[float]
+    measured_at: datetime
+    outlet_on: Optional[bool] = None
+
+
+class PowerMeter(ABC):
+    """Optional interface for controllers whose plugs can meter power.
+
+    A controller class opts in by subclassing it as well as
+    PowerController; tools check ``isinstance(controller, PowerMeter)``
+    and report `not_metering` for the others, so a new metering
+    backend changes no tool signature. A class that opts in may still
+    meet a device without a meter: ``read_power`` then raises
+    MeteringNotSupportedError.
+    """
+
+    @abstractmethod
+    def read_power(self) -> PowerReading:
+        """Read the outlet's power now.
+
+        Raises:
+            MeteringNotSupportedError: the device has no energy meter.
+            RuntimeError: the read failed.
+        """
 
 
 class PowerController(ABC):

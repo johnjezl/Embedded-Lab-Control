@@ -102,6 +102,7 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "power_on": ("Power on SBC", False, False, True, True),
     "power_off": ("Power off SBC", False, True, True, True),
     "power_cycle": ("Power-cycle SBC", False, True, False, True),
+    "power_read": ("Read SBC power draw", True, False, True, True),
     "run_health_check": ("Run health check", False, False, True, True),
     # SBC / port / device inventory (database only)
     "add_sbc": ("Add SBC", False, False, False, False),
@@ -2016,6 +2017,51 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
         return f"Failed to power cycle {sbc_name}"
     except (RuntimeError, ActuationError, ValueError) as e:
         return f"Error: {e}"
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["power_read"])
+@_with_mcp_activity
+def power_read(sbc_name: str) -> str:
+    """Read the power an SBC draws now, at its plug outlet (read-only).
+
+    Returns JSON: watts, volts, amps, outlet_on, measured_at (when labctl's
+    read completed), server_time (labctl's clock now) and the plug
+    (type, address, index). outlet_shared_with lists other boards on the
+    same outlet: the reading includes them.
+
+    The reading is at the wall: it includes the board's power supply and
+    its loss, so it runs higher than on-board rail sensors. To bracket a
+    workload, use labctl's clock: note server_time from a call just
+    before and just after it, rather than your own clock.
+
+    Errors (JSON "error"): sbc_not_found, no_power_plug, not_metering
+    (the plug can't report power), read_failed.
+
+    Args:
+        sbc_name: Name of the SBC
+    """
+    from labctl.power import MeteringNotSupportedError
+    from labctl.power.metering import NoPowerPlugError, read_sbc_power
+
+    manager = _get_manager()
+    # Read-only: never refused, but it keeps your own claim alive and
+    # carries its claim notices.
+    _check_claim(manager, sbc_name, mutating=False)
+    sbc = manager.get_sbc_by_name(sbc_name)
+
+    def error(code: str, message: str) -> str:
+        return json.dumps({"error": code, "sbc_name": sbc_name, "message": message})
+
+    if not sbc:
+        return error("sbc_not_found", f"SBC '{sbc_name}' not found")
+    try:
+        return json.dumps(read_sbc_power(manager, sbc), indent=2)
+    except NoPowerPlugError as e:
+        return error("no_power_plug", str(e))
+    except MeteringNotSupportedError as e:
+        return error("not_metering", str(e))
+    except (RuntimeError, ValueError) as e:
+        return error("read_failed", str(e))
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["run_health_check"])
