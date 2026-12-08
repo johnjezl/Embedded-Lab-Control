@@ -1880,6 +1880,38 @@ class TestAttribution:
             {"actor": "cli:john", "counts": {"flash_image": 1}}
         ]
 
+    def test_own_strap_rows_not_counted_or_read(self, manager, clock):
+        """A board's own pre_power strap rows (a binding of it, or a deleted
+        one by its name) don't count on it, and the query leaves them out;
+        with a board whose name extends this one's ("pi-1:x"), the name
+        range isn't used, so that board's rows aren't hidden."""
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        sbc = manager.get_sbc_by_name("pi-1")
+        board_map = manager._custody_board_map(sbc)
+
+        def strap_rows():
+            start = timeutil.now() - timedelta(seconds=5)
+            rows = manager._custody_activity(start, board_map)
+            return [r for r in rows if r["action"] == "pre_power_apply"]
+
+        manager.db.execute_insert(
+            "INSERT INTO audit_log (action, entity_type, entity_id, entity_name,"
+            " logged_at, actor, source, result)"
+            " VALUES ('pre_power_apply', 'binding', 999, 'pi-1:strap', ?,"
+            " 'cli:x', 'cli', 'ok')",
+            (timeutil.to_db_ms(timeutil.now()),),
+        )
+        assert strap_rows() == []
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        manager.create_sbc(name="pi-1:x")
+        board_map = manager._custody_board_map(sbc)
+        assert [r["entity_name"] for r in strap_rows()] == ["pi-1:strap"]
+        # Read now, still not counted: it is the board's own (counted_rows).
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+
     def test_reads_and_claim_events_dont_count(self, manager, clock):
         _claim(manager, custody="me")
         clock.advance(1)
