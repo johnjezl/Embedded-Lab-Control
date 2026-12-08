@@ -3180,28 +3180,27 @@ class ResourceManager:
         return {
             "image": image,
             "sha256": details.get("sha256")
-            or self._uploaded_sha256(image, row["logged_at"]),
+            or self._uploaded_sha256(image, details.get("file_id")),
             "at": timeutil.db_iso(row["logged_at"]),
         }
 
-    def _uploaded_sha256(self, image: object, flashed_at: str) -> Optional[str]:
-        """The sha256 of an uploaded image (D014) of this name, if it was
-        uploaded before the flash; else None.
+    def _uploaded_sha256(self, image: object, flashed_id: object) -> Optional[str]:
+        """The sha256 of the uploaded image (D014) that was flashed; else
+        None.
 
-        The flash records the image's file name only. A file of that name
-        from elsewhere (a host path over stdio) would match too. An upload
-        that replaced the file after the flash is newer than the flash, so
-        it isn't used: the flashed file's hash is then unknown.
+        The flash records the file's name and identity (file_id: device,
+        inode, mtime, size). The upload record of that name counts only if
+        it describes that very file: a host file of the same name (stdio)
+        has another identity, and an upload that replaced the file since
+        has a new one. Without a recorded identity the hash is unknown.
         """
         if not isinstance(image, str) or not image:
             return None
-        # uploaded_at is to the second, logged_at to the millisecond: an
-        # upload in the flash's second may have come before or after it,
-        # so only an upload in an earlier second counts (else unknown).
+        if not isinstance(flashed_id, str) or not flashed_id:
+            return None
         row = self.db.execute_one(
-            "SELECT sha256 FROM images WHERE name = ?"
-            " AND uploaded_at < substr(?, 1, 19)",
-            (image, flashed_at),
+            "SELECT sha256 FROM images WHERE name = ? AND file_id = ?",
+            (image, flashed_id),
         )
         return row["sha256"] if row else None
 

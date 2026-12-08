@@ -76,7 +76,8 @@ agents.
     `--functional-state`, `--functional` and `--fingerprint KEY=VALUE`
     (repeatable); `POST /api/claims/<sbc>/release` takes the same fields
     in its JSON body. labctl adds the state it recorded (`observed`:
-    power, relays, SD card position, image flashed; nothing is probed).
+    power, relays, SD card position, image flashed, with its sha256 when
+    it was an uploaded image flashed as uploaded; nothing is probed).
     A bad statement is refused and nothing is released.
   - The full record: MCP `get_custody`, `labctl custody <sbc> [--json]
     [--since] [--custody-id]` and `GET /api/claims/<sbc>/custody`.
@@ -115,6 +116,10 @@ agents.
   actuator records `delete binding` for each binding it removes (#85).
 - The CLI's audit context (actor and resource of recorded actions) is
   scoped to one invocation (#85).
+- A relay write (actuate, release, press, `pre_power` strap) that raises
+  instead of returning a result, such as a serial error or Ctrl+C during
+  a press's pulse, is now recorded as `error` or `interrupted` (with
+  `left_in_state` after a press's assert), so custody counts it (#85).
 - `sdwire_cat` limits what one call returns to the new `mcp.max_read_mb`
   (default 4 MiB of content as encoded: `max_bytes` up to 3 MiB with
   text or base64, 2 MiB with hex; a larger `max_bytes` is lowered to

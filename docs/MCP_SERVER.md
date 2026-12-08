@@ -766,7 +766,8 @@ and actions on it (or on hardware it shares) outside their claims.
   `functional` (`yes`, `no` or `unknown`, the default) and `fingerprint`
   (string keys and values the next holder can check: at most 32 keys,
   2048 bytes). labctl adds the state it recorded (power, relays, SD card
-  position, image flashed; nothing is probed). A bad statement is refused
+  position, image flashed, with its sha256 when it was an uploaded image
+  flashed as uploaded; nothing is probed). A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
 - **`get_custody`** returns the full record, plus `sbc_name`: every
   holder since your baseline, or since the retention horizon without

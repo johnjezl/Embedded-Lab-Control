@@ -23,6 +23,19 @@ from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
 logger = logging.getLogger(__name__)
 
 
+def _image_file_id(image_path: str, image_fd: Optional[int]) -> Optional[str]:
+    """The flashed file's identity (labctl.core.images.file_id), so custody
+    can tell an uploaded image (whose record carries the same identity)
+    from another file of the same name; None if it can't be read."""
+    from labctl.core.images import file_id
+
+    try:
+        st = os.fstat(image_fd) if image_fd is not None else os.stat(image_path)
+    except (OSError, TypeError, ValueError):
+        return None
+    return file_id(st)
+
+
 class SDWireSymlinkError(RuntimeError):
     """Raised when a read operation encounters a symlink."""
 
@@ -369,6 +382,7 @@ class SDWireController:
             ),
             summary=lambda r: {"bytes_written": r.get("bytes_written")},
             image=os.path.basename(format_name or image_path),
+            file_id=_image_file_id(image_path, image_fd),
         )
 
     def _flash_image(

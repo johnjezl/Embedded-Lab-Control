@@ -989,6 +989,169 @@ class TestAuditLogging:
         assert "left_in_state" in rows[0]["details"]
 
 
+class TestDriveThatRaises:
+    """A drive that raises instead of returning a WriteOutcome (a serial
+    error, Ctrl+C part way) may have changed the channel: it is recorded,
+    ``error`` or ``interrupted``, and re-raised; custody counts it. A
+    driver that never opened changed nothing and records nothing."""
+
+    @staticmethod
+    def _rows(lab, action):
+        import json
+
+        rows = lab.manager.db.execute(
+            "SELECT entity_type, entity_name, result, details FROM audit_log"
+            " WHERE action = ? ORDER BY id",
+            (action,),
+        )
+        return [
+            (r["entity_type"], r["entity_name"], r["result"], json.loads(r["details"]))
+            for r in rows
+        ]
+
+    @staticmethod
+    def _raise_on_write(lab, exc, on_call=1):
+        original = lab.driver.set_channel
+        calls = [0]
+
+        def write(index, *, closed):
+            calls[0] += 1
+            if calls[0] == on_call:
+                raise exc
+            return original(index, closed=closed)
+
+        lab.driver.set_channel = write
+
+    @pytest.mark.parametrize("verb", ["actuate", "release"])
+    def test_latch_write_error_is_recorded(self, lab, verb):
+        binding = _make_binding(lab)
+        self._raise_on_write(lab, OSError("serial write failed"))
+        with pytest.raises(OSError, match="serial write failed"):
+            getattr(runtime, f"{verb}_binding")(lab.manager, binding)
+        ((kind, name, result, details),) = self._rows(lab, verb)
+        assert (kind, name, result) == (
+            "binding",
+            "jetson-nano-2:recovery_mode",
+            "error",
+        )
+        assert details["error"] == "serial write failed"
+
+    def test_press_interrupted_in_the_pulse_is_recorded(self, lab):
+        binding = _make_binding(
+            lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
+        )
+
+        def interrupt(seconds):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            runtime.press_binding(lab.manager, binding, sleep_fn=interrupt)
+        ((_, _, result, details),) = self._rows(lab, "press")
+        assert result == "interrupted"
+        assert details["error"] == "KeyboardInterrupt"
+        assert details["left_in_state"] == "closed"
+        assert details["pulse_ms"] == 50
+
+    def test_press_second_write_raising_is_recorded(self, lab):
+        binding = _make_binding(
+            lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
+        )
+        self._raise_on_write(lab, OSError("gone"), on_call=2)
+        with pytest.raises(OSError):
+            runtime.press_binding(lab.manager, binding, sleep_fn=lambda s: None)
+        ((_, _, result, details),) = self._rows(lab, "press")
+        assert result == "error"
+        assert details["left_in_state"] == "closed"
+
+    def test_press_first_write_raising_has_no_left_in_state(self, lab):
+        binding = _make_binding(
+            lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
+        )
+        self._raise_on_write(lab, OSError("gone"))
+        with pytest.raises(OSError):
+            runtime.press_binding(lab.manager, binding, sleep_fn=lambda s: None)
+        ((_, _, result, details),) = self._rows(lab, "press")
+        assert result == "error" and "left_in_state" not in details
+
+    def test_press_failed_assert_is_recorded_once(self, lab):
+        binding = _make_binding(
+            lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
+        )
+        lab.driver.next_write_outcome = WriteOutcome.DEVICE_GONE
+        with pytest.raises(runtime.ActuationError):
+            runtime.press_binding(lab.manager, binding, sleep_fn=lambda s: None)
+        assert [r[2] for r in self._rows(lab, "press")] == ["error"]
+
+    def test_pre_power_write_error_is_recorded(self, lab):
+        binding = _make_binding(lab)
+        lab.manager.update_binding_desired_state(binding.id, DesiredState.ASSERTED)
+        self._raise_on_write(lab, OSError("serial write failed"))
+        with pytest.raises(OSError):
+            runtime.apply_pre_power_bindings(lab.manager, lab.sbc)
+        ((_, _, result, details),) = self._rows(lab, "pre_power_apply")
+        assert result == "error"
+        assert details["desired_state"] == "asserted"
+
+    def test_driver_that_never_opened_records_nothing(self, lab, monkeypatch):
+        from labctl.actuators.base import DriverError
+
+        binding = _make_binding(lab)
+
+        def refuse(transport):
+            raise DriverError("failed to open /dev/x: gone")
+
+        monkeypatch.setattr(lab.driver, "open", refuse)
+        with pytest.raises(runtime.ActuationError):
+            runtime.actuate_binding(lab.manager, binding)
+        assert self._rows(lab, "actuate") == []
+
+    def test_interrupted_press_echoed_and_in_custody(self, lab, monkeypatch):
+        """Recorded on the other board bound to the channel too, so its
+        holder's custody shows it."""
+        from labctl.core import audit
+
+        # pi-2 is bound to the same relay channel through a second record
+        # for the relay board (same device path), as TestSharedRelayEchoes.
+        other = lab.manager.create_sbc(name="pi-2")
+        record = lab.manager.create_actuator(
+            "relay-1b", DriverName.LCUS1_SERIAL, device_path="/dev/ttyUSB-relay-1"
+        )
+        lab.manager.create_binding(
+            other.id,
+            "reset",
+            lab.manager.add_actuator_channel(record.id, 1).id,
+            shape_mode=ShapeMode.MOMENTARY,
+            shape_active=ChannelState.CLOSED,
+            momentary_pulse_ms=50,
+        )
+        _make_binding(lab)  # lab's board: a latch on the lab channel
+        lab.manager.claim_sbc(
+            sbc_name="jetson-nano-2",
+            agent_name="me",
+            session_id="mcp-stdio:1-1",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="r",
+            custody_id="me",
+        )
+        lab.manager.release_claim("jetson-nano-2", "mcp-stdio:1-1")
+        binding = lab.manager.get_binding_by_target(other.id, "reset")
+
+        def interrupt(seconds):
+            raise KeyboardInterrupt
+
+        with audit.activity_context("cli:eve", "cli"):
+            with pytest.raises(KeyboardInterrupt):
+                runtime.press_binding(lab.manager, binding, sleep_fn=interrupt)
+        assert [r[:3] for r in self._rows(lab, "press")] == [
+            ("binding", "pi-2:reset", "interrupted"),
+            ("sbc", "jetson-nano-2", "interrupted"),
+        ]
+        block = lab.manager.get_custody("jetson-nano-2", "me")
+        assert block["activity_since_your_release"] is True
+        assert block["actions_since"][0]["actor"] == "cli:eve"
+
+
 class TestProbeActuator:
     def test_probe_returns_outcome(self, lab):
         outcome = runtime.probe_actuator(lab.actuator)

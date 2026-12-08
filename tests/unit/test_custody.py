@@ -901,59 +901,90 @@ class TestObservedState:
 
 class TestUploadedImageSha256:
     """image_flashed.sha256 comes from the images table (uploads, D014)
-    when the flash didn't record one."""
+    when the flash didn't record one, and only for the very file that was
+    uploaded (its file_id)."""
 
-    def _upload(self, manager, name, sha, at):
+    UPLOADED = "1:2:3:4"
+
+    def _upload(self, manager, name, sha, file_id=UPLOADED):
         manager.db.execute_insert(
-            "INSERT INTO images (name, uploaded_by, size, sha256, uploaded_at)"
+            "INSERT INTO images (name, uploaded_by, size, sha256, file_id)"
             " VALUES (?, 'alice', 1, ?, ?)",
-            (name, sha, timeutil.to_db_s(at)),
+            (name, sha, file_id),
         )
 
-    def _flashed(self, manager, image):
-        _act(manager, "pi-1", "cli:eve", "flash_image", image=image)
+    def _flashed(self, manager, image, **details):
+        _act(manager, "pi-1", "cli:eve", "flash_image", image=image, **details)
         sbc = manager.get_sbc_by_name("pi-1")
         return manager.observed_state(sbc)["image_flashed"]
 
     def test_uploaded_image(self, manager, clock):
-        self._upload(manager, "os.img", "ab" * 32, timeutil.now())
-        clock.advance(2)
-        assert self._flashed(manager, "os.img")["sha256"] == "ab" * 32
+        self._upload(manager, "os.img", "ab" * 32)
+        flashed = self._flashed(manager, "os.img", file_id=self.UPLOADED)
+        assert flashed["sha256"] == "ab" * 32
 
-    @pytest.mark.parametrize("upload_after", [False, True])
-    def test_upload_in_the_flash_second_is_unknown(self, manager, clock, upload_after):
-        """uploaded_at is stored to the second: an upload in the flash's
-        second may have replaced the file after the flash, so the hash is
-        unknown either way."""
-        clock.now = clock.now.replace(microsecond=200_000)
-        flash_at = timeutil.now()
-        upload_at = flash_at + timedelta(seconds=0.7 if upload_after else -0.1)
-        self._upload(manager, "os.img", "ab" * 32, upload_at)
+    def test_host_file_of_the_same_name_is_unknown(self, manager, clock):
+        """A stdio flash of /home/u/build/os.img: another file than the
+        upload named os.img, so its hash is unknown."""
+        self._upload(manager, "os.img", "ab" * 32)
+        flashed = self._flashed(manager, "os.img", file_id="9:9:9:9")
+        assert flashed["image"] == "os.img" and flashed["sha256"] is None
+
+    def test_replaced_after_the_flash(self, manager, clock):
+        """The upload on record is a newer file (new identity): the
+        flashed file's hash is unknown."""
+        self._upload(manager, "os.img", "ab" * 32, file_id="1:5:6:4")
+        assert self._flashed(manager, "os.img", file_id=self.UPLOADED)["sha256"] is None
+
+    def test_flash_without_an_identity_is_unknown(self, manager, clock):
+        self._upload(manager, "os.img", "ab" * 32)
         assert self._flashed(manager, "os.img")["sha256"] is None
 
     def test_unknown_image(self, manager, clock):
-        self._upload(manager, "os.img", "ab" * 32, timeutil.now())
-        clock.advance(5)
-        flashed = self._flashed(manager, "other.img")
+        self._upload(manager, "os.img", "ab" * 32)
+        flashed = self._flashed(manager, "other.img", file_id=self.UPLOADED)
         assert flashed["image"] == "other.img" and flashed["sha256"] is None
 
-    def test_replaced_after_the_flash(self, manager, clock):
-        """The upload on record is newer than the flash: the flashed file
-        may have differed, so its hash is unknown."""
-        self._upload(
-            manager, "os.img", "ab" * 32, timeutil.now() + timedelta(seconds=10)
+    def test_through_the_controller(self, manager, clock, tmp_path):
+        """A real flash through SDWireController: the uploaded file gets its
+        recorded hash; a copy of it with the same name elsewhere doesn't."""
+        import os
+        import shutil
+
+        from labctl.core.images import file_id
+        from labctl.sdwire.controller import SDWireController
+
+        uploads, build = tmp_path / "uploads", tmp_path / "build"
+        uploads.mkdir()
+        build.mkdir()
+        (uploads / "os.img").write_bytes(b"uploaded")
+        shutil.copy2(uploads / "os.img", build / "os.img")
+        self._upload(manager, "os.img", "ab" * 32, file_id(os.stat(uploads / "os.img")))
+        ctrl = SDWireController(
+            "sn", sbc=manager.get_sbc_by_name("pi-1"), db=manager.db
         )
-        assert self._flashed(manager, "os.img")["sha256"] is None
+
+        def fake(*args):
+            args[-1]()
+            return {"bytes_written": 8}
+
+        sbc = manager.get_sbc_by_name("pi-1")
+        with patch.object(SDWireController, "_flash_image", side_effect=fake):
+            fd = os.open(uploads / "os.img", os.O_RDONLY)
+            try:
+                ctrl.flash_image("os.img", image_fd=fd)  # MCP: the bare name
+            finally:
+                os.close(fd)
+            assert manager.observed_state(sbc)["image_flashed"]["sha256"] == "ab" * 32
+            clock.advance(1)
+            ctrl.flash_image(str(build / "os.img"))
+        assert manager.observed_state(sbc)["image_flashed"]["sha256"] is None
 
     def test_recorded_hash_wins(self, manager, clock):
-        self._upload(manager, "os.img", "ab" * 32, timeutil.now())
-        clock.advance(5)
-        _act(
-            manager, "pi-1", "cli:eve", "flash_image", image="os.img", sha256="cd" * 32
+        self._upload(manager, "os.img", "ab" * 32)
+        flashed = self._flashed(
+            manager, "os.img", sha256="cd" * 32, file_id=self.UPLOADED
         )
-        flashed = manager.observed_state(manager.get_sbc_by_name("pi-1"))[
-            "image_flashed"
-        ]
         assert flashed["sha256"] == "cd" * 32
 
 
