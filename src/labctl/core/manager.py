@@ -3509,11 +3509,26 @@ class ResourceManager:
         lookup("serial_port", where, values)
         for kind in ("power_plug", "network_address", "sdwire"):
             lookup(kind, f"entity_name IN ({marks(names)})", names)
-        lookup(
-            "binding",
-            "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)",
-            [],
-        )
+        # The board's own pre_power straps don't count on it (its power
+        # action does: counted_rows), and a busy board has one per power-on
+        # per strap: left out here rather than read and dropped.
+        # Its own: its bindings by id, and (a deleted binding) its
+        # "<board>:" name range, unless another board's name starts with
+        # that, as row_boards places a deleted binding by the longest name.
+        board = board_map.board
+        own = sorted(i for i, n in board_map.bindings.items() if n == board)
+        lo, hi = f"{board}:", f"{board};"
+        mine, values = [], []
+        if own:
+            mine.append(f"COALESCE(entity_id, 0) IN ({marks(own)})")
+            values.extend(own)
+        if not any(n.startswith(lo) for n in board_map.boards | set(names)):
+            mine.append("(entity_name >= ? AND entity_name < ?)")
+            values.extend([lo, hi])
+        where = "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)"
+        if mine:
+            where += f" AND NOT (action = 'pre_power_apply' AND ({' OR '.join(mine)}))"
+        lookup("binding", where, values)
         # "<board>:" <= name < "<board>;" (";" follows ":"): the board's
         # binding names, whatever the purpose.
         ranges = [v for n in names for v in (f"{n}:", f"{n};")]
