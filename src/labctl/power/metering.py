@@ -82,7 +82,12 @@ def read_sbc_power(manager: "ResourceManager", sbc: "SBC") -> dict[str, Any]:
             f"so it can't meter '{sbc.name}'"
         )
     reading = controller.read_power()
-    sharing = sorted(manager.hardware_sharers(sbc.name).get("plug", set()))
+    # Only the plug outlet matters here (hardware_sharers would also look
+    # up the board's SDWire, serial ports and relays).
+    sharers = manager.sbcs_sharing_hardware(
+        plug=(plug.plug_type.value, plug.address, plug.plug_index)
+    )
+    sharing = sorted(set(sharers) - {sbc.name})
     return reading_payload(sbc, reading, outlet_shared_with=sharing)
 
 

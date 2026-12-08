@@ -62,8 +62,19 @@ def realtime_request(child_id):
     return {"context": {"child_ids": [child_id]}, "emeter": {"get_realtime": {}}}
 
 
+class Refused(Exception):
+    """The strip answered with an error body: the session is fine."""
+
+
 def unwrap(resp):
-    rt = resp.get("emeter", {}).get("get_realtime", resp)
+    """The realtime reading in a response; an error body (a nonzero
+    err_code at the module or the method) raises, so it is logged as an
+    error rather than counted as a fresh reading."""
+    emeter = resp.get("emeter", {})
+    rt = emeter.get("get_realtime", resp)
+    for part in (emeter, rt):
+        if isinstance(part, dict) and part.get("err_code", 0) != 0:
+            raise Refused(part.get("err_msg") or f"err_code {part.get('err_code')}")
     return rt
 
 
@@ -186,6 +197,15 @@ async def main():
                 t0 = time.monotonic()
                 try:
                     rt = unwrap(await device.protocol.query(realtime_request(cid)))
+                except Refused as e:  # an answer, just not a reading
+                    errors += 1
+                    msg = (
+                        f"{datetime.now(timezone.utc).isoformat()} outlet {i}: "
+                        f"refused: {e}"
+                    )
+                    error_log.append(msg)
+                    print("ERROR", msg, flush=True)
+                    continue
                 except Exception as e:  # noqa: BLE001
                     errors += 1
                     msg = (

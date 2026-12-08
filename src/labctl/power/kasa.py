@@ -624,13 +624,17 @@ class KasaController(PowerController, PowerMeter):
     def read_power(self) -> PowerReading:
         """Read the outlet's energy meter now.
 
-        On an IOT device (HS300, KP115, HS110: the Kasa plugs that meter)
-        this asks for exactly what it needs after the handshake: the
+        Each read connects afresh, as a switch does (discovery and a KLAP
+        handshake), so it is for spot checks; part 2's poller (D017) keeps
+        one session open instead. On an IOT device (HS300, KP115, HS110:
+        the Kasa plugs that meter) it then asks for exactly what it needs:
+        the
         sysinfo (which outlets exist, whether the device meters, the
         outlet's relay state) and ``emeter.get_realtime`` for the one
         outlet. A full ``update()`` would cost a strip one request per
-        outlet plus usage statistics, out of the ~6 requests a second an
-        HS300 serves to switching and reads together (D017). Newer
+        outlet plus usage statistics, out of the ~6 queries a second an
+        HS300 serves over one open session to switching and reads together
+        (D017). Newer
         (SMART) devices are read through python-kasa's Energy module.
 
         The reading is the meter's latest (an HS300 refreshes about every
