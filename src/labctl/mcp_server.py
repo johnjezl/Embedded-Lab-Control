@@ -536,7 +536,12 @@ def _default_custody_id(ctx: Context | None = None) -> str:
     the board that named one, for that custody_id: see
     _custody_identity).
     """
-    session_id = _get_session_id()
+    from labctl.core.models import normalize_custody_key
+
+    # In the form a claim stores it (normalize_custody_key), so comparing
+    # it with a claim's custody_id (_is_callers_own_claim) works for a
+    # username with a character the store escapes.
+    session_id = normalize_custody_key(_get_session_id())
     transport = _transport_session_id(ctx)
     if not transport:
         return session_id

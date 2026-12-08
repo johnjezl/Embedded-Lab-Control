@@ -7439,6 +7439,32 @@ class TestMcpGetCustody:
         assert again["status"] == "already_claimed"
         assert again["custody"].get("holders_since", []) == []
 
+    def test_own_claim_of_a_user_with_an_escaped_character(self, claims_env):
+        """A username with a character the store escapes (a no-break
+        space): the claim's custody_id is stored escaped, and the caller
+        still recognises its own claim (no note, not another holder)."""
+        from starlette.datastructures import Headers
+
+        from labctl import mcp_server
+        from labctl.mcp_server import claim_sbc, get_custody
+
+        a = _FakeContext(Headers({"Mcp-Session-Id": "conn-a"}))
+        with (
+            patch("labctl.mcp_server._SESSION_KIND", "mcp-http"),
+            patch("labctl.mcp_server._SESSION_ID", "mcp-http:1-1"),
+            patch("labctl.mcp_server._authenticated_user", return_value="b\u00a0ob"),
+        ):
+            claim_sbc(sbc_name="test-sbc-1", reason="r", ctx=a)
+            claim = claims_env.get_open_claim("test-sbc-1")
+            assert claim.custody_id == "mcp-http:1-1:b<U+00A0>ob#" + _digest("conn-a")
+            assert mcp_server._is_callers_own_claim(claim, a)
+            again = json.loads(claim_sbc(sbc_name="test-sbc-1", reason="r", ctx=a))
+            bare = json.loads(get_custody(sbc_name="test-sbc-1", ctx=a))
+        assert again["status"] == "already_claimed"
+        assert "note" not in again
+        assert again["custody"].get("holders_since", []) == []
+        assert bare["holders_since"] == []
+
     def test_invalid_custody_id_is_not_remembered(self, claims_env):
         from labctl import mcp_server
         from labctl.mcp_server import claim_sbc

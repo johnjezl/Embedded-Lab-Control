@@ -681,6 +681,25 @@ class TestReleasedAtPrecision:
             {"actor": "cli:john", "counts": {"power_cycle": 1}}
         ]
 
+    @pytest.mark.parametrize("compact", [True, False])
+    def test_unswept_pre_v16_deadline_exactly_now(self, manager, clock, compact):
+        """A claim never swept whose deadline was stored to the second
+        (before v16), read exactly on that second: it hasn't ended yet
+        (claim_end), and the baseline query agrees instead of handing
+        get_custody a claim with no end. A microsecond later it has."""
+        clock.now = clock.now.replace(microsecond=0)
+        claim = _claim(manager, custody="old")
+        manager.db.execute_modify(
+            "UPDATE claims SET expires_at = ?, released_at = NULL WHERE id = ?",
+            (timeutil.to_db_s(clock.now), claim.id),
+        )
+        deadline = clock.now
+        block = _custody(manager, "old", full=not compact)
+        assert block["baseline"] is None
+        clock.advance(0.000001)
+        block = _custody(manager, "old", full=not compact)
+        assert block["baseline"] == timeutil.iso(deadline)
+
 
 # ---------------------------------------------------------------------------
 # Observed state at release
@@ -898,8 +917,19 @@ class TestUploadedImageSha256:
 
     def test_uploaded_image(self, manager, clock):
         self._upload(manager, "os.img", "ab" * 32, timeutil.now())
-        clock.advance(0.5)  # same second as the upload
+        clock.advance(2)
         assert self._flashed(manager, "os.img")["sha256"] == "ab" * 32
+
+    @pytest.mark.parametrize("upload_after", [False, True])
+    def test_upload_in_the_flash_second_is_unknown(self, manager, clock, upload_after):
+        """uploaded_at is stored to the second: an upload in the flash's
+        second may have replaced the file after the flash, so the hash is
+        unknown either way."""
+        clock.now = clock.now.replace(microsecond=200_000)
+        flash_at = timeutil.now()
+        upload_at = flash_at + timedelta(seconds=0.7 if upload_after else -0.1)
+        self._upload(manager, "os.img", "ab" * 32, upload_at)
+        assert self._flashed(manager, "os.img")["sha256"] is None
 
     def test_unknown_image(self, manager, clock):
         self._upload(manager, "os.img", "ab" * 32, timeutil.now())
@@ -1155,6 +1185,44 @@ class TestActivitySinceYourRelease:
         (entry,) = block["actions_since"]
         assert entry["actor"] == "cli:john"
         assert label in entry["counts"]
+
+    def test_console_reassigned_through_a_fresh_connection(
+        self, manager, clock, tmp_path
+    ):
+        """Reassigning an existing port updates its row: the activity row
+        carries the port's real id (lastrowid isn't it on an update), so
+        custody sees the console change."""
+        sbc = manager.get_sbc_by_name("pi-1")
+        port = manager.assign_serial_port(sbc.id, PortType.CONSOLE, "/dev/x")
+        _claim(manager, custody="task-1")
+        clock.advance(10)
+        _release(manager)
+        clock.advance(10)
+        other = ResourceManager(get_database(tmp_path / "lab.db"))
+        with audit.activity_context("cli:john", "cli"):
+            other.assign_serial_port(sbc.id, PortType.CONSOLE, "/dev/y")
+        row = manager.db.execute_one(
+            "SELECT entity_id FROM audit_log WHERE action = 'assign'"
+            " AND entity_type = 'serial_port' ORDER BY id DESC LIMIT 1"
+        )
+        assert row["entity_id"] == port.id
+        block = _custody(manager, "task-1")
+        assert block["activity_since_your_release"] is True
+        (entry,) = block["actions_since"]
+        assert entry == {"actor": "cli:john", "counts": {"assign_serial_port": 1}}
+
+    def test_assign_to_a_port_since_removed(self, manager, clock):
+        """An assign row whose port is gone is found by the board's name."""
+        sbc = manager.get_sbc_by_name("pi-1")
+        _claim(manager, custody="task-1")
+        clock.advance(10)
+        _release(manager)
+        clock.advance(10)
+        with audit.activity_context("cli:john", "cli"):
+            manager.assign_serial_port(sbc.id, PortType.CONSOLE, "/dev/x")
+            manager.remove_serial_port(sbc.id, PortType.CONSOLE)
+        (entry,) = _custody(manager, "task-1")["actions_since"]
+        assert entry["counts"] == {"assign_serial_port": 1, "remove_serial_port": 1}
 
     def test_configuration_removals_and_bindings_between(self, manager, clock):
         sbc = manager.get_sbc_by_name("pi-1")
