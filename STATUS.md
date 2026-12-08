@@ -3,18 +3,36 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #73 session claims (after 0.3.0, published 2026-11-02).
-  Phase 0, Phase 1 (safety) and P2 are done
-- **Status**: `main` has everything merged through #69 (#47), CI green.
-  0.3.0 covers #47, #50, #52, #56, #57, #60, #63, #65 (schema v14).
-  Next: merge the release-prep PR, tag `v0.3.0`, and approve the `pypi`
-  deployment (user). See `docs/IMPLEMENTATION.md`.
+- **Sub-task**: device custody Phase 1 (#85, spec #84), after #73
+  session claims and #78. Phase 0, Phase 1 (safety) and P2 are done
+- **Status**: `main` has everything merged through #92 (#90), CI green;
+  0.3.0 published. #73, #76, #78 merged but not deployed. Custody
+  Phase 1 is in a PR from `feat/custody-phase-1` (schema v16). See
+  `docs/IMPLEMENTATION.md`.
 - **Open follow-ups**: #19 (remaining by-path root operations in the
   install/update scripts), #38 (BoardPower refactor: one board-level
   power operation with a structured result, and a lab-wide per-outlet
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-07
+- **Branch**: `feat/custody-phase-1` (#85), PR open, not merged
+- **Completed**:
+  - #85: custody on claim (`custody` in `claim_sbc` / `labctl claim` /
+    REST claim results), release statements (`summary`,
+    `functional_state`, `functional`, `fingerprint`, plus the recorded
+    `observed` state), `get_custody` / `labctl custody` /
+    `GET /api/claims/<sbc>/custody`; schema v16 (custody columns,
+    indexes, backfill); shared-hardware actions echoed to every sharing
+    board; MCP server exit ends its claims as `session-lost` (HTTP
+    SIGTERM keeps them). Built by two builders, each judged by blind
+    critics, then a whole-diff integration review (D016)
+- **Next**: review and merge the PR; deploy with #73/#76/#78 (schema
+  v16: restart every labctl service together, back up the DB first,
+  reconnect stdio MCP agents); then Phase 2 (#86)
+
+## Previous Session (#78)
 
 - **Date**: 2026-11-17, review rounds 5 to 8 on 2026-12-06
 - **Branch**: `feat/sdwire-large-files-78` (#78), PR #79 open (eight
@@ -138,10 +156,10 @@
 
 - **All Milestones Complete!** (M1–M7 plus the features below)
 - 2038 tests collected (2026-10-29); CI runs Python 3.10–3.13
-- Database schema v15 (v8: actuators/bindings, v9: claim owners,
+- Database schema v16 (v8: actuators/bindings, v9: claim owners,
   v10/v11: uploaded images, v12: status history index, v13: activity
   agent name, v14: claim and activity times converted to UTC, v15: claim
-  hold for session claims)
+  hold for session claims, v16: custody columns and release statements)
 - Schema migration is automatic and preserves existing data
 - Two config files may need to be kept in sync (user + labctl system user)
   - Recommendation: use /etc/labctl/config.yaml as single source of truth

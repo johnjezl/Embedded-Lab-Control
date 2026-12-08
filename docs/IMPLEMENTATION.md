@@ -968,6 +968,20 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   host), and `mcp.max_read_mb` (default 4 MiB of encoded content)
   capping one `sdwire_cat` result (a larger `max_bytes` is lowered to
   it; a larger `length` is refused before the card is switched)
+- Device custody (spec #84):
+  - ✅ #85 Phase 1 (schema v16, D016): `claim_sbc` / `labctl claim` /
+    `POST /api/claims/<sbc>` report `custody` (activity since your last
+    release: holders, release statements, actions outside claims,
+    fingerprint, warnings); release statements on every surface with the
+    recorded `observed` state; MCP `get_custody`, `labctl custody`,
+    `GET /api/claims/<sbc>/custody`; self-asserted `custody_id` with one
+    identity rule on every surface; shared-hardware actions recorded on
+    every sharing board; server exit ends MCP claims as `session-lost`.
+    Informative only, never blocks
+  - ☐ #86 Phase 2: `record_change`, agent guidance, per-SBC
+    acknowledgement
+  - ☐ #87 Phase 3: dashboard custody timeline
+  - ⏸️ #88 Deferred: post-release health check and serial capture
 - ☐ #2 Long calls keep the caller's claim alive (not merged yet):
   `ClaimKeepalive` (`labctl/core/claim_keepalive.py`) heartbeats a claim
   the caller already holds during MCP `boot_test`, `serial_capture`,
