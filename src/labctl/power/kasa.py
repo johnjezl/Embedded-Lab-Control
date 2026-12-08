@@ -315,7 +315,23 @@ class KasaController(PowerController, PowerMeter):
             # python-kasa is missing; _run_async reports the [kasa] extra.
             return None
 
-    async def _discover_and_update(self):
+    async def _discover(self):
+        """Discover the device at self.address (handshake, no update).
+
+        The caller must disconnect the returned device.
+        """
+        from kasa import Discover
+
+        _tolerate_missing_device_zone()
+        credentials = self._load_credentials()
+        kwargs = {"host": self.address}
+        if credentials:
+            kwargs["credentials"] = credentials
+
+        logger.debug("Discovering Kasa device at %s", self.address)
+        return await Discover.discover_single(**kwargs)
+
+    async def _discover_and_update(self, device=None):
         """Discover the device at self.address and fetch its state.
 
         Discovery over KLAP (UDP 20002) types an IOT device by its family
@@ -327,26 +343,23 @@ class KasaController(PowerController, PowerMeter):
         class, and rebuild the device as that class on the same protocol
         (same session, no new handshake) when discovery picked another.
 
-        The caller must disconnect the returned device; on failure
-        (including cancellation) it is disconnected here.
+        ``device`` is one already discovered (by _discover); without it,
+        this discovers. The caller must disconnect the returned device; on
+        failure (including cancellation) it is disconnected here.
         """
-        from kasa import Discover
-        from kasa.device_factory import (
-            GET_SYSINFO_QUERY,
-            get_device_class_from_sys_info,
-        )
-        from kasa.iot import IotDevice
-
-        _tolerate_missing_device_zone()
-        credentials = self._load_credentials()
-        kwargs = {"host": self.address}
-        if credentials:
-            kwargs["credentials"] = credentials
-
-        logger.debug("Discovering Kasa device at %s", self.address)
-        device = await Discover.discover_single(**kwargs)
+        if device is None:
+            # First: its `from kasa import Discover` is what reports a
+            # broken python-kasa as broken (BrokenExtraError) rather than
+            # missing, which a submodule import would.
+            device = await self._discover()
 
         try:
+            from kasa.device_factory import (
+                GET_SYSINFO_QUERY,
+                get_device_class_from_sys_info,
+            )
+            from kasa.iot import IotDevice
+
             # Legacy discovery (port 9999) already returns the sysinfo and
             # picks the class from it; only KLAP discovery needs the query.
             discovery_info = getattr(device, "_discovery_info", None) or {}
@@ -372,7 +385,7 @@ class KasaController(PowerController, PowerMeter):
             raise
         return device
 
-    async def _get_device(self):
+    async def _get_device(self, device=None):
         """
         Connect to device and return (root_device, target) tuple.
 
@@ -382,7 +395,7 @@ class KasaController(PowerController, PowerMeter):
 
         On failure, ensures the device is disconnected before raising.
         """
-        device = await self._discover_and_update()
+        device = await self._discover_and_update(device)
 
         if device.children:
             idx = self.plug_index - 1  # Convert 1-based to 0-based
@@ -609,13 +622,19 @@ class KasaController(PowerController, PowerMeter):
         return PowerState.ON if is_on else PowerState.OFF
 
     def read_power(self) -> PowerReading:
-        """Read the outlet's energy meter: one connection, as a switch is.
+        """Read the outlet's energy meter now.
 
-        The device's update (part of connecting) already fetches each
-        metering outlet's realtime reading, so this sends no extra query.
+        On an IOT device (HS300, KP115, HS110: the Kasa plugs that meter)
+        this asks for exactly what it needs after the handshake: the
+        sysinfo (which outlets exist, whether the device meters, the
+        outlet's relay state) and ``emeter.get_realtime`` for the one
+        outlet. A full ``update()`` would cost a strip one request per
+        outlet plus usage statistics, out of the ~6 requests a second an
+        HS300 serves to switching and reads together (D017). Newer
+        (SMART) devices are read through python-kasa's Energy module.
+
         The reading is the meter's latest (an HS300 refreshes about every
-        0.3 s); ``measured_at`` is when the read completed, within the
-        connection's time (about a second) of when the meter answered.
+        0.3 s); ``measured_at`` is when the read completed.
 
         Raises:
             MeteringNotSupportedError: the device has no energy meter.
@@ -623,34 +642,118 @@ class KasaController(PowerController, PowerMeter):
         """
         logger.debug("Kasa read_power: %s[%d]", self.address, self.plug_index)
 
-        async def _read(device, target):
-            from kasa import Module
+        def factory():
+            async def go():
+                # Discover first, as _discover_and_update does: its import
+                # reports a broken python-kasa as broken, not missing.
+                device = await self._discover()
+                try:
+                    from kasa.iot import IotDevice
 
-            energy = target.modules.get(Module.Energy)
-            if energy is None:
-                raise MeteringNotSupportedError(
-                    f"The Kasa device at {self.address} ({device.model}) "
-                    "has no energy meter, so this outlet can't be metered"
-                )
-            received = timeutil.now()
-            watts = energy.current_consumption
-            if watts is None:
-                raise RuntimeError(
-                    f"The Kasa device at {self.address} [{self.plug_index}] "
-                    "returned no power reading"
-                )
-            return PowerReading(
-                watts=round(float(watts), 3),
-                volts=_rounded(energy.voltage),
-                amps=_rounded(energy.current),
-                measured_at=received,
-                outlet_on=bool(target.is_on),
-            )
+                    is_iot = isinstance(device, IotDevice)
+                except BaseException:
+                    await device.disconnect()
+                    raise
+                if is_iot:
+                    try:
+                        return await self._read_iot_meter(device)
+                    finally:
+                        await device.disconnect()
+                root, target = await self._get_device(device)
+                try:
+                    return self._reading_from_module(root, target)
+                finally:
+                    await root.disconnect()
+
+            return go()
 
         # Serialized with switching and state reads on the same host, so a
         # read never adds a concurrent handshake to the strip.
         with _get_host_lock(self.address):
-            return self._run(_read, "read_power")
+            return self._run_async(factory, "read_power")
+
+    async def _read_iot_meter(self, device) -> PowerReading:
+        """read_power for an IOT device: sysinfo, then the outlet's
+        realtime reading (a ``context.child_ids`` request for a strip
+        outlet: the device answers for the first id only, so one outlet
+        per request)."""
+        from kasa.device_factory import GET_SYSINFO_QUERY
+        from kasa.emeterstatus import EmeterStatus
+
+        info = await device.protocol.query(GET_SYSINFO_QUERY)
+        sysinfo = info["system"]["get_sysinfo"]
+        model = sysinfo.get("model", "unknown model")
+        if "ENE" not in str(sysinfo.get("feature", "")).split(":"):
+            raise MeteringNotSupportedError(
+                f"The Kasa device at {self.address} ({model}) has no energy "
+                "meter, so this outlet can't be metered"
+            )
+        request: dict = {"emeter": {"get_realtime": {}}}
+        children = sysinfo.get("children") or []
+        if children:
+            idx = self.plug_index - 1
+            if idx < 0 or idx >= len(children):
+                raise RuntimeError(
+                    f"Outlet index {self.plug_index} out of range "
+                    f"(device has {len(children)} outlets)"
+                )
+            child = children[idx]
+            request["context"] = {"child_ids": [child["id"]]}
+            outlet_on = bool(child.get("state"))
+        else:
+            if self.plug_index > 1:
+                raise RuntimeError(
+                    f"Outlet index {self.plug_index} given, but the Kasa device "
+                    f"at {self.address} reports no outlets"
+                )
+            relay = sysinfo.get("relay_state")
+            outlet_on = None if relay is None else bool(relay)
+
+        response = await device.protocol.query(request)
+        realtime = response.get("emeter", {}).get("get_realtime", {})
+        if realtime.get("err_code", 0) != 0:
+            raise RuntimeError(
+                f"The Kasa device at {self.address} [{self.plug_index}] "
+                f"refused the meter read: {realtime.get('err_msg', realtime)}"
+            )
+        status = EmeterStatus(realtime)
+        if status.power is None:
+            raise RuntimeError(
+                f"The Kasa device at {self.address} [{self.plug_index}] "
+                "returned no power reading"
+            )
+        return PowerReading(
+            watts=round(float(status.power), 3),
+            volts=_rounded(status.voltage),
+            amps=_rounded(status.current),
+            measured_at=timeutil.now(),
+            outlet_on=outlet_on,
+        )
+
+    def _reading_from_module(self, device, target) -> PowerReading:
+        """read_power for a device python-kasa has updated (SMART devices):
+        its Energy module."""
+        from kasa import Module
+
+        energy = target.modules.get(Module.Energy)
+        if energy is None:
+            raise MeteringNotSupportedError(
+                f"The Kasa device at {self.address} ({device.model}) "
+                "has no energy meter, so this outlet can't be metered"
+            )
+        watts = energy.current_consumption
+        if watts is None:
+            raise RuntimeError(
+                f"The Kasa device at {self.address} [{self.plug_index}] "
+                "returned no power reading"
+            )
+        return PowerReading(
+            watts=round(float(watts), 3),
+            volts=_rounded(energy.voltage),
+            amps=_rounded(energy.current),
+            measured_at=timeutil.now(),
+            outlet_on=bool(target.is_on),
+        )
 
 
 def _rounded(value) -> float | None:

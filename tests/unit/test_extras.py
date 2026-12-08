@@ -267,6 +267,22 @@ class TestOtherImportErrorsKeepTheirCause:
         finally:
             kasa_mod._get_cached_kasa_credentials.cache_clear()
 
+    def test_kasa_incompatible_read_power(self):
+        """read_power (#94) reports a broken python-kasa as broken too."""
+        from labctl.power import kasa as kasa_mod
+
+        kasa_mod._get_cached_kasa_credentials.cache_clear()
+        controller = kasa_mod.KasaController("192.0.2.78")
+        try:
+            with (
+                patch.dict("sys.modules", {"kasa": _module("kasa")}),
+                patch.object(controller, "_load_credentials", return_value=None),
+            ):
+                with pytest.raises(BrokenExtraError, match="cannot import name"):
+                    controller.read_power()
+        finally:
+            kasa_mod._get_cached_kasa_credentials.cache_clear()
+
     def test_pyserial_dependency_missing(self, monkeypatch):
         import builtins
 

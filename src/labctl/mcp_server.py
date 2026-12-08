@@ -2035,13 +2035,13 @@ def power_read(sbc_name: str) -> str:
     before and just after it, rather than your own clock.
 
     Errors (JSON "error"): sbc_not_found, no_power_plug, not_metering
-    (the plug can't report power), read_failed.
+    (the plug can't report power), missing_extra (the plug's library isn't
+    installed on the server), read_failed, internal_error.
 
     Args:
         sbc_name: Name of the SBC
     """
-    from labctl.power import MeteringNotSupportedError
-    from labctl.power.metering import NoPowerPlugError, read_sbc_power
+    from labctl.power.metering import error_code, read_sbc_power
 
     manager = _get_manager()
     # Read-only: never refused, but it keeps your own claim alive and
@@ -2056,12 +2056,8 @@ def power_read(sbc_name: str) -> str:
         return error("sbc_not_found", f"SBC '{sbc_name}' not found")
     try:
         return json.dumps(read_sbc_power(manager, sbc), indent=2)
-    except NoPowerPlugError as e:
-        return error("no_power_plug", str(e))
-    except MeteringNotSupportedError as e:
-        return error("not_metering", str(e))
-    except (RuntimeError, ValueError) as e:
-        return error("read_failed", str(e))
+    except Exception as e:  # every failure is a structured error
+        return error(error_code(e)[0], str(e))
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["run_health_check"])

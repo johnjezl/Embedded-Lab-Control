@@ -3511,3 +3511,41 @@ class TestPowerReadCommand:
 
         assert result.exit_code == 1
         assert "after 3 attempts" in result.output
+
+    def test_json_error_is_json_on_stdout(self, runner):
+        from labctl.power.metering import NoPowerPlugError
+
+        error = NoPowerPlugError("No power plug assigned to 'pi'")
+        result, _ = self._invoke(runner, ["pi", "--json"], error=error)
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout) == {
+            "error": "no_power_plug",
+            "sbc_name": "pi",
+            "message": "No power plug assigned to 'pi'",
+        }
+
+    def test_json_unknown_board(self, runner):
+        result, _ = self._invoke(runner, ["nope", "--json"])
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "sbc_not_found"
+
+    def test_hint_goes_to_stderr(self, runner):
+        from labctl.power.metering import NoPowerPlugError
+
+        error = NoPowerPlugError("No power plug assigned to 'pi'")
+        result, _ = self._invoke(runner, ["pi"], error=error)
+
+        assert result.stdout == ""
+        assert "labctl plug assign" in result.stderr
+
+    def test_missing_extra(self, runner):
+        from labctl.extras import MissingExtraError
+
+        result, _ = self._invoke(
+            runner, ["pi", "--json"], error=MissingExtraError("kasa")
+        )
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "missing_extra"

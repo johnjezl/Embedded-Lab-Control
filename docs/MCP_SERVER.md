@@ -358,7 +358,10 @@ call. `power_on` and `power_cycle` also check and set those boards'
 carries its claim notices, like any call on the board) and records no
 activity. Errors are JSON with `error`: `sbc_not_found`, `no_power_plug`,
 `not_metering` (labctl can't read this plug type, or the device has no
-energy meter) or `read_failed`.
+energy meter), `missing_extra` (the plug's library, e.g. the `[kasa]`
+extra, isn't installed on the server), `read_failed` (the plug didn't
+answer, or refused) or `internal_error`. `labctl power read --json` and the
+REST endpoint use the same codes.
 
 What the numbers mean:
 
@@ -377,7 +380,11 @@ What the numbers mean:
   those `server_time` values, not your own machine's clock, which may
   differ from labctl's.
 
-Each `power_read` connects to the plug once, as a switch does. Sampling
+Each `power_read` connects to the plug once, as a switch does, and waits
+for any switching on the same strip. On a Kasa IOT device (HS300, KP115) it
+then sends two requests: the sysinfo and the one outlet's realtime reading
+(about 0.3–1 s in all on the lab's HS300), not the full device update,
+which costs a strip a request per outlet plus usage statistics. Sampling
 over a window (`power_samples`, with energy in joules) is planned (#94).
 
 ### Health Monitoring

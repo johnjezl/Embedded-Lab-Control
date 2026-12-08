@@ -1101,3 +1101,36 @@ class TestPowerReadingEndpoint:
 
         assert response.status_code == 502
         assert data["code"] == "read_failed"
+
+    def test_missing_extra(self, client, manager, sample_sbc):
+        from labctl.extras import MissingExtraError
+
+        self._with_plug(manager, sample_sbc)
+        plug = _FakeMeteringPlug(error=MissingExtraError("kasa"))
+
+        response, data = self._get(client, plug)
+
+        assert response.status_code == 500
+        assert data["code"] == "missing_extra"
+
+    def test_unexpected_failure_is_json(self, client, manager, sample_sbc):
+        self._with_plug(manager, sample_sbc)
+        plug = _FakeMeteringPlug(error=KeyError("system"))
+
+        response, data = self._get(client, plug)
+
+        assert response.status_code == 500
+        assert data["code"] == "internal_error"
+
+    def test_unknown_plug_type(self, client, manager, sample_sbc):
+        self._with_plug(manager, sample_sbc)
+        with patch(
+            "labctl.power.base.PowerController.from_plug",
+            side_effect=ValueError("Unsupported plug type: zigbee"),
+        ):
+            response = client.get("/api/sbcs/test-pi/power/reading")
+        data = json.loads(response.data)
+
+        assert response.status_code == 409
+        assert data["code"] == "not_metering"
+        assert "zigbee" in data["error"]

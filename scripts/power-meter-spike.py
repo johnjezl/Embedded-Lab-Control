@@ -69,6 +69,19 @@ async def probe_batched(device, child_ids):
         return f"error: {type(e).__name__}: {e}"
 
 
+async def reconnect(address, deadline):
+    """Connect again after an error, retrying every second until the run's
+    end (the strip may still be rebooting); the last failure is raised."""
+    while True:
+        await asyncio.sleep(1)
+        try:
+            return await connect(address)
+        except Exception as e:  # noqa: BLE001
+            print(f"reconnect failed: {type(e).__name__}: {e}", flush=True)
+            if time.monotonic() >= deadline:
+                raise
+
+
 async def main():
     args = parse_args()
     device = await connect(args.address)
@@ -118,6 +131,35 @@ async def main():
     start = time.monotonic()
     next_tick = start
 
+    def q(xs, p):
+        xs = sorted(xs)
+        return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
+
+    def report():
+        elapsed = max(time.monotonic() - start, 1e-9)
+        print(
+            f"\n--- {elapsed:.0f}s, {polls} polls at {args.hz} Hz target "
+            f"({polls / elapsed:.2f} achieved), {len(idxs)} req/poll"
+        )
+        print(
+            f"latency ms: p50 {q(latencies, .5):.0f}  p95 {q(latencies, .95):.0f}  "
+            f"max {max(latencies, default=float('nan')):.0f}"
+        )
+        print(f"errors {errors}, reconnects {reconnects}")
+        for m in error_log[:20]:
+            print("  ", m)
+        for i in idxs:
+            g = change_gaps[i]
+            if g:
+                print(
+                    f"outlet {i}: {len(g) + 1} distinct readings; gap between "
+                    f"changes s: median {statistics.median(g):.2f}  "
+                    f"p10 {q(g, .1):.2f}  p90 {q(g, .9):.2f}  max {max(g):.2f}; "
+                    f"last {last[i]}"
+                )
+            else:
+                print(f"outlet {i}: no changes seen; last {last[i]}")
+
     try:
         while time.monotonic() - start < args.seconds:
             next_tick += period
@@ -137,8 +179,7 @@ async def main():
                         await device.disconnect()
                     except Exception:  # noqa: BLE001
                         pass
-                    await asyncio.sleep(1)
-                    device = await connect(args.address)
+                    device = await reconnect(args.address, start + args.seconds)
                     reconnects += 1
                     print("reconnected", flush=True)
                     continue
@@ -169,43 +210,21 @@ async def main():
                 await asyncio.sleep(delay)
             else:
                 next_tick = time.monotonic()  # fell behind; don't burst
-    except KeyboardInterrupt:
-        pass
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        # Ctrl-C: under asyncio.run (3.11+) it arrives as a cancellation.
+        print("\ninterrupted", flush=True)
     finally:
-        elapsed = time.monotonic() - start
         try:
             await device.disconnect()
         except Exception:  # noqa: BLE001
             pass
         if fh:
             fh.close()
-
-    def q(xs, p):
-        xs = sorted(xs)
-        return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
-
-    print(
-        f"\n--- {elapsed:.0f}s, {polls} polls at {args.hz} Hz target "
-        f"({polls / elapsed:.2f} achieved), {len(idxs)} req/poll"
-    )
-    print(
-        f"latency ms: p50 {q(latencies, .5):.0f}  p95 {q(latencies, .95):.0f}  "
-        f"max {max(latencies, default=float('nan')):.0f}"
-    )
-    print(f"errors {errors}, reconnects {reconnects}")
-    for m in error_log[:20]:
-        print("  ", m)
-    for i in idxs:
-        g = change_gaps[i]
-        if g:
-            print(
-                f"outlet {i}: {len(g) + 1} distinct readings; gap between changes "
-                f"s: median {statistics.median(g):.2f}  p10 {q(g, .1):.2f}  "
-                f"p90 {q(g, .9):.2f}  max {max(g):.2f}; last {last[i]}"
-            )
-        else:
-            print(f"outlet {i}: no changes seen; last {last[i]}")
+        report()  # whatever ended the run, print what it measured
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass  # the summary is already printed
