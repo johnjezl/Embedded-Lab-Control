@@ -13,6 +13,7 @@ load) on that outlet.
 from typing import TYPE_CHECKING, Any
 
 from labctl.core import timeutil
+from labctl.extras import BrokenExtraError, MissingExtraError
 from labctl.power.base import (
     MeteringNotSupportedError,
     PowerController,
@@ -29,6 +30,29 @@ class NoPowerPlugError(ValueError):
     """The SBC has no power plug assigned."""
 
 
+def error_code(exc: BaseException) -> tuple[str, int]:
+    """The error code and HTTP status for a failed reading, the same on
+    every surface (MCP ``error``, REST ``code``, CLI ``--json``).
+
+    - ``no_power_plug`` (400): the board has no plug.
+    - ``not_metering`` (409): labctl can't read this plug type, or the
+      device has no energy meter.
+    - ``missing_extra`` (500): the plug's library isn't installed, or is
+      broken (the ``[kasa]`` extra); a server fault, not the plug's.
+    - ``read_failed`` (502): the plug didn't answer, or refused.
+    - ``internal_error`` (500): anything else.
+    """
+    if isinstance(exc, NoPowerPlugError):
+        return "no_power_plug", 400
+    if isinstance(exc, MeteringNotSupportedError):
+        return "not_metering", 409
+    if isinstance(exc, (MissingExtraError, BrokenExtraError)):
+        return "missing_extra", 500
+    if isinstance(exc, (RuntimeError, ValueError)):
+        return "read_failed", 502
+    return "internal_error", 500
+
+
 def read_sbc_power(manager: "ResourceManager", sbc: "SBC") -> dict[str, Any]:
     """Read the power at ``sbc``'s plug outlet now.
 
@@ -36,15 +60,22 @@ def read_sbc_power(manager: "ResourceManager", sbc: "SBC") -> dict[str, Any]:
 
     Raises:
         NoPowerPlugError: the SBC has no power plug.
-        MeteringNotSupportedError: labctl can't meter this plug type, or the
-            device has no energy meter.
-        ValueError: the plug type isn't supported at all.
+        MeteringNotSupportedError: labctl can't meter this plug type (or
+            doesn't know it), or the device has no energy meter.
+        MissingExtraError, BrokenExtraError: the plug's library is missing.
         RuntimeError: the read failed.
+
+    :func:`error_code` gives each its code.
     """
     plug = sbc.power_plug
     if plug is None:
         raise NoPowerPlugError(f"No power plug assigned to '{sbc.name}'")
-    controller = PowerController.from_plug(plug)
+    try:
+        controller = PowerController.from_plug(plug)
+    except ValueError as e:  # a plug type labctl doesn't know at all
+        raise MeteringNotSupportedError(
+            f"labctl can't read power from the plug of '{sbc.name}': {e}"
+        ) from e
     if not isinstance(controller, PowerMeter):
         raise MeteringNotSupportedError(
             f"labctl can't read power from {plug.plug_type.value} plugs, "

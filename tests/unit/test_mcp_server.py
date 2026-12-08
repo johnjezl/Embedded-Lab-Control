@@ -7802,3 +7802,52 @@ class TestMcpPowerRead:
         assert ann.read_only_hint is True
         assert ann.destructive_hint is False
         assert ann.open_world_hint is True
+
+    def test_unknown_plug_type(self, mock_manager):
+        from labctl.mcp_server import power_read
+
+        with patch(
+            "labctl.power.base.PowerController.from_plug",
+            side_effect=ValueError("Unsupported plug type: zigbee"),
+        ):
+            data = json.loads(power_read(sbc_name="test-sbc-1"))
+
+        assert data["error"] == "not_metering"
+        assert "zigbee" in data["message"]
+
+    def test_missing_extra(self, mock_manager):
+        from labctl.extras import MissingExtraError
+
+        data, _ = self._read(plug=_MeteringPlug(error=MissingExtraError("kasa")))
+
+        assert data["error"] == "missing_extra"
+        assert "kasa" in data["message"]
+
+    def test_unexpected_failure_is_structured(self, mock_manager):
+        data, _ = self._read(plug=_MeteringPlug(error=KeyError("system")))
+
+        assert data["error"] == "internal_error"
+
+
+class TestPowerReadingErrorCodes:
+    """labctl.power.metering.error_code: one mapping for every surface."""
+
+    @pytest.mark.parametrize(
+        "make_error, expected",
+        [
+            (lambda m: m.NoPowerPlugError("x"), ("no_power_plug", 400)),
+            (lambda m: m.MeteringNotSupportedError("x"), ("not_metering", 409)),
+            (lambda m: m.MissingExtraError("kasa"), ("missing_extra", 500)),
+            (
+                lambda m: m.BrokenExtraError("kasa", ImportError("x")),
+                ("missing_extra", 500),
+            ),
+            (lambda m: RuntimeError("x"), ("read_failed", 502)),
+            (lambda m: ValueError("x"), ("read_failed", 502)),
+            (lambda m: KeyError("x"), ("internal_error", 500)),
+        ],
+    )
+    def test_codes(self, make_error, expected):
+        from labctl.power import metering
+
+        assert metering.error_code(make_error(metering)) == expected

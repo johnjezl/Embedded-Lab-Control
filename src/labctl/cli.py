@@ -4264,27 +4264,36 @@ def power_read_cmd(ctx: click.Context, sbc_name: str, json_out: bool) -> None:
     Measured at the wall: it includes the power supply's loss and anything
     else on the same outlet. Needs a plug with an energy meter (a Kasa
     HS300 outlet, say).
+
+    With --json, an error is JSON on stdout too (``error`` is the code, as
+    MCP power_read gives it), and the exit status is 1.
     """
-    from labctl.power import MeteringNotSupportedError
-    from labctl.power.metering import NoPowerPlugError, read_sbc_power
+    from labctl.power.metering import error_code, read_sbc_power
+
+    def fail(code: str, message: str, hint: str | None = None) -> None:
+        if json_out:
+            payload = {"error": code, "sbc_name": sbc_name, "message": message}
+            click.echo(json.dumps(payload, indent=2))
+        else:
+            click.echo(f"Error: {message}", err=True)
+            if hint:
+                click.echo(hint, err=True)
+        sys.exit(1)
 
     manager = _get_manager(ctx)
     sbc = manager.get_sbc_by_name(sbc_name)
     if not sbc:
-        click.echo(f"Error: SBC '{sbc_name}' not found", err=True)
-        sys.exit(1)
+        fail("sbc_not_found", f"SBC '{sbc_name}' not found")
     try:
         reading = read_sbc_power(manager, sbc)
-    except NoPowerPlugError as e:
-        click.echo(f"Error: {e}", err=True)
-        click.echo("Use 'labctl plug assign' to assign a power plug first.")
-        sys.exit(1)
-    except MeteringNotSupportedError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except (RuntimeError, ValueError) as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
+    except Exception as e:  # every failure is reported, by its code
+        code = error_code(e)[0]
+        hint = (
+            "Use 'labctl plug assign' to assign a power plug first."
+            if code == "no_power_plug"
+            else None
+        )
+        fail(code, str(e), hint)
 
     if json_out:
         click.echo(json.dumps(reading, indent=2))

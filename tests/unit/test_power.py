@@ -1367,3 +1367,163 @@ class TestKasaReadPower:
 
         assert not isinstance(TasmotaController("192.168.1.1"), PowerMeter)
         assert not isinstance(ShellyController("192.168.1.1"), PowerMeter)
+
+
+class TestKasaReadPowerRequests:
+    """read_power asks only for what it needs (#102 review): on a strip, a
+    full update would cost one request per outlet plus usage statistics."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_caches(self):
+        from labctl.power import kasa as kasa_module
+
+        kasa_module._clear_kasa_caches()
+        yield
+        kasa_module._clear_kasa_caches()
+        for p in getattr(self, "_patches", []):
+            p.stop()
+
+    def _controller(self, fixture, plug_index=1, device=None):
+        from unittest.mock import AsyncMock
+
+        from kasa.iot import IotPlug
+
+        from labctl.power.kasa import KasaController
+
+        protocol = _FakeKasaIotProtocol(fixture)
+        discovered = device or IotPlug("192.168.1.100", protocol=protocol)
+        controller = KasaController("192.168.1.100", plug_index=plug_index)
+        self._patches = [
+            patch(
+                "kasa.Discover.discover_single",
+                new_callable=AsyncMock,
+                return_value=discovered,
+            ),
+            patch.object(controller, "_load_credentials", return_value=None),
+            patch("labctl.power.kasa.time.sleep"),
+        ]
+        self._discover = self._patches[0].start()
+        for p in self._patches[1:]:
+            p.start()
+        return controller, protocol
+
+    def test_strip_outlet_costs_two_requests(self):
+        fixture = TestKasaReadPower._fixture()
+        controller, protocol = self._controller(fixture, plug_index=3)
+
+        reading = controller.read_power()
+
+        assert reading.watts == 6.023
+        assert len(protocol.requests) == 2
+        sysinfo, realtime = protocol.requests
+        assert set(sysinfo) == {"system"}
+        outlet_3 = sorted(fixture["children"])[2]
+        assert realtime == {
+            "emeter": {"get_realtime": {}},
+            "context": {"child_ids": [outlet_3]},
+        }
+        assert protocol.closed
+
+    def test_outlet_out_of_range(self):
+        controller, protocol = self._controller(
+            TestKasaReadPower._fixture(), plug_index=7
+        )
+
+        with pytest.raises(RuntimeError, match="out of range"):
+            controller.read_power()
+        assert self._discover.await_count == 1  # not retried
+        assert protocol.closed
+
+    @staticmethod
+    def _single_plug(feature="TIM:ENE", relay_state=1):
+        """A single metering plug (KP115-like): no children; the meter and
+        relay state are on the device itself."""
+        return {
+            "children": {},
+            "root": {
+                "system": {
+                    "get_sysinfo": {
+                        "alias": "Plug",
+                        "model": "KP115(US)",
+                        "feature": feature,
+                        "relay_state": relay_state,
+                        "mic_type": "IOT.SMARTPLUGSWITCH",
+                        "mac": "00:00:00:00:00:00",
+                        "deviceId": "0" * 40,
+                        "err_code": 0,
+                    }
+                },
+                "emeter": {
+                    "get_realtime": {
+                        "power_mw": 12500,
+                        "voltage_mv": 120100,
+                        "current_ma": 160,
+                        "total_wh": 9,
+                        "err_code": 0,
+                    }
+                },
+            },
+        }
+
+    def test_single_plug(self):
+        controller, protocol = self._controller(self._single_plug())
+
+        reading = controller.read_power()
+
+        assert (reading.watts, reading.volts, reading.amps) == (12.5, 120.1, 0.16)
+        assert reading.outlet_on is True
+        assert protocol.requests[-1] == {"emeter": {"get_realtime": {}}}
+
+    def test_single_plug_index_above_one(self):
+        controller, _ = self._controller(self._single_plug(), plug_index=2)
+
+        with pytest.raises(RuntimeError, match="reports no outlets"):
+            controller.read_power()
+
+    def test_single_plug_without_a_meter(self):
+        from labctl.power.base import MeteringNotSupportedError
+
+        controller, protocol = self._controller(self._single_plug(feature="TIM"))
+
+        with pytest.raises(MeteringNotSupportedError, match="KP115"):
+            controller.read_power()
+        assert len(protocol.requests) == 1  # the sysinfo only
+
+    def test_meter_refusing_the_read(self):
+        fixture = self._single_plug()
+        fixture["root"]["emeter"]["get_realtime"] = {
+            "err_code": -1,
+            "err_msg": "module not support",
+        }
+        controller, _ = self._controller(fixture)
+
+        with pytest.raises(RuntimeError, match="refused the meter read"):
+            controller.read_power()
+
+    def test_smart_device_reads_its_energy_module(self):
+        """A non-IOT (SMART) device goes through python-kasa's update and
+        Energy module."""
+        from unittest.mock import AsyncMock
+
+        from kasa import Module
+
+        energy = types.SimpleNamespace(
+            current_consumption=4.2, voltage=230.0, current=0.03
+        )
+        device = types.SimpleNamespace(
+            alias="EP25",
+            model="EP25(US)",
+            children=[],
+            modules={Module.Energy: energy},
+            is_on=True,
+            update=AsyncMock(),
+            disconnect=AsyncMock(),
+        )
+        controller, _ = self._controller(self._single_plug(), device=device)
+
+        reading = controller.read_power()
+
+        assert (reading.watts, reading.volts, reading.amps) == (4.2, 230.0, 0.03)
+        assert reading.outlet_on is True
+        device.update.assert_awaited_once()
+        device.disconnect.assert_awaited_once()

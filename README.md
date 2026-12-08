@@ -651,7 +651,7 @@ Key activity and claims endpoints:
 | `/sbcs/<name>` | DELETE | Remove SBC |
 | `/sbcs/<name>/power` | GET | Get power state |
 | `/sbcs/<name>/power` | POST | Control power (see below) |
-| `/sbcs/<name>/power/reading` | GET | Power reading at the plug outlet (as MCP `power_read`; `code` `not_metering` is 409, `read_failed` 502) |
+| `/sbcs/<name>/power/reading` | GET | Power reading at the plug outlet (as MCP `power_read`; `code`: `no_power_plug` 400, `not_metering` 409, `read_failed` 502, `missing_extra` and `internal_error` 500) |
 | `/sbcs/<name>/ports` | POST | Assign a serial port |
 | `/sbcs/<name>/console/info` | GET | Console connection info (TCP port, baud rate, and the proxy *settings* from config: `port_base`, write policy, client limit; not a running proxy's port) |
 | `/sbcs/<name>/history` | GET | Status history |
