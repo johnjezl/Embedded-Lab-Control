@@ -296,6 +296,54 @@ async def _fast_sleep(seconds):
     await _real_sleep(min(seconds, 0.01))
 
 
+class TestGenericSession:
+    """Devices read with read_power() (a connection each): errors keep
+    their meaning (#107 review)."""
+
+    def run_with(self, error):
+        from labctl.power.base import PowerMeter
+
+        class Plug(PowerMeter):
+            def read_power(self):
+                raise error
+
+        poller = fake_poller(interval=0.05)
+        worker = DeviceWorker(
+            poller,
+            Device(
+                key=("shelly", "10.0.0.5"),
+                plug_type="shelly",
+                address="10.0.0.5",
+                outlets={1: Outlet(1, (10,), ("b1",))},
+            ),
+        )
+        with patch("labctl.power.base.get_controller", return_value=Plug()):
+            run_for(worker.run(), 0.3)
+        return worker
+
+    def test_not_metering_is_not_metering(self):
+        worker = self.run_with(MeteringNotSupportedError("no energy module"))
+
+        assert worker.board_states()["b1"] == {
+            "state": "not_metering",
+            "message": "no energy module",
+        }
+        assert worker.scheduler.paused_until[1] > time.monotonic() + 500
+
+    def test_a_missing_library_is_missing_extra(self):
+        from labctl.extras import MissingExtraError
+
+        worker = self.run_with(MissingExtraError("kasa"))
+
+        assert worker.board_states()["b1"]["state"] == "missing_extra"
+
+    def test_a_failed_read_is_this_outlets_error(self):
+        worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
+
+        assert worker.board_states()["b1"]["state"] == "error"
+        assert "after 2 attempts" in worker.board_states()["b1"]["message"]
+
+
 class TestKasaSession:
     """On the recorded HS300: one sysinfo query, then one realtime query
     per reading, over the session opened once."""
@@ -400,7 +448,16 @@ class TestPowerPoller:
                     )["n"]
                     == 3
                 )
-                assert self.wait_for(lambda: poller_status(manager.db)["running"])
+
+                def sampling():
+                    status = poller_status(manager.db)
+                    boards = status.get("status", {}).get("boards", {})
+                    return status["running"] and all(
+                        boards.get(n, {}).get("state") == "sampling"
+                        for n in ("pi-a", "pi-b", "pi-c")
+                    )
+
+                assert self.wait_for(sampling)
                 status = poller_status(manager.db)
             finally:
                 poller.stop()
@@ -468,6 +525,44 @@ class TestPowerPoller:
         row = manager.db.execute_one("SELECT hostname FROM power_poller")
         assert row["hostname"] == "elsewhere"
 
+    def test_stops_sampling_when_another_poller_takes_over(self, manager):
+        """If this poller stalls and another takes the heartbeat row, it
+        stops sampling (and storing) and waits (#107 review)."""
+        from labctl.power import poller as poller_module
+        from labctl.power.samples import write_heartbeat
+
+        config = PowerSamplingConfig(
+            sample_interval_seconds=0.1, strip_queries_per_second=50.0
+        )
+        poller = PowerPoller(manager, config)
+        with (
+            patch.object(DeviceWorker, "_session", self.fake_session()),
+            patch.object(poller_module, "HEARTBEAT_SECONDS", 0.3),
+        ):
+            poller.start()
+            try:
+                assert self.wait_for(
+                    lambda: manager.db.execute_one(
+                        "SELECT COUNT(*) AS n FROM power_samples"
+                    )["n"]
+                    > 0
+                )
+                write_heartbeat(manager.db, timeutil.now(), {})
+                manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+                assert self.wait_for(lambda: poller.refused_by is not None)
+                n = manager.db.execute_one("SELECT COUNT(*) AS n FROM power_samples")[
+                    "n"
+                ]
+                time.sleep(0.5)
+                after = manager.db.execute_one(
+                    "SELECT COUNT(*) AS n FROM power_samples"
+                )["n"]
+            finally:
+                poller.stop()
+        assert after == n  # no longer storing
+        row = manager.db.execute_one("SELECT hostname FROM power_poller")
+        assert row["hostname"] == "elsewhere"  # not cleared on stop
+
     def test_unstored_readings_are_kept_for_the_next_try(self, manager):
         poller = PowerPoller(manager, PowerSamplingConfig())
         outlet = Outlet(3, (1,), ("pi-a",))
@@ -503,6 +598,29 @@ class TestDaemon:
         daemon.start()
 
         poller.start.assert_called_once()
+        poller.stop.assert_called_once()
+
+    def test_the_poller_stops_when_the_daemon_fails(self, monkeypatch):
+        """#107 review: an error after the poller started (a locked
+        database) still stops it, so its heartbeat is cleared."""
+        from labctl.health.alerts import AlertManager
+        from labctl.health.daemon import MonitorDaemon
+
+        poller = MagicMock()
+        manager = MagicMock()
+        manager.list_sbcs.side_effect = RuntimeError("database is locked")
+        daemon = MonitorDaemon(
+            manager, MagicMock(), MagicMock(spec=AlertManager), power_poller=poller
+        )
+        monkeypatch.setattr("labctl.health.daemon.signal.signal", MagicMock())
+        monkeypatch.setattr(
+            "labctl.actuators.runtime.apply_safe_drive_on_startup",
+            MagicMock(return_value={"held": [], "failed": []}),
+        )
+
+        with pytest.raises(RuntimeError, match="locked"):
+            daemon.start()
+
         poller.stop.assert_called_once()
 
     @pytest.mark.parametrize(

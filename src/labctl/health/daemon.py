@@ -302,7 +302,16 @@ class MonitorDaemon:
 
         if self.power_poller is not None:
             self.power_poller.start()
+        try:
+            self._run_loop()
+        finally:
+            # However the loop ends (an error included), the poller stops:
+            # it stores what it holds and clears its heartbeat.
+            if self.power_poller is not None:
+                self.power_poller.stop()
+            logger.info("Monitor daemon stopped")
 
+    def _run_loop(self) -> None:
         # Initialize last known states
         sbcs = self.manager.list_sbcs()
         for sbc in sbcs:
@@ -331,10 +340,6 @@ class MonitorDaemon:
                 logger.error(f"Error during health check: {e}")
                 if self._running:
                     time.sleep(max(self.min_sleep_seconds, self.interval))
-
-        if self.power_poller is not None:
-            self.power_poller.stop()
-        logger.info("Monitor daemon stopped")
 
     def stop(self) -> None:
         """Stop the monitoring daemon."""

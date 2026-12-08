@@ -418,7 +418,8 @@ for 7 days (`retention_days`). To measure a workload:
 `energy_joules` is the energy over the covered part of the window, with
 power taken as changing linearly between readings; `mean_watts` is that
 energy over the covered time. Two readings no more than three baseline
-intervals apart (15 s) cover the time between them; the rest is listed
+intervals apart (15 s; the interval the poller reports in its heartbeat)
+cover the time between them; the rest is listed
 in `gaps`, longest first, and `coverage` is the covered share (1.0: no
 gaps). Readings just outside the window carry its edges, so a window
 between two readings is still covered. A window ending in the future is
@@ -445,7 +446,8 @@ The sysinfo (outlet ids, relay states) is re-read every 10 s, so
 metering devices (Kasa SMART plugs) are read with a connection each
 time, at most once a second. A lost session is reopened after 1 s, then
 2, 4 … up to 60 s. Only one poller samples at a time: a second monitor
-daemon's poller waits until the first one's heartbeat stops.
+daemon's poller waits until the first one's heartbeat stops, and a
+poller that finds its heartbeat taken over stops sampling.
 
 Like `power_read`, `power_samples` skips the hardware lock (D017) and is
 neither claim-gated nor recorded. `power_watch` takes the lock like other
