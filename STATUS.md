@@ -3,11 +3,11 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: device custody Phase 1 (#85, spec #84), after #73
-  session claims and #78. Phase 0, Phase 1 (safety) and P2 are done
-- **Status**: `main` has everything merged through #92 (#90), CI green;
-  0.3.0 published. #73, #76, #78 merged but not deployed. Custody
-  Phase 1 is in a PR from `feat/custody-phase-1` (schema v16). See
+- **Sub-task**: power readings (#94, D017), part 1 of 3. Custody
+  Phase 1 (#85) merged; custody Phase 2 (#86) is paused until #94 is done
+- **Status**: `main` has everything merged through PR #95 (custody
+  Phase 1, schema v16); 0.3.0 published. #73, #76, #78, #85 merged but
+  not deployed. #94 part 1 is in a PR from `feat/power-readings-94`. See
   `docs/IMPLEMENTATION.md`.
 - **Open follow-ups**: #19 (remaining by-path root operations in the
   install/update scripts), #38 (BoardPower refactor: one board-level
@@ -15,6 +15,22 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-08
+- **Branch**: `feat/power-readings-94` (#94 part 1), PR open
+- **Completed**:
+  - HS300 hardware test (2026-12-07, `scripts/power-meter-spike.py`):
+    readings refresh about every 0.32 s, one request per outlet,
+    ~6 requests/s per strip, a persistent session held 6 min at 3 Hz
+    while another outlet was switched 7 times (results on #94)
+  - #94 part 1: `PowerMeter` / `PowerReading` / `MeteringNotSupportedError`,
+    Kasa `read_power`, MCP `power_read`, `labctl power read`,
+    `GET /api/sbcs/<name>/power/reading`
+- **Next**: review and merge part 1; part 2 (per-strip poller, SQLite
+  readings, schema v17, `power_samples`); part 3 (CLI/REST sampling,
+  dashboard); the 30-minute soak
+
+## Previous Session (#85)
 
 - **Date**: 2026-12-07
 - **Branch**: `feat/custody-phase-1` (#85), PR open, not merged

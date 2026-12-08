@@ -242,6 +242,30 @@ def get_power_status(name: str):
         return jsonify({"error": str(e)}), 500
 
 
+@api_bp.route("/sbcs/<name>/power/reading", methods=["GET"])
+def get_power_reading(name: str):
+    """Read the power an SBC draws now, at its plug outlet (#94).
+
+    The same fields as the MCP power_read tool. Errors carry a ``code``:
+    no_power_plug (400), not_metering (409: the plug can't report power),
+    read_failed (502: the plug didn't answer).
+    """
+    from labctl.power import MeteringNotSupportedError
+    from labctl.power.metering import NoPowerPlugError, read_sbc_power
+
+    sbc = g.manager.get_sbc_by_name(name)
+    if not sbc:
+        return jsonify({"error": f"SBC '{name}' not found"}), 404
+    try:
+        return jsonify(read_sbc_power(g.manager, sbc))
+    except NoPowerPlugError as e:
+        return jsonify({"error": str(e), "code": "no_power_plug"}), 400
+    except MeteringNotSupportedError as e:
+        return jsonify({"error": str(e), "code": "not_metering"}), 409
+    except (RuntimeError, ValueError) as e:
+        return jsonify({"error": str(e), "code": "read_failed"}), 502
+
+
 @api_bp.route("/sbcs/<name>/power", methods=["POST"])
 def control_power(name: str):
     """Control power for SBC."""

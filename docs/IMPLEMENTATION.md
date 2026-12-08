@@ -982,6 +982,19 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     acknowledgement
   - ☐ #87 Phase 3: dashboard custody timeline
   - ⏸️ #88 Deferred: post-release health check and serial capture
+- Power readings (#94, D017):
+  - ✅ Part 1: `PowerMeter` interface and `PowerReading`; Kasa meters
+    (HS300 outlets, KP115, EP25) via python-kasa's Energy module; MCP
+    `power_read`, `labctl power read`, `GET /api/sbcs/<name>/power/reading`
+    with `server_time` and `outlet_shared_with`; hardware test script
+    `scripts/power-meter-spike.py`
+  - ☐ Part 2: one poller per strip within its request budget, readings
+    kept in SQLite (schema v17), `power_samples(sbc, since, until)` with
+    time-weighted energy, coverage and stale counts, "no power poller
+    running" error, measurement windows recorded
+  - ☐ Part 3: CLI and REST sampling, dashboard watts column, docs
+  - ☐ 30-minute soak at the chosen poll rate with power cycles on the
+    other outlets
 - ☐ #2 Long calls keep the caller's claim alive (not merged yet):
   `ClaimKeepalive` (`labctl/core/claim_keepalive.py`) heartbeats a claim
   the caller already holds during MCP `boot_test`, `serial_capture`,

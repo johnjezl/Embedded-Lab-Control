@@ -1259,3 +1259,111 @@ class TestKasaCredentials:
                 assert c2._load_credentials() == ("user@example.com", "secret")
 
         assert mock_load.call_count == 1
+
+
+class TestKasaReadPower:
+    """read_power (#94) on the lab's HS300, from its recorded responses."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_caches(self):
+        from labctl.power import kasa as kasa_module
+
+        kasa_module._clear_kasa_caches()
+        yield
+        kasa_module._clear_kasa_caches()
+        for p in getattr(self, "_patches", []):
+            p.stop()
+
+    @staticmethod
+    def _fixture(metering=True):
+        """The HS300 recording, with outlet 3 on and drawing what a booted
+        Pi 5 drew on it (6.023 W, 119.627 V, 82 mA, 2026-12-07)."""
+        fixture = TestKasaStripDiscoveredAsPlug._fixture()
+        outlet_3 = sorted(fixture["children"])[2]
+        fixture["children"][outlet_3]["emeter"]["get_realtime"].update(
+            power_mw=6023, voltage_mv=119627, current_ma=82
+        )
+        sysinfo = fixture["root"]["system"]["get_sysinfo"]
+        sysinfo["children"][2]["state"] = 1
+        if not metering:
+            sysinfo["feature"] = "TIM"  # no ENE: no energy meter
+        return fixture
+
+    def _controller(self, plug_index, fixture):
+        from unittest.mock import AsyncMock
+
+        from kasa.iot import IotPlug
+
+        from labctl.power.kasa import KasaController
+
+        protocol = _FakeKasaIotProtocol(fixture)
+        discovered = IotPlug("192.168.1.100", protocol=protocol)
+        controller = KasaController("192.168.1.100", plug_index=plug_index)
+        self._patches = [
+            patch(
+                "kasa.Discover.discover_single",
+                new_callable=AsyncMock,
+                return_value=discovered,
+            ),
+            patch.object(controller, "_load_credentials", return_value=None),
+            patch("labctl.power.kasa.time.sleep"),
+        ]
+        self._discover = self._patches[0].start()
+        for p in self._patches[1:]:
+            p.start()
+        return controller, protocol
+
+    def test_reads_the_configured_outlet(self):
+        from labctl.core import timeutil
+
+        controller, protocol = self._controller(3, self._fixture())
+        before = timeutil.now()
+
+        reading = controller.read_power()
+
+        assert reading.watts == 6.023
+        assert reading.volts == 119.627
+        assert reading.amps == 0.082
+        assert reading.outlet_on is True
+        assert before <= reading.measured_at <= timeutil.now()
+        assert reading.measured_at.tzinfo is not None
+        assert protocol.closed
+
+    def test_another_outlet_reads_its_own_meter(self):
+        controller, _ = self._controller(2, self._fixture())
+
+        reading = controller.read_power()
+
+        assert reading.watts == 0.0
+        assert reading.volts == 120.381  # outlet 2's own voltage
+        assert reading.outlet_on is False
+
+    def test_sends_no_writes(self):
+        controller, protocol = self._controller(3, self._fixture())
+
+        controller.read_power()
+
+        assert not [r for r in protocol.requests if "set_" in str(r)]
+
+    def test_device_without_a_meter_is_not_retried(self):
+        from labctl.power.base import MeteringNotSupportedError
+
+        controller, protocol = self._controller(3, self._fixture(metering=False))
+
+        with pytest.raises(MeteringNotSupportedError, match="no energy meter"):
+            controller.read_power()
+        # One connection: the retry loop doesn't retry a missing meter.
+        assert self._discover.await_count == 1
+        assert protocol.closed
+
+    def test_is_a_power_meter(self):
+        from labctl.power.base import PowerMeter
+        from labctl.power.kasa import KasaController
+
+        assert isinstance(KasaController("192.168.1.100"), PowerMeter)
+
+    def test_tasmota_and_shelly_are_not_power_meters(self):
+        from labctl.power.base import PowerMeter
+
+        assert not isinstance(TasmotaController("192.168.1.1"), PowerMeter)
+        assert not isinstance(ShellyController("192.168.1.1"), PowerMeter)

@@ -379,7 +379,19 @@ check on its own with `sudo ./scripts/check-sdwire-sudo.sh labctl $USER`.
 | `labctl power off <sbc>` | Turn off |
 | `labctl power cycle <sbc> [--delay N] [--dry-run]` | Off, wait, set pre_power relays, on. The delay is 0–86400 s (negative is an error); the default and minimum are the SBC's `--cycle-delay`, otherwise 3 s, or a larger one of a board sharing its plug outlet (smaller values are raised to it, with a warning naming that board). |
 | `labctl power status <sbc>` | Check power state |
+| `labctl power read <sbc> [--json]` | Watts, volts and amps at the board's plug outlet now (needs a metering plug: a Kasa HS300 outlet, KP115, EP25; see below) |
 | `labctl power-all on/off` | Control all SBCs (claimed boards are skipped) |
+
+**Power readings** (`labctl power read`, MCP `power_read`, `GET
+/sbcs/<name>/power/reading`) come from the plug outlet's energy meter, so
+they measure at the wall: the board, its power supply's loss, and any other
+board on the same outlet (the result lists those as `outlet_shared_with`).
+They run higher than on-board rail sensors such as `tegrastats`. Kasa
+devices with a meter are supported (an HS300 refreshes its readings about
+3 times a second and reads a steady 6 W load within about 1%); other Kasa
+plugs, and Tasmota and Shelly plugs, return a `not_metering` error. Each
+result carries `server_time`, labctl's clock: to time a workload, read it
+just before and just after rather than using another machine's clock.
 
 ### Relays, Bindings and Recovery
 
@@ -639,6 +651,7 @@ Key activity and claims endpoints:
 | `/sbcs/<name>` | DELETE | Remove SBC |
 | `/sbcs/<name>/power` | GET | Get power state |
 | `/sbcs/<name>/power` | POST | Control power (see below) |
+| `/sbcs/<name>/power/reading` | GET | Power reading at the plug outlet (as MCP `power_read`; `code` `not_metering` is 409, `read_failed` 502) |
 | `/sbcs/<name>/ports` | POST | Assign a serial port |
 | `/sbcs/<name>/console/info` | GET | Console connection info (TCP port, baud rate, and the proxy *settings* from config: `port_base`, write policy, client limit; not a running proxy's port) |
 | `/sbcs/<name>/history` | GET | Status history |
@@ -686,7 +699,7 @@ pip install -e ".[mcp]"
 `lab://status`, `lab://claims`, `lab://claims/{name}`, `lab://claims/history/{name}`,
 `lab://claims/metrics`, `lab://activity/recent`, `lab://activity/{name}`
 
-**Tools** (actions): `power_on`, `power_off`, `power_cycle`, `run_health_check`,
+**Tools** (actions): `power_on`, `power_off`, `power_cycle`, `power_read`, `run_health_check`,
 `add_sbc`, `remove_sbc`, `update_sbc`, `assign_serial_port`, `assign_power_plug`,
 `set_network_address`, `sdwire_to_dut`, `sdwire_to_host`, `sdwire_update`,
 `flash_image`, `serial_capture`, `serial_send`, `boot_test`, `list_images`,

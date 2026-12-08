@@ -4254,6 +4254,59 @@ def power_status_cmd(ctx: click.Context, sbc_name: str) -> None:
     click.echo(f"State:  {state.value.upper()}")
 
 
+@power_group.command("read")
+@click.argument("sbc_name")
+@click.option("--json", "json_out", is_flag=True, help="Print the reading as JSON")
+@click.pass_context
+def power_read_cmd(ctx: click.Context, sbc_name: str, json_out: bool) -> None:
+    """Read the power an SBC draws now, at its plug outlet.
+
+    Measured at the wall: it includes the power supply's loss and anything
+    else on the same outlet. Needs a plug with an energy meter (a Kasa
+    HS300 outlet, say).
+    """
+    from labctl.power import MeteringNotSupportedError
+    from labctl.power.metering import NoPowerPlugError, read_sbc_power
+
+    manager = _get_manager(ctx)
+    sbc = manager.get_sbc_by_name(sbc_name)
+    if not sbc:
+        click.echo(f"Error: SBC '{sbc_name}' not found", err=True)
+        sys.exit(1)
+    try:
+        reading = read_sbc_power(manager, sbc)
+    except NoPowerPlugError as e:
+        click.echo(f"Error: {e}", err=True)
+        click.echo("Use 'labctl plug assign' to assign a power plug first.")
+        sys.exit(1)
+    except MeteringNotSupportedError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    except (RuntimeError, ValueError) as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    if json_out:
+        click.echo(json.dumps(reading, indent=2))
+        return
+    plug = reading["plug"]
+    where = f"{plug['type']} @ {plug['address']}"
+    if plug["index"] > 1:
+        where += f" [{plug['index']}]"
+    outlet = {True: "ON", False: "OFF", None: "unknown"}[reading["outlet_on"]]
+    click.echo(f"SBC:    {sbc_name}")
+    click.echo(f"Plug:   {where} (outlet {outlet})")
+    click.echo(f"Power:  {reading['watts']:.3f} W")
+    if reading["volts"] is not None:
+        click.echo(f"Volts:  {reading['volts']:.3f} V")
+    if reading["amps"] is not None:
+        click.echo(f"Amps:   {reading['amps']:.3f} A")
+    click.echo(f"At:     {timeutil.local(timeutil.from_db(reading['measured_at']))}")
+    if reading.get("outlet_shared_with"):
+        others = ", ".join(reading["outlet_shared_with"])
+        click.echo(f"Note:   the outlet also feeds {others}; they're included")
+
+
 @main.command("power-all")
 @override_claim_option
 @click.argument("action", type=click.Choice(["on", "off"]))

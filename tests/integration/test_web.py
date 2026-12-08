@@ -1000,3 +1000,104 @@ class TestSettingsStatusRetention:
         assert shown in row
         if days == 0:
             assert "0 days" not in row
+
+
+class _FakeMeteringPlug:
+    """A metering controller with one fixed reading (or ``error``)."""
+
+    def __init__(self, error=None):
+        from datetime import datetime, timezone
+
+        from labctl.power.base import PowerReading
+
+        self.error = error
+        self.reading = PowerReading(
+            watts=6.023,
+            volts=119.627,
+            amps=0.082,
+            measured_at=datetime(2026, 12, 7, 6, 30, tzinfo=timezone.utc),
+            outlet_on=True,
+        )
+
+    def read_power(self):
+        if self.error is not None:
+            raise self.error
+        return self.reading
+
+
+def _register_fake_metering_plug():
+    from labctl.power.base import PowerMeter
+
+    PowerMeter.register(_FakeMeteringPlug)
+
+
+_register_fake_metering_plug()
+
+
+class TestPowerReadingEndpoint:
+    """GET /api/sbcs/<name>/power/reading (#94)."""
+
+    def _get(self, client, plug, name="test-pi"):
+        with patch("labctl.power.base.PowerController.from_plug", return_value=plug):
+            response = client.get(f"/api/sbcs/{name}/power/reading")
+        return response, json.loads(response.data)
+
+    def _with_plug(self, manager, sbc):
+        manager.assign_power_plug(
+            sbc.id, plug_type=PlugType.KASA, address="192.168.4.140", plug_index=3
+        )
+
+    def test_returns_the_reading(self, client, manager, sample_sbc):
+        self._with_plug(manager, sample_sbc)
+
+        response, data = self._get(client, _FakeMeteringPlug())
+
+        assert response.status_code == 200
+        assert data["watts"] == 6.023
+        assert data["volts"] == 119.627
+        assert data["amps"] == 0.082
+        assert data["measured_at"] == "2026-12-07T06:30:00.000000Z"
+        assert data["server_time"].endswith("Z")
+        assert data["plug"] == {"type": "kasa", "address": "192.168.4.140", "index": 3}
+
+    def test_unknown_board(self, client):
+        response, _ = self._get(client, _FakeMeteringPlug(), name="nope")
+
+        assert response.status_code == 404
+
+    def test_board_without_a_plug(self, client, sample_sbc):
+        response, data = self._get(client, _FakeMeteringPlug())
+
+        assert response.status_code == 400
+        assert data["code"] == "no_power_plug"
+
+    def test_plug_without_a_meter(self, client, manager, sample_sbc):
+        from labctl.power.base import MeteringNotSupportedError
+
+        self._with_plug(manager, sample_sbc)
+        plug = _FakeMeteringPlug(error=MeteringNotSupportedError("no energy meter"))
+
+        response, data = self._get(client, plug)
+
+        assert response.status_code == 409
+        assert data["code"] == "not_metering"
+        assert "no energy meter" in data["error"]
+
+    def test_plug_type_without_metering(self, client, manager, sample_sbc):
+        from labctl.power.tasmota import TasmotaController
+
+        self._with_plug(manager, sample_sbc)
+
+        response, data = self._get(client, TasmotaController("192.168.4.140"))
+
+        assert response.status_code == 409
+        assert data["code"] == "not_metering"
+
+    def test_read_failure(self, client, manager, sample_sbc):
+        self._with_plug(manager, sample_sbc)
+        plug = _FakeMeteringPlug(error=RuntimeError("no answer after 3 attempts"))
+
+        response, data = self._get(client, plug)
+
+        assert response.status_code == 502
+        assert data["code"] == "read_failed"

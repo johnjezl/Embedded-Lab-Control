@@ -30,9 +30,16 @@ import zoneinfo
 from datetime import timezone
 from functools import lru_cache, wraps
 
+from labctl.core import timeutil
 from labctl.core.config import load_config
 from labctl.extras import DIST_NAME, BrokenExtraError, MissingExtraError, is_missing
-from labctl.power.base import PowerController, PowerState
+from labctl.power.base import (
+    MeteringNotSupportedError,
+    PowerController,
+    PowerMeter,
+    PowerReading,
+    PowerState,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -281,7 +288,7 @@ def _missing_zone_message(action: str, address: str, error: Exception) -> str:
     )
 
 
-class KasaController(PowerController):
+class KasaController(PowerController, PowerMeter):
     """
     Power controller for TP-Link Kasa devices.
 
@@ -294,6 +301,10 @@ class KasaController(PowerController):
     Newer Kasa devices using the KLAP protocol require TP-Link cloud
     account credentials. Configure these in config.yaml under the
     'kasa' section.
+
+    Devices with an energy meter (HS300 outlets, KP115, EP25, ...) also
+    report power (read_power, #94); the others raise
+    MeteringNotSupportedError.
     """
 
     def _load_credentials(self):
@@ -596,3 +607,52 @@ class KasaController(PowerController):
         if is_on is None:
             return PowerState.UNKNOWN
         return PowerState.ON if is_on else PowerState.OFF
+
+    def read_power(self) -> PowerReading:
+        """Read the outlet's energy meter: one connection, as a switch is.
+
+        The device's update (part of connecting) already fetches each
+        metering outlet's realtime reading, so this sends no extra query.
+        The reading is the meter's latest (an HS300 refreshes about every
+        0.3 s); ``measured_at`` is when the read completed, within the
+        connection's time (about a second) of when the meter answered.
+
+        Raises:
+            MeteringNotSupportedError: the device has no energy meter.
+            RuntimeError: the read failed (after the usual retries).
+        """
+        logger.debug("Kasa read_power: %s[%d]", self.address, self.plug_index)
+
+        async def _read(device, target):
+            from kasa import Module
+
+            energy = target.modules.get(Module.Energy)
+            if energy is None:
+                raise MeteringNotSupportedError(
+                    f"The Kasa device at {self.address} ({device.model}) "
+                    "has no energy meter, so this outlet can't be metered"
+                )
+            received = timeutil.now()
+            watts = energy.current_consumption
+            if watts is None:
+                raise RuntimeError(
+                    f"The Kasa device at {self.address} [{self.plug_index}] "
+                    "returned no power reading"
+                )
+            return PowerReading(
+                watts=round(float(watts), 3),
+                volts=_rounded(energy.voltage),
+                amps=_rounded(energy.current),
+                measured_at=received,
+                outlet_on=bool(target.is_on),
+            )
+
+        # Serialized with switching and state reads on the same host, so a
+        # read never adds a concurrent handshake to the strip.
+        with _get_host_lock(self.address):
+            return self._run(_read, "read_power")
+
+
+def _rounded(value) -> float | None:
+    """A meter value to 3 decimals (mV, mA), or None when not reported."""
+    return None if value is None else round(float(value), 3)

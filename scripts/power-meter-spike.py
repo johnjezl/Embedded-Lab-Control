@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Hardware spike for #94: how does a Kasa HS300 behave under continuous
+energy polling over one persistent connection?
+
+Answers, before the poller is designed:
+  * how often each outlet's realtime reading actually changes (refresh rate);
+  * what one poll costs (request latency, requests per poll);
+  * whether one request can return several outlets' readings;
+  * whether the persistent KLAP session stays up (errors, reconnects).
+
+It connects the way labctl does (KasaController._discover_and_update, so
+the same credentials and KLAP handling), then polls ``emeter.get_realtime``
+for the chosen outlets with a raw query per outlet, bypassing
+python-kasa's ``update()`` (which sends one request per child plus the
+parent's own, and the usage-stat queries).
+
+It only reads. Power switching to test coexistence is done separately,
+through labctl, while this runs.
+
+Usage (with labctl's environment, e.g. the service venv):
+    /opt/labctl/venv/bin/python scripts/power-meter-spike.py \\
+        192.168.4.140 --outlets 3,6 --hz 2 --seconds 300 --csv out.csv
+"""
+
+import argparse
+import asyncio
+import csv
+import statistics
+import sys
+import time
+from datetime import datetime, timezone
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("address", help="strip IP address")
+    p.add_argument(
+        "--outlets", default="all", help="1-based outlet indexes, e.g. 3,6 (or all)"
+    )
+    p.add_argument("--hz", type=float, default=2.0, help="polls per second")
+    p.add_argument("--seconds", type=float, default=120.0, help="run length")
+    p.add_argument("--csv", help="write every reading here")
+    return p.parse_args()
+
+
+async def connect(address):
+    from labctl.power.kasa import KasaController
+
+    ctl = KasaController(address, 1, timeout=10.0)
+    return await ctl._discover_and_update()
+
+
+def realtime_request(child_id):
+    return {"context": {"child_ids": [child_id]}, "emeter": {"get_realtime": {}}}
+
+
+def unwrap(resp):
+    rt = resp.get("emeter", {}).get("get_realtime", resp)
+    return rt
+
+
+async def probe_batched(device, child_ids):
+    """Can one request carry several child_ids? Report what comes back."""
+    req = {"context": {"child_ids": child_ids}, "emeter": {"get_realtime": {}}}
+    try:
+        resp = await device.protocol.query(req)
+        return f"ok: {resp}"
+    except Exception as e:  # noqa: BLE001 - spike: report anything
+        return f"error: {type(e).__name__}: {e}"
+
+
+async def main():
+    args = parse_args()
+    device = await connect(args.address)
+    children = device.sys_info.get("children", [])
+    if not children:
+        sys.exit(f"{args.address} reports no child outlets")
+    if args.outlets == "all":
+        idxs = list(range(1, len(children) + 1))
+    else:
+        idxs = [int(x) for x in args.outlets.split(",")]
+    targets = {i: children[i - 1]["id"] for i in idxs}
+    print(f"strip {device.alias} ({device.model}), outlets {idxs}", flush=True)
+    for i in idxs:
+        c = children[i - 1]
+        print(f"  outlet {i}: {c.get('alias')} state={c.get('state')}", flush=True)
+
+    ids = list(targets.values())
+    if len(ids) > 1:
+        print("batched probe:", await probe_batched(device, ids[:2]), flush=True)
+
+    writer = None
+    fh = None
+    if args.csv:
+        fh = open(args.csv, "w", newline="")
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "wall_utc",
+                "mono",
+                "outlet",
+                "latency_ms",
+                "power_mw",
+                "voltage_mv",
+                "current_ma",
+                "total_wh",
+                "changed",
+            ]
+        )
+
+    period = 1.0 / args.hz
+    last = {i: None for i in idxs}
+    last_change = {i: None for i in idxs}
+    change_gaps = {i: [] for i in idxs}
+    latencies = []
+    polls = errors = reconnects = 0
+    error_log = []
+    start = time.monotonic()
+    next_tick = start
+
+    try:
+        while time.monotonic() - start < args.seconds:
+            next_tick += period
+            for i, cid in targets.items():
+                t0 = time.monotonic()
+                try:
+                    rt = unwrap(await device.protocol.query(realtime_request(cid)))
+                except Exception as e:  # noqa: BLE001
+                    errors += 1
+                    msg = (
+                        f"{datetime.now(timezone.utc).isoformat()} outlet {i}: "
+                        f"{type(e).__name__}: {e}"
+                    )
+                    error_log.append(msg)
+                    print("ERROR", msg, flush=True)
+                    try:
+                        await device.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    await asyncio.sleep(1)
+                    device = await connect(args.address)
+                    reconnects += 1
+                    print("reconnected", flush=True)
+                    continue
+                lat = (time.monotonic() - t0) * 1000
+                latencies.append(lat)
+                key = (rt.get("power_mw"), rt.get("voltage_mv"), rt.get("current_ma"))
+                changed = key != last[i]
+                if changed:
+                    if last_change[i] is not None:
+                        change_gaps[i].append(t0 - last_change[i])
+                    last_change[i] = t0
+                    last[i] = key
+                if writer:
+                    writer.writerow(
+                        [
+                            datetime.now(timezone.utc).isoformat(),
+                            f"{t0:.3f}",
+                            i,
+                            f"{lat:.1f}",
+                            *key,
+                            rt.get("total_wh"),
+                            int(changed),
+                        ]
+                    )
+            polls += 1
+            delay = next_tick - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                next_tick = time.monotonic()  # fell behind; don't burst
+    except KeyboardInterrupt:
+        pass
+    finally:
+        elapsed = time.monotonic() - start
+        try:
+            await device.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        if fh:
+            fh.close()
+
+    def q(xs, p):
+        xs = sorted(xs)
+        return xs[min(len(xs) - 1, int(p * len(xs)))] if xs else float("nan")
+
+    print(
+        f"\n--- {elapsed:.0f}s, {polls} polls at {args.hz} Hz target "
+        f"({polls / elapsed:.2f} achieved), {len(idxs)} req/poll"
+    )
+    print(
+        f"latency ms: p50 {q(latencies, .5):.0f}  p95 {q(latencies, .95):.0f}  "
+        f"max {max(latencies, default=float('nan')):.0f}"
+    )
+    print(f"errors {errors}, reconnects {reconnects}")
+    for m in error_log[:20]:
+        print("  ", m)
+    for i in idxs:
+        g = change_gaps[i]
+        if g:
+            print(
+                f"outlet {i}: {len(g) + 1} distinct readings; gap between changes "
+                f"s: median {statistics.median(g):.2f}  p10 {q(g, .1):.2f}  "
+                f"p90 {q(g, .9):.2f}  max {max(g):.2f}; last {last[i]}"
+            )
+        else:
+            print(f"outlet {i}: no changes seen; last {last[i]}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

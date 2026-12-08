@@ -3430,3 +3430,84 @@ class TestCliAuditContextScoped:
         )
         assert row["actor"] == "daemon:monitor"
         assert audit.current_actor() == "internal"
+
+
+class TestPowerReadCommand:
+    """`labctl power read` (#94)."""
+
+    READING = {
+        "sbc_name": "pi",
+        "watts": 6.023,
+        "volts": 119.627,
+        "amps": 0.082,
+        "outlet_on": True,
+        "measured_at": "2026-12-07T06:30:00.000000Z",
+        "server_time": "2026-12-07T06:30:00.100000Z",
+        "plug": {"type": "kasa", "address": "192.168.4.140", "index": 3},
+    }
+
+    def _invoke(self, runner, args, *, reading=None, error=None):
+        manager = MagicMock()
+        manager.get_sbc_by_name.side_effect = lambda name: (
+            SimpleNamespace(name=name) if name == "pi" else None
+        )
+        read = MagicMock(return_value=reading or dict(self.READING))
+        if error is not None:
+            read.side_effect = error
+        with patch("labctl.cli._get_manager", return_value=manager):
+            with patch("labctl.power.metering.read_sbc_power", read):
+                return runner.invoke(main, ["power", "read", *args]), read
+
+    def test_prints_the_reading(self, runner):
+        result, read = self._invoke(runner, ["pi"])
+
+        assert result.exit_code == 0, result.output
+        assert read.call_count == 1
+        assert "Power:  6.023 W" in result.output
+        assert "Volts:  119.627 V" in result.output
+        assert "Amps:   0.082 A" in result.output
+        assert "kasa @ 192.168.4.140 [3] (outlet ON)" in result.output
+
+    def test_json(self, runner):
+        result, _ = self._invoke(runner, ["pi", "--json"])
+
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.output) == self.READING
+
+    def test_names_boards_sharing_the_outlet(self, runner):
+        reading = dict(self.READING, outlet_shared_with=["pi-b"])
+        result, _ = self._invoke(runner, ["pi"], reading=reading)
+
+        assert "also feeds pi-b" in result.output
+
+    def test_unknown_board(self, runner):
+        result, read = self._invoke(runner, ["nope"])
+
+        assert result.exit_code == 1
+        assert "not found" in result.output
+        assert read.call_count == 0
+
+    def test_plug_without_a_meter(self, runner):
+        from labctl.power import MeteringNotSupportedError
+
+        error = MeteringNotSupportedError("The Kasa device has no energy meter")
+        result, _ = self._invoke(runner, ["pi"], error=error)
+
+        assert result.exit_code == 1
+        assert "has no energy meter" in result.output
+
+    def test_board_without_a_plug(self, runner):
+        from labctl.power.metering import NoPowerPlugError
+
+        error = NoPowerPlugError("No power plug assigned to 'pi'")
+        result, _ = self._invoke(runner, ["pi"], error=error)
+
+        assert result.exit_code == 1
+        assert "No power plug" in result.output
+
+    def test_read_failure(self, runner):
+        error = RuntimeError("Kasa read_power failed after 3 attempts")
+        result, _ = self._invoke(runner, ["pi"], error=error)
+
+        assert result.exit_code == 1
+        assert "after 3 attempts" in result.output

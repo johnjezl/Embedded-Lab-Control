@@ -18,6 +18,15 @@ agents.
 
 ### Added
 
+- Power readings, part 1 (#94): MCP `power_read(sbc_name)`, `labctl
+  power read <sbc> [--json]` and `GET /api/sbcs/<name>/power/reading`
+  return the watts, volts and amps at a board's plug outlet now, with
+  `outlet_on`, `measured_at`, `server_time` (labctl's clock, for
+  bracketing a workload) and `outlet_shared_with`. Kasa devices with an
+  energy meter (HS300 outlets, KP115, EP25) are supported through a new
+  optional `PowerMeter` interface; other plugs report `not_metering`.
+  Read-only: never refused for a claim, no activity recorded. Windowed
+  sampling and the dashboard column follow in later parts.
 - Session claims (#73): MCP `claim_sbc(..., hold="session")` keeps a
   claim for as long as the MCP session lasts, however far apart its calls
   are. Over stdio the server heartbeats it every 30 s and releases it when

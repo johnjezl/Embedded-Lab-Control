@@ -313,3 +313,16 @@ _Template for new decisions:_
 - **Decision**: <What was chosen>
 - **Rationale**: <Why this option was selected>
 ```
+
+## D017: Power readings: an optional metering interface, read at the wall, timed by labctl's clock
+
+- **Date**: 2026-12-08
+- **Context**: #94. SLM-OS benchmarks need power per OS on the same board (tokens per joule), and only the wall can be measured the same way whatever OS runs. The lab's boards are on a Kasa HS300 with per-outlet meters. A hardware test on 2026-12-07 measured it: readings refresh about every 0.32 s; one request reads one outlet (a request naming several `child_ids` answers for the first only); a request takes 110–160 ms and the strip serves about 6 requests a second in all; one persistent KLAP session polled at 3 Hz for 6 minutes with no errors while another outlet was switched 7 times.
+- **Decisions**:
+  1. **Metering is an optional interface** (`PowerMeter`, beside `PowerController`), not a method every controller must stub. Tools check `isinstance`; a controller that opts in may still meet a device without a meter and raises `MeteringNotSupportedError` (a `RuntimeError`, so the retry loops re-raise it at once). Adding a backend changes no tool signature.
+  2. **Detected, not configured.** Whether a plug meters is asked of the device (python-kasa's Energy module), not stored as a per-board flag that could go stale.
+  3. **One response shape on every surface** (`labctl.power.metering.read_sbc_power`): MCP `power_read`, CLI `power read`, REST `GET /sbcs/<name>/power/reading`.
+  4. **labctl's clock brackets windows.** Every reading carries `server_time`; agents bracket a workload with it rather than their own clock, which may be another machine's.
+  5. **Reads are not claim-gated and not audited.** They change nothing; a measurement window (part 2) will be recorded, off custody's state-changing allowlist so it never marks a board as touched.
+  6. **Part 1 reads on demand** (one connection per read, under the per-host lock, like a switch). Windowed sampling (part 2) will use one long-lived connection per strip with a request budget shared by every outlet and by switching, querying `get_realtime` per outlet directly rather than through python-kasa's `update()` (1 + N requests plus usage statistics), and keeping readings in SQLite so a window survives a restart.
+- **Rejected**: a per-board "meters power" flag (detected instead); the HS300's cumulative energy counter (whole watt-hours, too coarse); polling every outlet continuously (the strip's request budget can't afford it alongside switching).

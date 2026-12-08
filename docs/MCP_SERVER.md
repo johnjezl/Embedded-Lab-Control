@@ -348,6 +348,38 @@ switched too, and a claim someone else holds on one of them refuses the
 call. `power_on` and `power_cycle` also check and set those boards'
 `pre_power` relays.
 
+### Power Readings
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `power_read` | `sbc_name` | Read-only. One reading from the board's plug outlet meter: `watts`, `volts`, `amps`, `outlet_on`, `measured_at`, `server_time`, `plug` (`type`, `address`, `index`), and `outlet_shared_with` when other boards share the outlet |
+
+`power_read` never refuses for a claim (it keeps your own claim alive and
+carries its claim notices, like any call on the board) and records no
+activity. Errors are JSON with `error`: `sbc_not_found`, `no_power_plug`,
+`not_metering` (labctl can't read this plug type, or the device has no
+energy meter) or `read_failed`.
+
+What the numbers mean:
+
+- **At the wall.** The outlet's meter sees the board, its power supply and
+  that supply's loss, plus any other board on the outlet. Expect more than
+  an on-board rail sensor (`tegrastats` on a Jetson) reports, and compare
+  the two as a ratio, not for equality.
+- **Watts is real power.** With the supply's power factor, `volts × amps`
+  is not `watts`; use `watts`.
+- **Kasa HS300.** Readings refresh about 3 times a second (measured
+  2026-12-07); a steady 6 W load read within about ±0.07 W. Loads under a
+  few watts are noisier. The strip's cumulative energy counter is whole
+  watt-hours, too coarse for benchmarks, and isn't reported.
+- **Clock.** `measured_at` and `server_time` are labctl's clock. To bracket
+  a workload, call `power_read` just before it and just after it and use
+  those `server_time` values, not your own machine's clock, which may
+  differ from labctl's.
+
+Each `power_read` connects to the plug once, as a switch does. Sampling
+over a window (`power_samples`, with energy in joules) is planned (#94).
+
 ### Health Monitoring
 
 | Tool | Parameters | Description |

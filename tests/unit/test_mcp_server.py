@@ -3811,10 +3811,10 @@ class TestMcpSdkRegistration:
         return anyio.run(coro_fn, *args)
 
     def test_counts_unchanged(self):
-        """56 tools, 14 resources (8 static + 6 templates), 2 prompts."""
+        """57 tools, 14 resources (8 static + 6 templates), 2 prompts."""
         from labctl.mcp_server import mcp
 
-        assert len(self._run(mcp.list_tools)) == 56
+        assert len(self._run(mcp.list_tools)) == 57
         resources = self._run(mcp.list_resources)
         templates = self._run(mcp.list_resource_templates)
         assert len(resources) + len(templates) == 14
@@ -7653,3 +7653,152 @@ class TestMcpCustodyDocstrings:
         doc = getattr(mcp_server, tool).__doc__
         for arg in args:
             assert f"{arg}:" in doc, (tool, arg)
+
+
+class _MeteringPlug:
+    """A controller whose plug meters power, returning one fixed reading
+    (or raising ``error``)."""
+
+    def __init__(self, error=None, watts=6.023):
+        from labctl.power.base import PowerReading
+
+        self.error = error
+        self.reads = 0
+        self.reading = PowerReading(
+            watts=watts,
+            volts=119.627,
+            amps=0.082,
+            measured_at=datetime(2026, 12, 7, 6, 30, tzinfo=timezone.utc),
+            outlet_on=True,
+        )
+
+    def read_power(self):
+        self.reads += 1
+        if self.error is not None:
+            raise self.error
+        return self.reading
+
+
+def _register_metering_plug():
+    from labctl.power.base import PowerMeter
+
+    PowerMeter.register(_MeteringPlug)
+
+
+_register_metering_plug()
+
+
+class TestMcpPowerRead:
+    """power_read (#94): one reading at the board's plug outlet."""
+
+    def _read(self, sbc_name="test-sbc-1", plug=None):
+        from labctl.mcp_server import power_read
+
+        plug = plug or _MeteringPlug()
+        with patch("labctl.power.base.PowerController.from_plug", return_value=plug):
+            return json.loads(power_read(sbc_name=sbc_name)), plug
+
+    def test_returns_the_reading(self, mock_manager):
+        data, plug = self._read()
+
+        assert plug.reads == 1
+        assert data["sbc_name"] == "test-sbc-1"
+        assert data["watts"] == 6.023
+        assert data["volts"] == 119.627
+        assert data["amps"] == 0.082
+        assert data["outlet_on"] is True
+        assert data["measured_at"] == "2026-12-07T06:30:00.000000Z"
+        assert data["plug"] == {
+            "type": "tasmota",
+            "address": "192.168.1.200",
+            "index": 1,
+        }
+        assert "outlet_shared_with" not in data
+
+    def test_server_time_is_labctls_clock_now(self, mock_manager):
+        from labctl.core import timeutil
+
+        before = timeutil.now()
+        data, _ = self._read()
+
+        server_time = timeutil.from_db(data["server_time"])
+        assert before <= server_time <= timeutil.now()
+
+    def test_names_boards_sharing_the_outlet(self, mock_manager):
+        other = mock_manager.get_sbc_by_name("test-sbc-2")
+        mock_manager.assign_power_plug(
+            sbc_id=other.id, plug_type=PlugType.TASMOTA, address="192.168.1.200"
+        )
+
+        data, _ = self._read()
+
+        assert data["outlet_shared_with"] == ["test-sbc-2"]
+
+    def test_unknown_board(self, mock_manager):
+        data, plug = self._read("nope")
+
+        assert data["error"] == "sbc_not_found"
+        assert plug.reads == 0
+
+    def test_board_without_a_plug(self, mock_manager):
+        data, plug = self._read("test-sbc-2")
+
+        assert data["error"] == "no_power_plug"
+        assert plug.reads == 0
+
+    def test_plug_type_without_metering(self, mock_manager):
+        """A controller that isn't a PowerMeter (Tasmota today)."""
+        from labctl.power.tasmota import TasmotaController
+
+        data, _ = self._read(plug=TasmotaController("192.168.1.200"))
+
+        assert data["error"] == "not_metering"
+        assert "can't read power from tasmota plugs" in data["message"]
+
+    def test_device_without_a_meter(self, mock_manager):
+        from labctl.power.base import MeteringNotSupportedError
+
+        error = MeteringNotSupportedError("The Kasa device has no energy meter")
+        data, _ = self._read(plug=_MeteringPlug(error=error))
+
+        assert data["error"] == "not_metering"
+        assert "no energy meter" in data["message"]
+
+    def test_read_failure(self, mock_manager):
+        error = RuntimeError("Kasa read_power failed after 3 attempts")
+        data, _ = self._read(plug=_MeteringPlug(error=error))
+
+        assert data["error"] == "read_failed"
+        assert "after 3 attempts" in data["message"]
+
+    def test_records_no_activity(self, mock_manager):
+        def count():
+            rows = mock_manager.db.execute("SELECT COUNT(*) AS n FROM audit_log")
+            return rows[0]["n"]
+
+        before = count()
+        self._read()
+        assert count() == before
+
+    def test_not_refused_by_someone_elses_claim(self, claims_env):
+        claims_env.claim_sbc(
+            sbc_name="test-sbc-1",
+            agent_name="other",
+            session_id="other-session",
+            session_kind="cli",
+            duration_seconds=600,
+            reason="holding",
+        )
+
+        data, plug = self._read()
+
+        assert plug.reads == 1
+        assert data["watts"] == 6.023
+
+    def test_annotated_read_only(self):
+        from labctl.mcp_server import TOOL_ANNOTATIONS
+
+        ann = TOOL_ANNOTATIONS["power_read"]
+        assert ann.read_only_hint is True
+        assert ann.destructive_hint is False
+        assert ann.open_world_hint is True
