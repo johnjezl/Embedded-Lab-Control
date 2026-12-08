@@ -206,7 +206,14 @@ def _drive(
 #: The binding verbs recorded on the other boards bound to the channel,
 #: and the action they are recorded as there (on the board itself:
 #: ``release`` on an SBC is a claim release).
-_ECHOED_VERBS = {"actuate": "actuate", "press": "press", "release": "release_binding"}
+_ECHOED_VERBS = {
+    "actuate": "actuate",
+    "press": "press",
+    "release": "release_binding",
+    # A strap a power action drives: on a board sharing the channel it is
+    # a relay change like any other (custody counts it there).
+    "pre_power_apply": "pre_power_apply",
+}
 
 
 def _relay_sharers(
@@ -614,8 +621,8 @@ def press_binding(manager, binding: Binding, *, sleep_fn=None) -> None:
                         extra={"pulse_ms": binding.momentary_pulse_ms},
                     )
                     raise ActuationError(f"press: failed to assert: {out1.value}")
+                asserted = True  # before the state write, which can fail
                 manager.update_channel_state(channel.id, active)
-                asserted = True
 
                 (sleep_fn or time.sleep)(binding.momentary_pulse_ms / 1000.0)
 

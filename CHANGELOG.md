@@ -88,7 +88,9 @@ agents.
     (docs/MCP_SERVER.md, "Custody").
   - Actions on hardware a board shares (an SDWire, serial port or relay
     channel) are recorded on every board that shares it, so they show in
-    each board's custody. Boot tests are recorded too.
+    each board's custody. Boot tests are recorded too, and so is a
+    `pre_power` strap a power action drives on a relay channel another
+    board is bound to.
   - Only activity recorded through labctl is reported, not SSH to the
     board, direct ser2net connections or work at the bench.
 

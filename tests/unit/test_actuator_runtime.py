@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
 from contextlib import contextmanager
 from unittest.mock import MagicMock
@@ -1063,6 +1064,23 @@ class TestDriveThatRaises:
         assert result == "error"
         assert details["left_in_state"] == "closed"
 
+    def test_press_state_write_failing_after_the_assert(self, lab, monkeypatch):
+        """The assert went out, then saving the channel state failed: the
+        relay may be left asserted, and the record says so."""
+        binding = _make_binding(
+            lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
+        )
+
+        def locked(*a, **kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(lab.manager, "update_channel_state", locked)
+        with pytest.raises(sqlite3.OperationalError):
+            runtime.press_binding(lab.manager, binding, sleep_fn=lambda s: None)
+        ((_, _, result, details),) = self._rows(lab, "press")
+        assert result == "error"
+        assert details["left_in_state"] == "closed"
+
     def test_press_first_write_raising_has_no_left_in_state(self, lab):
         binding = _make_binding(
             lab, shape_mode=ShapeMode.MOMENTARY, momentary_pulse_ms=50
@@ -1712,6 +1730,47 @@ class TestSharedRelayEchoes:
         assert rows[1][3]["via"] == "pi-2"
         assert rows[1][3]["via_id"] == shared.other.id
         assert rows[1][3]["pulse_ms"] == 1
+
+    def test_pre_power_strap_recorded_and_counted_on_the_other_board(self, shared):
+        """Powering one board drives its pre_power strap on a channel the
+        other board is bound to (they share no plug): the other board's
+        custody shows it; the board's own doesn't (its power action
+        counts there)."""
+        from labctl.core import audit
+
+        m = shared.manager
+        for name in ("jetson-nano-2", "pi-2"):
+            m.claim_sbc(
+                sbc_name=name,
+                agent_name="me",
+                session_id="mcp-stdio:1-1",
+                session_kind="mcp-stdio",
+                duration_seconds=600,
+                reason="r",
+                custody_id="me",
+            )
+            m.release_claim(name, "mcp-stdio:1-1")
+        binding = m.get_binding_by_target(shared.sbc.id, "recovery_mode")
+        m.update_binding_desired_state(binding.id, DesiredState.ASSERTED)
+        with audit.activity_context("cli:eve", "cli"):
+            runtime.apply_pre_power_bindings(m, shared.sbc)
+        rows = self._rows(shared, "pre_power_apply")
+        assert [r[:3] for r in rows] == [
+            ("binding", "jetson-nano-2:recovery_mode", "ok"),
+            ("sbc", "pi-2", "ok"),
+        ]
+        assert rows[1][3]["via"] == "jetson-nano-2"
+        other = m.get_custody("pi-2", "me")
+        assert other["activity_since_your_release"] is True
+        assert other["actions_since"] == [
+            {
+                "actor": "cli:eve",
+                "counts": {"pre_power_apply": 1},
+                "via": "jetson-nano-2",
+            }
+        ]
+        own = m.get_custody("jetson-nano-2", "me")
+        assert own["activity_since_your_release"] is False
 
     def test_actuate_and_release_recorded_on_the_other_board(self, shared):
         binding = shared.manager.get_binding_by_target(shared.sbc.id, "recovery_mode")
