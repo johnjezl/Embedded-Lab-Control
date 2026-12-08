@@ -1034,6 +1034,24 @@ class TestRestCustody:
         same = client.post("/api/claims/c", json={"reason": "r"}, headers=BOT)
         assert "note" not in same.get_json()
 
+    def test_bare_custody_while_holding_own_claim(self, lab):
+        """Claim with custody_id task, then GET custody without one: the
+        report is for "task", so the caller's own open claim is not
+        another holder. Another user's bare read is for its own default."""
+        client, manager = lab
+        client.post("/api/claims/c", json={"custody_id": "task"}, headers=BOT)
+        client.post("/api/claims/c/release", headers=BOT)
+        client.post("/api/claims/c", json={"custody_id": "task"}, headers=BOT)
+        mine = client.get("/api/claims/c/custody", headers=BOT).get_json()
+        assert mine == {
+            "sbc_name": "c",
+            **manager.get_custody("c", "task", full=True),
+        }
+        assert mine["activity_since_your_release"] is False
+        assert mine["holders_since"] == []
+        theirs = client.get("/api/claims/c/custody", headers=BOT2).get_json()
+        assert [h["custody_id"] for h in theirs["holders_since"]] == ["task"] * 2
+
     def test_pre_v16_release_is_the_rest_users_baseline(self, tmp_path):
         """A REST user's release stored before v16 (to the second, no
         custody_id) is its baseline after the upgrade: no activity."""

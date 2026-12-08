@@ -778,9 +778,19 @@ and actions on it (or on hardware it shares) outside their claims.
   unauthenticated HTTP request without an MCP session header gets the
   default unless it holds the board's claim. A blank `since` is no
   `since`. Errors:
-  `unknown_sbc`, `invalid_custody_id`, `invalid_since`. The CLI
-  (`labctl custody <sbc> [--json]`) and REST (`GET
-  /api/claims/<sbc>/custody`) show the same record.
+  `unknown_sbc`, `invalid_custody_id`, `invalid_since` (also for a
+  `since` too far out to compare, such as year 1 or 9999 with an
+  offset). The CLI (`labctl custody <sbc> [--json]`) and REST (`GET
+  /api/claims/<sbc>/custody`) show the same record. Without a custody
+  ID they report for yours by step 1, then their default: your open
+  claim's `custody_id` when you hold the board (the CLI: this user's
+  CLI claim; REST: the same claim session), else `cli:<user>` or
+  `api:<user>`. They remember nothing between calls.
+- **With claims disabled** (`claims.enabled: false`) `claim_sbc` makes
+  no claim, so it sets no new baseline: `activity_since_your_release`
+  stays true unless an older claim of yours is the baseline. Claims
+  still in the table from before show as holders, alongside the
+  actions.
 
 Custody reports only activity recorded through labctl: not changes over
 SSH to the board's OS, direct ser2net connections, or at the bench.

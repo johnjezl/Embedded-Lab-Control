@@ -5912,6 +5912,15 @@ def _print_custody(
     click.echo(_CUSTODY_RECORDED_ONLY)
 
 
+def _open_claim_or_none(manager: ResourceManager, sbc_name: str) -> Claim | None:
+    """The board's open claim; None without one or for an unknown board
+    (the caller reports that)."""
+    try:
+        return manager.get_open_claim(sbc_name)
+    except Exception:  # noqa: BLE001 - an unknown board is reported later
+        return None
+
+
 @main.command("custody")
 @click.argument("sbc_name")
 @click.option(
@@ -5925,7 +5934,10 @@ def _print_custody(
 @click.option(
     "--custody-id",
     default=None,
-    help="Whose custody to report (default: yours, cli:<user>)",
+    help=(
+        "Whose custody to report (default: yours: your open claim's "
+        "custody ID when you hold the board, else cli:<user>)"
+    ),
 )
 @click.option("--json", "json_out", is_flag=True, help="Print the record as JSON")
 @click.pass_context
@@ -5943,14 +5955,24 @@ def custody_cmd(
     activity recorded through labctl is shown, not changes over SSH to the
     board's OS, direct ser2net connections, or at the bench.
     """
+    from labctl.core.custody import custody_identity
     from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
 
     config: Config = ctx.obj["config"]
-    if custody_id is None or not custody_id.strip():
-        custody_id = _cli_custody_id()
     if since is not None and not since.strip():
         since = None  # blank means none, as a blank --custody-id does
     manager = _get_manager(ctx)
+    if custody_id is None or not custody_id.strip():
+        # Yours, by the rule every surface follows: your open claim's
+        # custody_id when you hold the board (this user's CLI session),
+        # else cli:<user>.
+        held = _open_claim_or_none(manager, sbc_name)
+        custody_id, _ = custody_identity(
+            held,
+            held is not None and held.session_id == _cli_session_id(),
+            None,
+            _cli_custody_id(),
+        )
     try:
         block = manager.get_custody(
             sbc_name,

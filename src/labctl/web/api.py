@@ -716,19 +716,33 @@ def get_custody(sbc_name: str) -> ResponseReturnValue:
     claim on it ended (#84 §5): the full custody block, plus ``sbc_name``.
 
     Query params:
-      custody_id=X  Whose custody (default: the caller's, ``api:<user>``,
-                    as a claim over REST records it).
+      custody_id=X  Whose custody (default: the caller's: its open
+                    claim's custody_id when it holds the board, else
+                    ``api:<user>``, as a claim over REST records it).
       since=TS      ISO-8601 timestamp (with an offset, or UTC) to report
                     from instead of the last release (blank: none).
 
     Only activity recorded through labctl is reported, not changes over
     SSH to the board's OS, direct ser2net connections, or at the bench.
     """
+    from labctl.core.custody import custody_identity
     from labctl.core.models import InvalidCustodyIdError, UnknownSBCError
 
     custody_id = request.args.get("custody_id")
     if custody_id is None or not custody_id.strip():
-        custody_id = audit.current_actor()
+        # Yours, by the rule every surface follows: your open claim's
+        # custody_id when you hold the board (this claim session), else
+        # the activity actor (api:<user>).
+        try:
+            held = g.manager.get_open_claim(sbc_name)
+        except Exception:  # noqa: BLE001 - an unknown board: reported below
+            held = None
+        custody_id, _ = custody_identity(
+            held,
+            held is not None and held.session_id == claims.web_actor().session_id,
+            None,
+            audit.current_actor(),
+        )
     since = request.args.get("since")
     if since is not None and not since.strip():
         since = None  # blank means none, as a blank custody_id does

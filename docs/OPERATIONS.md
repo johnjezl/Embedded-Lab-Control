@@ -350,8 +350,16 @@ claim, the claim stands and `custody` is `{"error", "message"}`. `POST
 is `400 "invalid_release_statement"` with `field`, and nothing is
 released) and answers with `statement` and `observed`. `GET
 /api/claims/<name>/custody?custody_id=&since=` is the full record
-(`404` unknown board, `400` `invalid_since`/`invalid_custody_id`; a
-blank `custody_id` or `since` is none).
+(`404` unknown board, `400` `invalid_since`/`invalid_custody_id`, also
+for a `since` too far out to compare, like year 1 or 9999 with an
+offset; a blank `custody_id` or `since` is none). Without a
+`custody_id` it reports for the caller's open claim's `custody_id`
+when the caller holds the board (the same claim session), else
+`api:<user>`; `labctl custody` likewise uses your CLI claim's
+`custody_id`, else `cli:<user>`. With `claims.enabled: false` no new
+claim is made, so there is no new baseline: `activity_since_your_release`
+stays true unless an older claim of yours is the baseline, and claims
+still in the table show as holders alongside the actions.
 Custody shows only activity recorded through labctl. Both `POST`s read
 the body as JSON whatever its content type (so `curl -d '{...}'`
 works); an empty body, `null` or `{}` means no fields. A form body

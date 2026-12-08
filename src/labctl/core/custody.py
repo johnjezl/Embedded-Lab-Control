@@ -388,16 +388,14 @@ def custody_identity(
 
 def parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
     """``since`` as aware UTC (None: none given). ValueError if it isn't a
-    timestamp."""
+    timestamp, or its UTC time is out of range."""
     if since is None:
         return None
-    if isinstance(since, datetime):
-        return timeutil.from_db(since)
-    if isinstance(since, str):
+    if isinstance(since, (datetime, str)):
         parsed = timeutil.from_db(since)
         if parsed is not None:
             return parsed
-    raise ValueError(f"since: not a timestamp: {since!r}")
+    raise ValueError(f"since: not a timestamp (or out of range): {since!r}")
 
 
 @dataclass
@@ -421,6 +419,16 @@ class Selection:
     start: datetime
     history_complete: bool
     to_the_second: frozenset[tuple[int, str]]
+    #: How many holders there are, when ``holders`` has only the newest
+    #: (the compact block's); None: ``holders`` has them all.
+    holders_total: Optional[int] = None
+
+    @property
+    def holder_count(self) -> int:
+        """How many holders there are since the baseline."""
+        if self.holders_total is not None:
+            return self.holders_total
+        return len(self.holders)
 
     def until(self, claim: Claim) -> datetime:
         """Up to when the holder's actions were under ``claim``: its end,
@@ -881,6 +889,7 @@ def compact_block(
     fingerprint: Optional[dict],
     *,
     yours: bool = False,
+    holder_count: Optional[int] = None,
 ) -> dict:
     """The compact block with activity (#84 §3), at most
     CUSTODY_COMPACT_MAX_BYTES.
@@ -891,8 +900,10 @@ def compact_block(
     actors (keeping one; ``actions_more`` says so), then replace the
     fingerprint by its key count. What is left fits (see COMPACT_CAPS).
     ``ends``: each claim's end by id; ``yours``: ``last_ended`` is the
-    caller's own claim.
+    caller's own claim. ``holder_count``: how many holders there are
+    (default: ``len(holders)``); ``holders`` needs only the newest.
     """
+    total = len(holders) if holder_count is None else holder_count
     last_end = ends.get(last_ended.id) if last_ended else None
     warning = warning_text(last_ended, last_end, COMPACT_CAPS, yours=yours)
     entries = [
@@ -909,8 +920,8 @@ def compact_block(
         if warning:
             block["warning"] = warning
         block["holders_since"] = entries
-        if len(holders) > len(entries):
-            block["holders_more"] = f"+{len(holders) - len(entries)} more: get_custody"
+        if total > len(entries):
+            block["holders_more"] = f"+{total - len(entries)} more: get_custody"
         block["actions_since"] = shown_actions
         if len(actions) > len(shown_actions):
             hidden = len(actions) - len(shown_actions)
@@ -941,7 +952,7 @@ def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
             for row in unattributed(rows, [*sel.own, *sel.holders], sel)
         ]
     )
-    activity = bool(sel.holders) or bool(actions) or not sel.history_complete
+    activity = sel.holder_count > 0 or bool(actions) or not sel.history_complete
     ends = sel.ends
     last_ended = max(
         (c for c in sel.claims if ends[c.id] is not None),
@@ -973,5 +984,12 @@ def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
     if not activity:
         return unchanged_block(head, last_ended, last_end, yours)
     return compact_block(
-        head, last_ended, ends, sel.holders, actions, fingerprint, yours=yours
+        head,
+        last_ended,
+        ends,
+        sel.holders,
+        actions,
+        fingerprint,
+        yours=yours,
+        holder_count=sel.holder_count,
     )

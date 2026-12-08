@@ -55,12 +55,15 @@ def to_db(dt: datetime) -> str:
     taken to be UTC already."""
     if dt.tzinfo is not None:
         dt = dt.astimezone(UTC).replace(tzinfo=None)
-    return dt.strftime(DB_FORMAT)
+    # DB_FORMAT, with the year always 4 digits (strftime gives "1" for
+    # year 1), so stored times compare as text.
+    return dt.isoformat(sep=" ", timespec="microseconds")
 
 
 def from_db(value) -> Optional[datetime]:
     """A stored timestamp (or an ISO-8601 one, with or without an offset or
-    ``Z``) as aware UTC; None for None or text that isn't a timestamp. A
+    ``Z``) as aware UTC; None for None or text that isn't a timestamp,
+    including one whose UTC time is out of range (year 1 at +05:00). A
     value without an offset is UTC (as everything stored is)."""
     if value is None:
         return None
@@ -74,7 +77,10 @@ def from_db(value) -> Optional[datetime]:
             return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
+    try:
+        return dt.astimezone(UTC)
+    except OverflowError:  # before year 1 or after 9999 in UTC
+        return None
 
 
 def iso(dt: Optional[datetime]) -> Optional[str]:
@@ -85,10 +91,15 @@ def iso(dt: Optional[datetime]) -> Optional[str]:
 
 
 def local(dt: Optional[datetime], fmt: str = "%Y-%m-%d %H:%M:%S %Z") -> str:
-    """``dt`` for people: local time with the zone abbreviation."""
+    """``dt`` for people: local time with the zone abbreviation (UTC when
+    local time is out of range, as year 1 is west of Greenwich)."""
     if dt is None:
         return "?"
-    return from_db(dt).astimezone().strftime(fmt)
+    utc = from_db(dt)
+    try:
+        return utc.astimezone().strftime(fmt)
+    except OverflowError:
+        return utc.strftime(fmt)
 
 
 def db_iso(value) -> Optional[str]:

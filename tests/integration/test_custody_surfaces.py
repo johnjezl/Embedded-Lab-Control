@@ -134,6 +134,116 @@ def test_three_surfaces_agree(lab, since_days):
     assert via_mcp["history_complete"] is (since_days != RETENTION_DAYS + 1)
 
 
+class TestExtremeSince:
+    """A since with no UTC time (year 1 east of UTC, 9999 west of it) is
+    invalid on every surface; year 1 in UTC is a valid since."""
+
+    OUT_OF_RANGE = ["0001-01-01T00:00:00+05:00", "9999-12-31T23:59:59.999999-05:00"]
+
+    @pytest.mark.parametrize("since", OUT_OF_RANGE)
+    def test_mcp(self, lab, since):
+        manager, config_path = lab
+        assert _mcp(config_path, manager, since=since)["error"] == "invalid_since"
+
+    @pytest.mark.parametrize("since", OUT_OF_RANGE)
+    def test_rest(self, lab, since):
+        _, config_path = lab
+        app = create_app(load_config(config_path))
+        app.config["TESTING"] = True
+        resp = app.test_client().get(
+            "/api/claims/pi/custody", query_string={"since": since}
+        )
+        assert resp.status_code == 400
+        assert resp.get_json()["error"] == "invalid_since"
+
+    @pytest.mark.parametrize("since", OUT_OF_RANGE)
+    def test_cli(self, lab, since):
+        _, config_path = lab
+        result = CliRunner().invoke(
+            main, ["-c", str(config_path), "custody", "pi", "--since", since]
+        )
+        assert result.exit_code == 2, result.output
+        assert "--since" in result.output
+
+    def test_year_one_utc_on_every_surface(self, lab):
+        """Shown in local time where it can be, else in UTC (the CLI)."""
+        manager, config_path = lab
+        since = "0001-01-01T00:00:00Z"
+        via_mcp = _mcp(config_path, manager, custody_id="agent-x", since=since)
+        assert via_mcp == _cli(config_path, "agent-x", since)
+        assert via_mcp == _rest(config_path, "agent-x", since)
+        assert via_mcp["baseline"] == "0001-01-01T00:00:00.000000Z"
+        text = CliRunner().invoke(
+            main, ["-c", str(config_path), "custody", "pi", "--since", since]
+        )
+        assert text.exit_code == 0, text.output
+        assert "01-01 00:00:00 UTC" in text.output
+
+
+def test_three_surfaces_agree_on_the_default_identity(lab):
+    """Without a custody_id, each surface reports for its caller's open
+    claim's custody_id when the caller holds the board: the same block on
+    all three, which never lists the caller's own claim as a holder.
+
+    One claim with custody_id "task" is handed to each surface's caller
+    in turn (its session rewritten), so the database is the same for
+    every read."""
+    from labctl import cli, mcp_server
+
+    manager, config_path = lab
+    manager.release_claim("pi", "mcp-stdio:w")
+    manager.claim_sbc(
+        sbc_name="pi",
+        agent_name="t",
+        session_id="mcp-stdio:t",
+        session_kind="mcp-stdio",
+        duration_seconds=600,
+        reason="r",
+        custody_id="task",
+    )
+    manager.release_claim("pi", "mcp-stdio:t")
+    claim = manager.claim_sbc(
+        sbc_name="pi",
+        agent_name="t",
+        session_id="mcp-stdio:t",
+        session_kind="mcp-stdio",
+        duration_seconds=600,
+        reason="r",
+        custody_id="task",
+    )
+
+    def hand_to(session, kind):
+        manager.db.execute_modify(
+            "UPDATE claims SET session_id = ?, session_kind = ? WHERE id = ?",
+            (session, kind, claim.id),
+        )
+
+    hand_to("mcp-stdio:77-1", "mcp-stdio")
+    with (
+        patch.object(mcp_server, "_SESSION_ID", "mcp-stdio:77-1"),
+        patch.object(mcp_server, "_SESSION_KIND", "mcp-stdio"),
+    ):
+        via_mcp = _mcp(config_path, manager)
+    hand_to(cli._cli_session_id(), "cli")
+    result = CliRunner().invoke(
+        main, ["-c", str(config_path), "custody", "pi", "--json"]
+    )
+    assert result.exit_code == 0, result.output
+    via_cli = json.loads(result.output)
+    hand_to("web:anonymous", "web")
+    app = create_app(load_config(config_path))
+    app.config["TESTING"] = True
+    via_rest = app.test_client().get("/api/claims/pi/custody").get_json()
+
+    expected = {
+        "sbc_name": "pi",
+        **manager.get_custody("pi", "task", full=True, retention_days=RETENTION_DAYS),
+    }
+    assert via_mcp == via_cli == via_rest == expected
+    assert expected["activity_since_your_release"] is False
+    assert "task" not in [h["custody_id"] for h in expected["holders_since"]]
+
+
 # ---------------------------------------------------------------------------
 # Every surface, edge by edge: existing callers, invalid input, claims that
 # ended without a statement, agreement, claims disabled, size caps.
