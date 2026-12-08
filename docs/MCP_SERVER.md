@@ -360,7 +360,8 @@ activity. Errors are JSON with `error`: `sbc_not_found`, `no_power_plug`,
 `not_metering` (labctl can't read this plug type, or the device has no
 energy meter), `missing_extra` (the plug's library, e.g. the `[kasa]`
 extra, isn't installed on the server), `read_failed` (the plug didn't
-answer, or refused) or `internal_error`. `labctl power read --json` and the
+answer, or refused) or `internal_error` (a fault in labctl itself, such as
+the database). `labctl power read --json` and the
 REST endpoint use the same codes.
 
 What the numbers mean:
