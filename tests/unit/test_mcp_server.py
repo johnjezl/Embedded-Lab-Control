@@ -7842,8 +7842,10 @@ class TestPowerReadingErrorCodes:
                 lambda m: m.BrokenExtraError("kasa", ImportError("x")),
                 ("missing_extra", 500),
             ),
-            (lambda m: RuntimeError("x"), ("read_failed", 502)),
-            (lambda m: ValueError("x"), ("read_failed", 502)),
+            (lambda m: m.PowerReadError("x"), ("read_failed", 502)),
+            # labctl's own faults aren't blamed on the plug
+            (lambda m: RuntimeError("x"), ("internal_error", 500)),
+            (lambda m: ValueError("x"), ("internal_error", 500)),
             (lambda m: KeyError("x"), ("internal_error", 500)),
         ],
     )
@@ -7851,6 +7853,33 @@ class TestPowerReadingErrorCodes:
         from labctl.power import metering
 
         assert metering.error_code(make_error(metering)) == expected
+
+    def test_only_the_hardware_read_is_read_failed(self, mock_manager):
+        """A plug's RuntimeError is read_failed; a database fault in the
+        sharers lookup is internal_error, and is hit before the plug is
+        read (#102 review 6)."""
+        from labctl.power import metering
+
+        sbc = mock_manager.get_sbc_by_name("test-sbc-1")
+        plug = _MeteringPlug(error=RuntimeError("no answer"))
+        with patch("labctl.power.base.PowerController.from_plug", return_value=plug):
+            with pytest.raises(metering.PowerReadError) as failed:
+                metering.read_sbc_power(mock_manager, sbc)
+        assert metering.error_code(failed.value) == ("read_failed", 502)
+
+        plug = _MeteringPlug()
+        with (
+            patch("labctl.power.base.PowerController.from_plug", return_value=plug),
+            patch.object(
+                mock_manager,
+                "sbcs_sharing_hardware",
+                side_effect=RuntimeError("database is locked"),
+            ),
+        ):
+            with pytest.raises(RuntimeError) as locked:
+                metering.read_sbc_power(mock_manager, sbc)
+        assert metering.error_code(locked.value) == ("internal_error", 500)
+        assert plug.reads == 0
 
 
 class TestPowerReadSkipsTheHardwareLock:

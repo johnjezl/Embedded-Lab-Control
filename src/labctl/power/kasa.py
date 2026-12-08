@@ -694,8 +694,8 @@ class KasaController(PowerController, PowerMeter):
         RuntimeError, which the retry loop doesn't retry: a malformed
         answer comes back the same, and a retry would hold the strip's
         lock for nothing. A device that lists ``ENE`` but refuses the
-        emeter module itself (err_code -1, "module not support") raises
-        MeteringNotSupportedError.
+        emeter module (err_code -1, "module not support") or its realtime
+        method (-2, "member not support") raises MeteringNotSupportedError.
         """
         from kasa.device_factory import GET_SYSINFO_QUERY
         from kasa.emeterstatus import EmeterStatus
@@ -753,6 +753,13 @@ class KasaController(PowerController, PowerMeter):
         realtime = emeter.get("get_realtime")
         if not isinstance(realtime, dict):
             raise RuntimeError(f"{where} returned no realtime reading")
+        if realtime.get("err_code") == -2:  # "member not support"
+            raise MeteringNotSupportedError(
+                f"The Kasa device at {self.address} ({model}) refused its "
+                "realtime meter reading "
+                f"({realtime.get('err_msg') or 'err_code -2'}), so this "
+                "outlet can't be metered"
+            )
         _raise_if_refused(where, realtime)
         status = EmeterStatus(realtime)
         try:

@@ -30,6 +30,12 @@ class NoPowerPlugError(ValueError):
     """The SBC has no power plug assigned."""
 
 
+class PowerReadError(RuntimeError):
+    """The plug's read failed: it didn't answer, refused, or answered
+    something that isn't a reading. Raised only around the hardware read,
+    so labctl's own faults stay ``internal_error``."""
+
+
 def error_code(exc: BaseException) -> tuple[str, int]:
     """The error code and HTTP status for a failed reading, the same on
     every surface (MCP ``error``, REST ``code``, CLI ``--json``).
@@ -39,8 +45,10 @@ def error_code(exc: BaseException) -> tuple[str, int]:
       device has no energy meter.
     - ``missing_extra`` (500): the plug's library isn't installed, or is
       broken (the ``[kasa]`` extra); a server fault, not the plug's.
-    - ``read_failed`` (502): the plug didn't answer, or refused.
-    - ``internal_error`` (500): anything else.
+    - ``read_failed`` (502): the plug didn't answer, or refused
+      (:class:`PowerReadError`).
+    - ``internal_error`` (500): anything else, labctl's own faults
+      included.
     """
     if isinstance(exc, NoPowerPlugError):
         return "no_power_plug", 400
@@ -48,7 +56,7 @@ def error_code(exc: BaseException) -> tuple[str, int]:
         return "not_metering", 409
     if isinstance(exc, (MissingExtraError, BrokenExtraError)):
         return "missing_extra", 500
-    if isinstance(exc, (RuntimeError, ValueError)):
+    if isinstance(exc, PowerReadError):
         return "read_failed", 502
     return "internal_error", 500
 
@@ -63,7 +71,7 @@ def read_sbc_power(manager: "ResourceManager", sbc: "SBC") -> dict[str, Any]:
         MeteringNotSupportedError: labctl can't meter this plug type (or
             doesn't know it), or the device has no energy meter.
         MissingExtraError, BrokenExtraError: the plug's library is missing.
-        RuntimeError: the read failed.
+        PowerReadError: the read failed.
 
     :func:`error_code` gives each its code.
     """
@@ -81,13 +89,19 @@ def read_sbc_power(manager: "ResourceManager", sbc: "SBC") -> dict[str, Any]:
             f"labctl can't read power from {plug.plug_type.value} plugs, "
             f"so it can't meter '{sbc.name}'"
         )
-    reading = controller.read_power()
-    # Only the plug outlet matters here (hardware_sharers would also look
-    # up the board's SDWire, serial ports and relays).
+    # Looked up before the read, so a database fault can't discard a
+    # reading the plug gave. Only the plug outlet matters here
+    # (hardware_sharers would also look up SDWire, serial and relays).
     sharers = manager.sbcs_sharing_hardware(
         plug=(plug.plug_type.value, plug.address, plug.plug_index)
     )
     sharing = sorted(set(sharers) - {sbc.name})
+    try:
+        reading = controller.read_power()
+    except (MeteringNotSupportedError, MissingExtraError, BrokenExtraError):
+        raise
+    except (RuntimeError, ValueError) as e:
+        raise PowerReadError(str(e)) from e
     return reading_payload(sbc, reading, outlet_shared_with=sharing)
 
 

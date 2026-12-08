@@ -1548,6 +1548,19 @@ class TestKasaReadPowerRequests:
             controller.read_power()
         assert self._discover.await_count == 1  # not retried
 
+    def test_realtime_method_unsupported_is_not_metering(self):
+        """The module answers, but get_realtime is "member not support"
+        (err_code -2): not_metering too (#102 review 6)."""
+        from labctl.power.base import MeteringNotSupportedError
+
+        fixture = self._single_plug()
+        fixture["root"]["emeter"] = {"get_vgain_igain": {}}
+        controller, _ = self._controller(fixture)
+
+        with pytest.raises(MeteringNotSupportedError, match="member not support"):
+            controller.read_power()
+        assert self._discover.await_count == 1
+
     def test_meter_module_refused_otherwise_reports_the_devices_message(self):
         from labctl.power.base import MeteringNotSupportedError
 

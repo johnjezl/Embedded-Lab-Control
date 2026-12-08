@@ -46,7 +46,7 @@ def parse_args():
         "--outlets", default="all", help="1-based outlet indexes, e.g. 3,6 (or all)"
     )
     p.add_argument("--hz", type=positive, default=2.0, help="polls per second")
-    p.add_argument("--seconds", type=float, default=120.0, help="run length")
+    p.add_argument("--seconds", type=positive, default=120.0, help="run length")
     p.add_argument("--csv", help="write every reading here")
     return p.parse_args()
 
@@ -71,10 +71,12 @@ def unwrap(resp):
     err_code at the module or the method) raises, so it is logged as an
     error rather than counted as a fresh reading."""
     emeter = resp.get("emeter", {})
-    rt = emeter.get("get_realtime", resp)
+    rt = emeter.get("get_realtime") if isinstance(emeter, dict) else None
     for part in (emeter, rt):
         if isinstance(part, dict) and part.get("err_code", 0) != 0:
             raise Refused(part.get("err_msg") or f"err_code {part.get('err_code')}")
+    if not isinstance(rt, dict):
+        raise Refused(f"no realtime reading in {resp!r}")
     return rt
 
 
