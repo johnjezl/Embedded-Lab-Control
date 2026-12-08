@@ -25,8 +25,10 @@ agents.
   bracketing a workload) and `outlet_shared_with`. Kasa devices with an
   energy meter (HS300 outlets, KP115, EP25) are supported through a new
   optional `PowerMeter` interface; other plugs report `not_metering`.
-  A read sends the strip two requests (sysinfo and the outlet's realtime
-  reading), not a full device update.
+  A read costs the strip what a switch does (discovery and a fresh KLAP
+  handshake) plus two queries (sysinfo and the outlet's realtime
+  reading), not a full device update: on-demand reads are for spot
+  checks, not for polling; part 2's poller keeps one session open.
   Read-only: never refused for a claim, no activity recorded, and over
   MCP it skips the server-wide hardware lock (the strip's own lock still
   orders it with switching), so it never waits out another board's

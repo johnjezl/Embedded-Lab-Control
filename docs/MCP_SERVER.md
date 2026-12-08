@@ -388,10 +388,14 @@ isn't skewed by one. It does wait for switching on the same strip by
 this MCP server, through the strip's lock. That lock is per process: a
 switch from the CLI, web UI or daemon can still overlap a read, as
 switches from two processes can overlap each other today. On a Kasa IOT device
-(HS300, KP115) it then sends two requests: the sysinfo (always queried: the HS300's discovery
+(HS300, KP115), after discovery and a fresh KLAP handshake (what a
+switch costs too), it sends two queries: the sysinfo (always queried: the HS300's discovery
 reply lists its outlets by short ids it refuses in a request) and the one
 outlet's realtime reading (about 0.3–1 s in all on the lab's HS300), not the full device update, which costs a strip a
-request per outlet plus usage statistics. A failed read is retried once. Sampling
+request per outlet plus usage statistics. Because each read connects
+afresh, it is for spot checks: don't poll `power_read` in a loop (each
+call adds handshakes to the load switching shares, and that rate hasn't
+been tested); sampling over a window will come from one open session. A failed read is retried once. Sampling
 over a window (`power_samples`, with energy in joules) is planned (#94).
 
 ### Health Monitoring
