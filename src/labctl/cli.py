@@ -4607,7 +4607,6 @@ def actuator_set_cmd(ctx: click.Context, name: str, channel: int, state: str) ->
         sys.exit(1)
 
     target_state = ChannelState(state)
-    closed = target_state is ChannelState.CLOSED
 
     try:
         driver = get_driver(
@@ -4617,17 +4616,14 @@ def actuator_set_cmd(ctx: click.Context, name: str, channel: int, state: str) ->
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
-    from labctl.actuators.runtime import _audit_raw_actuator_set
+    from labctl.actuators.runtime import _audit_raw_actuator_set, drive_raw
 
     transport = _build_transport_for(actuator)
     try:
-        driver.open(transport)
-        outcome = driver.set_channel(channel, closed=closed)
+        outcome = drive_raw(manager, driver, transport, actuator, ch, target_state)
     except DriverError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
-    finally:
-        driver.close()
 
     if outcome.value != "ok":
         _audit_raw_actuator_set(

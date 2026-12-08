@@ -329,6 +329,7 @@ def _audit_raw_actuator_set(
     *,
     ok: bool,
     error: Optional[str] = None,
+    interrupted: bool = False,
 ) -> None:
     """Audit-log a raw `actuator set` that bypasses any binding. It is
     also recorded on each board bound to that relay channel, with
@@ -344,7 +345,7 @@ def _audit_raw_actuator_set(
         if error is not None:
             details["error"] = error
         name = f"{actuator.name}[{channel.channel_index}]"
-        result = "ok" if ok else "error"
+        result = "interrupted" if interrupted else "ok" if ok else "error"
         audit.emit(
             manager.db,
             action="actuator_set",
@@ -370,6 +371,36 @@ def _audit_raw_actuator_set(
             channel.channel_index,
             e,
         )
+
+
+def drive_raw(
+    manager,
+    driver: RelayDriver,
+    transport,
+    actuator: Actuator,
+    channel: ActuatorChannel,
+    target: ChannelState,
+) -> WriteOutcome:
+    """Open ``driver`` on ``transport``, drive ``channel`` to ``target``,
+    and close it: the raw `actuator set` write, for the CLI and MCP. A
+    write that raises once the driver is open (a serial error, Ctrl+C) may
+    have moved the relay, so it is recorded, ``error`` or ``interrupted``,
+    as the binding verbs record theirs, and re-raised; a driver that
+    didn't open records nothing. The caller records the returned outcome.
+    """
+    opened = False
+    try:
+        driver.open(transport)
+        opened = True
+        return driver.set_channel(
+            channel.channel_index, closed=target is ChannelState.CLOSED
+        )
+    except BaseException as exc:
+        if opened:
+            _audit_raw_actuator_set(manager, actuator, channel, target, **_raised(exc))
+        raise
+    finally:
+        driver.close()
 
 
 def _audit_safe_drive(

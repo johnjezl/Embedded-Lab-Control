@@ -3480,6 +3480,26 @@ class TestMcpActuatorAdminTools:
         assert result == "Error: permission denied opening /dev/x: join dialout"
         assert actuator_lab["driver"].write_log == []
 
+    def test_actuator_set_write_raising_is_recorded(
+        self, actuator_lab, admin_actuator_ops_enabled, monkeypatch
+    ):
+        """The driver opened, then the write raised: the relay may have
+        moved, so the raw set is recorded as an error (custody counts it)."""
+        from labctl.actuators.base import DriverError
+        from labctl.mcp_server import actuator_set
+
+        def fail(index, *, closed):
+            raise DriverError("serial write failed")
+
+        monkeypatch.setattr(actuator_lab["driver"], "set_channel", fail)
+        result = actuator_set(name="relay-1", channel=1, state="closed")
+        assert result == "Error: serial write failed"
+        rows = actuator_lab["manager"].db.execute(
+            "SELECT result FROM audit_log WHERE action = 'actuator_set'"
+            " AND entity_type = 'actuator_channel'"
+        )
+        assert [r["result"] for r in rows] == ["error"]
+
 
 class TestMcpAdminGate:
     """Privileged actuator_* tools refuse without the config flag."""

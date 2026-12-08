@@ -118,7 +118,8 @@ agents.
   actuator records `delete binding` for each binding it removes (#85).
 - The CLI's audit context (actor and resource of recorded actions) is
   scoped to one invocation (#85).
-- A relay write (actuate, release, press, `pre_power` strap) that raises
+- A relay write (actuate, release, press, `pre_power` strap, raw
+  `actuator set`) that raises
   instead of returning a result, such as a serial error or Ctrl+C during
   a press's pulse, is now recorded as `error` or `interrupted` (with
   `left_in_state` after a press's assert), so custody counts it (#85).

@@ -1110,6 +1110,49 @@ class TestDriveThatRaises:
         assert result == "error"
         assert details["desired_state"] == "asserted"
 
+    def _raw(self, lab):
+        from labctl.actuators import Transport
+
+        return lambda: runtime.drive_raw(
+            lab.manager,
+            lab.driver,
+            Transport(device_path=lab.actuator.device_path),
+            lab.actuator,
+            lab.channel,
+            ChannelState.CLOSED,
+        )
+
+    @pytest.mark.parametrize(
+        "exc, result",
+        [
+            (OSError("serial write failed"), "error"),
+            (KeyboardInterrupt(), "interrupted"),
+        ],
+    )
+    def test_raw_set_raising_is_recorded(self, lab, exc, result):
+        self._raise_on_write(lab, exc)
+        with pytest.raises(type(exc)):
+            self._raw(lab)()
+        ((kind, name, got, details),) = self._rows(lab, "actuator_set")
+        assert (kind, name, got) == ("actuator_channel", "relay-1[1]", result)
+        assert details["raw"] is True
+
+    def test_raw_set_open_failure_records_nothing(self, lab, monkeypatch):
+        from labctl.actuators.base import DriverError
+
+        def refuse(transport):
+            raise DriverError("failed to open /dev/x: gone")
+
+        monkeypatch.setattr(lab.driver, "open", refuse)
+        with pytest.raises(DriverError):
+            self._raw(lab)()
+        assert self._rows(lab, "actuator_set") == []
+
+    def test_raw_set_outcome_left_to_the_caller(self, lab):
+        assert self._raw(lab)() is WriteOutcome.OK
+        assert self._rows(lab, "actuator_set") == []
+        assert lab.driver.write_log[-1][1] is True
+
     def test_driver_that_never_opened_records_nothing(self, lab, monkeypatch):
         from labctl.actuators.base import DriverError
 

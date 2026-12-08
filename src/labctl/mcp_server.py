@@ -5470,17 +5470,12 @@ def actuator_set(name: str, channel: int, state: str) -> str:
         pid=actuator.pid,
         serial_no=actuator.serial_no,
     )
-    from labctl.actuators.runtime import _audit_raw_actuator_set
+    from labctl.actuators.runtime import _audit_raw_actuator_set, drive_raw
 
     try:
-        driver.open(transport)
-        outcome = driver.set_channel(
-            channel, closed=target_state is ChannelState.CLOSED
-        )
+        outcome = drive_raw(manager, driver, transport, actuator, ch, target_state)
     except DriverError as e:
         return f"Error: {e}"
-    finally:
-        driver.close()
 
     if outcome.value != "ok":
         _audit_raw_actuator_set(
