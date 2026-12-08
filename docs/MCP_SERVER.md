@@ -353,6 +353,8 @@ call. `power_on` and `power_cycle` also check and set those boards'
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `power_read` | `sbc_name` | Read-only. One reading from the board's plug outlet meter: `watts`, `volts`, `amps`, `outlet_on`, `measured_at`, `server_time`, `plug` (`type`, `address`, `index`), and `outlet_shared_with` when other boards share the outlet |
+| `power_samples` | `sbc_name`, `since`, `until`?, `include_samples`?, `max_samples`? | Read-only. The board's stored readings over a window (at most 7 days): `energy_joules`, `mean_watts`, `min_watts`, `max_watts`, `sample_count`, `coverage`, `gaps`, `server_time`, `poller`; with `include_samples`, the readings as `{at, watts}` points |
+| `power_watch` | `sbc_name`, `minutes`? (10; 0 stops) | Sample the board's outlet at `power_sampling.watch_hz` (3 Hz) instead of every 5 s, for a while; recorded in the activity stream |
 
 `power_read` never refuses for a claim (it keeps your own claim alive and
 carries its claim notices, like any call on the board) and records no
@@ -396,8 +398,60 @@ outlet's realtime reading (about 0.3–1 s in all on the lab's HS300), not the f
 request per outlet plus usage statistics. Because each read connects
 afresh, it is for spot checks: don't poll `power_read` in a loop (each
 call adds handshakes to the load switching shares, and that rate hasn't
-been tested); sampling over a window will come from one open session. A failed read is retried once. Sampling
-over a window (`power_samples`, with energy in joules) is planned (#94).
+been tested); `power_samples` reads what the monitor daemon sampled
+over one open session. A failed read is retried once.
+
+#### Power over a window
+
+The monitor daemon (`labctl monitor`, the `labctl-monitor` service) runs
+a power poller: every board whose plug outlet meters is read about every
+5 s (`power_sampling.sample_interval_seconds`), and the readings are kept
+for 7 days (`retention_days`). To measure a workload:
+
+1. `power_watch(sbc_name, minutes)`: the outlet is read about 3 times a
+   second (`watch_hz`, the HS300's own refresh rate) until the watch
+   ends. Call it a few seconds before the workload.
+2. Note `server_time` from any labctl call just before the workload, and
+   again just after it.
+3. `power_samples(sbc_name, since=<first>, until=<second>)`.
+
+`energy_joules` is the energy over the covered part of the window, with
+power taken as changing linearly between readings; `mean_watts` is that
+energy over the covered time. Two readings no more than three baseline
+intervals apart (15 s) cover the time between them; the rest is listed
+in `gaps`, longest first, and `coverage` is the covered share (1.0: no
+gaps). Readings just outside the window carry its edges, so a window
+between two readings is still covered. A window ending in the future is
+cut at now (`until_clipped`).
+
+`poller` says whether the poller is running (its heartbeat, every 5 s)
+and how this board is being sampled (`state`: `sampling`, `not_metering`,
+`error`, `missing_extra`; `rate_hz`; `watched`). With no poller and no
+readings in the window the result is the `no_poller` error, not an empty
+window; with readings but no poller it carries a `warning`. Other errors:
+`sbc_not_found`, `no_power_plug`, `invalid_window` (unreadable times,
+`until` not after `since`, `since` after now, or over 7 days),
+`not_metering` (the poller found the outlet can't meter) and
+`internal_error`.
+
+The poller keeps one session open to each strip and reads one outlet per
+query, at most `strip_queries_per_second` (4) a strip, all outlets
+together; the HS300 serves about 6 a second to switching and reads
+combined. A watched outlet goes ahead of the baseline, but a baseline
+outlet overdue by a whole interval goes first, so watches can't starve
+it; two watched outlets on one strip share the budget (about 2 Hz each).
+The sysinfo (outlet ids, relay states) is re-read every 10 s, so
+`outlet_on` in stored readings may lag a switch by that much. Other
+metering devices (Kasa SMART plugs) are read with a connection each
+time, at most once a second. A lost session is reopened after 1 s, then
+2, 4 … up to 60 s. Only one poller samples at a time: a second monitor
+daemon's poller waits until the first one's heartbeat stops.
+
+Like `power_read`, `power_samples` skips the hardware lock (D017) and is
+neither claim-gated nor recorded. `power_watch` takes the lock like other
+tools, isn't claim-gated (it changes how often labctl reads the outlet,
+not the board), and is recorded as `power_watch` / `power_unwatch`;
+device custody doesn't count it as something done to the board.
 
 ### Health Monitoring
 

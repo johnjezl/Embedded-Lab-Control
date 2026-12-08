@@ -47,9 +47,15 @@ def error_code(exc: BaseException) -> tuple[str, int]:
       broken (the ``[kasa]`` extra); a server fault, not the plug's.
     - ``read_failed`` (502): the plug didn't answer, or refused
       (:class:`PowerReadError`).
+    - ``invalid_window`` (400): a ``power_samples`` window or a
+      ``power_watch`` length that can't be used.
+    - ``no_poller`` (503): no power poller is running, and the window has
+      no readings.
     - ``internal_error`` (500): anything else, labctl's own faults
       included.
     """
+    from labctl.power.samples import InvalidWindowError, NoPollerError
+
     if isinstance(exc, NoPowerPlugError):
         return "no_power_plug", 400
     if isinstance(exc, MeteringNotSupportedError):
@@ -58,6 +64,10 @@ def error_code(exc: BaseException) -> tuple[str, int]:
         return "missing_extra", 500
     if isinstance(exc, PowerReadError):
         return "read_failed", 502
+    if isinstance(exc, InvalidWindowError):
+        return "invalid_window", 400
+    if isinstance(exc, NoPollerError):
+        return "no_poller", 503
     return "internal_error", 500
 
 

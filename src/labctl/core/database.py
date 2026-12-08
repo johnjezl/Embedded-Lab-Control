@@ -34,7 +34,7 @@ from typing import Generator, Optional
 logger = logging.getLogger(__name__)
 
 # Current schema version
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 
 class SchemaTooNewError(RuntimeError):
@@ -45,6 +45,45 @@ class SchemaTooNewError(RuntimeError):
 # explicit value (e.g. tests, direct callers). Matches Config.database
 # default; raise only if a migration on a contended DB is timing out.
 DEFAULT_TIMEOUT_SECONDS = 10.0
+
+# Power readings (v17, #94 part 2): the samples the monitor daemon's power
+# poller stores, the watches that raise an outlet's sampling rate, and the
+# poller's heartbeat (one row), which tells "no samples" from "no poller".
+# One statement per entry: the v17 migration runs them one by one.
+POWER_SAMPLES_DDL = (
+    """CREATE TABLE IF NOT EXISTS power_samples (
+    id INTEGER PRIMARY KEY,
+    sbc_id INTEGER NOT NULL,
+    measured_at TIMESTAMP NOT NULL,  -- UTC, when the read completed
+    watts REAL NOT NULL,
+    volts REAL,
+    amps REAL,
+    outlet_on INTEGER,  -- 1, 0, or NULL when the device didn't say
+    FOREIGN KEY (sbc_id) REFERENCES sbcs(id) ON DELETE CASCADE
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_power_samples_sbc_time"
+    " ON power_samples(sbc_id, measured_at)",
+    "CREATE INDEX IF NOT EXISTS idx_power_samples_time"
+    " ON power_samples(measured_at)",
+    """CREATE TABLE IF NOT EXISTS power_watches (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sbc_id INTEGER NOT NULL,
+    requested_by TEXT,  -- the actor that asked (activity attribution)
+    started_at TIMESTAMP NOT NULL,
+    expires_at TIMESTAMP NOT NULL,  -- set to the stop time when stopped
+    FOREIGN KEY (sbc_id) REFERENCES sbcs(id) ON DELETE CASCADE
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_power_watches_expiry"
+    " ON power_watches(expires_at)",
+    """CREATE TABLE IF NOT EXISTS power_poller (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pid INTEGER,
+    hostname TEXT,
+    started_at TIMESTAMP NOT NULL,
+    heartbeat_at TIMESTAMP NOT NULL,
+    status_json TEXT  -- per-strip state, for diagnostics
+)""",
+)
 
 # SQL statements for schema creation
 SCHEMA_SQL = """
@@ -329,6 +368,7 @@ CREATE INDEX IF NOT EXISTS idx_bindings_sbc ON bindings(sbc_id);
 CREATE INDEX IF NOT EXISTS idx_bindings_actuator_channel
     ON bindings(actuator_channel_id);
 """  # noqa: E501
+SCHEMA_SQL += "".join(f"{statement};\n" for statement in POWER_SAMPLES_DDL)
 
 
 class Database:
@@ -842,6 +882,11 @@ class Database:
 
         if from_version < 16:
             _migrate_v16_custody(conn)
+
+        if from_version < 17:
+            # v17 (#94 part 2): power samples, watches, poller heartbeat.
+            for statement in POWER_SAMPLES_DDL:
+                conn.execute(statement)
 
         # OR IGNORE: tolerate a concurrent process that has already
         # bumped schema_version to the current value during a race.

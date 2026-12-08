@@ -676,6 +676,7 @@ RECORDED_AS = {
     "delete_image": {"image_delete"},
     "enter_recovery": {"enter_recovery"},
     "exit_recovery": {"exit_recovery"},
+    "power_watch": {"power_watch", "power_unwatch"},
 }
 
 

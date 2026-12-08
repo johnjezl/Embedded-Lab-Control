@@ -64,6 +64,18 @@ ser2net:
 #   alert_on_offline: true
 #   alert_on_power_change: true
 
+# Power sampling (#94): the monitor daemon reads every board whose plug
+# outlet meters power (HS300 outlets, KP115) and keeps the samples, for
+# MCP power_samples (energy over a window). power_watch raises an outlet
+# to watch_hz for a benchmark.
+# power_sampling:
+#   enabled: true
+#   sample_interval_seconds: 5.0   # each metered outlet, always
+#   watch_hz: 3.0                  # a watched outlet (an HS300 refreshes ~3x/s)
+#   strip_queries_per_second: 4.0  # one strip's budget, all outlets together
+#   retention_days: 7              # samples kept; 0 keeps all of them
+#   max_watch_minutes: 120
+
 # Authentication (disabled by default). Also secures `labctl mcp --http`:
 # with auth enabled, MCP HTTP clients must send
 # "Authorization: Bearer <api_key>" using one of these users' API keys.

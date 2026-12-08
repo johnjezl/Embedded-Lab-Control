@@ -27,7 +27,7 @@ All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWi
 - Python 3.10+
 - Click (CLI)
 - Flask (web/API)
-- SQLite (database, schema v16)
+- SQLite (database, schema v17)
 - ser2net (serial over TCP)
 - MCP SDK (AI integration via Model Context Protocol)
 - python-kasa (TP-Link Kasa smart plug/strip control)

@@ -3,12 +3,12 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: power readings (#94, D017), part 1 of 3. Custody
+- **Sub-task**: power readings (#94, D017), part 2 of 3. Custody
   Phase 1 (#85) merged; custody Phase 2 (#86) is paused until #94 is done
-- **Status**: `main` has everything merged through PR #95 (custody
-  Phase 1, schema v16); 0.3.0 published. #73, #76, #78, #85 merged but
-  not deployed. #94 part 1 is in a PR from `feat/power-readings-94`. See
-  `docs/IMPLEMENTATION.md`.
+- **Status**: `main` has everything merged through PR #102 (#94 part 1),
+  deployed 2026-12-08 with custody Phase 1 (schema v16); 0.3.0
+  published. #94 part 2 (schema v17) is in a PR from
+  `feat/power-samples-94`. See `docs/IMPLEMENTATION.md`.
 - **Open follow-ups**: #19 (remaining by-path root operations in the
   install/update scripts), #38 (BoardPower refactor: one board-level
   power operation with a structured result, and a lab-wide per-outlet
@@ -17,7 +17,19 @@
 ## Last Session
 
 - **Date**: 2026-12-08
-- **Branch**: `feat/power-readings-94` (#94 part 1), PR open
+- **Branch**: `feat/power-samples-94` (#94 part 2), PR open
+- **Completed**:
+  - #94 part 2: the monitor daemon's power poller (`labctl.power.poller`),
+    stored samples and window summaries (`labctl.power.samples`, schema
+    v17), MCP `power_samples` and `power_watch`, `power_sampling` config
+- **Next**: review and merge part 2; deploy (schema v17: back up the DB,
+  restart every labctl service together); the 30-minute soak at the
+  chosen rates; part 3 (CLI/REST sampling, dashboard)
+
+## Previous Session (#94 part 1)
+
+- **Date**: 2026-12-08
+- **Branch**: `feat/power-readings-94` (#94 part 1), PR #102 merged
 - **Completed**:
   - HS300 hardware test (2026-12-07, `scripts/power-meter-spike.py`):
     readings refresh about every 0.32 s, one request per outlet,
@@ -172,10 +184,11 @@
 
 - **All Milestones Complete!** (M1–M7 plus the features below)
 - 2038 tests collected (2026-10-29); CI runs Python 3.10–3.13
-- Database schema v16 (v8: actuators/bindings, v9: claim owners,
+- Database schema v17 (v8: actuators/bindings, v9: claim owners,
   v10/v11: uploaded images, v12: status history index, v13: activity
   agent name, v14: claim and activity times converted to UTC, v15: claim
-  hold for session claims, v16: custody columns and release statements)
+  hold for session claims, v16: custody columns and release statements,
+  v17: power samples, watches and the poller heartbeat)
 - Schema migration is automatic and preserves existing data
 - Two config files may need to be kept in sync (user + labctl system user)
   - Recommendation: use /etc/labctl/config.yaml as single source of truth

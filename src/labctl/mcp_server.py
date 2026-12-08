@@ -103,6 +103,8 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "power_off": ("Power off SBC", False, True, True, True),
     "power_cycle": ("Power-cycle SBC", False, True, False, True),
     "power_read": ("Read SBC power draw", True, False, True, True),
+    "power_samples": ("SBC power over a window", True, False, True, False),
+    "power_watch": ("Sample SBC power faster", False, False, True, False),
     "run_health_check": ("Run health check", False, False, True, True),
     # SBC / port / device inventory (database only)
     "add_sbc": ("Add SBC", False, False, False, False),
@@ -1462,7 +1464,7 @@ def _with_mcp_activity(func):
 
 # Read-only tools whose hardware access has its own, narrower lock, so
 # they needn't queue behind every other MCP hardware call (D017).
-_UNLOCKED_READ_TOOLS = frozenset({"power_read"})
+_UNLOCKED_READ_TOOLS = frozenset({"power_read", "power_samples"})
 
 
 def _with_mcp_read_activity(func):
@@ -2092,6 +2094,125 @@ def power_read(sbc_name: str) -> str:
         return error("sbc_not_found", f"SBC '{sbc_name}' not found")
     try:
         return json.dumps(read_sbc_power(manager, sbc), indent=2)
+    except Exception as e:  # every failure is a structured error
+        return error(error_code(e)[0], str(e))
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["power_samples"])
+@_with_mcp_read_activity
+def power_samples(
+    sbc_name: str,
+    since: str,
+    until: Optional[str] = None,
+    include_samples: bool = False,
+    max_samples: int = 200,
+) -> str:
+    """An SBC's power over a time window, from labctl's stored readings
+    (read-only): energy and how much of the window the readings cover.
+
+    The monitor daemon reads every metered outlet about every 5 s, and a
+    watched one (power_watch) about 3 times a second. To measure a
+    workload: power_watch the board, note server_time from a labctl call
+    just before the workload and just after it, then ask for that window.
+    Times are labctl's clock (ISO-8601; without an offset, UTC).
+
+    Returns JSON: energy_joules and mean_watts (over the covered time),
+    min_watts, max_watts, sample_count, coverage (0-1: the share of the
+    window with readings no more than 3 baseline intervals apart; below 1
+    means gaps, listed in gaps, longest first), server_time, the plug,
+    outlet_shared_with (other boards on the outlet: the readings include
+    them) and poller (running, and this board's sampling state). A warning
+    says when no poller is running. until defaults to now; a later one is
+    clipped to now (until_clipped). include_samples adds the readings as
+    {at, watts} points, averaged into max_samples buckets when there are
+    more.
+
+    Errors (JSON "error"): sbc_not_found, no_power_plug, invalid_window
+    (unreadable times, until not after since, or over 7 days), no_poller
+    (no power poller running and no readings in the window), not_metering,
+    internal_error.
+
+    Args:
+        sbc_name: Name of the SBC
+        since: Window start (ISO-8601, e.g. a server_time)
+        until: Window end (default: now)
+        include_samples: Also return the readings
+        max_samples: The most points returned (1-2000)
+    """
+    from labctl.power.metering import error_code
+    from labctl.power.samples import sbc_window
+
+    manager = _get_manager()
+    # Read-only: never refused, but it keeps your own claim alive.
+    _check_claim(manager, sbc_name, mutating=False)
+    sbc = manager.get_sbc_by_name(sbc_name)
+
+    def error(code: str, message: str) -> str:
+        return json.dumps({"error": code, "sbc_name": sbc_name, "message": message})
+
+    if not sbc:
+        return error("sbc_not_found", f"SBC '{sbc_name}' not found")
+    try:
+        result = sbc_window(
+            manager,
+            sbc,
+            since,
+            until,
+            sample_interval_seconds=(
+                _get_config().power_sampling.sample_interval_seconds
+            ),
+            include_samples=include_samples,
+            max_samples=max_samples,
+        )
+        return json.dumps(result, indent=2)
+    except Exception as e:  # every failure is a structured error
+        return error(error_code(e)[0], str(e))
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["power_watch"])
+@_with_mcp_activity
+def power_watch(sbc_name: str, minutes: float = 10) -> str:
+    """Sample an SBC's power faster for a while, for power_samples over a
+    workload: its outlet is read about 3 times a second instead of about
+    every 5 s. Call it before the workload starts. minutes=0 stops the
+    board's watches now. Watched outlets on one strip share its query
+    budget. Recorded in the activity stream; not claim-gated (it changes
+    nothing on the board).
+
+    Returns JSON: watching, until (when the watch ends: a longer watch
+    already running is kept), watch_hz, server_time, poller (running). A
+    warning says when no power poller is running.
+
+    Errors (JSON "error"): sbc_not_found, no_power_plug, invalid_window
+    (minutes not a number of 0 or more), internal_error.
+
+    Args:
+        sbc_name: Name of the SBC
+        minutes: How long to watch (at most power_sampling.max_watch_minutes,
+            120 by default); 0 stops
+    """
+    from labctl.power.metering import error_code
+    from labctl.power.samples import sbc_watch
+
+    manager = _get_manager()
+    _check_claim(manager, sbc_name, mutating=False)
+    sbc = manager.get_sbc_by_name(sbc_name)
+
+    def error(code: str, message: str) -> str:
+        return json.dumps({"error": code, "sbc_name": sbc_name, "message": message})
+
+    if not sbc:
+        return error("sbc_not_found", f"SBC '{sbc_name}' not found")
+    sampling = _get_config().power_sampling
+    try:
+        result = sbc_watch(
+            manager,
+            sbc,
+            minutes,
+            max_minutes=sampling.max_watch_minutes,
+            watch_hz=sampling.watch_hz,
+        )
+        return json.dumps(result, indent=2)
     except Exception as e:  # every failure is a structured error
         return error(error_code(e)[0], str(e))
 

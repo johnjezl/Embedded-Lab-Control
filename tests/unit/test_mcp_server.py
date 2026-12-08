@@ -3811,10 +3811,10 @@ class TestMcpSdkRegistration:
         return anyio.run(coro_fn, *args)
 
     def test_counts_unchanged(self):
-        """57 tools, 14 resources (8 static + 6 templates), 2 prompts."""
+        """59 tools, 14 resources (8 static + 6 templates), 2 prompts."""
         from labctl.mcp_server import mcp
 
-        assert len(self._run(mcp.list_tools)) == 57
+        assert len(self._run(mcp.list_tools)) == 59
         resources = self._run(mcp.list_resources)
         templates = self._run(mcp.list_resource_templates)
         assert len(resources) + len(templates) == 14
@@ -7935,7 +7935,11 @@ class TestPowerReadSkipsTheHardwareLock:
             for t in anyio.run(server.mcp.list_tools)
             if getattr(getattr(server, t.name), "labctl_unlocked_read", False)
         }
-        assert unlocked == {"power_read"} == set(server._UNLOCKED_READ_TOOLS)
+        assert (
+            unlocked
+            == {"power_read", "power_samples"}
+            == set(server._UNLOCKED_READ_TOOLS)
+        )
 
     @pytest.mark.parametrize("name", ["power_on", "power_off", "get_claim"])
     def test_decorator_refuses_other_tools(self, name):
@@ -7947,3 +7951,158 @@ class TestPowerReadSkipsTheHardwareLock:
         tool.__name__ = name
         with pytest.raises(ValueError, match="must run under the hardware lock"):
             _with_mcp_read_activity(tool)
+
+
+class TestMcpPowerSamples:
+    """power_samples (#94 part 2): a board's stored readings over a window."""
+
+    def _fill(self, manager, sbc_name="test-sbc-1", watts=4.0, seconds=10):
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+        from labctl.power.base import PowerReading
+        from labctl.power.samples import insert_samples
+
+        now = timeutil.now()
+        sbc = manager.get_sbc_by_name(sbc_name)
+        insert_samples(
+            manager.db,
+            [
+                (sbc.id, PowerReading(watts, 120.0, 0.03, now - timedelta(seconds=s)))
+                for s in range(seconds + 1)
+            ],
+        )
+        return now
+
+    def test_returns_the_window(self, mock_manager):
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+        from labctl.mcp_server import power_samples
+        from labctl.power.samples import write_heartbeat
+
+        newest = self._fill(mock_manager)
+        write_heartbeat(mock_manager.db, timeutil.now(), {})
+
+        data = json.loads(
+            power_samples(
+                sbc_name="test-sbc-1",
+                since=timeutil.iso(newest - timedelta(seconds=10)),
+                until=timeutil.iso(newest),
+            )
+        )
+
+        assert data["sbc_name"] == "test-sbc-1"
+        assert data["energy_joules"] == pytest.approx(40.0, abs=0.01)
+        assert data["mean_watts"] == 4.0
+        assert data["coverage"] == 1.0
+        assert data["poller"]["running"] is True
+        assert "samples" not in data
+
+    def test_no_poller_and_no_readings(self, mock_manager):
+        from labctl.mcp_server import power_samples
+
+        data = json.loads(
+            power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
+        )
+
+        assert data["error"] == "no_poller"
+        assert "no power poller running" in data["message"]
+
+    @pytest.mark.parametrize(
+        "since, until",
+        [("yesterday", None), ("2026-12-08T01:00:00Z", "2026-12-08T00:00:00Z")],
+    )
+    def test_invalid_window(self, mock_manager, since, until):
+        from labctl.mcp_server import power_samples
+
+        data = json.loads(
+            power_samples(sbc_name="test-sbc-1", since=since, until=until)
+        )
+
+        assert data["error"] == "invalid_window"
+
+    def test_unknown_board(self, mock_manager):
+        from labctl.mcp_server import power_samples
+
+        data = json.loads(power_samples(sbc_name="nope", since="2026-12-08T00:00Z"))
+
+        assert data["error"] == "sbc_not_found"
+
+    def test_records_no_activity(self, mock_manager):
+        from labctl.mcp_server import power_samples
+
+        def count():
+            return mock_manager.db.execute_one("SELECT COUNT(*) AS n FROM audit_log")[
+                "n"
+            ]
+
+        before = count()
+        power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
+        assert count() == before
+
+    def test_not_refused_for_another_holders_claim(self, claims_env):
+        from labctl.mcp_server import power_samples
+
+        claims_env.claim_sbc(
+            "test-sbc-1", "someone-else", "other-session", "mcp-stdio", 1800, "r"
+        )
+
+        data = json.loads(
+            power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
+        )
+
+        assert data["error"] == "no_poller"  # answered, not refused
+
+
+class TestMcpPowerWatch:
+    """power_watch (#94 part 2): sample a board's outlet faster."""
+
+    def test_watch_and_stop(self, claims_env):
+        from labctl.mcp_server import power_watch
+
+        started = json.loads(power_watch(sbc_name="test-sbc-1", minutes=5))
+        stopped = json.loads(power_watch(sbc_name="test-sbc-1", minutes=0))
+
+        assert started["watching"] is True
+        assert "no power poller running" in started["warning"]
+        assert stopped["watching"] is False
+        assert stopped["stopped"] == 1
+        rows = claims_env.db.execute(
+            "SELECT action, actor, agent FROM audit_log"
+            " WHERE action LIKE 'power_%' ORDER BY id"
+        )
+        assert [r["action"] for r in rows] == ["power_watch", "power_unwatch"]
+        assert rows[0]["agent"] == "test-agent"
+        watch = claims_env.db.execute_one("SELECT requested_by FROM power_watches")
+        assert watch["requested_by"] == rows[0]["actor"]
+
+    def test_not_refused_for_another_holders_claim(self, claims_env):
+        from labctl.mcp_server import power_watch
+
+        claims_env.claim_sbc(
+            "test-sbc-1", "someone-else", "other-session", "mcp-stdio", 1800, "r"
+        )
+
+        assert json.loads(power_watch(sbc_name="test-sbc-1", minutes=5))["watching"]
+
+    def test_minutes_capped_by_config(self, claims_env):
+        from labctl.mcp_server import _get_config, power_watch
+
+        _get_config().power_sampling.max_watch_minutes = 15
+
+        data = json.loads(power_watch(sbc_name="test-sbc-1", minutes=60))
+
+        assert "at most 15 minutes" in data["note"]
+
+    def test_invalid_minutes(self, claims_env):
+        from labctl.mcp_server import power_watch
+
+        data = json.loads(power_watch(sbc_name="test-sbc-1", minutes=-3))
+
+        assert data["error"] == "invalid_window"
+
+    def test_unknown_board(self, claims_env):
+        from labctl.mcp_server import power_watch
+
+        assert json.loads(power_watch(sbc_name="nope"))["error"] == "sbc_not_found"

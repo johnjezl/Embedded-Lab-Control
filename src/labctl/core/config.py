@@ -142,6 +142,23 @@ def _positive_int(section: dict, key: str, default: int) -> int:
     return value
 
 
+def _positive_number(section: dict, key: str, default: float) -> float:
+    """Read a number above zero; anything else keeps the default, with a
+    warning."""
+    value = section.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        _warn_once(
+            "Config: %s must be a number above 0, got %r; using %s",
+            key,
+            value,
+            default,
+        )
+        return default
+    return float(value)
+
+
 def _non_negative_int(section: dict, key: str, default: int) -> int:
     """Read a whole number of 0 or more; anything else keeps the default,
     with a warning."""
@@ -341,6 +358,27 @@ class HealthConfig:
     )
     alert_on_offline: bool = True
     alert_on_power_change: bool = True
+
+
+@dataclass
+class PowerSamplingConfig:
+    """The monitor daemon's power poller (#94 part 2, D017).
+
+    Every board whose plug outlet meters power is read about every
+    ``sample_interval_seconds``; a watch (MCP ``power_watch``) raises its
+    outlet to ``watch_hz``. One strip is sent at most
+    ``strip_queries_per_second`` queries, all its outlets together (an
+    HS300 serves about 6 a second to switching and reads combined), so
+    watched outlets on one strip share that budget. Samples older than
+    ``retention_days`` are deleted hourly (0 keeps them all).
+    """
+
+    enabled: bool = True
+    sample_interval_seconds: float = 5.0
+    watch_hz: float = 3.0
+    strip_queries_per_second: float = 4.0
+    retention_days: int = 7
+    max_watch_minutes: int = 120
 
 
 @dataclass
@@ -599,6 +637,7 @@ class Config:
     ser2net: Ser2NetConfig = field(default_factory=Ser2NetConfig)
     proxy: ProxyConfig = field(default_factory=ProxyConfig)
     health: HealthConfig = field(default_factory=HealthConfig)
+    power_sampling: PowerSamplingConfig = field(default_factory=PowerSamplingConfig)
     auth: AuthConfig = field(default_factory=AuthConfig)
     web: WebConfig = field(default_factory=WebConfig)
     kasa: KasaConfig = field(default_factory=KasaConfig)
@@ -623,6 +662,7 @@ class Config:
         ser2net_data = _section(data, "ser2net")
         proxy_data = _section(data, "proxy")
         health_data = _section(data, "health")
+        sampling_data = _section(data, "power_sampling")
         auth_data = _section(data, "auth")
         web_data = _section(data, "web")
         kasa_data = _section(data, "kasa")
@@ -671,6 +711,19 @@ class Config:
             ),
             alert_on_offline=health_data.get("alert_on_offline", True),
             alert_on_power_change=health_data.get("alert_on_power_change", True),
+        )
+
+        power_sampling = PowerSamplingConfig(
+            enabled=_safety_flag(sampling_data, "enabled", True),
+            sample_interval_seconds=_positive_number(
+                sampling_data, "sample_interval_seconds", 5.0
+            ),
+            watch_hz=_positive_number(sampling_data, "watch_hz", 3.0),
+            strip_queries_per_second=_positive_number(
+                sampling_data, "strip_queries_per_second", 4.0
+            ),
+            retention_days=_non_negative_int(sampling_data, "retention_days", 7),
+            max_watch_minutes=_positive_int(sampling_data, "max_watch_minutes", 120),
         )
 
         auth_users = []
@@ -751,6 +804,7 @@ class Config:
             ser2net=ser2net,
             proxy=proxy,
             health=health,
+            power_sampling=power_sampling,
             auth=auth,
             web=web,
             kasa=kasa,
@@ -792,6 +846,18 @@ class Config:
                 "alert_log_path": str(self.health.alert_log_path),
                 "alert_on_offline": self.health.alert_on_offline,
                 "alert_on_power_change": self.health.alert_on_power_change,
+            },
+            "power_sampling": {
+                "enabled": self.power_sampling.enabled,
+                "sample_interval_seconds": (
+                    self.power_sampling.sample_interval_seconds
+                ),
+                "watch_hz": self.power_sampling.watch_hz,
+                "strip_queries_per_second": (
+                    self.power_sampling.strip_queries_per_second
+                ),
+                "retention_days": self.power_sampling.retention_days,
+                "max_watch_minutes": self.power_sampling.max_watch_minutes,
             },
             "auth": {
                 "enabled": self.auth.enabled,

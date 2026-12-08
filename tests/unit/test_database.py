@@ -1124,7 +1124,7 @@ class TestMigrationV16:
         assert "idx_claims_custody" in self._indexes(path)
         with db.connect() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_version")
-            assert version.fetchone()[0] == SCHEMA_VERSION == 16
+            assert version.fetchone()[0] == SCHEMA_VERSION
 
     def test_backfill_gives_the_default_rule_continuity(self, tmp_path):
         """A CLI user's pre-v16 claim is their custody under the default
@@ -1360,7 +1360,10 @@ class TestMigrationV16:
             ("web:anonymous", "api:anonymous", None),
             ("mcp-stdio:5-5", "mcp-stdio:5-5", None),
         ]
-        assert m.db.execute_one("SELECT MAX(version) FROM schema_version")[0] == 16
+        assert (
+            m.db.execute_one("SELECT MAX(version) FROM schema_version")[0]
+            == SCHEMA_VERSION
+        )
         with audit.activity_context("cli:john", "cli"):
             c = m.claim_sbc("pi", "john", cli_session_id("john"), "cli", 60, "r")
         assert c.custody_id == "cli:john"
@@ -1403,7 +1406,10 @@ class TestMigrationV16:
             t.join()
         assert errors == []
         db = get_database(path)
-        assert db.execute_one("SELECT MAX(version) FROM schema_version")[0] == 16
+        assert (
+            db.execute_one("SELECT MAX(version) FROM schema_version")[0]
+            == SCHEMA_VERSION
+        )
         assert (
             db.execute_one("SELECT COUNT(*) FROM claims WHERE custody_id IS NULL")[0]
             == 0

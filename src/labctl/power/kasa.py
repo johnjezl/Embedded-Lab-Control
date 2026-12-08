@@ -680,28 +680,29 @@ class KasaController(PowerController, PowerMeter):
             # and a reading is cheap to ask for again.
             return self._run_async(factory, "read_power", retries=1)
 
-    async def _read_iot_meter(self, device) -> PowerReading:
+    async def _read_iot_meter(self, device, sysinfo=None) -> PowerReading:
         """read_power for an IOT device: sysinfo, then the outlet's
         realtime reading (a ``context.child_ids`` request for a strip
         outlet: the device answers for the first id only, so one outlet
         per request).
 
-        The sysinfo is always queried, even when discovery brought one:
-        the lab's HS300 (firmware 1.1.2) lists its outlets in discovery
-        with short ids ("00".."05") that it then refuses in a
-        ``child_ids`` context ("entry not exist"); the queried sysinfo has
-        the full ids. A response without the expected shape raises
+        The sysinfo is queried (unless the caller passes one it queried
+        itself: the power poller), never taken from discovery: the lab's
+        HS300 (firmware 1.1.2) lists its outlets in discovery with short
+        ids ("00".."05") that it then refuses in a ``child_ids`` context
+        ("entry not exist"); the queried sysinfo has the full ids. A
+        response without the expected shape raises
         RuntimeError, which the retry loop doesn't retry: a malformed
         answer comes back the same, and a retry would hold the strip's
         lock for nothing. A device that lists ``ENE`` but refuses the
         emeter module (err_code -1, "module not support") or its realtime
         method (-2, "member not support") raises MeteringNotSupportedError.
         """
-        from kasa.device_factory import GET_SYSINFO_QUERY
         from kasa.emeterstatus import EmeterStatus
 
         where = f"The Kasa device at {self.address} [{self.plug_index}]"
-        sysinfo = _sysinfo_of(await device.protocol.query(GET_SYSINFO_QUERY))
+        if sysinfo is None:
+            sysinfo = await query_iot_sysinfo(device)
         if sysinfo is None:
             raise RuntimeError(f"{where} returned no sysinfo")
         model = sysinfo.get("model", "unknown model")
@@ -802,6 +803,16 @@ class KasaController(PowerController, PowerMeter):
             measured_at=timeutil.now(),
             outlet_on=bool(target.is_on),
         )
+
+
+async def query_iot_sysinfo(device) -> dict | None:
+    """Query an IOT device's sysinfo (its outlets with their full ids, its
+    features); None when the answer has none. The power poller queries it
+    every few seconds and passes it to ``_read_iot_meter``, so each
+    reading costs one query."""
+    from kasa.device_factory import GET_SYSINFO_QUERY
+
+    return _sysinfo_of(await device.protocol.query(GET_SYSINFO_QUERY))
 
 
 def _sysinfo_of(info) -> dict | None:

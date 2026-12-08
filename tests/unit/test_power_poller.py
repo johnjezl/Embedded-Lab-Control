@@ -1,0 +1,527 @@
+"""The monitor daemon's power poller (#94 part 2): scheduling within a
+strip's budget, the Kasa session (one query per reading), failures, and
+the poller's storage and heartbeat."""
+
+import asyncio
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from labctl.core import timeutil
+from labctl.core.config import PowerSamplingConfig
+from labctl.power.base import MeteringNotSupportedError, PowerReading
+from labctl.power.poller import (
+    Device,
+    DeviceWorker,
+    Outlet,
+    PowerPoller,
+    Scheduler,
+    _SessionLost,
+    build_plan,
+)
+
+_real_sleep = asyncio.sleep
+
+
+def reading(watts=5.0):
+    return PowerReading(watts, 120.0, 0.04, timeutil.now(), True)
+
+
+class TestScheduler:
+    def test_baseline_round_robin(self):
+        s = Scheduler(interval=5.0, watch_period=0.33)
+        order = []
+        now = 0.0
+        for _ in range(3):
+            i = s.pick(now, [1, 2, 3], set())
+            order.append(i)
+            s.done(i, now)
+        assert sorted(order) == [1, 2, 3]
+        assert s.pick(now + 1, [1, 2, 3], set()) is None
+        assert s.next_due([1, 2, 3], set()) == 5.0
+        assert s.pick(5.0, [1, 2, 3], set()) in (1, 2, 3)
+
+    def test_watched_outlet_goes_first(self):
+        s = Scheduler(interval=5.0, watch_period=0.33)
+        for i in (1, 2, 3):
+            s.done(i, 0.0)
+        # All due at 5 s; outlet 2 is watched and due at 0.33 s.
+        assert s.pick(0.4, [1, 2, 3], {2}) == 2
+        s.done(2, 0.4)
+        assert s.pick(5.0, [1, 2, 3], {2}) == 2
+
+    def test_watches_cannot_starve_the_baseline(self):
+        s = Scheduler(interval=5.0, watch_period=0.33)
+        s.done(1, 0.0)
+        s.done(2, 0.0)
+        # Outlet 1 was due at 5 s; at 10 s it is a whole interval overdue.
+        assert s.pick(9.9, [1, 2], {2}) == 2
+        assert s.pick(10.0, [1, 2], {2}) == 1
+
+    def test_paused_outlet_waits(self):
+        s = Scheduler(interval=1.0, watch_period=0.1)
+        s.pause(1, until=100.0)
+        assert s.pick(50.0, [1], set()) is None
+        assert s.pick(100.0, [1], set()) == 1
+
+    def test_forget_drops_removed_outlets(self):
+        s = Scheduler(interval=1.0, watch_period=0.1)
+        s.done(1, 0.0)
+        s.pause(2, 9.0)
+        s.forget({3})
+        assert s.last_read == {} and s.paused_until == {}
+
+
+class TestBuildPlan:
+    def test_groups_by_device_and_outlet(self, tmp_path):
+        from labctl.core.manager import get_manager
+        from labctl.core.models import PlugType
+
+        m = get_manager(tmp_path / "labctl.db")
+        for name, address, index in (
+            ("a", "192.168.4.140", 3),
+            ("b", " 192.168.4.140 ", 3),  # same outlet, address spelled apart
+            ("c", "192.168.4.140", 4),
+            ("d", "10.0.0.9", 1),
+        ):
+            m.assign_power_plug(m.create_sbc(name).id, PlugType.KASA, address, index)
+        m.create_sbc("no-plug")
+
+        plan = build_plan(m)
+
+        strip = plan[("kasa", "192.168.4.140")]
+        assert sorted(strip.outlets) == [3, 4]
+        assert strip.outlets[3].sbc_names == ("a", "b")
+        assert len(strip.outlets[3].sbc_ids) == 2
+        assert plan[("kasa", "10.0.0.9")].outlets[1].sbc_names == ("d",)
+        assert len(plan) == 2
+
+
+def fake_poller(**cfg):
+    config = PowerSamplingConfig(
+        sample_interval_seconds=cfg.get("interval", 0.2),
+        watch_hz=cfg.get("watch_hz", 50.0),
+        strip_queries_per_second=cfg.get("qps", 200.0),
+    )
+    poller = SimpleNamespace(config=config, watched=set(), collected=[])
+    poller.collect = lambda outlet, r: poller.collected.append((outlet.index, r))
+    return poller
+
+
+def device(*indexes, address="192.168.4.140"):
+    return Device(
+        key=("kasa", address),
+        plug_type="kasa",
+        address=address,
+        outlets={
+            i: Outlet(index=i, sbc_ids=(i * 10,), sbc_names=(f"b{i}",)) for i in indexes
+        },
+    )
+
+
+def run_for(coro, seconds):
+    """Run ``coro`` for ``seconds``, then cancel it; returns its exception
+    if it ended on its own with one."""
+
+    async def main():
+        task = asyncio.create_task(coro)
+        await _real_sleep(seconds)  # not a test's patched asyncio.sleep
+        if task.done():
+            return task.exception()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return None
+
+    return asyncio.run(main())
+
+
+class TestPoll:
+    def worker(self, poller, *indexes):
+        return DeviceWorker(poller, device(*indexes))
+
+    def test_baseline_and_watched_rates(self):
+        poller = fake_poller(interval=0.2, watch_hz=50.0, qps=200.0)
+        worker = self.worker(poller, 1, 2)
+        poller.watched = {20}  # outlet 2's board
+
+        async def read(index):
+            return reading()
+
+        async def refresh():
+            return None
+
+        run_for(worker._poll(read, refresh, lambda: False, worker.slot), 0.6)
+
+        counts = {i: sum(1 for x, _ in poller.collected if x == i) for i in (1, 2)}
+        assert 2 <= counts[1] <= 5  # every 0.2 s
+        assert counts[2] >= 10  # ~50 Hz, within the budget
+        states = worker.board_states()
+        assert states["b2"]["watched"] is True
+        assert states["b2"]["rate_hz"] == 50.0
+        assert states["b1"]["rate_hz"] == 5.0
+        assert states["b1"]["state"] == "sampling"
+
+    def test_the_period_is_timed_from_the_reads_start(self):
+        """A slow device's response time isn't added to every period: at
+        10 Hz with 40 ms reads, about 10 readings a second, not 7."""
+        poller = fake_poller(interval=60.0, watch_hz=10.0, qps=1000.0)
+        worker = self.worker(poller, 1)
+        poller.watched = {10}
+
+        async def read(index):
+            await _real_sleep(0.04)
+            return reading()
+
+        run_for(worker._poll(read, AsyncMock(), lambda: False, worker.slot), 1.0)
+
+        assert len(poller.collected) >= 8
+
+    def test_budget_caps_the_rate(self):
+        poller = fake_poller(interval=0.01, watch_hz=1000.0, qps=20.0)
+        worker = self.worker(poller, 1, 2, 3)
+        poller.watched = {10, 20, 30}
+
+        async def read(index):
+            return reading()
+
+        run_for(worker._poll(read, AsyncMock(), lambda: False, worker.slot), 0.5)
+
+        assert len(poller.collected) <= 12  # 20 a second, all outlets together
+
+    def test_an_outlet_that_cannot_meter_is_paused(self):
+        poller = fake_poller()
+        worker = self.worker(poller, 1, 2)
+
+        async def read(index):
+            if index == 1:
+                raise MeteringNotSupportedError("no meter on outlet 1")
+            return reading()
+
+        run_for(worker._poll(read, AsyncMock(), lambda: False, worker.slot), 0.5)
+
+        assert {i for i, _ in poller.collected} == {2}
+        states = worker.board_states()
+        assert states["b1"] == {
+            "state": "not_metering",
+            "message": "no meter on outlet 1",
+        }
+        assert worker.scheduler.paused_until[1] > time.monotonic() + 500
+
+    def test_a_refused_read_pauses_the_outlet_only(self):
+        poller = fake_poller()
+        worker = self.worker(poller, 1, 2)
+        calls = []
+
+        async def read(index):
+            calls.append(index)
+            if index == 1:
+                raise RuntimeError("refused the meter read: busy")
+            return reading()
+
+        error = run_for(
+            worker._poll(read, AsyncMock(), lambda: False, worker.slot), 0.5
+        )
+
+        assert error is None  # the session carries on
+        assert calls.count(1) == 1
+        assert worker.board_states()["b1"]["state"] == "error"
+        assert "busy" in worker.board_states()["b1"]["message"]
+
+    def test_a_transport_failure_ends_the_session(self):
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+
+        async def read(index):
+            raise OSError("connection reset")
+
+        error = run_for(
+            worker._poll(read, AsyncMock(), lambda: False, worker.slot), 0.5
+        )
+
+        assert isinstance(error, _SessionLost)
+        assert isinstance(error.__cause__, OSError)
+
+    def test_a_failed_refresh_ends_the_session(self):
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+
+        async def refresh():
+            raise TimeoutError()
+
+        error = run_for(worker._poll(AsyncMock(), refresh, lambda: True, 0.01), 0.3)
+
+        assert isinstance(error, _SessionLost)
+
+    def test_run_reports_and_retries_a_lost_session(self, caplog):
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+        attempts = []
+
+        async def session():
+            attempts.append(time.monotonic())
+            raise _SessionLost() from OSError("no route to host")
+
+        worker._session = session
+        with patch("labctl.power.poller.asyncio.sleep", new=_fast_sleep):
+            run_for(worker.run(), 0.3)
+
+        assert len(attempts) >= 3
+        assert worker.board_states()["b1"] == {
+            "state": "error",
+            "message": "OSError: no route to host",
+        }
+        assert "no route to host" in caplog.text
+
+    def test_a_missing_kasa_extra_is_reported(self):
+        from labctl.extras import MissingExtraError
+
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+
+        async def session():
+            raise MissingExtraError("kasa")
+
+        worker._session = session
+        run_for(worker.run(), 0.2)
+
+        assert worker.board_states()["b1"]["state"] == "missing_extra"
+
+
+async def _fast_sleep(seconds):
+    await _real_sleep(min(seconds, 0.01))
+
+
+class TestKasaSession:
+    """On the recorded HS300: one sysinfo query, then one realtime query
+    per reading, over the session opened once."""
+
+    @pytest.fixture
+    def strip(self):
+        from kasa.iot import IotPlug
+
+        from labctl.power import kasa as kasa_module
+        from labctl.power.kasa import KasaController
+        from tests.unit.test_power import TestKasaReadPower, _FakeKasaIotProtocol
+
+        kasa_module._clear_kasa_caches()
+        protocol = _FakeKasaIotProtocol(TestKasaReadPower._fixture())
+        discovered = IotPlug("192.168.4.140", protocol=protocol)
+        with (
+            patch(
+                "kasa.Discover.discover_single",
+                new_callable=AsyncMock,
+                return_value=discovered,
+            ) as discover,
+            patch.object(KasaController, "_load_credentials", return_value=None),
+        ):
+            yield protocol, discover
+        kasa_module._clear_kasa_caches()
+
+    def test_one_query_per_reading(self, strip):
+        protocol, discover = strip
+        poller = fake_poller(interval=0.05, qps=100.0)
+        worker = DeviceWorker(poller, device(3, 4))
+
+        run_for(worker.run(), 0.6)
+
+        assert discover.await_count == 1
+        kinds = ["sysinfo" if "system" in r else "realtime" for r in protocol.requests]
+        assert kinds[0] == "sysinfo"
+        assert kinds.count("sysinfo") == 1
+        assert kinds.count("realtime") == len(poller.collected) >= 4
+        outlet_3 = [r for i, r in poller.collected if i == 3]
+        assert outlet_3[0].watts == 6.023
+        assert outlet_3[0].outlet_on is True
+        assert protocol.closed  # cancelled: the session is closed
+
+    def test_an_outlet_out_of_range_is_an_outlet_error(self, strip):
+        protocol, _ = strip
+        poller = fake_poller(interval=0.05, qps=100.0)
+        worker = DeviceWorker(poller, device(3, 9))
+
+        run_for(worker.run(), 0.4)
+
+        states = worker.board_states()
+        assert states["b9"]["state"] == "error"
+        assert "out of range" in states["b9"]["message"]
+        assert states["b3"]["state"] == "sampling"
+
+
+class TestPowerPoller:
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.manager import get_manager
+        from labctl.core.models import PlugType
+
+        m = get_manager(tmp_path / "labctl.db")
+        for name, index in (("pi-a", 3), ("pi-b", 3), ("pi-c", 4)):
+            m.assign_power_plug(
+                m.create_sbc(name).id, PlugType.KASA, "192.168.4.140", index
+            )
+        return m
+
+    @staticmethod
+    def fake_session(watts=7.5):
+        async def session(self):
+            async def read(index):
+                return reading(watts + index)
+
+            await self._poll(read, AsyncMock(), lambda: False, self.slot)
+
+        return session
+
+    @staticmethod
+    def wait_for(predicate, seconds=8.0):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_samples_are_stored_with_a_heartbeat(self, manager):
+        from labctl.power.samples import poller_status
+
+        config = PowerSamplingConfig(
+            sample_interval_seconds=0.1, strip_queries_per_second=50.0
+        )
+        poller = PowerPoller(manager, config)
+        with patch.object(DeviceWorker, "_session", self.fake_session()):
+            poller.start()
+            try:
+                assert self.wait_for(
+                    lambda: manager.db.execute_one(
+                        "SELECT COUNT(DISTINCT sbc_id) AS n FROM power_samples"
+                    )["n"]
+                    == 3
+                )
+                assert self.wait_for(lambda: poller_status(manager.db)["running"])
+                status = poller_status(manager.db)
+            finally:
+                poller.stop()
+
+        assert not poller.is_alive
+        boards = status["status"]["boards"]
+        assert set(boards) == {"pi-a", "pi-b", "pi-c"}
+        assert boards["pi-a"]["state"] == "sampling"
+        rows = manager.db.execute(
+            "SELECT s.name, p.watts FROM power_samples p"
+            " JOIN sbcs s ON s.id = p.sbc_id"
+        )
+        # pi-a and pi-b share outlet 3: the same reading, stored for both.
+        assert {(r["name"], r["watts"]) for r in rows} == {
+            ("pi-a", 10.5),
+            ("pi-b", 10.5),
+            ("pi-c", 11.5),
+        }
+        # Stopped: the heartbeat is cleared, so readers know at once.
+        assert poller_status(manager.db)["heartbeat_at"] is None
+
+    def test_a_watch_raises_the_rate(self, manager):
+        from labctl.power.samples import add_watch
+
+        config = PowerSamplingConfig(
+            sample_interval_seconds=5.0, watch_hz=20.0, strip_queries_per_second=50.0
+        )
+        add_watch(manager.db, manager.get_sbc_by_name("pi-c").id, 5, "test")
+        poller = PowerPoller(manager, config)
+        with patch.object(DeviceWorker, "_session", self.fake_session()):
+            poller.start()
+            try:
+
+                def count(name):
+                    return manager.db.execute_one(
+                        "SELECT COUNT(*) AS n FROM power_samples p"
+                        " JOIN sbcs s ON s.id = p.sbc_id WHERE s.name = ?",
+                        (name,),
+                    )["n"]
+
+                assert self.wait_for(lambda: count("pi-c") >= 20)
+            finally:
+                poller.stop()
+        assert count("pi-a") <= 3  # the baseline: every 5 s
+
+    def test_waits_while_another_poller_is_alive(self, manager):
+        from labctl.power.samples import write_heartbeat
+
+        write_heartbeat(manager.db, timeutil.now(), {})
+        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        with patch.object(DeviceWorker, "_session", self.fake_session()):
+            poller.start()
+            try:
+                assert self.wait_for(lambda: poller.refused_by is not None, 3)
+                assert "elsewhere" in poller.refused_by
+            finally:
+                started = time.monotonic()
+                poller.stop()
+        assert time.monotonic() - started < 2.0  # wakes when stopped
+        assert (
+            manager.db.execute_one("SELECT COUNT(*) AS n FROM power_samples")["n"] == 0
+        )
+        # The other poller's heartbeat is left alone.
+        row = manager.db.execute_one("SELECT hostname FROM power_poller")
+        assert row["hostname"] == "elsewhere"
+
+    def test_unstored_readings_are_kept_for_the_next_try(self, manager):
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        outlet = Outlet(3, (1,), ("pi-a",))
+        poller.collect(outlet, reading())
+
+        with patch(
+            "labctl.power.poller.insert_samples", side_effect=RuntimeError("locked")
+        ):
+            with pytest.raises(RuntimeError):
+                asyncio.run(poller._flush())
+        assert len(poller._buffer) == 1
+
+
+class TestDaemon:
+    def test_daemon_starts_and_stops_the_poller(self, monkeypatch):
+        from labctl.health.alerts import AlertManager
+        from labctl.health.daemon import MonitorDaemon
+
+        poller = MagicMock()
+        manager = MagicMock()
+        manager.list_sbcs.return_value = []
+        daemon = MonitorDaemon(
+            manager, MagicMock(), MagicMock(spec=AlertManager), power_poller=poller
+        )
+        daemon.checker.check_all.return_value = {}
+        monkeypatch.setattr("labctl.health.daemon.signal.signal", MagicMock())
+        monkeypatch.setattr(
+            "labctl.actuators.runtime.apply_safe_drive_on_startup",
+            MagicMock(return_value={"held": [], "failed": []}),
+        )
+        monkeypatch.setattr("labctl.health.daemon.time.sleep", lambda _s: daemon.stop())
+
+        daemon.start()
+
+        poller.start.assert_called_once()
+        poller.stop.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "yaml, flag, expect",
+        [
+            ("", [], True),
+            ("power_sampling:\n  enabled: false\n", [], False),
+            ("", ["--no-power-sampling"], False),
+        ],
+    )
+    def test_monitor_cli_builds_the_poller(self, tmp_path, yaml, flag, expect):
+        from click.testing import CliRunner
+
+        from labctl.cli import main
+
+        cfg = tmp_path / "config.yaml"
+        cfg.write_text(f"database_path: {tmp_path / 'lab.db'}\n{yaml}")
+        with patch("labctl.health.MonitorDaemon") as daemon_cls:
+            result = CliRunner().invoke(main, ["-c", str(cfg), "monitor", *flag])
+        assert result.exit_code == 0, result.output
+        poller = daemon_cls.call_args.kwargs["power_poller"]
+        assert (poller is not None) is expect

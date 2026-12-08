@@ -6,11 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-**Upgrading**: the database migrates itself to schema v16 (v15 adds
+**Upgrading**: the database migrates itself to schema v17 (v15 adds
 `claims.hold`; v16 adds the custody columns `claims.custody_id`,
 `release_summary`, `release_functional_state`, `release_functional`,
 `release_fingerprint` and `release_observed`, three indexes, and a
-backfill of `custody_id` for existing claims) on first use. After that an
+backfill of `custody_id` for existing claims; v17 adds the
+`power_samples`, `power_watches` and `power_poller` tables) on first use. After that an
 older labctl refuses the database, so rolling back means restoring a
 backup taken before the upgrade. Upgrade and restart every labctl that
 shares it together (CLI, web, MCP services), and reconnect stdio MCP
@@ -18,6 +19,17 @@ agents.
 
 ### Added
 
+- Power over a window, part 2 (#94): the monitor daemon runs a power
+  poller that reads every metering plug outlet about every 5 s over one
+  open session per strip and keeps the readings for 7 days (schema v17).
+  MCP `power_samples(sbc_name, since, until)` returns the energy in
+  joules, mean/min/max watts, how much of the window the readings cover
+  and its gaps; with no poller running and no readings it is a
+  `no_poller` error, not an empty window. MCP `power_watch(sbc_name,
+  minutes)` raises one board's outlet to about 3 readings a second for a
+  benchmark (recorded in the activity stream, not counted by custody).
+  New `power_sampling` config section; `labctl monitor
+  --no-power-sampling` (D017).
 - Power readings, part 1 (#94): MCP `power_read(sbc_name)`, `labctl
   power read <sbc> [--json]` and `GET /api/sbcs/<name>/power/reading`
   return the watts, volts and amps at a board's plug outlet now, with
