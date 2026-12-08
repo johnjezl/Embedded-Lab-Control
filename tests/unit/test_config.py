@@ -855,3 +855,53 @@ class TestDatabaseConfig:
         monkeypatch.setenv("LABCTL_DATABASE_TIMEOUT", "not-a-number")
         config = load_config()
         assert config.database.timeout_seconds == 10.0
+
+
+class TestPowerSamplingConfig:
+    """power_sampling (#94 part 2): the monitor daemon's power poller."""
+
+    def test_defaults(self):
+        cfg = Config.from_dict({}).power_sampling
+
+        assert cfg.enabled is True
+        assert cfg.sample_interval_seconds == 5.0
+        assert cfg.watch_hz == 3.0
+        assert cfg.strip_queries_per_second == 4.0
+        assert cfg.retention_days == 7
+        assert cfg.max_watch_minutes == 120
+
+    def test_values_and_round_trip(self):
+        data = {
+            "power_sampling": {
+                "enabled": False,
+                "sample_interval_seconds": 2,
+                "watch_hz": 2.5,
+                "strip_queries_per_second": 5,
+                "retention_days": 0,
+                "max_watch_minutes": 30,
+            }
+        }
+        cfg = Config.from_dict(data)
+
+        assert cfg.power_sampling.enabled is False
+        assert cfg.power_sampling.sample_interval_seconds == 2.0
+        assert cfg.power_sampling.retention_days == 0
+        assert Config.from_dict(cfg.to_dict()).power_sampling == cfg.power_sampling
+
+    @pytest.mark.parametrize(
+        "key, value, default",
+        [
+            ("sample_interval_seconds", 0, 5.0),
+            ("watch_hz", -1, 3.0),
+            ("strip_queries_per_second", "fast", 4.0),
+            ("retention_days", -2, 7),
+            ("max_watch_minutes", 0, 120),
+            ("enabled", "no", True),
+        ],
+    )
+    def test_bad_values_keep_the_default(self, key, value, default, caplog):
+        with caplog.at_level(logging.WARNING):
+            cfg = Config.from_dict({"power_sampling": {key: value}})
+
+        assert getattr(cfg.power_sampling, key) == default
+        assert key in caplog.text

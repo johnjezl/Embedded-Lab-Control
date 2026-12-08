@@ -1,0 +1,589 @@
+"""
+The monitor daemon's power poller (#94 part 2, D017).
+
+One thread, running an asyncio loop, with one task per plug device (a
+strip, or a single plug). Each task keeps one session to its device open
+and reads its metered outlets in turn, within the device's query budget
+(``power_sampling.strip_queries_per_second``, all its outlets together):
+
+- every outlet about every ``sample_interval_seconds`` (the baseline);
+- a watched outlet (MCP ``power_watch``) at ``watch_hz``, ahead of the
+  baseline, except that a baseline outlet overdue by a whole interval goes
+  first, so watches can't starve it.
+
+On a Kasa IOT device (HS300, KP115) a reading is one query (the outlet's
+``emeter.get_realtime``) over the open KLAP session; the sysinfo (the
+outlets' ids and relay states) is queried every ``SYSINFO_SECONDS``. Other
+metering devices are read with ``read_power()``, a connection each time,
+no faster than once a second.
+
+Readings are stored in ``power_samples`` (one row per board on the outlet),
+a heartbeat in ``power_poller`` every few seconds, and samples past
+``retention_days`` are deleted hourly. The poller refuses to start while
+another process's poller is alive: two would store every reading twice.
+The poller doesn't take the per-strip lock that orders switching: an open
+session adds no handshakes, which are what the strip rate-limits.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+
+from labctl.core import timeutil
+from labctl.core.manager import outlet_key
+from labctl.power.base import MeteringNotSupportedError, PowerMeter, PowerReading
+from labctl.power.samples import (
+    HEARTBEAT_SECONDS,
+    clear_heartbeat,
+    insert_samples,
+    other_poller_running,
+    prune_samples,
+    watched_sbc_ids,
+    write_heartbeat,
+)
+
+if TYPE_CHECKING:
+    from labctl.core.config import PowerSamplingConfig
+    from labctl.core.manager import ResourceManager
+
+logger = logging.getLogger(__name__)
+
+#: A device's sysinfo (outlet ids, relay states) is queried this often.
+SYSINFO_SECONDS = 10.0
+#: The boards and their plugs are re-read from the database this often.
+PLAN_SECONDS = 10.0
+#: Readings are written, and watches re-read, this often.
+FLUSH_SECONDS = 1.0
+#: Samples older than the retention are deleted this often.
+PRUNE_SECONDS = 3600.0
+#: One query (or connection) may take this long before it counts as failed.
+QUERY_TIMEOUT = 10.0
+#: An outlet that can't be metered is tried again after this long.
+RECHECK_SECONDS = 600.0
+#: An outlet whose read failed (the device answered, wrongly) waits this
+#: long before it is read again.
+OUTLET_BACKOFF_SECONDS = 30.0
+#: A lost session is reopened after 1 s, then 2, 4 ... up to this.
+MAX_BACKOFF_SECONDS = 60.0
+#: Readings kept in memory while the database refuses them.
+MAX_BUFFERED = 20_000
+#: The fastest a device read with read_power() (a connection each) is read.
+GENERIC_MAX_HZ = 1.0
+
+
+@dataclass(frozen=True)
+class Outlet:
+    """A metered outlet and the boards on it (more than one: shared)."""
+
+    index: int
+    sbc_ids: tuple[int, ...]
+    sbc_names: tuple[str, ...]
+
+
+@dataclass
+class Device:
+    """A plug device and its outlets with boards on them."""
+
+    key: tuple[str, str]  # (plug type, address as compared)
+    plug_type: str
+    address: str
+    outlets: dict[int, Outlet] = field(default_factory=dict)
+
+
+def build_plan(manager: "ResourceManager") -> dict[tuple[str, str], Device]:
+    """The devices to poll: every board's plug, grouped by device (type
+    and address, compared as the sharing rule does) and outlet."""
+    boards: dict[tuple[str, str], dict[int, list[tuple[int, str]]]] = {}
+    addresses: dict[tuple[str, str], str] = {}
+    for sbc in manager.list_sbcs():
+        plug = sbc.power_plug
+        if plug is None:
+            continue
+        plug_type, address, index = outlet_key(
+            plug.plug_type, plug.address, plug.plug_index
+        )
+        key = (plug_type, address)
+        addresses.setdefault(key, plug.address.strip())
+        boards.setdefault(key, {}).setdefault(index, []).append((sbc.id, sbc.name))
+    plan = {}
+    for key, outlets in boards.items():
+        device = Device(key=key, plug_type=key[0], address=addresses[key])
+        for index, on in outlets.items():
+            on = sorted(on, key=lambda b: b[1])
+            device.outlets[index] = Outlet(
+                index=index,
+                sbc_ids=tuple(b[0] for b in on),
+                sbc_names=tuple(b[1] for b in on),
+            )
+        plan[key] = device
+    return plan
+
+
+class Scheduler:
+    """Which outlet of one device to read next (see the module doc).
+
+    Pure: it is given the monotonic time, and told what was read when.
+    """
+
+    def __init__(self, interval: float, watch_period: float):
+        self.interval = interval
+        self.watch_period = watch_period
+        self.last_read: dict[int, float] = {}
+        self.paused_until: dict[int, float] = {}
+
+    def period(self, index: int, watched: set[int]) -> float:
+        return self.watch_period if index in watched else self.interval
+
+    def due(self, index: int, watched: set[int]) -> float:
+        last = self.last_read.get(index)
+        due = float("-inf") if last is None else last + self.period(index, watched)
+        return max(due, self.paused_until.get(index, float("-inf")))
+
+    def pick(self, now: float, outlets: list[int], watched: set[int]) -> Optional[int]:
+        """The outlet to read now, or None if none is due."""
+        due = {i: self.due(i, watched) for i in outlets}
+        ready = [i for i in outlets if due[i] <= now]
+        if not ready:
+            return None
+        starving = [
+            i for i in ready if i not in watched and now - due[i] >= self.interval
+        ]
+        if starving:
+            return min(starving, key=lambda i: due[i])
+        hot = [i for i in ready if i in watched]
+        return min(hot or ready, key=lambda i: due[i])
+
+    def next_due(self, outlets: list[int], watched: set[int]) -> Optional[float]:
+        return min((self.due(i, watched) for i in outlets), default=None)
+
+    def done(self, index: int, now: float) -> None:
+        self.last_read[index] = now
+        self.paused_until.pop(index, None)
+
+    def pause(self, index: int, until: float) -> None:
+        """Skip an outlet until ``until`` (it can't be metered, or failed)."""
+        self.paused_until[index] = until
+
+    def forget(self, keep: set[int]) -> None:
+        for d in (self.last_read, self.paused_until):
+            for index in [i for i in d if i not in keep]:
+                del d[index]
+
+
+class _SessionLost(Exception):
+    """The device session failed: reopen it."""
+
+
+class DeviceWorker:
+    """Polls one device's outlets (an asyncio task)."""
+
+    def __init__(self, poller: "PowerPoller", device: Device):
+        self.poller = poller
+        self.device = device
+        self.state = "connecting"
+        self.message: Optional[str] = None
+        cfg = poller.config
+        self.scheduler = Scheduler(
+            interval=cfg.sample_interval_seconds, watch_period=1.0 / cfg.watch_hz
+        )
+        self.slot = 1.0 / cfg.strip_queries_per_second
+        self.outlet_state: dict[int, tuple[str, Optional[str]]] = {}
+        self.last_sample_at: dict[int, str] = {}
+
+    # -- the plan and the poller's view ------------------------------------
+
+    def update(self, device: Device) -> None:
+        self.device = device
+        self.scheduler.forget(set(device.outlets))
+        for index in [i for i in self.outlet_state if i not in device.outlets]:
+            del self.outlet_state[index]
+
+    def watched(self) -> set[int]:
+        ids = self.poller.watched
+        return {o.index for o in self.device.outlets.values() if ids & set(o.sbc_ids)}
+
+    def board_states(self) -> dict[str, dict[str, Any]]:
+        out = {}
+        watched = self.watched()
+        for o in self.device.outlets.values():
+            state, message = self.outlet_state.get(o.index, (self.state, self.message))
+            entry: dict[str, Any] = {"state": state}
+            if message:
+                entry["message"] = message
+            if state == "sampling":
+                entry["rate_hz"] = round(
+                    1.0 / self.scheduler.period(o.index, watched), 3
+                )
+                entry["watched"] = o.index in watched
+            if o.index in self.last_sample_at:
+                entry["last_sample_at"] = self.last_sample_at[o.index]
+            for name in o.sbc_names:
+                out[name] = entry
+        return out
+
+    # -- the loop ------------------------------------------------------------
+
+    async def run(self) -> None:
+        backoff = 1.0
+        while True:
+            try:
+                await self._session()
+                backoff = 1.0
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - reported, then retried
+                from labctl.extras import BrokenExtraError, MissingExtraError
+
+                if isinstance(e, (MissingExtraError, BrokenExtraError)):
+                    self._set_all("missing_extra", str(e))
+                    await asyncio.sleep(RECHECK_SECONDS)
+                    continue
+                cause = e.__cause__ if isinstance(e, _SessionLost) else e
+                self._set_all("error", f"{type(cause).__name__}: {cause}")
+                logger.warning(
+                    "power poller: %s %s: %s; retrying in %.0fs",
+                    self.device.plug_type,
+                    self.device.address,
+                    self.message,
+                    backoff,
+                )
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
+
+    def _set_all(self, state: str, message: Optional[str]) -> None:
+        self.state, self.message = state, message
+        self.outlet_state.clear()
+
+    async def _session(self) -> None:
+        if self.device.plug_type == "kasa":
+            await self._kasa_session()
+        else:
+            await self._generic_session()
+
+    async def _kasa_session(self) -> None:
+        from labctl.power.kasa import (
+            KasaController,
+            _disconnect_quietly,
+            query_iot_sysinfo,
+        )
+
+        ctl = KasaController(self.device.address, 1, timeout=QUERY_TIMEOUT)
+        device = await _timed(ctl._discover())
+        try:
+            from kasa.iot import IotDevice
+
+            if not isinstance(device, IotDevice):
+                # A newer (SMART) device: read_power() reads it, a
+                # connection each time.
+                await _disconnect_quietly(device)
+                device = None
+                await self._generic_session()
+                return
+            sysinfo: dict = {}
+            sysinfo_at = float("-inf")
+
+            async def read(index: int) -> PowerReading:
+                outlet_ctl = KasaController(
+                    self.device.address, index, timeout=QUERY_TIMEOUT
+                )
+                return await _timed(outlet_ctl._read_iot_meter(device, sysinfo))
+
+            async def refresh() -> None:
+                nonlocal sysinfo, sysinfo_at
+                info = await _timed(query_iot_sysinfo(device))
+                if info is None:
+                    raise RuntimeError("the device returned no sysinfo")
+                sysinfo, sysinfo_at = info, time.monotonic()
+
+            def refresh_due() -> bool:
+                return time.monotonic() - sysinfo_at >= SYSINFO_SECONDS
+
+            await self._poll(read, refresh, refresh_due, self.slot)
+        finally:
+            if device is not None:
+                await _disconnect_quietly(device)
+
+    async def _generic_session(self) -> None:
+        from labctl.core.models import PlugType
+        from labctl.power.base import get_controller
+
+        plug_type = PlugType(self.device.plug_type)
+        controllers: dict[int, Any] = {}
+
+        async def read(index: int) -> PowerReading:
+            ctl = controllers.get(index)
+            if ctl is None:
+                ctl = get_controller(
+                    plug_type, self.device.address, index, timeout=QUERY_TIMEOUT
+                )
+                if not isinstance(ctl, PowerMeter):
+                    raise MeteringNotSupportedError(
+                        f"labctl can't read power from {plug_type.value} plugs"
+                    )
+                controllers[index] = ctl
+            try:
+                return await asyncio.to_thread(ctl.read_power)
+            except (RuntimeError, ValueError) as e:
+                # read_power() retries on its own; a failure stays this
+                # outlet's (each read is its own connection).
+                raise _OutletFailed(str(e)) from e
+
+        async def refresh() -> None:
+            return None
+
+        await self._poll(
+            read,
+            refresh,
+            lambda: False,
+            max(self.slot, 1.0 / GENERIC_MAX_HZ),
+        )
+
+    async def _poll(
+        self,
+        read: Callable[[int], Awaitable[PowerReading]],
+        refresh: Callable[[], Awaitable[None]],
+        refresh_due: Callable[[], bool],
+        slot: float,
+    ) -> None:
+        """Read outlets in turn until cancelled or the session fails."""
+        self.state, self.message = "sampling", None
+        while True:
+            started = time.monotonic()
+            if refresh_due():
+                try:
+                    await refresh()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    raise _SessionLost() from e
+                await asyncio.sleep(max(0.0, slot - (time.monotonic() - started)))
+                continue
+            outlets = sorted(self.device.outlets)
+            watched = self.watched()
+            index = self.scheduler.pick(started, outlets, watched)
+            if index is None:
+                nxt = self.scheduler.next_due(outlets, watched)
+                wait = 1.0 if nxt is None else nxt - started
+                await asyncio.sleep(min(max(wait, 0.01), 1.0))
+                continue
+            try:
+                reading = await read(index)
+            except asyncio.CancelledError:
+                raise
+            except MeteringNotSupportedError as e:
+                self.outlet_state[index] = ("not_metering", str(e))
+                self.scheduler.pause(index, time.monotonic() + RECHECK_SECONDS)
+            except (RuntimeError, _OutletFailed) as e:
+                # The device answered, but not with a reading (an outlet
+                # out of range, a refusal): this outlet waits.
+                cause = e.__cause__ if isinstance(e, _OutletFailed) else e
+                self.outlet_state[index] = ("error", str(cause or e))
+                self.scheduler.pause(index, time.monotonic() + OUTLET_BACKOFF_SECONDS)
+            except Exception as e:  # noqa: BLE001 - transport: reopen
+                raise _SessionLost() from e
+            else:
+                # Timed from the read's start, so the device's response
+                # time (~150 ms on an HS300) isn't added to every period.
+                self.scheduler.done(index, started)
+                self.outlet_state.pop(index, None)
+                outlet = self.device.outlets.get(index)
+                if outlet is not None:
+                    self.poller.collect(outlet, reading)
+                    self.last_sample_at[index] = timeutil.iso(reading.measured_at)
+            await asyncio.sleep(max(0.0, slot - (time.monotonic() - started)))
+
+
+class _OutletFailed(Exception):
+    """One outlet's read failed; the session is fine."""
+
+
+async def _timed(awaitable: Awaitable[Any]) -> Any:
+    return await asyncio.wait_for(awaitable, QUERY_TIMEOUT)
+
+
+class PowerPoller:
+    """The power poller (see the module doc): ``start()`` runs it on its
+    own thread, ``stop()`` ends it."""
+
+    def __init__(self, manager: "ResourceManager", config: "PowerSamplingConfig"):
+        self.manager = manager
+        self.config = config
+        self.watched: set[int] = set()
+        self.refused_by: Optional[str] = None
+        self._buffer: list[tuple[int, PowerReading]] = []
+        self._workers: dict[tuple[str, str], tuple[DeviceWorker, asyncio.Task]] = {}
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._started_at = timeutil.now()
+
+    # -- thread ------------------------------------------------------------
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._thread_main, name="labctl-power-poller", daemon=True
+        )
+        self._thread.start()
+
+    def stop(self, timeout: float = 15.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    @property
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def _thread_main(self) -> None:
+        try:
+            asyncio.run(self.run())
+        except Exception:  # noqa: BLE001 - never take the daemon down
+            logger.exception("power poller stopped on an error")
+
+    # -- readings ----------------------------------------------------------
+
+    def collect(self, outlet: Outlet, reading: PowerReading) -> None:
+        """Queue a reading for each board on the outlet."""
+        for sbc_id in outlet.sbc_ids:
+            self._buffer.append((sbc_id, reading))
+        if len(self._buffer) > MAX_BUFFERED:
+            dropped = len(self._buffer) - MAX_BUFFERED
+            del self._buffer[:dropped]
+            logger.warning("power poller: dropped %d unstored readings", dropped)
+
+    # -- the loop ----------------------------------------------------------
+
+    async def run(self) -> None:
+        db = self.manager.db
+        # Another live poller (a second monitor daemon) would store every
+        # reading twice: wait until its heartbeat stops.
+        while not self._stop.is_set():
+            try:
+                other = await asyncio.to_thread(other_poller_running, db)
+            except Exception as e:  # noqa: BLE001 - the database may be busy
+                logger.warning("power poller: can't check for another: %s", e)
+                other = "unknown"
+            if not other:
+                break
+            if self.refused_by != other:
+                logger.error(
+                    "power poller waiting: another is running (%s); only one "
+                    "monitor daemon should sample power",
+                    other,
+                )
+            self.refused_by = other
+            await self._pause(HEARTBEAT_SECONDS)
+        if self._stop.is_set():
+            return
+        self.refused_by = None
+        self._started_at = timeutil.now()
+        logger.info(
+            "power poller: every %.1fs, watched %.1f Hz, %.1f queries/s a device",
+            self.config.sample_interval_seconds,
+            self.config.watch_hz,
+            self.config.strip_queries_per_second,
+        )
+        next_plan = next_beat = next_prune = 0.0
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if now >= next_plan:
+                    next_plan = now + PLAN_SECONDS
+                    await self._step("plan", self._replan)
+                await self._step("watches", self._refresh_watches)
+                await self._step("store", self._flush)
+                if now >= next_beat:
+                    next_beat = now + HEARTBEAT_SECONDS
+                    await self._step("heartbeat", self._heartbeat)
+                if now >= next_prune:
+                    next_prune = now + PRUNE_SECONDS
+                    await self._step("prune", self._prune)
+                await self._pause(FLUSH_SECONDS)
+        finally:
+            for _, task in self._workers.values():
+                task.cancel()
+            await asyncio.gather(
+                *(t for _, t in self._workers.values()), return_exceptions=True
+            )
+            self._workers.clear()
+            await self._step("store", self._flush)
+            await self._step(
+                "heartbeat", lambda: asyncio.to_thread(clear_heartbeat, db)
+            )
+            logger.info("power poller stopped")
+
+    async def _pause(self, seconds: float) -> None:
+        """Sleep, waking early when stopped."""
+        end = time.monotonic() + seconds
+        while not self._stop.is_set():
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            await asyncio.sleep(min(left, 0.1))
+
+    async def _step(self, what: str, fn: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            await fn()
+        except Exception as e:  # noqa: BLE001 - retried next time round
+            logger.warning("power poller: %s failed: %s: %s", what, type(e).__name__, e)
+
+    async def _replan(self) -> None:
+        plan = await asyncio.to_thread(build_plan, self.manager)
+        for key in [k for k in self._workers if k not in plan]:
+            _, task = self._workers.pop(key)
+            task.cancel()
+        for key, device in plan.items():
+            if key in self._workers:
+                self._workers[key][0].update(device)
+            else:
+                worker = DeviceWorker(self, device)
+                self._workers[key] = (worker, asyncio.create_task(worker.run()))
+
+    async def _refresh_watches(self) -> None:
+        self.watched = await asyncio.to_thread(watched_sbc_ids, self.manager.db)
+
+    async def _flush(self) -> None:
+        if not self._buffer:
+            return
+        batch, self._buffer = self._buffer, []
+        try:
+            await asyncio.to_thread(insert_samples, self.manager.db, batch)
+        except BaseException:
+            self._buffer[:0] = batch  # keep them for the next try
+            raise
+
+    def status(self) -> dict[str, Any]:
+        boards: dict[str, Any] = {}
+        devices = {}
+        for worker, _ in self._workers.values():
+            boards.update(worker.board_states())
+            devices[f"{worker.device.plug_type}:{worker.device.address}"] = {
+                "state": worker.state,
+                **({"message": worker.message} if worker.message else {}),
+            }
+        return {
+            "boards": boards,
+            "devices": devices,
+            "config": {
+                "sample_interval_seconds": self.config.sample_interval_seconds,
+                "watch_hz": self.config.watch_hz,
+                "strip_queries_per_second": self.config.strip_queries_per_second,
+            },
+        }
+
+    async def _heartbeat(self) -> None:
+        await asyncio.to_thread(
+            write_heartbeat, self.manager.db, self._started_at, self.status()
+        )
+
+    async def _prune(self) -> None:
+        deleted = await asyncio.to_thread(
+            prune_samples, self.manager.db, self.config.retention_days
+        )
+        if deleted:
+            logger.info("power poller: pruned %d old samples", deleted)

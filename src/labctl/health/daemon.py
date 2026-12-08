@@ -7,12 +7,15 @@ Runs periodic health checks and triggers alerts on status changes.
 import logging
 import signal
 import time
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from labctl.core.manager import ResourceManager
 from labctl.core.models import Status
 from labctl.health.alerts import Alert, AlertLevel, AlertManager
 from labctl.health.checks import HealthChecker, HealthCheckSummary
+
+if TYPE_CHECKING:
+    from labctl.power.poller import PowerPoller
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,7 @@ class MonitorDaemon:
         alert_on_offline: bool = True,
         alert_on_power_change: bool = True,
         status_retention_days: Optional[int] = None,
+        power_poller: Optional["PowerPoller"] = None,
     ):
         """
         Initialize monitoring daemon.
@@ -65,6 +69,8 @@ class MonitorDaemon:
             status_retention_days: Delete status history older than this
                 many days, at startup and then hourly (None or 0: keep it
                 all)
+            power_poller: The power poller (#94), run on its own thread
+                while the daemon runs (None: no power sampling)
         """
         self.manager = manager
         self.checker = checker
@@ -76,6 +82,7 @@ class MonitorDaemon:
         self.alert_on_offline = alert_on_offline
         self.alert_on_power_change = alert_on_power_change
         self.status_retention_days = status_retention_days
+        self.power_poller = power_poller
 
         self._running = False
         self._last_status: dict[str, Status] = {}
@@ -293,6 +300,9 @@ class MonitorDaemon:
                 e,
             )
 
+        if self.power_poller is not None:
+            self.power_poller.start()
+
         # Initialize last known states
         sbcs = self.manager.list_sbcs()
         for sbc in sbcs:
@@ -322,6 +332,8 @@ class MonitorDaemon:
                 if self._running:
                     time.sleep(max(self.min_sleep_seconds, self.interval))
 
+        if self.power_poller is not None:
+            self.power_poller.stop()
         logger.info("Monitor daemon stopped")
 
     def stop(self) -> None:

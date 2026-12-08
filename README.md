@@ -393,6 +393,15 @@ plugs, and Tasmota and Shelly plugs, return a `not_metering` error. Each
 result carries `server_time`, labctl's clock: to time a workload, read it
 just before and just after rather than using another machine's clock.
 
+**Power over a window** (MCP `power_samples`): the monitor daemon samples
+every metering outlet about every 5 s and keeps the readings for 7 days
+(`power_sampling` in the config). `power_watch` raises one board's outlet
+to about 3 readings a second for a while; `power_samples(sbc, since,
+until)` then returns the energy in joules, mean/min/max watts and how
+much of the window the readings cover (MCP_SERVER.md, "Power over a
+window"). `labctl monitor --no-power-sampling` runs the daemon without
+the poller.
+
 ### Relays, Bindings and Recovery
 
 USB relays ("actuators") can drive board straps and buttons: recovery mode,
@@ -699,7 +708,8 @@ pip install -e ".[mcp]"
 `lab://status`, `lab://claims`, `lab://claims/{name}`, `lab://claims/history/{name}`,
 `lab://claims/metrics`, `lab://activity/recent`, `lab://activity/{name}`
 
-**Tools** (actions): `power_on`, `power_off`, `power_cycle`, `power_read`, `run_health_check`,
+**Tools** (actions): `power_on`, `power_off`, `power_cycle`, `power_read`,
+`power_samples`, `power_watch`, `run_health_check`,
 `add_sbc`, `remove_sbc`, `update_sbc`, `assign_serial_port`, `assign_power_plug`,
 `set_network_address`, `sdwire_to_dut`, `sdwire_to_host`, `sdwire_update`,
 `flash_image`, `serial_capture`, `serial_send`, `boot_test`, `list_images`,

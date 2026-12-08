@@ -990,10 +990,12 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     `power_read`, `labctl power read`, `GET /api/sbcs/<name>/power/reading`
     with `server_time` and `outlet_shared_with`; hardware test script
     `scripts/power-meter-spike.py`
-  - ☐ Part 2: one poller per strip within its request budget, readings
-    kept in SQLite (schema v17), `power_samples(sbc, since, until)` with
-    time-weighted energy, coverage and stale counts, "no power poller
-    running" error, measurement windows recorded
+  - ✅ Part 2: the monitor daemon's power poller (one session per
+    device, a 5 s baseline per outlet, `power_watch` raising one to 3 Hz,
+    a per-device query budget), readings kept in SQLite (schema v17,
+    7 days), MCP `power_samples(sbc, since, until)` with trapezoidal
+    energy, coverage and gaps, a heartbeat for the `no_poller` error, and
+    `power_watch` recorded off custody's list
   - ☐ Part 3: CLI and REST sampling, dashboard watts column, docs
   - ☐ 30-minute soak at the chosen poll rate with power cycles on the
     other outlets

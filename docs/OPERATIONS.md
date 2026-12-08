@@ -60,6 +60,8 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `power_off` | destructive | yes |  |
 | `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set |
 | `power_read` | read |  | Reads the plug outlet's energy meter; never claim-gated, records no activity (#94) |
+| `power_samples` | read |  | Reads stored power samples; never claim-gated, records no activity (#94) |
+| `power_watch` | db-write |  | Raises the outlet's sampling rate (a `power_watches` row); never claim-gated; recorded, but not counted by custody (#94) |
 | `press` | destructive | yes |  |
 | `release` | destructive | yes |  |
 | `release_sbc` | db-write |  |  |
@@ -229,7 +231,7 @@ exactly like the commands they stand for.
 | `list` | read |  |  |
 | `log` | shared-resource |  | Holds the console session; appends to a host file (default `./<sbc>-<ts>.log`) |
 | `mcp` | server |  | Long-running; see the MCP tables |
-| `monitor` | shared-resource |  | Long-running; writes status, power-cache, alert and audit rows; opens ser2net ports each cycle |
+| `monitor` | shared-resource |  | Long-running; writes status, power-cache, alert and audit rows; opens ser2net ports each cycle; its power poller keeps a session open to each metering strip and writes power samples and a heartbeat (`--no-power-sampling` to skip) |
 | `network remove` | destructive | yes | Deletes a record |
 | `network set` | db-write |  |  |
 | `plug assign` | db-write |  |  |

@@ -135,7 +135,8 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
 #: - adding a relay channel: an unbound channel is on no board, and binding
 #:   it is recorded as ``create binding``;
 #: - deleting an actuator: each binding it removes is recorded as that
-#:   board's ``delete binding``.
+#:   board's ``delete binding``;
+#: - power watches: they change how often labctl samples the outlet.
 #:
 #: Reads and health probes record nothing.
 CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
@@ -162,6 +163,10 @@ CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
         ("create", "actuator"),
         ("delete", "actuator"),
         ("create", "actuator_channel"),
+        # A power watch changes how often labctl samples the outlet, not
+        # the board (#94).
+        ("power_watch", "sbc"),
+        ("power_unwatch", "sbc"),
     }
 )
 

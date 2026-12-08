@@ -7547,12 +7547,18 @@ def health_check_cmd(
     is_flag=True,
     help="Don't trigger alerts on status changes",
 )
+@click.option(
+    "--no-power-sampling",
+    is_flag=True,
+    help="Don't run the power poller (power_sampling.enabled: false does too)",
+)
 @click.pass_context
 def monitor_cmd(
     ctx: click.Context,
     interval: int | None,
     no_update: bool,
     no_alerts: bool,
+    no_power_sampling: bool,
 ) -> None:
     """Start the monitoring daemon.
 
@@ -7561,6 +7567,11 @@ def monitor_cmd(
     relay channels to their default state (asserted bindings, e.g. a
     recovery strap mid-flash, are left alone). At start and then hourly it
     deletes status history older than health.status_retention_days.
+
+    It also runs the power poller (#94): every board whose plug outlet
+    meters power is sampled (power_sampling in the config), for MCP
+    power_samples. Only one monitor samples at a time: a second one's
+    poller waits.
 
     Press Ctrl+C to stop.
 
@@ -7603,6 +7614,12 @@ def monitor_cmd(
         # Add log file handler
         alert_manager.add_handler(LogAlertHandler(config.health.alert_log_path))
 
+    power_poller = None
+    if config.power_sampling.enabled and not no_power_sampling:
+        from labctl.power.poller import PowerPoller
+
+        power_poller = PowerPoller(manager, config.power_sampling)
+
     # Create and start daemon
     daemon = MonitorDaemon(
         manager=manager,
@@ -7615,11 +7632,18 @@ def monitor_cmd(
         alert_on_offline=config.health.alert_on_offline,
         alert_on_power_change=config.health.alert_on_power_change,
         status_retention_days=config.health.status_retention_days,
+        power_poller=power_poller,
     )
 
+    sampling = (
+        f", power sampling every {config.power_sampling.sample_interval_seconds:g}s"
+        if power_poller
+        else ", no power sampling"
+    )
     click.echo(
         f"Starting monitor daemon "
-        f"(fast: {check_interval}s, power: {config.health.power_check_interval}s)"
+        f"(fast: {check_interval}s, power: {config.health.power_check_interval}s"
+        f"{sampling})"
     )
     click.echo("Press Ctrl+C to stop\n")
 
