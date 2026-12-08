@@ -652,27 +652,28 @@ class KasaController(PowerController, PowerMeter):
 
                     is_iot = isinstance(device, IotDevice)
                 except BaseException:
-                    await device.disconnect()
+                    await _disconnect_quietly(device)
                     raise
                 if is_iot:
                     try:
                         return await self._read_iot_meter(device)
                     finally:
-                        await device.disconnect()
+                        await _disconnect_quietly(device)
                 root, target = await self._get_device(device)
                 try:
                     return self._reading_from_module(root, target)
                 finally:
-                    await root.disconnect()
+                    await _disconnect_quietly(root)
 
             return go()
 
-        # Serialized with switching and state reads on the same host, so a
-        # read never adds a concurrent handshake to the strip.
+        # Serialized with switching and state reads on the same host in
+        # this process, so a read never adds a concurrent handshake there.
+        # (The lock is per process: another labctl process can still switch
+        # the strip meanwhile, as two processes' switches can.)
         with _get_host_lock(self.address):
-            # One retry, not two: a read holds this lock (and over MCP the
-            # hardware lock) while it retries, and a reading is cheap to
-            # ask for again.
+            # One retry, not two: a read holds this lock while it retries,
+            # and a reading is cheap to ask for again.
             return self._run_async(factory, "read_power", retries=1)
 
     async def _read_iot_meter(self, device) -> PowerReading:
@@ -688,7 +689,9 @@ class KasaController(PowerController, PowerMeter):
         the full ids. A response without the expected shape raises
         RuntimeError, which the retry loop doesn't retry: a malformed
         answer comes back the same, and a retry would hold the strip's
-        lock (and MCP's hardware lock) for nothing.
+        lock for nothing. A device that lists ``ENE`` but refuses the
+        emeter module itself (err_code -1, "module not support") raises
+        MeteringNotSupportedError.
         """
         from kasa.device_factory import GET_SYSINFO_QUERY
         from kasa.emeterstatus import EmeterStatus
@@ -733,7 +736,15 @@ class KasaController(PowerController, PowerMeter):
         emeter = response.get("emeter") if isinstance(response, dict) else None
         if not isinstance(emeter, dict):
             raise RuntimeError(f"{where} returned no meter response")
-        # The device may refuse the whole module or just the method.
+        # The device may refuse the whole module or just the method. IOT
+        # err_code -1 is "module not support": no meter after all.
+        if emeter.get("err_code") == -1:
+            raise MeteringNotSupportedError(
+                f"The Kasa device at {self.address} ({model}) refused its "
+                "energy meter module "
+                f"({emeter.get('err_msg') or 'err_code -1'}), so this outlet "
+                "can't be metered"
+            )
         _raise_if_refused(where, emeter)
         realtime = emeter.get("get_realtime")
         if not isinstance(realtime, dict):
@@ -790,6 +801,15 @@ def _sysinfo_of(info) -> dict | None:
     system = info.get("system")
     sysinfo = system.get("get_sysinfo") if isinstance(system, dict) else None
     return sysinfo if isinstance(sysinfo, dict) and sysinfo else None
+
+
+async def _disconnect_quietly(device) -> None:
+    """Disconnect, logging rather than raising a failure, so it never
+    replaces the error that ended the read."""
+    try:
+        await device.disconnect()
+    except Exception as e:  # noqa: BLE001 - the read's own result matters
+        logger.debug("Kasa disconnect failed: %s: %s", type(e).__name__, e)
 
 
 def _raise_if_refused(where: str, part: dict) -> None:
