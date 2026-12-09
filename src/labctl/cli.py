@@ -4618,6 +4618,23 @@ def _measure_signal_handlers() -> dict:
     return old
 
 
+def _ignore_interrupts() -> dict:
+    """Ignore SIGINT, SIGTERM and SIGHUP for a moment (``power measure``
+    ending its watch); returns the old handlers."""
+    import signal
+
+    old = {}
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            old[signum] = signal.signal(signum, signal.SIG_IGN)
+        except ValueError:  # not the main thread
+            pass
+    return old
+
+
 def _restore_signal_handlers(old: dict) -> None:
     import signal
 
@@ -4640,17 +4657,24 @@ def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
     by that signal). With --json its stdout goes to stderr, so stdout
     carries only the summary.
 
-    Interrupted, the command is stopped the way the run was: a SIGTERM or
-    SIGHUP is passed on to it (Ctrl-C at a terminal has already reached
-    it, as SIGINT); it gets MEASURE_CHILD_GRACE_SECONDS to finish, then
-    is killed. The interrupt is then re-raised."""
+    Interrupted, the command is stopped the way the run was: the SIGINT,
+    SIGTERM or SIGHUP is passed on to it (a SIGINT sent to labctl alone,
+    by `timeout -s INT` or a CI cancel, hasn't reached it; one from the
+    terminal has, and a second does no harm); it gets
+    MEASURE_CHILD_GRACE_SECONDS to finish, then is killed. The interrupt
+    is then re-raised."""
+    import signal
+
     proc = subprocess.Popen(list(command), stdout=2 if json_out else None)
     try:
         return proc.wait()
     except (KeyboardInterrupt, _MeasureSignal) as e:
         try:
-            if isinstance(e, _MeasureSignal):
-                proc.send_signal(e.signum)
+            signum = e.signum if isinstance(e, _MeasureSignal) else signal.SIGINT
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
             proc.wait(timeout=MEASURE_CHILD_GRACE_SECONDS)
         except (subprocess.TimeoutExpired, KeyboardInterrupt, _MeasureSignal):
             proc.kill()
@@ -4658,12 +4682,28 @@ def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
         raise
 
 
-@power_group.command("measure")
+class _MeasureCommand(click.Command):
+    """Notes what followed ``--``, so ``power measure`` can insist the
+    command is there: before it, click would take the command's own
+    options (``./bench --samples 10``) as labctl's."""
+
+    def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:
+        if "--" in args:
+            ctx.meta["measure_command"] = args[args.index("--") + 1 :]
+        return super().parse_args(ctx, args)
+
+
+#: The longest ``--seconds``: a window is at most 7 days, and the run's
+#: start-up and closing readings need room in it.
+MEASURE_MAX_SECONDS = 7 * 86400 - 3600
+
+
+@power_group.command("measure", cls=_MeasureCommand)
 @click.argument("sbc_name")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.option(
     "--seconds",
-    type=click.FloatRange(min=0, min_open=True, max=7 * 86400),
+    type=click.FloatRange(min=0, min_open=True, max=MEASURE_MAX_SECONDS),
     default=None,
     help="Measure for this long (instead of a command)",
 )
@@ -4706,6 +4746,12 @@ def power_measure_cmd(
 
     if bool(command) == (seconds is not None):
         raise click.UsageError("give either --seconds or a command (after --)")
+    if command and list(command) != ctx.meta.get("measure_command"):
+        # Without --, click takes the command's own options as labctl's.
+        raise click.UsageError(
+            "put the command after --, e.g. "
+            f"labctl power measure {sbc_name} -- {' '.join(command)}"
+        )
     manager = _get_manager(ctx)
     sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
     if sbc.power_plug is None:
@@ -4737,7 +4783,9 @@ def power_measure_cmd(
     sampling = ctx.obj["config"].power_sampling
     # Its own watch identity, so ending it leaves the caller's other
     # watches (a 'labctl power watch' running alongside) alone.
-    watcher = f"{audit.current_actor()}#measure-{os.getpid()}"
+    from labctl.power.samples import measure_watch_id
+
+    watcher = measure_watch_id(audit.current_actor())
     minutes = (
         sampling.max_watch_minutes
         if seconds is None
@@ -4792,8 +4840,14 @@ def power_measure_cmd(
     old_handlers = _measure_signal_handlers()
     try:
         try:
-            watched = watch(minutes)
+            # Set first: an interrupt after the watch is stored but before
+            # watch() returns must still end it (ending none is harmless).
             watching = True
+            try:
+                watched = watch(minutes)
+            except Exception:
+                watching = False  # never started: no stray power_unwatch
+                raise
             time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
         except (KeyboardInterrupt, _MeasureSignal) as e:
             interrupted(e, "before the run started")
@@ -4847,12 +4901,17 @@ def power_measure_cmd(
             extra={"run": run} if ran else None,
         )
     finally:
-        _restore_signal_handlers(old_handlers)
         if watching:
+            # Not cut short by another Ctrl-C or signal: they're ignored
+            # while the watch is ended.
+            ignored = _ignore_interrupts()
             try:
                 watch(0)
             except Exception as e:  # noqa: BLE001 - the watch expires anyway
                 click.echo(f"Warning: couldn't end the watch: {e}", err=True)
+            finally:
+                _restore_signal_handlers(ignored)
+        _restore_signal_handlers(old_handlers)
 
     result["run"] = run
     if own_end is not None and own_end < until:

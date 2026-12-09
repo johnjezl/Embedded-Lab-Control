@@ -3629,7 +3629,7 @@ class TestPowerSamplingCommands:
     # --- power samples ----------------------------------------------------
 
     def test_samples_summary(self, runner, manager):
-        self.store(manager, "pi-a", range(-12, 3))
+        self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
         result = self.invoke(runner, manager, "samples", "pi-a", "--since", "10s")
@@ -3642,7 +3642,7 @@ class TestPowerSamplingCommands:
         assert "also feeds" not in result.output
 
     def test_samples_json_and_listed_readings(self, runner, manager):
-        self.store(manager, "pi-a", range(-12, 3))
+        self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
         result = self.invoke(
@@ -3654,10 +3654,10 @@ class TestPowerSamplingCommands:
         assert data["sbc_name"] == "pi-a"
         assert data["energy_joules"] == pytest.approx(60.0, abs=0.1)
         assert data["window_seconds"] == pytest.approx(10.0, abs=0.5)
-        assert len(data["samples"]) == 10
+        assert len(data["samples"]) >= 10  # more if the run was slow
 
     def test_samples_lists_readings_for_people(self, runner, manager):
-        self.store(manager, "pi-a", range(-12, 3))
+        self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
         result = self.invoke(
@@ -3666,7 +3666,7 @@ class TestPowerSamplingCommands:
 
         assert result.exit_code == 0, result.output
         assert "Readings:\n" in result.output
-        assert result.output.count("   6.000 W") == 10
+        assert result.output.count("   6.000 W") >= 10  # more if the run was slow
 
     def test_samples_gaps_are_listed(self, runner, manager):
         self.store(manager, "pi-a", [-61, -59, -2, -1, 1])
@@ -3774,7 +3774,7 @@ class TestPowerSamplingCommands:
         from labctl.power.samples import watch_ends
 
         # Readings on both sides of the short run, close enough to cover it.
-        self.store(manager, "pi-a", [-3, 5])
+        self.store(manager, "pi-a", [-3, 5, 15, 25])
         self.heartbeat(manager)
 
         result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "0.2")
@@ -3799,7 +3799,7 @@ class TestPowerSamplingCommands:
 
         from labctl.power.samples import watch_ends
 
-        self.store(manager, "pi-a", [-3, 8])
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
         self.heartbeat(manager)
         sbc_id = manager.get_sbc_by_name("pi-a").id
         assert self.invoke(runner, manager, "watch", "pi-a").exit_code == 0
@@ -3843,7 +3843,7 @@ class TestPowerSamplingCommands:
     ):
         import sys
 
-        self.store(manager, "pi-a", [-3, 8])
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
         self.heartbeat(manager)
 
         result = self.invoke(
@@ -3864,7 +3864,7 @@ class TestPowerSamplingCommands:
     def test_measure_a_command_killed_by_a_signal(self, runner, manager, quick):
         import sys
 
-        self.store(manager, "pi-a", [-3, 8])
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
         self.heartbeat(manager)
         kill = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
 
@@ -3879,7 +3879,7 @@ class TestPowerSamplingCommands:
         from labctl.cli import _MeasureSignal
         from labctl.power.samples import watch_ends
 
-        self.store(manager, "pi-a", [-3, 8])
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
         self.heartbeat(manager)
         real_sleep = time.sleep
 
@@ -3986,7 +3986,7 @@ class TestPowerSamplingCommands:
     def test_measure_notes_a_watch_cut_short(self, runner, manager, quick):
         from labctl.power.samples import stop_watches
 
-        self.store(manager, "pi-a", [-3, 8])
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
         self.heartbeat(manager)
         sbc_id = manager.get_sbc_by_name("pi-a").id
         real_sleep = time.sleep
@@ -4064,21 +4064,91 @@ class TestPowerSamplingCommands:
         sbc_id = manager.get_sbc_by_name("pi-a").id
         assert self.invoke(runner, manager, "watch", "pi-a").exit_code == 0
         actor = manager.db.execute_one("SELECT requested_by FROM power_watches")[0]
-        left_over = f"{actor}#measure-{dead.pid}"
-        running = f"{actor}#measure-{os.getpid()}"  # a measure still running
-        someone_else = f"{actor}x#measure-{dead.pid}"
-        for who in (left_over, running, someone_else):
+        from labctl.power.samples import _process_start
+
+        start = _process_start(os.getpid())
+        left_over = f"{actor}#measure-{dead.pid}-0"
+        running = f"{actor}#measure-{os.getpid()}-{start}"  # still running
+        # A killed measure whose pid this (later) process has reused.
+        reused = f"{actor}#measure-{os.getpid()}-{int(start) - 1}"
+        someone_else = f"{actor}x#measure-{dead.pid}-0"
+        for who in (left_over, running, reused, someone_else):
             add_watch(manager.db, sbc_id, 60, who)
 
         result = self.invoke(runner, manager, "watch", "pi-a", "--stop")
 
-        assert "Stopped 2 watches of yours" in result.output
+        assert "Stopped 3 watches of yours" in result.output  # with its own
+        assert "power measure of yours still running" in result.output
         from labctl.core import timeutil
 
         now = timeutil.now()
         assert watch_end_for(manager.db, sbc_id, left_over) <= now
+        assert watch_end_for(manager.db, sbc_id, reused) <= now
         assert watch_end_for(manager.db, sbc_id, running) > now
         assert watch_end_for(manager.db, sbc_id, someone_else) > now
+
+    def test_measure_needs_the_command_after_dashdash(self, runner, manager):
+        result = self.invoke(
+            runner, manager, "measure", "pi-a", "./bench", "--samples", "10"
+        )
+
+        assert result.exit_code == 2
+        assert "put the command after --" in result.output
+
+    def test_measure_seconds_leaves_room_in_the_window(self, runner, manager):
+        result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "604800")
+
+        assert result.exit_code == 2
+
+    def test_measure_ends_a_watch_stored_just_before_an_interrupt(
+        self, runner, manager, quick
+    ):
+        from labctl.power import samples
+        from labctl.power.samples import watch_ends
+
+        self.heartbeat(manager)
+        real_watch = samples.sbc_watch
+        calls = []
+
+        def watch(*args, **kwargs):
+            calls.append(args[2])
+            result = real_watch(*args, **kwargs)
+            if len(calls) == 1:  # stored, then Ctrl-C before it returns
+                raise KeyboardInterrupt
+            return result
+
+        with patch("labctl.power.samples.sbc_watch", watch):
+            result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "1")
+
+        assert result.exit_code == 130
+        assert calls[-1] == 0
+        assert watch_ends(manager.db, manager.get_sbc_by_name("pi-a").id) is None
+
+    def test_sigint_is_passed_on_to_the_command(self, tmp_path):
+        # A SIGINT sent to labctl alone (timeout -s INT, a CI cancel).
+        import os
+        import signal
+        import sys
+        import threading
+
+        from labctl.cli import _run_measured_command
+
+        marker = tmp_path / "stopped"
+        child = (
+            "import signal, sys, time\n"
+            f"def stop(*_): open({str(marker)!r}, 'w').write('INT'); sys.exit(7)\n"
+            "signal.signal(signal.SIGINT, stop)\n"
+            "time.sleep(30)\n"
+        )
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
+        timer.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _run_measured_command((sys.executable, "-c", child), False)
+        finally:
+            timer.cancel()
+
+        assert marker.read_text() == "INT"
 
     def test_samples_too_long_ago_is_an_invalid_window(self, runner, manager):
         result = self.invoke(

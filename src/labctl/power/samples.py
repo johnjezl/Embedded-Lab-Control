@@ -262,7 +262,7 @@ def stop_watches(
     asked for, or every one when it is None. Returns how many.
 
     The caller's ``labctl power measure`` watches
-    (``<requested_by>#measure-<pid>``) are ended too, but only once their
+    (``<requested_by>#measure-<pid>-<start>``) are ended too, but only once their
     process is gone (a measure killed with SIGKILL leaves its watch
     behind); a measure still running keeps its watch. The pid is checked
     on this host, where measure runs (it uses the database directly)."""
@@ -282,7 +282,7 @@ def stop_watches(
             (sbc_id, at, len(prefix), prefix),
         ).fetchall()
         for row in rows:
-            if not _pid_alive(row["requested_by"][len(prefix) :]):
+            if not _measure_alive(row["requested_by"][len(prefix) :]):
                 stopped += conn.execute(
                     "UPDATE power_watches SET expires_at = ? WHERE id = ?",
                     (at, row["id"]),
@@ -290,11 +290,38 @@ def stop_watches(
         return stopped
 
 
-def _pid_alive(text: str) -> bool:
-    """Whether the process with this pid (text) runs on this host; an
-    unreadable pid counts as gone."""
+def _process_start(pid: int) -> Optional[str]:
+    """The process's start time in clock ticks since boot (Linux
+    ``/proc/<pid>/stat`` field 22), or None where it can't be read. With
+    the pid it tells a process from a later one reusing its pid."""
     try:
-        pid = int(text)
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            stat = f.read()
+    except OSError:
+        return None
+    # The command name (field 2) is in parentheses and may hold spaces.
+    fields = stat.rpartition(")")[2].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def measure_watch_id(actor: str) -> str:
+    """The watch identity of this ``labctl power measure`` process:
+    ``<actor>#measure-<pid>-<start>`` (start: the process's start time,
+    0 where unknown), so ending it leaves the actor's other watches alone,
+    and a stop can tell a measure still running from one that left its
+    watch behind."""
+    pid = os.getpid()
+    return f"{actor}#measure-{pid}-{_process_start(pid) or 0}"
+
+
+def _measure_alive(text: str) -> bool:
+    """Whether the measure process named by ``<pid>-<start>`` still runs on
+    this host: the pid exists and, when both are known, started at that
+    time (a later process may have reused the pid). Unreadable counts as
+    gone."""
+    pid_text, _, start = text.partition("-")
+    try:
+        pid = int(pid_text)
     except ValueError:
         return False
     if pid <= 0:
@@ -304,8 +331,11 @@ def _pid_alive(text: str) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:  # another user's process
+        pass
+    now_start = _process_start(pid)
+    if start in ("", "0") or now_start is None:
         return True
-    return True
+    return now_start == start
 
 
 def watch_end_for(db: "Database", sbc_id: int, requested_by: str) -> Optional[datetime]:
@@ -813,7 +843,8 @@ def sbc_watch(
         if others is not None:
             result["until"] = timeutil.iso(others)
             result["note"] = (
-                "other callers' watches on this board keep running until "
+                "other watches on this board (other callers', or a labctl "
+                f"power measure of yours still running) keep running until "
                 f"{timeutil.iso(others)}"
             )
     else:

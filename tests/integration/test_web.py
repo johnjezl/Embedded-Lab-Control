@@ -1199,7 +1199,7 @@ class TestPowerSamplingEndpoints:
 
         from labctl.core import timeutil
 
-        _store_readings(manager, "test-pi", range(-12, 3))
+        _store_readings(manager, "test-pi", range(-12, 60))
         _heartbeat(manager)
         since = timeutil.iso(timeutil.now() - timedelta(seconds=10))
 
@@ -1427,7 +1427,9 @@ class TestPowerLabel:
         assert got == {"text": "– W", "title": "No reading for 42 s (poller: error)"}
 
     def test_no_reading_yet(self):
-        assert self.label(state="sampling")["title"] == "No reading yet"
+        assert (
+            self.label(state="sampling")["title"] == "No reading in the last 10 minutes"
+        )
 
     def test_no_poller(self):
         got = self.label(poller_running=False, measured_at="x", age_seconds=99)
