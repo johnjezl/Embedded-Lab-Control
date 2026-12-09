@@ -1326,6 +1326,28 @@ class TestPowerSamplingEndpoints:
             "code": "internal_error",
         }
 
+    def test_internal_errors_are_logged(self, client, plugged_sbc, caplog):
+        with patch("labctl.power.samples.sbc_window", side_effect=RuntimeError("bug")):
+            response = client.get(
+                "/api/sbcs/test-pi/power/samples",
+                query_string={"since": _hour_ago()},
+            )
+
+        assert json.loads(response.data)["code"] == "internal_error"
+        assert any(
+            r.exc_info and "power route" in r.getMessage() for r in caplog.records
+        )
+
+    def test_expected_errors_are_not_logged_as_faults(
+        self, client, plugged_sbc, caplog
+    ):
+        response = client.get(
+            "/api/sbcs/test-pi/power/samples", query_string={"since": "never"}
+        )
+
+        assert json.loads(response.data)["code"] == "invalid_window"
+        assert not any("power route" in r.getMessage() for r in caplog.records)
+
 
 class TestDashboardWatts:
     """The dashboard's watts, from the stored readings (#94 part 3)."""

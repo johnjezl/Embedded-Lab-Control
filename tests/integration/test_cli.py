@@ -3557,7 +3557,7 @@ class TestPowerTimeArg:
 
     @pytest.mark.parametrize(
         "text,seconds",
-        [("90s", 90), ("10m", 600), ("2h", 7200), ("1d", 86400), ("1.5M", 90)],
+        [("90s", 90), ("10m", 600), ("2h", 7200), ("1d", 86400), ("1.5m", 90)],
     )
     def test_time_ago(self, text, seconds):
         from datetime import datetime, timezone
@@ -3574,6 +3574,9 @@ class TestPowerTimeArg:
         assert _power_time_arg("2026-12-09T01:05:14Z", None) == "2026-12-09T01:05:14Z"
         assert _power_time_arg(None, None) is None
         assert _power_time_arg("10 minutes", None) == "10 minutes"
+        # Lowercase units only: "1M" isn't a minute (a month?); it is left
+        # for the window parser, which refuses it.
+        assert _power_time_arg("1M", None) == "1M"
 
 
 def timeutil_from(text):
