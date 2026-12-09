@@ -19,6 +19,7 @@ import json
 import math
 import os
 import socket
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Iterable, Optional
@@ -111,23 +112,32 @@ def prune_samples(
     return deleted
 
 
+#: This process's poller identity in the heartbeat row. A pid alone isn't
+#: one: a container sharing the host's name has its own pid numbers.
+PROCESS_INSTANCE = uuid.uuid4().hex
+
+
 def write_heartbeat(
     db: "Database",
     started_at: datetime,
     status: dict[str, Any],
     now: Optional[datetime] = None,
+    instance: str = PROCESS_INSTANCE,
 ) -> None:
-    """Record that this process's poller is alive, with its state."""
+    """Record that the poller ``instance`` (this process's) is alive, with
+    its state."""
     with db.connect() as conn:
         conn.execute(
             "INSERT INTO power_poller"
-            " (id, pid, hostname, started_at, heartbeat_at, status_json)"
-            " VALUES (1, ?, ?, ?, ?, ?)"
-            " ON CONFLICT(id) DO UPDATE SET pid = excluded.pid,"
-            " hostname = excluded.hostname, started_at = excluded.started_at,"
+            " (id, instance, pid, hostname, started_at, heartbeat_at, status_json)"
+            " VALUES (1, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT(id) DO UPDATE SET instance = excluded.instance,"
+            " pid = excluded.pid, hostname = excluded.hostname,"
+            " started_at = excluded.started_at,"
             " heartbeat_at = excluded.heartbeat_at,"
             " status_json = excluded.status_json",
             (
+                instance,
                 os.getpid(),
                 socket.gethostname(),
                 timeutil.to_db(started_at),
@@ -142,40 +152,36 @@ def claim_heartbeat(
     started_at: datetime,
     status: dict[str, Any],
     now: Optional[datetime] = None,
+    instance: str = PROCESS_INSTANCE,
 ) -> bool:
-    """Write this process's heartbeat if the row is free: absent, stale,
-    already this process's, or left by a process on this host that no
-    longer exists. Checked and written in one write transaction, so two
-    pollers starting together can't both win. False: another live poller
-    holds it (the caller must not sample)."""
+    """Write ``instance``'s heartbeat if the row is free: absent, stale, or
+    already its own. Checked and written in one write transaction, so two
+    pollers starting together can't both win. A fresh heartbeat of another
+    instance is always respected, whatever its pid looks like from here
+    (after a crash the next poller waits up to POLLER_STALE_SECONDS; a
+    clean stop clears the row). False: another live poller holds it (the
+    caller must not sample)."""
     at = now or timeutil.now()
     with db.write_transaction() as conn:
         row = conn.execute(
-            "SELECT pid, hostname, heartbeat_at FROM power_poller WHERE id = 1"
+            "SELECT instance, heartbeat_at FROM power_poller WHERE id = 1"
         ).fetchone()
-        if row is not None and not _heartbeat_is_free(row, at):
-            return False
-        write_heartbeat(db, started_at, status, now=at)
+        if row is not None and row["instance"] != instance:
+            beat = timeutil.from_db(row["heartbeat_at"])
+            if beat is not None and (at - beat).total_seconds() <= (
+                POLLER_STALE_SECONDS
+            ):
+                return False
+        write_heartbeat(db, started_at, status, now=at, instance=instance)
     return True
 
 
-def _heartbeat_is_free(row, now: datetime) -> bool:
-    pid, host = row["pid"], row["hostname"]
-    if host == socket.gethostname() and (
-        pid == os.getpid() or (isinstance(pid, int) and not _pid_alive(pid))
-    ):
-        return True
-    beat = timeutil.from_db(row["heartbeat_at"])
-    return beat is None or (now - beat).total_seconds() > POLLER_STALE_SECONDS
-
-
-def clear_heartbeat(db: "Database") -> None:
-    """Remove this process's heartbeat when its poller stops, so readers
-    learn at once that no poller is running. Another process's is kept."""
+def clear_heartbeat(db: "Database", instance: str = PROCESS_INSTANCE) -> None:
+    """Remove ``instance``'s heartbeat when its poller stops, so readers
+    learn at once that no poller is running. Another's is kept."""
     with db.connect() as conn:
         conn.execute(
-            "DELETE FROM power_poller WHERE id = 1 AND pid = ? AND hostname = ?",
-            (os.getpid(), socket.gethostname()),
+            "DELETE FROM power_poller WHERE id = 1 AND instance = ?", (instance,)
         )
 
 
@@ -190,7 +196,7 @@ def poller_status(db: "Database", now: Optional[datetime] = None) -> dict[str, A
     ``status`` (``boards``: each board's sampling state).
     """
     row = db.execute_one(
-        "SELECT pid, hostname, started_at, heartbeat_at, status_json"
+        "SELECT instance, pid, hostname, started_at, heartbeat_at, status_json"
         " FROM power_poller WHERE id = 1"
     )
     if row is None:
@@ -205,37 +211,22 @@ def poller_status(db: "Database", now: Optional[datetime] = None) -> dict[str, A
         "running": age is not None and age <= POLLER_STALE_SECONDS,
         "heartbeat_at": timeutil.iso(heartbeat),
         "started_at": timeutil.db_iso(row["started_at"]),
+        "instance": row["instance"],
         "pid": row["pid"],
         "hostname": row["hostname"],
         "status": status if isinstance(status, dict) else {},
     }
 
 
-def other_poller_running(db: "Database") -> Optional[str]:
-    """``"<host> pid <pid>"`` when a poller in another process has a fresh
+def other_poller_running(
+    db: "Database", instance: str = PROCESS_INSTANCE
+) -> Optional[str]:
+    """``"<host> pid <pid>"`` when another poller instance has a fresh
     heartbeat (a second monitor daemon must not sample too), else None."""
     status = poller_status(db)
-    if not status["running"]:
+    if not status["running"] or status.get("instance") == instance:
         return None
-    pid, host = status.get("pid"), status.get("hostname")
-    if host == socket.gethostname():
-        if pid == os.getpid():
-            return None
-        if isinstance(pid, int) and not _pid_alive(pid):
-            return None  # a poller that died without clearing its heartbeat
-    return f"{host} pid {pid}"
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # another user's process
-    except OSError:
-        return False
-    return True
+    return f"{status.get('hostname')} pid {status.get('pid')}"
 
 
 # --- watches ---------------------------------------------------------------
@@ -330,6 +321,18 @@ def fetch_samples(
         )
         for r in [*before, *inside, *after]
     ]
+
+
+def _max_gap(samples: list[Sample], interval: float) -> float:
+    """The coverage gap limit for these readings: from the poller's
+    interval now, or from the readings' own spacing (their median), when
+    they were taken under an earlier, longer interval."""
+    spacing = sorted(
+        (b.measured_at - a.measured_at).total_seconds()
+        for a, b in zip(samples, samples[1:])
+    )
+    median = spacing[len(spacing) // 2] if spacing else 0.0
+    return max(max_gap_seconds(interval), max_gap_seconds(median))
 
 
 def max_gap_seconds(sample_interval_seconds: float) -> float:
@@ -504,7 +507,7 @@ def sbc_window(
         "sample_interval_seconds", sample_interval_seconds
     )
     samples = fetch_samples(manager.db, sbc.id, start, end)
-    summary = summarize(samples, start, end, max_gap_seconds(interval))
+    summary = summarize(samples, start, end, _max_gap(samples, interval))
     board_state = status.get("status", {}).get("boards", {}).get(sbc.name)
     if summary["sample_count"] == 0 and summary["covered_seconds"] == 0:
         if not status["running"]:
@@ -541,7 +544,13 @@ def sbc_window(
     }
     if clipped:
         result["until_clipped"] = True
-    pending = _pending_seconds(samples, end, now, interval)
+    pending = (
+        _pending_seconds(samples, end, now, interval)
+        if status["running"]
+        and isinstance(board_state, dict)
+        and board_state.get("state") == "sampling"
+        else 0
+    )
     if pending:
         result["readings_pending"] = True
         result["note"] = (

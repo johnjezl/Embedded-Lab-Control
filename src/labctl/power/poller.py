@@ -31,6 +31,7 @@ import asyncio
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
@@ -75,6 +76,8 @@ MAX_BACKOFF_SECONDS = 60.0
 MAX_BUFFERED = 20_000
 #: The fastest a device read with read_power() (a connection each) is read.
 GENERIC_MAX_HZ = 1.0
+#: Threads for reads by read_power() (other devices than Kasa IOT).
+READ_THREADS = 4
 #: An outlet drawing at least this much is taken to be drawing; crossing
 #: it makes the poller re-read the relay states.
 DRAWING_WATTS = 0.5
@@ -212,6 +215,27 @@ class DeviceWorker:
         ids = self.poller.watched
         return {o.index for o in self.device.outlets.values() if ids & set(o.sbc_ids)}
 
+    def expected_rate(self, index: int, watched: set[int]) -> float:
+        """The readings a second this outlet can expect: its period, within
+        the device's query slot shared by the outlets read (the sysinfo
+        re-read takes slots too). Watched outlets share what the baseline
+        leaves."""
+        budget = 1.0 / self.active_slot
+        if self.device.plug_type == "kasa":
+            budget -= 1.0 / SYSINFO_SECONDS
+        readable = [
+            i
+            for i in self.device.outlets
+            if self.outlet_state.get(i, ("sampling",))[0] == "sampling"
+        ]
+        hot = [i for i in readable if i in watched]
+        cold = [i for i in readable if i not in watched]
+        baseline = 1.0 / self.scheduler.interval
+        if index not in watched:
+            return max(0.0, min(baseline, budget / max(1, len(readable))))
+        spare = max(0.0, budget - baseline * len(cold))
+        return min(1.0 / self.scheduler.watch_period, spare / max(1, len(hot)))
+
     def board_states(self) -> dict[str, dict[str, Any]]:
         out = {}
         watched = self.watched()
@@ -221,15 +245,7 @@ class DeviceWorker:
             if message:
                 entry["message"] = message
             if state == "sampling":
-                # No faster than the device's query slot allows (1 Hz for
-                # a device read with read_power()).
-                entry["rate_hz"] = round(
-                    min(
-                        1.0 / self.scheduler.period(o.index, watched),
-                        1.0 / self.active_slot,
-                    ),
-                    3,
-                )
+                entry["rate_hz"] = round(self.expected_rate(o.index, watched), 3)
                 entry["watched"] = o.index in watched
             if o.index in self.last_sample_at:
                 entry["last_sample_at"] = self.last_sample_at[o.index]
@@ -360,7 +376,10 @@ class DeviceWorker:
                     )
                 controllers[index] = ctl
             try:
-                return await asyncio.to_thread(ctl.read_power)
+                executor = getattr(self.poller, "read_executor", None)
+                return await asyncio.get_running_loop().run_in_executor(
+                    executor, ctl.read_power
+                )
             except (MeteringNotSupportedError, MissingExtraError, BrokenExtraError):
                 raise  # RuntimeErrors too, but they keep their meaning
             except (RuntimeError, ValueError) as e:
@@ -454,6 +473,10 @@ class PowerPoller:
         self.watched: set[int] = set()
         self.refused_by: Optional[str] = None
         self._lost = False  # another poller took the heartbeat row
+        self._dropped = 0  # readings dropped while the database refused them
+        # Reads by read_power() block a thread each (timeout x retries):
+        # their own pool, so the heartbeat and store steps always get one.
+        self.read_executor: Optional[ThreadPoolExecutor] = None
         self._buffer: list[tuple[int, PowerReading]] = []
         self._workers: dict[tuple[str, str], tuple[DeviceWorker, asyncio.Task]] = {}
         self._stop = threading.Event()
@@ -479,10 +502,15 @@ class PowerPoller:
         return self._thread is not None and self._thread.is_alive()
 
     def _thread_main(self) -> None:
+        self.read_executor = ThreadPoolExecutor(
+            max_workers=READ_THREADS, thread_name_prefix="labctl-power-read"
+        )
         try:
             asyncio.run(self.run())
         except Exception:  # noqa: BLE001 - never take the daemon down
             logger.exception("power poller stopped on an error")
+        finally:
+            self.read_executor.shutdown(wait=False, cancel_futures=True)
 
     # -- readings ----------------------------------------------------------
 
@@ -493,7 +521,13 @@ class PowerPoller:
         if len(self._buffer) > MAX_BUFFERED:
             dropped = len(self._buffer) - MAX_BUFFERED
             del self._buffer[:dropped]
-            logger.warning("power poller: dropped %d unstored readings", dropped)
+            if not self._dropped:
+                logger.warning(
+                    "power poller: the database isn't taking readings; "
+                    "dropping the oldest of %d held",
+                    MAX_BUFFERED,
+                )
+            self._dropped += dropped
 
     # -- the loop ----------------------------------------------------------
 
@@ -555,7 +589,8 @@ class PowerPoller:
         next_prune = 0.0
         # Its own task, so slow plan or store steps (each may wait out the
         # database's busy timeout) can't delay it past POLLER_STALE_SECONDS.
-        beat = asyncio.create_task(self._heartbeat_loop())
+        beat_stop = asyncio.Event()
+        beat = asyncio.create_task(self._heartbeat_loop(beat_stop))
         try:
             while not self._stop.is_set() and not self._lost:
                 now = time.monotonic()
@@ -569,7 +604,9 @@ class PowerPoller:
                     await self._step("prune", self._prune)
                 await self._pause(FLUSH_SECONDS)
         finally:
-            beat.cancel()
+            # Not cancelled: a claim already running in its thread would
+            # still commit, after the row is cleared below. Let it finish.
+            beat_stop.set()
             for _, task in self._workers.values():
                 task.cancel()
             await asyncio.gather(
@@ -585,10 +622,13 @@ class PowerPoller:
                 )
             logger.info("power poller stopped")
 
-    async def _heartbeat_loop(self) -> None:
-        while not self._stop.is_set() and not self._lost:
+    async def _heartbeat_loop(self, done: asyncio.Event) -> None:
+        while not done.is_set() and not self._stop.is_set() and not self._lost:
             await self._step("heartbeat", self._heartbeat)
-            await self._pause(HEARTBEAT_SECONDS)
+            try:
+                await asyncio.wait_for(done.wait(), HEARTBEAT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
 
     async def _pause(self, seconds: float) -> None:
         """Sleep, waking early when stopped."""
@@ -629,6 +669,12 @@ class PowerPoller:
         except BaseException:
             self._buffer[:0] = batch  # keep them for the next try
             raise
+        if self._dropped:
+            logger.warning(
+                "power poller: storing again; %d readings were dropped",
+                self._dropped,
+            )
+            self._dropped = 0
 
     def status(self) -> dict[str, Any]:
         boards: dict[str, Any] = {}

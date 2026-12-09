@@ -431,7 +431,7 @@ again.
 
 `poller` says whether the poller is running (its heartbeat, every 5 s)
 and how this board is being sampled (`state`: `sampling`, `not_metering`,
-`error`, `missing_extra`; `rate_hz`; `watched`). With no poller and no
+`error`, `missing_extra`; `rate_hz`, the readings a second the board can expect with the strip's budget shared; `watched`). With no poller and no
 readings in the window the result is the `no_poller` error, not an empty
 window; with readings but no poller it carries a `warning`. Other errors:
 `sbc_not_found`, `no_power_plug`, `invalid_window` (unreadable times,
@@ -453,7 +453,7 @@ metering devices (Kasa SMART plugs) are read with a connection each
 time, at most once a second. A lost session is reopened after 1 s, then
 2, 4 … up to 60 s. Only one poller samples at a time: a second monitor
 daemon's poller waits until the first one's heartbeat stops, and a
-poller that finds its heartbeat taken over stops sampling.
+poller that finds its heartbeat taken over stops sampling. Pollers are told apart by a random id per process, not a pid (a container may share the host's name); after a crash the next poller starts once the old heartbeat is 30 s stale.
 
 Like `power_read`, `power_samples` skips the hardware lock (D017) and is
 neither claim-gated nor recorded. `power_watch` skips the lock too (it

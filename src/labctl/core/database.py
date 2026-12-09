@@ -77,6 +77,7 @@ POWER_SAMPLES_DDL = (
     " ON power_watches(expires_at)",
     """CREATE TABLE IF NOT EXISTS power_poller (
     id INTEGER PRIMARY KEY CHECK (id = 1),
+    instance TEXT NOT NULL,  -- the poller's random id (pids repeat across hosts)
     pid INTEGER,
     hostname TEXT,
     started_at TIMESTAMP NOT NULL,
