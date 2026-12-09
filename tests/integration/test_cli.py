@@ -3585,6 +3585,20 @@ def timeutil_from(text):
     return timeutil.from_db(text)
 
 
+def _ctrl_c():
+    """A Ctrl-C as single-threaded labctl gets it: SIGINT to the main
+    thread, pending there while it holds interrupts off.
+
+    Not os.kill(os.getpid()): the kernel hands a process-directed signal
+    that the main thread blocks to another thread if there is one
+    (pytest-xdist's), and Python then raises it in the main thread at
+    once, inside the hold-off, or not until a blocking wait() ends."""
+    import signal
+    import threading
+
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+
 class _SignalWhenReady:
     """Sends ``signum`` to this process once a child has written
     ``ready`` (its handlers are installed), not after a fixed delay that a
@@ -3999,9 +4013,6 @@ class TestPowerSamplingCommands:
     def test_ctrl_c_before_the_first_window_waits_for_its_summary(
         self, runner, manager, quick
     ):
-        import os
-        import signal
-
         self.heartbeat(manager)
         pending = {"sbc_name": "pi-a", "readings_pending": True, "note": "wait"}
         calls = []
@@ -4009,7 +4020,7 @@ class TestPowerSamplingCommands:
         def window(*args, **kwargs):
             calls.append(1)
             if len(calls) == 1:
-                os.kill(os.getpid(), signal.SIGINT)  # held off until it returns
+                _ctrl_c()  # held off until it returns
             return dict(pending)
 
         with patch("labctl.power.samples.sbc_window", window):
@@ -4117,10 +4128,8 @@ class TestPowerSamplingCommands:
         assert not marker.exists()
 
     def test_an_interrupt_while_the_command_starts_still_reaches_it(self):
-        import signal
         import subprocess
         import sys
-        import threading
 
         from labctl.cli import _run_measured_command
 
@@ -4130,12 +4139,7 @@ class TestPowerSamplingCommands:
         def popen(*args, **kwargs):
             proc = real_popen(*args, **kwargs)
             started.append(proc)
-            # Held off until proc is known. Sent to the main thread (where
-            # labctl, single-threaded, would get a Ctrl-C): sent to the
-            # process, the kernel hands a signal the main thread blocks to
-            # another thread if there is one (pytest-xdist's), and the main
-            # thread then sits in wait() until the command ends by itself.
-            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            _ctrl_c()  # held off until proc is known
             return proc
 
         with patch("labctl.cli.subprocess.Popen", popen):
