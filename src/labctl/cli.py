@@ -4652,29 +4652,68 @@ def _interrupt_status(exc: BaseException) -> int:
 MEASURE_CHILD_GRACE_SECONDS = 10.0
 
 
+def _terminal_reached_child() -> bool:
+    """Whether a Ctrl-C reached ``power measure``'s command already: labctl
+    (and so the command, in its group) is the foreground process group of
+    a controlling terminal."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            if os.tcgetpgrp(stream.fileno()) == os.getpgrp():
+                return True
+        except (OSError, ValueError, AttributeError):  # not a terminal
+            continue
+    return False
+
+
 def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
     """Run ``power measure``'s command; its return code (negative: killed
     by that signal). With --json its stdout goes to stderr, so stdout
     carries only the summary.
 
-    Interrupted, the command is stopped the way the run was: the SIGINT,
-    SIGTERM or SIGHUP is passed on to it (a SIGINT sent to labctl alone,
-    by `timeout -s INT` or a CI cancel, hasn't reached it; one from the
-    terminal has, and a second does no harm); it gets
+    Interrupted, the command is stopped the way the run was: a SIGTERM or
+    SIGHUP is passed on to it, and so is a SIGINT unless the command is in
+    the terminal's foreground group (Ctrl-C there has reached it already,
+    and many tools take a second SIGINT as "force quit"; a SIGINT sent to
+    labctl alone, by `timeout -s INT` or a CI cancel, hasn't). It gets
     MEASURE_CHILD_GRACE_SECONDS to finish, then is killed. The interrupt
-    is then re-raised."""
+    is then re-raised.
+
+    Interrupts are held off while the command starts (and unblocked in
+    it), so one landing then can't leave it running unwatched."""
     import signal
 
-    proc = subprocess.Popen(list(command), stdout=2 if json_out else None)
+    sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    can_block = hasattr(signal, "pthread_sigmask")
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs) if can_block else None
+
+    def unblock() -> None:
+        if can_block:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
     try:
+        proc = subprocess.Popen(
+            list(command),
+            stdout=2 if json_out else None,
+            preexec_fn=unblock if can_block else None,  # the child's mask
+        )
+    except BaseException:
+        unblock()
+        raise
+    try:
+        unblock()  # an interrupt held off is raised here, with proc known
         return proc.wait()
     except (KeyboardInterrupt, _MeasureSignal) as e:
         try:
-            signum = e.signum if isinstance(e, _MeasureSignal) else signal.SIGINT
-            try:
-                proc.send_signal(signum)
-            except ProcessLookupError:
-                pass
+            signum = None
+            if isinstance(e, _MeasureSignal):
+                signum = e.signum
+            elif not _terminal_reached_child():
+                signum = signal.SIGINT
+            if signum is not None:
+                try:
+                    proc.send_signal(signum)
+                except ProcessLookupError:
+                    pass
             proc.wait(timeout=MEASURE_CHILD_GRACE_SECONDS)
         except (subprocess.TimeoutExpired, KeyboardInterrupt, _MeasureSignal):
             proc.kill()
@@ -4733,12 +4772,15 @@ def power_measure_cmd(
     command's output passes through, and its exit status becomes this
     one's (128 + the signal when a signal killed it). Ctrl-C, SIGTERM or
     SIGHUP end the run early and still print the summary (exit status
-    130, or 128 + the signal); a SIGTERM or SIGHUP is passed on to the
-    command, which gets 10 s to stop before it is killed. Pressed while
-    it waits for the closing readings, Ctrl-C stops the wait; before the
-    run starts, it is error interrupted. With --json the summary is JSON
-    on stdout and the command's output goes to stderr; "run" has seconds
-    or command, exit_status, signal, interrupted. A command that can't
+    130, or 128 + the signal); the signal is passed on to the command
+    (not a Ctrl-C at the terminal, which has reached it already), which
+    gets 10 s to stop before it is killed. Pressed while it waits for the
+    closing readings, Ctrl-C only stops the wait (the run's exit status
+    stands); before the run starts, it is error interrupted. With --json
+    the summary is JSON on stdout and the command's output goes to
+    stderr; "run" has seconds or command, exit_status, signal,
+    interrupted, wait_interrupted, and "watch_note" says when the watch
+    ended before the run. A command that can't
     start is error command_failed (exit status 1); a window that fails
     after the run exits with the command's status when it failed.
     """
@@ -4887,10 +4929,10 @@ def power_measure_cmd(
                 time.sleep(0.5)
                 result = window(since, until)
         except (KeyboardInterrupt, _MeasureSignal) as e:
-            run["interrupted"] = True
-            exit_status = exit_status or _interrupt_status(e)
             if result is None:
                 interrupted(e, "before the window could be summarized")
+            # It only stops the wait: the run's own exit status stands.
+            run["wait_interrupted"] = True
     except Exception as e:  # every failure is reported, by its code
         # After the run, its exit status still wins (with "run" in --json).
         _power_error_exit(
@@ -4915,25 +4957,34 @@ def power_measure_cmd(
 
     result["run"] = run
     if own_end is not None and own_end < until:
-        # Capped at max_watch_minutes, or stopped by someone else.
-        result.setdefault(
-            "note",
+        # Capped at max_watch_minutes, or stopped by someone else. Its own
+        # key: "note" may already say the closing readings are pending.
+        result["watch_note"] = (
             f"the measure's watch ended at {timeutil.iso(own_end)}, before the "
             "run did: after that the board was read about every "
-            f"{interval:g} s",
+            f"{interval:g} s"
         )
-    if json_out:
-        click.echo(json.dumps(result, indent=2))
-    else:
-        if watched.get("note"):
-            click.echo(f"Note:      {watched['note']}")
-        _print_power_window(result)
-        if "signal" in run:
-            click.echo(f"Command:   killed by signal {run['signal']}")
-        elif "exit_status" in run:
-            click.echo(f"Command:   exit status {run['exit_status']}")
-        if run.get("interrupted"):
-            click.echo("Run:       interrupted")
+    try:
+        if json_out:
+            click.echo(json.dumps(result, indent=2))
+        else:
+            if watched.get("note"):
+                click.echo(f"Note:      {watched['note']}")
+            if result.get("watch_note"):
+                click.echo(f"Note:      {result['watch_note']}")
+            _print_power_window(result)
+            if "signal" in run:
+                click.echo(f"Command:   killed by signal {run['signal']}")
+            elif "exit_status" in run:
+                click.echo(f"Command:   exit status {run['exit_status']}")
+            if run.get("interrupted"):
+                click.echo("Run:       interrupted")
+            if run.get("wait_interrupted"):
+                click.echo("Run:       stopped waiting for the closing readings")
+    except OSError:
+        # After a SIGHUP the terminal may be gone: the exit status still
+        # tells how the run ended.
+        pass
     if exit_status:
         sys.exit(exit_status)
 
