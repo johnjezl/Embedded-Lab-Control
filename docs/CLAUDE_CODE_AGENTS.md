@@ -372,6 +372,9 @@ agent's `CLAUDE.md`:
   short `reason`; leave `agent_name` unset so the claim shows your labctl
   user). If it is claimed by someone else, wait or call
   `request_sbc_release`.
+- To measure a board's power, `power_watch` it, note `server_time`
+  before and after the workload, and ask `power_samples` for that window
+  (read-only and not claim-gated; a watch only raises the sampling rate).
 - `release_sbc` as soon as you are done. Over HTTP a session claim lasts
   while you make tool calls; it expires after
   `claims.session_timeout_minutes` (30) without one. Act on

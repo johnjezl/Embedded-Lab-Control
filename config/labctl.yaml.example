@@ -66,8 +66,10 @@ ser2net:
 
 # Power sampling (#94): the monitor daemon reads every board whose plug
 # outlet meters power (HS300 outlets, KP115) and keeps the samples, for
-# MCP power_samples (energy over a window). power_watch raises an outlet
-# to watch_hz for a benchmark.
+# energy over a window (MCP power_samples, `labctl power samples`, REST
+# /power/samples) and the dashboard's watts. A watch (power_watch,
+# `labctl power watch`) raises an outlet to watch_hz for a benchmark;
+# `labctl power measure` watches, runs and summarizes in one step.
 # power_sampling:
 #   enabled: true
 #   sample_interval_seconds: 5.0   # each metered outlet, always

@@ -21,7 +21,7 @@ Centralized management system for embedded development lab resources. Provides d
 7. Update `STATUS.md` at session start/end
 
 ## Current State
-All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWire sudoers rule stays manual; the install/update scripts check for it, #47): 0.2.x is published as `embedded-lab-control` (0.3.0 in preparation) (releases: `docs/RELEASING.md`). Additional features: authentication (session-based web + API key), MCP server (stdio or HTTP with API-key auth and TLS, two-step confirmation for destructive tools, host path allowlist, image uploads), hardware claims enforced on every surface (fixed or held for the MCP session, #73), device custody (what happened to a board since your last claim, release statements; informative only, #85), activity stream, serial device management, Kasa power strip support, SDWire, USB relay actuators with per-board bindings (`pre_power` straps applied on every power-on path), HTTPS.
+All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWire sudoers rule stays manual; the install/update scripts check for it, #47): 0.2.x is published as `embedded-lab-control` (0.3.0 in preparation) (releases: `docs/RELEASING.md`). Additional features: authentication (session-based web + API key), MCP server (stdio or HTTP with API-key auth and TLS, two-step confirmation for destructive tools, host path allowlist, image uploads), hardware claims enforced on every surface (fixed or held for the MCP session, #73), device custody (what happened to a board since your last claim, release statements; informative only, #85), activity stream, serial device management, Kasa power strip support, power readings from metering plug outlets (the monitor daemon samples them; energy over a window, watches at ~3 Hz, `labctl power measure`, dashboard watts; #94, D017), SDWire, USB relay actuators with per-board bindings (`pre_power` straps applied on every power-on path), HTTPS.
 
 ## Tech Stack
 - Python 3.10+
@@ -58,8 +58,8 @@ pip install -e ".[dev,web,mcp,kasa,sdwire,actuators]"
 - `src/labctl/core/` - Config, database, models, resource manager
 - `src/labctl/cli.py` - Click CLI (all commands)
 - `src/labctl/web/` - Flask web UI and REST API
-- `src/labctl/power/` - Power controllers (Tasmota, Kasa, Shelly)
-- `src/labctl/health/` - Health checks, monitoring daemon, alerts
+- `src/labctl/power/` - Power controllers (Tasmota, Kasa, Shelly), power metering (`metering.py`), the sampling poller (`poller.py`) and stored readings (`samples.py`: windows, watches, latest watts)
+- `src/labctl/health/` - Health checks, monitoring daemon (also runs the power poller), alerts
 - `src/labctl/serial/` - ser2net config, serial proxy, udev rules
 - `src/labctl/sdwire/` - SDWire SD card multiplexer control
 - `src/labctl/actuators/` - USB relay drivers (LCUS-1, mock) and binding runtime (pre_power straps, recovery composites)
