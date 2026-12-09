@@ -3,6 +3,7 @@ heartbeat, and the power_samples / power_watch results (#94 part 2)."""
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -386,6 +387,18 @@ class TestHeartbeat:
 
 
 class TestWatches:
+    def test_stop_ends_only_the_callers_watches(self, manager):
+        """#107 review: power_watch(0) isn't claim-gated, so it mustn't end
+        another agent's benchmark watch."""
+        b = sbc(manager, "pi-a")
+        add_watch(manager.db, b.id, 30, "agent-a")
+        add_watch(manager.db, b.id, 10, "agent-b")
+
+        assert stop_watches(manager.db, b.id, requested_by="agent-b") == 1
+        assert watched_sbc_ids(manager.db) == {b.id}
+        assert stop_watches(manager.db, b.id) == 1  # all
+        assert watched_sbc_ids(manager.db) == set()
+
     def test_add_stop_and_list(self, manager):
         a, c = sbc(manager, "pi-a"), sbc(manager, "pi-c")
         ends = add_watch(manager.db, a.id, 10, "r", now=at(0))
@@ -541,7 +554,7 @@ class TestSbcWindow:
         result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=12)))
 
         assert result["readings_pending"] is True
-        assert "ask again in about 3 s" in result["note"]
+        assert re.search(r"ask again in about (2\.[5-9]|3) s", result["note"])
         assert result["coverage"] < 1.0
 
     @pytest.mark.parametrize(
@@ -588,6 +601,50 @@ class TestSbcWindow:
         )
 
         assert result["coverage"] == 1.0
+
+    def test_a_watched_board_is_pending_a_fraction_of_a_second(self, manager):
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in (0.1, 0.4, 0.7)
+            ],
+        )
+        write_heartbeat(
+            manager.db,
+            now,
+            {"boards": {"pi-a": {"state": "sampling", "rate_hz": 3.0}}},
+        )
+
+        result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=1)))
+
+        assert result["readings_pending"] is True
+        assert re.search(r"about 0\.[2-5] s", result["note"])
+
+    def test_an_outage_between_the_edge_readings_is_not_covered(self, manager):
+        """#107 review: with only the readings either side of an outage,
+        the outage mustn't become the gap limit."""
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in (3600, 0)
+            ],
+        )
+        write_heartbeat(manager.db, now, {})
+
+        result = self.window(
+            manager,
+            since=timeutil.iso(now - timedelta(seconds=2000)),
+            until=timeutil.iso(now - timedelta(seconds=1000)),
+        )
+
+        assert result["coverage"] == 0.0
+        assert result["energy_joules"] is None
 
     def test_an_older_window_has_nothing_pending(self, manager):
         newest = self.fill(manager)
