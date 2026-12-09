@@ -277,6 +277,49 @@ class TestPoll:
         }
         assert "no route to host" in caplog.text
 
+    def test_not_metering_survives_a_lost_session(self):
+        """#107 review: a session error mustn't turn a known not_metering
+        outlet back into 'sampling' (its pause stays, so it isn't read)."""
+        poller = fake_poller()
+        worker = self.worker(poller, 1, 2)
+        worker.outlet_state[1] = ("not_metering", "no meter")
+        worker.outlet_state[2] = ("error", "refused")
+
+        worker._set_all("error", "OSError: reset")
+        worker.state = "sampling"  # the session reopened
+
+        states = worker.board_states()
+        assert states["b1"] == {"state": "not_metering", "message": "no meter"}
+        assert states["b2"]["state"] == "sampling"
+
+    def test_a_missing_python_kasa_is_missing_extra(self):
+        """#107 review: the Kasa session imports python-kasa itself; its
+        absence is missing_extra, as on every other path."""
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+
+        async def no_kasa():
+            raise ModuleNotFoundError("No module named 'kasa'", name="kasa")
+
+        worker._kasa_session = no_kasa
+        run_for(worker.run(), 0.2)
+
+        assert worker.board_states()["b1"]["state"] == "missing_extra"
+
+    def test_a_broken_python_kasa_is_reported_as_broken(self):
+        poller = fake_poller()
+        worker = self.worker(poller, 1)
+
+        async def broken():
+            raise ImportError("cannot import name 'Module' from 'kasa'")
+
+        worker._kasa_session = broken
+        run_for(worker.run(), 0.2)
+
+        state = worker.board_states()["b1"]
+        assert state["state"] == "missing_extra"
+        assert "cannot import name" in state["message"]
+
     def test_a_missing_kasa_extra_is_reported(self):
         from labctl.extras import MissingExtraError
 
@@ -337,6 +380,31 @@ class TestGenericSession:
 
         assert worker.board_states()["b1"]["state"] == "missing_extra"
 
+    def test_the_reported_rate_is_capped_by_the_device(self):
+        """#107 review: a watched outlet on a device read with read_power()
+        is read at most once a second, and says so."""
+        from labctl.power.base import PowerMeter
+
+        class Plug(PowerMeter):
+            def read_power(self):
+                return reading()
+
+        poller = fake_poller(interval=5.0, watch_hz=3.0, qps=4.0)
+        poller.watched = {10}
+        worker = DeviceWorker(
+            poller,
+            Device(
+                key=("shelly", "10.0.0.5"),
+                plug_type="shelly",
+                address="10.0.0.5",
+                outlets={1: Outlet(1, (10,), ("b1",))},
+            ),
+        )
+        with patch("labctl.power.base.get_controller", return_value=Plug()):
+            run_for(worker.run(), 0.3)
+
+        assert worker.board_states()["b1"]["rate_hz"] == 1.0
+
     def test_a_failed_read_is_this_outlets_error(self):
         worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
 
@@ -386,6 +454,35 @@ class TestKasaSession:
         assert outlet_3[0].watts == 6.023
         assert outlet_3[0].outlet_on is True
         assert protocol.closed  # cancelled: the session is closed
+
+    def test_switching_makes_the_state_unknown_and_rereads_it(self, strip):
+        """#107 review: when an outlet stops drawing it may have just been
+        switched off: that reading's outlet_on is unknown (the cached
+        sysinfo says on), and the sysinfo is re-read."""
+        protocol, _ = strip
+        poller = fake_poller(interval=0.05, qps=100.0)
+        worker = DeviceWorker(poller, device(3))
+        outlet_3 = sorted(protocol.fixture["children"])[2]
+
+        async def main():
+            task = asyncio.create_task(worker.run())
+            await _real_sleep(0.3)
+            protocol.fixture["children"][outlet_3]["emeter"]["get_realtime"].update(
+                power_mw=0, current_ma=0
+            )
+            await _real_sleep(0.3)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        asyncio.run(main())
+
+        states = [r.outlet_on for _, r in poller.collected]
+        watts = [r.watts for _, r in poller.collected]
+        first_zero = watts.index(0.0)
+        assert states[first_zero] is None  # the crossing reading
+        assert all(s is True for s in states[:first_zero])
+        sysinfo = [r for r in protocol.requests if "system" in r]
+        assert len(sysinfo) == 2  # the start, and once after the crossing
 
     def test_an_outlet_out_of_range_is_an_outlet_error(self, strip):
         protocol, _ = strip
@@ -562,6 +659,67 @@ class TestPowerPoller:
         assert after == n  # no longer storing
         row = manager.db.execute_one("SELECT hostname FROM power_poller")
         assert row["hostname"] == "elsewhere"  # not cleared on stop
+
+    def test_the_heartbeat_is_not_held_up_by_a_slow_store(self, manager):
+        """#107 review: the heartbeat runs on its own task, so a store
+        step waiting on a locked database can't make it go stale."""
+        from labctl.power import poller as poller_module
+        from labctl.power.samples import poller_status
+
+        real_insert = poller_module.insert_samples
+
+        def slow_insert(db, rows):
+            time.sleep(1.5)
+            return real_insert(db, rows)
+
+        config = PowerSamplingConfig(
+            sample_interval_seconds=0.1, strip_queries_per_second=50.0
+        )
+        poller = PowerPoller(manager, config)
+        beats = []
+        with (
+            patch.object(DeviceWorker, "_session", self.fake_session()),
+            patch.object(poller_module, "HEARTBEAT_SECONDS", 0.2),
+            patch.object(poller_module, "insert_samples", slow_insert),
+        ):
+            poller.start()
+            try:
+                end = time.monotonic() + 2.5
+                while time.monotonic() < end:
+                    beats.append(poller_status(manager.db)["heartbeat_at"])
+                    time.sleep(0.1)
+            finally:
+                poller.stop()
+        assert len({b for b in beats if b}) >= 5  # beat while storing
+
+    def test_a_database_error_is_not_reported_as_another_poller(self, manager, caplog):
+        from labctl.power import poller as poller_module
+
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        with patch.object(
+            poller_module,
+            "claim_heartbeat",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            poller.start()
+            time.sleep(0.3)
+            poller.stop()
+
+        assert "can't claim the heartbeat (database)" in caplog.text
+        assert "another is running" not in caplog.text
+        assert poller.refused_by is None
+
+    def test_readings_taken_before_a_takeover_are_stored(self, manager):
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        sbc = manager.get_sbc_by_name("pi-a")
+        poller.collect(Outlet(3, (sbc.id,), ("pi-a",)), reading())
+        poller._lost = True
+
+        asyncio.run(poller._flush())
+
+        assert (
+            manager.db.execute_one("SELECT COUNT(*) AS n FROM power_samples")["n"] == 1
+        )
 
     def test_unstored_readings_are_kept_for_the_next_try(self, manager):
         poller = PowerPoller(manager, PowerSamplingConfig())

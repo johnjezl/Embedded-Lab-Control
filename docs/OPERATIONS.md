@@ -61,7 +61,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set |
 | `power_read` | read |  | Reads the plug outlet's energy meter; never claim-gated, records no activity (#94) |
 | `power_samples` | read |  | Reads stored power samples; never claim-gated, records no activity (#94) |
-| `power_watch` | db-write |  | Raises the outlet's sampling rate (a `power_watches` row); never claim-gated; recorded, but not counted by custody (#94) |
+| `power_watch` | db-write |  | Raises the outlet's sampling rate (a `power_watches` row); never claim-gated; skips the MCP hardware lock; recorded, but not counted by custody (#94) |
 | `press` | destructive | yes |  |
 | `release` | destructive | yes |  |
 | `release_sbc` | db-write |  |  |

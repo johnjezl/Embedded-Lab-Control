@@ -31,12 +31,12 @@ import asyncio
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from labctl.core import timeutil
 from labctl.core.manager import outlet_key
-from labctl.extras import BrokenExtraError, MissingExtraError
+from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
 from labctl.power.base import MeteringNotSupportedError, PowerMeter, PowerReading
 from labctl.power.samples import (
     HEARTBEAT_SECONDS,
@@ -75,6 +75,9 @@ MAX_BACKOFF_SECONDS = 60.0
 MAX_BUFFERED = 20_000
 #: The fastest a device read with read_power() (a connection each) is read.
 GENERIC_MAX_HZ = 1.0
+#: An outlet drawing at least this much is taken to be drawing; crossing
+#: it makes the poller re-read the relay states.
+DRAWING_WATTS = 0.5
 
 
 @dataclass(frozen=True)
@@ -193,6 +196,7 @@ class DeviceWorker:
             interval=cfg.sample_interval_seconds, watch_period=1.0 / cfg.watch_hz
         )
         self.slot = 1.0 / cfg.strip_queries_per_second
+        self.active_slot = self.slot  # the slot the running session uses
         self.outlet_state: dict[int, tuple[str, Optional[str]]] = {}
         self.last_sample_at: dict[int, str] = {}
 
@@ -217,8 +221,14 @@ class DeviceWorker:
             if message:
                 entry["message"] = message
             if state == "sampling":
+                # No faster than the device's query slot allows (1 Hz for
+                # a device read with read_power()).
                 entry["rate_hz"] = round(
-                    1.0 / self.scheduler.period(o.index, watched), 3
+                    min(
+                        1.0 / self.scheduler.period(o.index, watched),
+                        1.0 / self.active_slot,
+                    ),
+                    3,
                 )
                 entry["watched"] = o.index in watched
             if o.index in self.last_sample_at:
@@ -255,14 +265,25 @@ class DeviceWorker:
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
     def _set_all(self, state: str, message: Optional[str]) -> None:
+        """Set the device's state. An outlet found not to meter keeps that
+        state (and its scheduler pause) through a lost session."""
         self.state, self.message = state, message
-        self.outlet_state.clear()
+        self.outlet_state = {
+            i: v for i, v in self.outlet_state.items() if v[0] == "not_metering"
+        }
 
     async def _session(self) -> None:
-        if self.device.plug_type == "kasa":
-            await self._kasa_session()
-        else:
-            await self._generic_session()
+        try:
+            if self.device.plug_type == "kasa":
+                await self._kasa_session()
+            else:
+                await self._generic_session()
+        except ImportError as e:
+            # As KasaController._run_async reports it: not installed, or
+            # installed but not importable.
+            if is_missing(e, "kasa"):
+                raise MissingExtraError("kasa") from e
+            raise BrokenExtraError("kasa", e) from e
 
     async def _kasa_session(self) -> None:
         from labctl.power.kasa import (
@@ -285,12 +306,25 @@ class DeviceWorker:
                 return
             sysinfo: dict = {}
             sysinfo_at = float("-inf")
+            drawing: dict[int, bool] = {}
 
             async def read(index: int) -> PowerReading:
+                nonlocal sysinfo_at
                 outlet_ctl = KasaController(
                     self.device.address, index, timeout=QUERY_TIMEOUT
                 )
-                return await _timed(outlet_ctl._read_iot_meter(device, sysinfo))
+                reading = await _timed(outlet_ctl._read_iot_meter(device, sysinfo))
+                # The relay state comes from the sysinfo, up to
+                # SYSINFO_SECONDS old. When the outlet starts or stops
+                # drawing it may have just been switched: this reading's
+                # state is unknown, and the sysinfo is re-read next.
+                now_drawing = reading.watts >= DRAWING_WATTS
+                was = drawing.get(index)
+                drawing[index] = now_drawing
+                if was is not None and was != now_drawing:
+                    sysinfo_at = float("-inf")
+                    reading = replace(reading, outlet_on=None)
+                return reading
 
             async def refresh() -> None:
                 nonlocal sysinfo, sysinfo_at
@@ -353,6 +387,7 @@ class DeviceWorker:
     ) -> None:
         """Read outlets in turn until cancelled or the session fails."""
         self.state, self.message = "sampling", None
+        self.active_slot = slot
         while True:
             started = time.monotonic()
             if refresh_due():
@@ -379,7 +414,7 @@ class DeviceWorker:
             except MeteringNotSupportedError as e:
                 self.outlet_state[index] = ("not_metering", str(e))
                 self.scheduler.pause(index, time.monotonic() + RECHECK_SECONDS)
-            except (MissingExtraError, BrokenExtraError):
+            except (MissingExtraError, BrokenExtraError, ImportError):
                 raise  # the device's library: run() reports it
             except (RuntimeError, _OutletFailed) as e:
                 # The device answered, but not with a reading (an outlet
@@ -488,16 +523,21 @@ class PowerPoller:
                     return True
                 other = await asyncio.to_thread(other_poller_running, db)
             except Exception as e:  # noqa: BLE001 - the database may be busy
-                logger.warning("power poller: can't claim the heartbeat: %s", e)
-                other = "unknown"
-            other = other or "unknown"
-            if self.refused_by != other:
-                logger.error(
-                    "power poller waiting: another is running (%s); only one "
-                    "monitor daemon should sample power",
-                    other,
+                logger.warning(
+                    "power poller: can't claim the heartbeat (database): %s: %s",
+                    type(e).__name__,
+                    e,
                 )
-            self.refused_by = other
+            else:
+                # None: the holder's heartbeat went stale between the two
+                # reads; the next claim takes it.
+                if other and self.refused_by != other:
+                    logger.error(
+                        "power poller waiting: another is running (%s); only "
+                        "one monitor daemon should sample power",
+                        other,
+                    )
+                self.refused_by = other
             await self._pause(HEARTBEAT_SECONDS)
         return False
 
@@ -510,7 +550,12 @@ class PowerPoller:
             self.config.watch_hz,
             self.config.strip_queries_per_second,
         )
-        next_plan = next_beat = next_prune = 0.0
+        await self._step("plan", self._replan)
+        next_plan = time.monotonic() + PLAN_SECONDS
+        next_prune = 0.0
+        # Its own task, so slow plan or store steps (each may wait out the
+        # database's busy timeout) can't delay it past POLLER_STALE_SECONDS.
+        beat = asyncio.create_task(self._heartbeat_loop())
         try:
             while not self._stop.is_set() and not self._lost:
                 now = time.monotonic()
@@ -519,28 +564,31 @@ class PowerPoller:
                     await self._step("plan", self._replan)
                 await self._step("watches", self._refresh_watches)
                 await self._step("store", self._flush)
-                if now >= next_beat:
-                    next_beat = now + HEARTBEAT_SECONDS
-                    await self._step("heartbeat", self._heartbeat)
                 if now >= next_prune:
                     next_prune = now + PRUNE_SECONDS
                     await self._step("prune", self._prune)
                 await self._pause(FLUSH_SECONDS)
         finally:
+            beat.cancel()
             for _, task in self._workers.values():
                 task.cancel()
             await asyncio.gather(
-                *(t for _, t in self._workers.values()), return_exceptions=True
+                beat, *(t for _, t in self._workers.values()), return_exceptions=True
             )
             self._workers.clear()
-            if self._lost:
-                self._buffer.clear()  # the other poller stores this time
-            else:
-                await self._step("store", self._flush)
+            # Readings taken before another poller took over are still this
+            # poller's to store (the other one starts sampling only now).
+            await self._step("store", self._flush)
+            if not self._lost:
                 await self._step(
                     "heartbeat", lambda: asyncio.to_thread(clear_heartbeat, db)
                 )
             logger.info("power poller stopped")
+
+    async def _heartbeat_loop(self) -> None:
+        while not self._stop.is_set() and not self._lost:
+            await self._step("heartbeat", self._heartbeat)
+            await self._pause(HEARTBEAT_SECONDS)
 
     async def _pause(self, seconds: float) -> None:
         """Sleep, waking early when stopped."""

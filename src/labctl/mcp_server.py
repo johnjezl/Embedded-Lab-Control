@@ -1464,12 +1464,13 @@ def _with_mcp_activity(func):
 
 # Read-only tools whose hardware access has its own, narrower lock, so
 # they needn't queue behind every other MCP hardware call (D017).
-_UNLOCKED_READ_TOOLS = frozenset({"power_read", "power_samples"})
+_UNLOCKED_READ_TOOLS = frozenset({"power_read", "power_samples", "power_watch"})
 
 
 def _with_mcp_read_activity(func):
-    """_with_mcp_activity without the hardware lock, for the read-only
-    tools in _UNLOCKED_READ_TOOLS (D017).
+    """_with_mcp_activity without the hardware lock, for the tools in
+    _UNLOCKED_READ_TOOLS (D017): they change no hardware (power_watch
+    writes a database row only) and are not destructive.
 
     The lock serializes calls that change hardware. A meter read changes
     nothing, and its plug's own lock (the per-strip Kasa lock, per
@@ -1482,11 +1483,7 @@ def _with_mcp_read_activity(func):
     """
     name = func.__name__
     annotations = TOOL_ANNOTATIONS[name]
-    if (
-        name not in _UNLOCKED_READ_TOOLS
-        or not annotations.read_only_hint
-        or annotations.destructive_hint
-    ):
+    if name not in _UNLOCKED_READ_TOOLS or annotations.destructive_hint:
         raise ValueError(f"{name} must run under the hardware lock")
     wrapper = _attributed(func, func)
     wrapper.labctl_unlocked_read = True  # tests pin which tools skip the lock
@@ -2114,6 +2111,9 @@ def power_samples(
     watched one (power_watch) about 3 times a second. To measure a
     workload: power_watch the board, note server_time from a labctl call
     just before the workload and just after it, then ask for that window.
+    Asked right after until, the window's end may not be covered yet (the
+    next reading is still to come): readings_pending and a note say how
+    long to wait.
     Times are labctl's clock (ISO-8601; without an offset, UTC).
 
     Returns JSON: energy_joules and mean_watts (over the covered time),
@@ -2170,14 +2170,14 @@ def power_samples(
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_watch"])
-@_with_mcp_activity
+@_with_mcp_read_activity
 def power_watch(sbc_name: str, minutes: float = 10) -> str:
     """Sample an SBC's power faster for a while, for power_samples over a
     workload: its outlet is read about 3 times a second instead of about
     every 5 s. Call it before the workload starts. minutes=0 stops the
     board's watches now. Watched outlets on one strip share its query
     budget. Recorded in the activity stream; not claim-gated (it changes
-    nothing on the board).
+    nothing on the board). It doesn't wait for other tools' hardware calls.
 
     Returns JSON: watching, until (when the watch ends: a longer watch
     already running is kept), watch_hz, server_time, poller (running). A

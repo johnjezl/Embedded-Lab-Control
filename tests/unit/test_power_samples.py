@@ -508,6 +508,38 @@ class TestSbcWindow:
         assert result["coverage"] == 1.0
         assert result["energy_joules"] == pytest.approx(500.0, abs=0.01)
 
+    def test_a_window_that_just_ended_says_readings_are_pending(self, manager):
+        """#107 review: asked right after until, the next reading (the one
+        that covers the window's end) may not be taken yet."""
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in (2, 7, 12)
+            ],
+        )
+        write_heartbeat(manager.db, now, {})
+
+        result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=12)))
+
+        assert result["readings_pending"] is True
+        assert "ask again in about 3 s" in result["note"]
+        assert result["coverage"] < 1.0
+
+    def test_an_older_window_has_nothing_pending(self, manager):
+        newest = self.fill(manager)
+        write_heartbeat(manager.db, timeutil.now(), {})
+
+        result = self.window(
+            manager,
+            since=timeutil.iso(newest - timedelta(seconds=10)),
+            until=timeutil.iso(newest - timedelta(seconds=1)),
+        )
+
+        assert "readings_pending" not in result
+
     def test_until_clipped(self, manager):
         self.fill(manager)
         later = timeutil.iso(timeutil.now() + timedelta(hours=1))
