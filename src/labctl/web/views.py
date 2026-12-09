@@ -64,9 +64,10 @@ def power_label(entry: dict, poller_running: bool) -> dict:
     return {"text": "– W", "title": title}
 
 
-def _power_labels() -> dict[str, dict]:
+def _power_labels(*, quiet: bool = True) -> dict[str, dict]:
     """Each plugged board's watts label, from the stored readings only (the
-    page never reads a plug for them)."""
+    page never reads a plug for them). A failure gives {} when ``quiet``
+    (the page still renders, without watts), else it is raised."""
     from labctl.power.samples import latest_power
 
     try:
@@ -74,8 +75,10 @@ def _power_labels() -> dict[str, dict]:
             g.manager,
             sample_interval_seconds=g.config.power_sampling.sample_interval_seconds,
         )
-    except Exception:  # the page still renders without watts
+    except Exception:
         current_app.logger.exception("reading the latest power samples")
+        if not quiet:
+            raise
         return {}
     running = now["poller"]["running"]
     return {name: power_label(e, running) for name, e in now["boards"].items()}
@@ -84,8 +87,13 @@ def _power_labels() -> dict[str, dict]:
 @views_bp.route("/power/latest.json")
 def power_latest():
     """The dashboard's watts refresh (session-authenticated, unlike
-    ``/api/power/latest``, which wants an API key when auth is on)."""
-    return {"boards": _power_labels()}
+    ``/api/power/latest``, which wants an API key when auth is on). A
+    failure is a 500, so the page marks its watts stale rather than
+    clearing them."""
+    try:
+        return {"boards": _power_labels(quiet=False)}
+    except Exception as e:  # noqa: BLE001 - logged in _power_labels
+        return {"error": str(e)}, 500
 
 
 @views_bp.route("/")

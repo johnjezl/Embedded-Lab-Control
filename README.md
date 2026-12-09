@@ -682,7 +682,7 @@ Key activity and claims endpoints:
 | `/sbcs/<name>/power` | POST | Control power (see below) |
 | `/sbcs/<name>/power/reading` | GET | Power reading at the plug outlet (as MCP `power_read`; `code`: `sbc_not_found` 404, `no_power_plug` 400, `not_metering` 409, `read_failed` 502, `missing_extra` and `internal_error` 500) |
 | `/sbcs/<name>/power/samples` | GET | Power over a window from the stored readings (as MCP `power_samples`). Query: `since` (required), `until`, `include_samples`, `max_samples`; `code`: `sbc_not_found` 404, `no_power_plug` and `invalid_window` 400, `not_metering` 409, `no_poller` 503 |
-| `/sbcs/<name>/power/watch` | POST | Read the outlet about 3 times a second for a while (as MCP `power_watch`). Body: `{"minutes": N}` (default 10; 0 stops your own watches) |
+| `/sbcs/<name>/power/watch` | POST | Read the outlet about 3 times a second for a while (as MCP `power_watch`). Body: `{"minutes": N}` (default 10; 0 stops your own watches: with auth off every REST caller is the same `api:anonymous`, so it stops theirs too) |
 | `/power/latest` | GET | Every plugged board's latest stored reading (`watts` is null without one in the last three baseline intervals); reads the database only |
 | `/sbcs/<name>/ports` | POST | Assign a serial port |
 | `/sbcs/<name>/console/info` | GET | Console connection info (TCP port, baud rate, and the proxy *settings* from config: `port_base`, write policy, client limit; not a running proxy's port) |

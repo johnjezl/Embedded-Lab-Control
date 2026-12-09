@@ -3582,9 +3582,56 @@ def timeutil_from(text):
     return timeutil.from_db(text)
 
 
+class _SignalWhenReady:
+    """Sends ``signum`` to this process once a child has written
+    ``ready`` (its handlers are installed), not after a fixed delay that a
+    loaded machine can outrun."""
+
+    def __init__(self, ready, signum, timeout=60.0):
+        import threading
+
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run, args=(ready, signum, timeout), daemon=True
+        )
+        self._thread.start()
+
+    def _run(self, ready, signum, timeout):
+        import os
+
+        deadline = time.monotonic() + timeout
+        while not ready.exists():
+            if self._stop.wait(0.02) or time.monotonic() > deadline:
+                return
+        os.kill(os.getpid(), signum)
+
+    def cancel(self):
+        self._stop.set()
+
+
+_signal_when_ready = _SignalWhenReady
+
+
 class TestPowerSamplingCommands:
     """`labctl power samples`, `power watch` and `power measure` against a
     real database (#94 part 3)."""
+
+    @pytest.fixture(autouse=True)
+    def default_sigint(self):
+        # Python's own SIGINT handler (KeyboardInterrupt), whatever an
+        # earlier test on this worker left (the monitor daemon's tests
+        # install their own); restored afterwards.
+        import signal
+
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        yield
+        signal.signal(signal.SIGINT, before)
+        # measure must leave no interrupt held off (it would swallow later
+        # tests' signals, and a real labctl's after measure returns).
+        held = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        interrupts = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, interrupts)
+        assert not (set(held) & interrupts), f"left blocked: {held}"
 
     @pytest.fixture
     def manager(self, tmp_path):
@@ -3946,16 +3993,32 @@ class TestPowerSamplingCommands:
         assert data["error"] == "interrupted"
         assert data["run"] == {"seconds": 5.0, "interrupted": True}
 
-    def test_measure_interrupted_before_the_first_window(self, runner, manager, quick):
-        self.heartbeat(manager)
+    def test_ctrl_c_before_the_first_window_waits_for_its_summary(
+        self, runner, manager, quick
+    ):
+        import os
+        import signal
 
-        with patch("labctl.power.samples.sbc_window", side_effect=KeyboardInterrupt):
+        self.heartbeat(manager)
+        pending = {"sbc_name": "pi-a", "readings_pending": True, "note": "wait"}
+        calls = []
+
+        def window(*args, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                os.kill(os.getpid(), signal.SIGINT)  # held off until it returns
+            return dict(pending)
+
+        with patch("labctl.power.samples.sbc_window", window):
             result = self.invoke(
                 runner, manager, "measure", "pi-a", "--seconds", "0.1", "--json"
             )
 
-        assert result.exit_code == 130
-        assert json.loads(result.stdout)["error"] == "interrupted"
+        # The summary came first; the Ctrl-C then only stopped the wait.
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["run"]["wait_interrupted"] is True
+        assert len(calls) == 1
 
     def test_measure_window_failure_keeps_the_commands_status(
         self, runner, manager, quick
@@ -4024,20 +4087,18 @@ class TestPowerSamplingCommands:
             "import signal, sys, time\n"
             f"def stop(*_): open({str(marker)!r}, 'w').write('INT'); sys.exit(7)\n"
             "signal.signal(signal.SIGINT, stop)\n"
+            f"open({str(marker.with_name('ready'))!r}, 'w').close()\n"
             "time.sleep(30)\n"
         )
 
     def test_ctrl_c_at_a_terminal_is_not_sent_twice(self, tmp_path):
-        import os
         import signal
         import sys
-        import threading
 
         from labctl.cli import _run_measured_command
 
         marker = tmp_path / "stopped"
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
-        timer.start()
+        timer = _signal_when_ready(marker.with_name("ready"), signal.SIGINT)
         try:
             with patch("labctl.cli._terminal_reached_child", return_value=True):
                 with patch("labctl.cli.MEASURE_CHILD_GRACE_SECONDS", 0.5):
@@ -4079,11 +4140,124 @@ class TestPowerSamplingCommands:
         # Not orphaned: it was stopped and reaped, well before its 30 s.
         assert started and started[0].returncode is not None
 
-    def test_sigterm_is_passed_on_to_the_command(self, tmp_path):
-        import os
+    def test_nohup_keeps_sighup_ignored(self):
+        import signal
+
+        from labctl.cli import _measure_signal_handlers, _restore_signal_handlers
+
+        before = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            old = _measure_signal_handlers()
+            try:
+                assert signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+                assert signal.SIGHUP not in old
+                assert signal.SIGTERM in old  # still caught
+            finally:
+                _restore_signal_handlers(old)
+        finally:
+            signal.signal(signal.SIGHUP, before)
+
+    def test_a_command_the_interrupt_missed_gets_sigterm_before_sigkill(self, tmp_path):
         import signal
         import sys
-        import threading
+
+        from labctl.cli import _run_measured_command
+
+        marker = tmp_path / "stopped"
+        child = (
+            "import signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            f"def stop(*_): open({str(marker)!r}, 'w').write('TERM'); sys.exit(7)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            f"open({str(marker.with_name('ready'))!r}, 'w').close()\n"
+            "time.sleep(30)\n"
+        )
+        timer = _signal_when_ready(marker.with_name("ready"), signal.SIGINT)
+        try:
+            with patch("labctl.cli._terminal_reached_child", return_value=True):
+                with patch("labctl.cli.MEASURE_CHILD_GRACE_SECONDS", 0.3):
+                    with pytest.raises(KeyboardInterrupt):
+                        _run_measured_command((sys.executable, "-c", child), False)
+        finally:
+            timer.cancel()
+
+        assert marker.read_text() == "TERM"
+
+    def test_ctrl_c_while_the_summary_prints_is_ignored(self, runner, manager, quick):
+        import os
+        import signal
+
+        from labctl.cli import _print_power_window as real_print
+
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
+        self.heartbeat(manager)
+
+        def print_window(result):
+            os.kill(os.getpid(), signal.SIGINT)  # a second Ctrl-C, now
+            real_print(result)
+
+        with patch("labctl.cli._print_power_window", print_window):
+            result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "0.1")
+
+        assert result.exit_code == 0, result.output
+        assert "Energy:" in result.output
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+
+    def test_measure_reports_what_the_watch_said_at_the_start(
+        self, runner, manager, quick
+    ):
+        from labctl.power import samples
+
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
+        self.heartbeat(manager)
+        real_watch = samples.sbc_watch
+
+        def watch(*args, **kwargs):
+            result = real_watch(*args, **kwargs)
+            if args[2]:
+                result.update(note="watches last at most 1 minutes", warning="w")
+            return result
+
+        with patch("labctl.power.samples.sbc_watch", watch):
+            result = self.invoke(
+                runner, manager, "measure", "pi-a", "--seconds", "0.1", "--json"
+            )
+
+        data = json.loads(result.stdout)
+        assert data["watch_start"] == {
+            "note": "watches last at most 1 minutes",
+            "warning": "w",
+        }
+
+    def test_measure_board_name_after_dashdash(self, runner, manager, quick):
+        import sys
+
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
+        self.heartbeat(manager)
+
+        result = self.invoke(
+            runner, manager, "measure", "--", "pi-a", sys.executable, "-c", "pass"
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Command:   exit status 0" in result.output
+
+    def test_watch_stop_with_minutes_is_a_usage_error(self, runner, manager):
+        result = self.invoke(
+            runner, manager, "watch", "pi-a", "--stop", "--minutes", "30"
+        )
+
+        assert result.exit_code == 2
+        assert "don't go together" in result.output
+
+    def test_measure_seconds_has_a_floor(self, runner, manager):
+        result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "0.01")
+
+        assert result.exit_code == 2
+
+    def test_sigterm_is_passed_on_to_the_command(self, tmp_path):
+        import signal
+        import sys
 
         from labctl.cli import (
             _measure_signal_handlers,
@@ -4097,11 +4271,11 @@ class TestPowerSamplingCommands:
             "import signal, sys, time\n"
             f"def stop(*_): open({str(marker)!r}, 'w').write('TERM'); sys.exit(7)\n"
             "signal.signal(signal.SIGTERM, stop)\n"
+            f"open({str(marker.with_name('ready'))!r}, 'w').close()\n"
             "time.sleep(30)\n"
         )
         old = _measure_signal_handlers()
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
-        timer.start()
+        timer = _signal_when_ready(marker.with_name("ready"), signal.SIGTERM)
         try:
             with pytest.raises(_MeasureSignal):
                 _run_measured_command((sys.executable, "-c", child), False)
@@ -4201,10 +4375,8 @@ class TestPowerSamplingCommands:
 
     def test_sigint_is_passed_on_to_the_command(self, tmp_path):
         # A SIGINT sent to labctl alone (timeout -s INT, a CI cancel).
-        import os
         import signal
         import sys
-        import threading
 
         from labctl.cli import _run_measured_command
 
@@ -4213,10 +4385,10 @@ class TestPowerSamplingCommands:
             "import signal, sys, time\n"
             f"def stop(*_): open({str(marker)!r}, 'w').write('INT'); sys.exit(7)\n"
             "signal.signal(signal.SIGINT, stop)\n"
+            f"open({str(marker.with_name('ready'))!r}, 'w').close()\n"
             "time.sleep(30)\n"
         )
-        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
-        timer.start()
+        timer = _signal_when_ready(marker.with_name("ready"), signal.SIGINT)
         try:
             with pytest.raises(KeyboardInterrupt):
                 _run_measured_command((sys.executable, "-c", child), False)

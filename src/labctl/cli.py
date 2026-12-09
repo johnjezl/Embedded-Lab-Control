@@ -4551,6 +4551,11 @@ def power_watch_cmd(
     """
     from labctl.power.samples import sbc_watch
 
+    if (
+        stop
+        and ctx.get_parameter_source("minutes") != click.core.ParameterSource.DEFAULT
+    ):
+        raise click.UsageError("--stop and --minutes don't go together")
     manager = _get_manager(ctx)
     sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
     sampling = ctx.obj["config"].power_sampling
@@ -4600,7 +4605,9 @@ class _MeasureSignal(BaseException):
 
 def _measure_signal_handlers() -> dict:
     """Turn SIGTERM and SIGHUP into :class:`_MeasureSignal` (so the watch
-    is ended and the summary printed); returns the old handlers."""
+    is ended and the summary printed); returns the old handlers. A signal
+    already ignored (``nohup`` ignores SIGHUP) stays ignored, for labctl
+    and for the command, which inherits that."""
     import signal
 
     def raise_signal(signum, _frame):
@@ -4612,6 +4619,8 @@ def _measure_signal_handlers() -> dict:
         if signum is None:
             continue
         try:
+            if signal.getsignal(signum) == signal.SIG_IGN:
+                continue
             old[signum] = signal.signal(signum, raise_signal)
         except ValueError:  # not the main thread
             pass
@@ -4635,6 +4644,26 @@ def _ignore_interrupts() -> dict:
     return old
 
 
+def _block_interrupts():
+    """Hold off SIGINT, SIGTERM and SIGHUP (they stay pending); returns
+    the old mask for :func:`_unblock_interrupts`, None where signals
+    can't be blocked."""
+    import signal
+
+    if not hasattr(signal, "pthread_sigmask"):
+        return None
+    sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+    return signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+
+
+def _unblock_interrupts(mask) -> None:
+    """Restore the mask: an interrupt held off is raised now."""
+    import signal
+
+    if mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def _restore_signal_handlers(old: dict) -> None:
     import signal
 
@@ -4650,6 +4679,8 @@ def _interrupt_status(exc: BaseException) -> int:
 #: How long an interrupted ``power measure`` gives its command to stop
 #: before killing it.
 MEASURE_CHILD_GRACE_SECONDS = 10.0
+#: Then how long a SIGTERM gets before SIGKILL.
+MEASURE_CHILD_TERM_SECONDS = 5.0
 
 
 def _terminal_reached_child() -> bool:
@@ -4716,8 +4747,15 @@ def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
                     pass
             proc.wait(timeout=MEASURE_CHILD_GRACE_SECONDS)
         except (subprocess.TimeoutExpired, KeyboardInterrupt, _MeasureSignal):
-            proc.kill()
-            proc.wait()
+            # Still running (the interrupt may not have reached it: a
+            # `kill -INT` of labctl alone, in the foreground): SIGTERM, a
+            # last chance to clean up, then SIGKILL.
+            try:
+                proc.terminate()
+                proc.wait(timeout=MEASURE_CHILD_TERM_SECONDS)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt, _MeasureSignal):
+                proc.kill()
+                proc.wait()
         raise
 
 
@@ -4742,7 +4780,8 @@ MEASURE_MAX_SECONDS = 7 * 86400 - 3600
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
 @click.option(
     "--seconds",
-    type=click.FloatRange(min=0, min_open=True, max=MEASURE_MAX_SECONDS),
+    # At least 0.1 s: shorter, the window's two ends could be one instant.
+    type=click.FloatRange(min=0.1, max=MEASURE_MAX_SECONDS),
     default=None,
     help="Measure for this long (instead of a command)",
 )
@@ -4788,7 +4827,12 @@ def power_measure_cmd(
 
     if bool(command) == (seconds is not None):
         raise click.UsageError("give either --seconds or a command (after --)")
-    if command and list(command) != ctx.meta.get("measure_command"):
+    after = ctx.meta.get("measure_command") or []
+    # The board name may come after -- too (`measure -- pi-5-2 ./bench`).
+    if command and not (
+        after[len(after) - len(command) :] == list(command)
+        and len(after) - len(command) <= 1
+    ):
         # Without --, click takes the command's own options as labctl's.
         raise click.UsageError(
             "put the command after --, e.g. "
@@ -4876,6 +4920,8 @@ def power_measure_cmd(
     watching = ran = False
     result: dict | None = None
     own_end = None
+    quiet: dict = {}
+    mask = None  # the signal mask before the closing wait held interrupts off
     # SIGTERM / SIGHUP (a closed terminal, a dropped ssh session) end the
     # run like Ctrl-C, so the watch is still ended rather than left at
     # the watch rate for up to max_watch_minutes.
@@ -4914,6 +4960,10 @@ def power_measure_cmd(
         except (KeyboardInterrupt, _MeasureSignal) as e:
             run["interrupted"] = True
             exit_status = _interrupt_status(e)
+        finally:
+            # Held off until the first summary exists: another Ctrl-C
+            # then only stops the wait below.
+            mask = _block_interrupts()
         until = timeutil.now()
         ran = True
         # The readings just after the run close the window: wait for them
@@ -4921,18 +4971,21 @@ def power_measure_cmd(
         # stops waiting and prints what there is.
         from labctl.power.samples import max_gap_seconds, watch_end_for
 
+        # (A failure here exits through the handler below: the mask goes
+        # with the process.)
+        own_end = watch_end_for(manager.db, sbc.id, watcher)
+        result = window(since, until)
         try:
-            own_end = watch_end_for(manager.db, sbc.id, watcher)
-            result = window(since, until)
+            _unblock_interrupts(mask)  # one held off is raised here
             deadline = time.monotonic() + max_gap_seconds(interval)
             while result.get("readings_pending") and time.monotonic() < deadline:
                 time.sleep(0.5)
                 result = window(since, until)
-        except (KeyboardInterrupt, _MeasureSignal) as e:
-            if result is None:
-                interrupted(e, "before the window could be summarized")
+        except (KeyboardInterrupt, _MeasureSignal):
             # It only stops the wait: the run's own exit status stands.
             run["wait_interrupted"] = True
+        # From here to the exit a Ctrl-C would only lose the summary.
+        quiet = _ignore_interrupts()
     except Exception as e:  # every failure is reported, by its code
         # After the run, its exit status still wins (with "run" in --json).
         _power_error_exit(
@@ -4943,16 +4996,20 @@ def power_measure_cmd(
             extra={"run": run} if ran else None,
         )
     finally:
-        if watching:
-            # Not cut short by another Ctrl-C or signal: they're ignored
-            # while the watch is ended.
-            ignored = _ignore_interrupts()
-            try:
-                watch(0)
-            except Exception as e:  # noqa: BLE001 - the watch expires anyway
-                click.echo(f"Warning: couldn't end the watch: {e}", err=True)
-            finally:
-                _restore_signal_handlers(ignored)
+        # Interrupts are ignored while the watch is ended, so another
+        # Ctrl-C or signal can't cut it short; and the mask is restored on
+        # every path (an error exit skips the wait's unblocking), with one
+        # still held off dropped rather than raised here.
+        ignored = _ignore_interrupts()
+        try:
+            _unblock_interrupts(mask)
+            if watching:
+                try:
+                    watch(0)
+                except Exception as e:  # noqa: BLE001 - the watch expires anyway
+                    click.echo(f"Warning: couldn't end the watch: {e}", err=True)
+        finally:
+            _restore_signal_handlers(ignored)
         _restore_signal_handlers(old_handlers)
 
     result["run"] = run
@@ -4964,12 +5021,18 @@ def power_measure_cmd(
             "run did: after that the board was read about every "
             f"{interval:g} s"
         )
+    # What the watch said when it started (capped, no poller).
+    watch_start = {k: watched[k] for k in ("note", "warning") if watched.get(k)}
+    if watch_start:
+        result["watch_start"] = watch_start
     try:
         if json_out:
             click.echo(json.dumps(result, indent=2))
         else:
             if watched.get("note"):
                 click.echo(f"Note:      {watched['note']}")
+            if watched.get("warning"):
+                click.echo(f"Warning: {watched['warning']}", err=True)
             if result.get("watch_note"):
                 click.echo(f"Note:      {result['watch_note']}")
             _print_power_window(result)
@@ -4985,6 +5048,10 @@ def power_measure_cmd(
         # After a SIGHUP the terminal may be gone: the exit status still
         # tells how the run ended.
         pass
+    import signal
+
+    if signal.SIGINT in quiet:
+        _restore_signal_handlers({signal.SIGINT: quiet[signal.SIGINT]})
     if exit_status:
         sys.exit(exit_status)
 

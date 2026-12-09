@@ -328,7 +328,9 @@ def get_power_samples(name: str):
 def watch_power(name: str):
     """Sample an SBC's power at the watch rate (about 3 Hz) for a while
     (#94). Body: ``{"minutes": N}`` (default 10, at most
-    power_sampling.max_watch_minutes; 0 stops the caller's own watches).
+    power_sampling.max_watch_minutes; 0 stops the caller's own watches;
+    with auth off every REST caller is api:anonymous, so it stops theirs
+    too).
     The same fields as MCP power_watch. Recorded in the activity stream;
     not claim-gated (it changes nothing on the board). Errors carry a
     ``code``: sbc_not_found (404), no_power_plug and invalid_window (400),
