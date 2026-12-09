@@ -852,6 +852,15 @@ class TestLatestPower:
         assert boards["pi-a"]["watched"] is True
         assert boards["pi-c"]["state"] == "not_metering"
 
+    def test_one_query_for_the_boards_not_list_sbcs(self, manager, monkeypatch):
+        # The dashboard asks every 5 s; list_sbcs loads every relation.
+        def refuse():
+            raise AssertionError("list_sbcs called")
+
+        monkeypatch.setattr(manager, "list_sbcs", refuse)
+
+        assert set(self.latest(manager)["boards"]) == {"pi-a", "pi-b", "pi-c"}
+
     def test_no_poller(self, manager):
         result = self.latest(manager)
 
