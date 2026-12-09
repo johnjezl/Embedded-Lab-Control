@@ -475,3 +475,15 @@ code {
     border-radius: 4px;
     font-size: 0.9em;
 }
+
+/* Watts at the plug outlet (#94) */
+.power-watts {
+    font-variant-numeric: tabular-nums;
+    color: var(--color-text-muted);
+    margin-left: 0.25rem;
+}
+
+.power-watched::after {
+    content: " ●";
+    color: var(--color-success);
+}

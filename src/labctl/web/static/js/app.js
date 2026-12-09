@@ -74,3 +74,34 @@ async function refreshStatus() {
 document.addEventListener('DOMContentLoaded', () => {
     console.log('Lab Controller dashboard loaded');
 });
+
+// Watts at each board's plug outlet (#94): refresh every element with
+// data-power-watts="<sbc>" from the stored readings (the page never reads
+// a plug). The server builds each label, so this only copies it in.
+function startPowerRefresh(url, seconds) {
+    const cells = () => document.querySelectorAll('[data-power-watts]');
+    if (!cells().length) {
+        return;
+    }
+    async function refresh() {
+        if (document.hidden) {
+            return;
+        }
+        try {
+            const response = await fetch(url, { credentials: 'same-origin' });
+            if (!response.ok) {
+                return;
+            }
+            const boards = (await response.json()).boards || {};
+            cells().forEach((el) => {
+                const label = boards[el.dataset.powerWatts];
+                el.textContent = label ? label.text : '';
+                el.title = label ? label.title : '';
+                el.classList.toggle('power-watched', Boolean(label && label.watched));
+            });
+        } catch (error) {
+            console.error('Failed to refresh power readings:', error);
+        }
+    }
+    setInterval(refresh, seconds * 1000);
+}

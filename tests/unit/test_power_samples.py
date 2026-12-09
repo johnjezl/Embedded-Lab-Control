@@ -773,3 +773,87 @@ class TestMigration:
                     "INSERT INTO power_poller (id, started_at, heartbeat_at)"
                     " VALUES (2, 'x', 'x')"
                 )
+
+
+class TestLatestPower:
+    """latest_power: the dashboard's and GET /power/latest's watts, from
+    the stored readings only (#94 part 3)."""
+
+    def latest(self, manager):
+        from labctl.power.samples import latest_power
+
+        return latest_power(manager, sample_interval_seconds=5.0)
+
+    def store(self, manager, name, seconds_ago, watts, on=True):
+        taken = timeutil.now() - timedelta(seconds=seconds_ago)
+        insert_samples(
+            manager.db,
+            [
+                (
+                    sbc(manager, name).id,
+                    PowerReading(watts, 120.0, 0.05, taken, outlet_on=on),
+                )
+            ],
+        )
+
+    def test_every_plugged_board_with_its_newest_fresh_reading(self, manager):
+        self.store(manager, "pi-a", 9, 5.0)
+        self.store(manager, "pi-a", 2, 6.5)
+        self.store(manager, "pi-c", 1, 0.0, on=False)
+        boards = {"pi-a": {"state": "sampling"}, "pi-c": {"state": "sampling"}}
+        write_heartbeat(manager.db, timeutil.now(), {"boards": boards})
+
+        result = self.latest(manager)
+
+        assert result["poller"]["running"] is True
+        assert set(result["boards"]) == {"pi-a", "pi-b", "pi-c"}  # not "bare"
+        a = result["boards"]["pi-a"]
+        assert a["watts"] == 6.5 and a["fresh"] is True and a["outlet_on"] is True
+        assert 1.5 <= a["age_seconds"] <= 4
+        assert a["state"] == "sampling" and a["watched"] is False
+        c = result["boards"]["pi-c"]
+        assert c["watts"] == 0.0 and c["outlet_on"] is False
+        b = result["boards"]["pi-b"]
+        assert b["watts"] is None and b["measured_at"] is None
+        assert b["fresh"] is False and b["state"] is None
+
+    def test_a_stale_reading_shows_its_age_but_no_watts(self, manager):
+        # Past three baseline intervals (15 s): not counted as now.
+        self.store(manager, "pi-a", 40, 6.0)
+
+        a = self.latest(manager)["boards"]["pi-a"]
+
+        assert a["watts"] is None and a["fresh"] is False
+        assert a["outlet_on"] is None
+        assert a["measured_at"] is not None and a["age_seconds"] >= 40
+
+    def test_readings_older_than_the_lookback_are_not_scanned(self, manager):
+        self.store(manager, "pi-a", 11 * 60, 6.0)
+
+        a = self.latest(manager)["boards"]["pi-a"]
+
+        assert a["measured_at"] is None and a["age_seconds"] is None
+
+    def test_fresh_follows_the_pollers_interval(self, manager):
+        # A poller sampling every 20 s: a 40 s old reading is still fresh.
+        self.store(manager, "pi-a", 40, 6.0)
+        config = {"config": {"sample_interval_seconds": 20}}
+        write_heartbeat(manager.db, timeutil.now(), config)
+
+        assert self.latest(manager)["boards"]["pi-a"]["watts"] == 6.0
+
+    def test_watched_and_not_metering(self, manager):
+        add_watch(manager.db, sbc(manager, "pi-a").id, 5, "test")
+        boards = {"pi-c": {"state": "not_metering", "message": "no meter"}}
+        write_heartbeat(manager.db, timeutil.now(), {"boards": boards})
+
+        boards = self.latest(manager)["boards"]
+
+        assert boards["pi-a"]["watched"] is True
+        assert boards["pi-c"]["state"] == "not_metering"
+
+    def test_no_poller(self, manager):
+        result = self.latest(manager)
+
+        assert result["poller"] == {"running": False, "heartbeat_at": None}
+        assert result["server_time"]

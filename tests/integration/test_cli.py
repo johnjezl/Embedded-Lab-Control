@@ -3549,3 +3549,291 @@ class TestPowerReadCommand:
 
         assert result.exit_code == 1
         assert json.loads(result.stdout)["error"] == "missing_extra"
+
+
+class TestPowerTimeArg:
+    """`power samples` window times: ISO passes through; a time ago is
+    turned into ISO (#94 part 3)."""
+
+    @pytest.mark.parametrize(
+        "text,seconds",
+        [("90s", 90), ("10m", 600), ("2h", 7200), ("1d", 86400), ("1.5M", 90)],
+    )
+    def test_time_ago(self, text, seconds):
+        from datetime import datetime, timezone
+
+        from labctl.cli import _power_time_arg
+
+        now = datetime(2026, 12, 9, 1, 0, 0, tzinfo=timezone.utc)
+        got = timeutil_from(_power_time_arg(text, now))
+        assert (now - got).total_seconds() == seconds
+
+    def test_iso_and_none_pass_through(self):
+        from labctl.cli import _power_time_arg
+
+        assert _power_time_arg("2026-12-09T01:05:14Z", None) == "2026-12-09T01:05:14Z"
+        assert _power_time_arg(None, None) is None
+        assert _power_time_arg("10 minutes", None) == "10 minutes"
+
+
+def timeutil_from(text):
+    from labctl.core import timeutil
+
+    return timeutil.from_db(text)
+
+
+class TestPowerSamplingCommands:
+    """`labctl power samples`, `power watch` and `power measure` against a
+    real database (#94 part 3)."""
+
+    @pytest.fixture
+    def manager(self, tmp_path):
+        from labctl.core.manager import get_manager
+        from labctl.core.models import PlugType
+
+        m = get_manager(tmp_path / "labctl.db")
+        for name, index in (("pi-a", 3), ("pi-b", 4)):
+            sbc = m.create_sbc(name)
+            m.assign_power_plug(sbc.id, PlugType.KASA, "192.168.4.140", index)
+        m.create_sbc("bare")
+        return m
+
+    def invoke(self, runner, manager, *args):
+        with patch("labctl.cli._get_manager", return_value=manager):
+            return runner.invoke(main, ["power", *args])
+
+    def store(self, manager, name, offsets, watts=6.0):
+        """Readings of ``name`` at ``offsets`` seconds from now."""
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+        from labctl.power.base import PowerReading
+        from labctl.power.samples import insert_samples
+
+        sbc_id = manager.get_sbc_by_name(name).id
+        now = timeutil.now()
+        insert_samples(
+            manager.db,
+            [
+                (sbc_id, PowerReading(watts, 120.0, 0.05, now + timedelta(seconds=s)))
+                for s in offsets
+            ],
+        )
+
+    def heartbeat(self, manager, boards=None):
+        from labctl.core import timeutil
+        from labctl.power.samples import write_heartbeat
+
+        write_heartbeat(manager.db, timeutil.now(), {"boards": boards or {}})
+
+    # --- power samples ----------------------------------------------------
+
+    def test_samples_summary(self, runner, manager):
+        self.store(manager, "pi-a", range(-12, 3))
+        self.heartbeat(manager)
+
+        result = self.invoke(runner, manager, "samples", "pi-a", "--since", "10s")
+
+        assert result.exit_code == 0, result.output
+        assert "Energy:    60.0 J" in result.output
+        assert "mean 6.000 W, min 6.000 W, max 6.000 W" in result.output
+        assert "covering 100.0% of the window" in result.output
+        assert "Poller:    running" in result.output
+        assert "also feeds" not in result.output
+
+    def test_samples_json_and_listed_readings(self, runner, manager):
+        self.store(manager, "pi-a", range(-12, 3))
+        self.heartbeat(manager)
+
+        result = self.invoke(
+            runner, manager, "samples", "pi-a", "--since", "10s", "--json", "--samples"
+        )
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["sbc_name"] == "pi-a"
+        assert data["energy_joules"] == pytest.approx(60.0, abs=0.1)
+        assert data["window_seconds"] == pytest.approx(10.0, abs=0.5)
+        assert len(data["samples"]) == 10
+
+    def test_samples_lists_readings_for_people(self, runner, manager):
+        self.store(manager, "pi-a", range(-12, 3))
+        self.heartbeat(manager)
+
+        result = self.invoke(
+            runner, manager, "samples", "pi-a", "--since", "10s", "--samples"
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Readings:\n" in result.output
+        assert result.output.count("   6.000 W") == 10
+
+    def test_samples_gaps_are_listed(self, runner, manager):
+        self.store(manager, "pi-a", [-61, -59, -2, -1, 1])
+        self.heartbeat(manager)
+
+        result = self.invoke(runner, manager, "samples", "pi-a", "--since", "60s")
+
+        assert result.exit_code == 0, result.output
+        assert "Gaps:      1, the longest 57.0 s" in result.output, result.output
+
+    def test_samples_no_poller_is_an_error_with_a_hint(self, runner, manager):
+        result = self.invoke(runner, manager, "samples", "pi-a", "--since", "10m")
+
+        assert result.exit_code == 1
+        assert "no power poller running" in result.output
+        assert "labctl-monitor" in result.output
+
+    def test_samples_json_errors(self, runner, manager):
+        cases = [
+            (("pi-a", "--since", "yesterday"), "invalid_window"),
+            (("pi-a", "--since", "10m"), "no_poller"),
+            (("bare", "--since", "10m"), "no_power_plug"),
+            (("nope", "--since", "10m"), "sbc_not_found"),
+        ]
+        for args, code in cases:
+            result = self.invoke(runner, manager, "samples", *args, "--json")
+            assert result.exit_code == 1, args
+            assert json.loads(result.stdout)["error"] == code, args
+
+    # --- power watch ------------------------------------------------------
+
+    def test_watch_and_stop(self, runner, manager):
+        from labctl.power.samples import watch_ends
+
+        self.heartbeat(manager)
+        sbc_id = manager.get_sbc_by_name("pi-a").id
+
+        result = self.invoke(runner, manager, "watch", "pi-a", "--minutes", "5")
+
+        assert result.exit_code == 0, result.output
+        assert "Watching pi-a at 3 Hz until" in result.output
+        assert "labctl time now: " in result.output
+        assert watch_ends(manager.db, sbc_id) is not None
+        row = manager.db.execute_one(
+            "SELECT actor, details FROM audit_log WHERE action = 'power_watch'"
+        )
+        assert row["actor"].startswith("cli:")
+
+        result = self.invoke(runner, manager, "watch", "pi-a", "--stop")
+
+        assert result.exit_code == 0, result.output
+        assert "Stopped 1 watch of yours on pi-a" in result.output
+        assert watch_ends(manager.db, sbc_id) is None
+
+    def test_watch_caps_minutes_and_warns_without_a_poller(self, runner, manager):
+        result = self.invoke(
+            runner, manager, "watch", "pi-a", "--minutes", "1000", "--json"
+        )
+
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.stdout)
+        assert data["note"] == "watches last at most 120 minutes"
+        assert "no power poller running" in data["warning"]
+
+    def test_watch_errors(self, runner, manager):
+        result = self.invoke(runner, manager, "watch", "bare", "--json")
+        assert json.loads(result.stdout)["error"] == "no_power_plug"
+        result = self.invoke(runner, manager, "watch", "pi-a", "--minutes", "-1")
+        assert result.exit_code == 2  # click rejects it
+
+    # --- power measure ----------------------------------------------------
+
+    @pytest.fixture
+    def quick(self):
+        with patch("labctl.cli.MEASURE_WATCH_SETTLE_SECONDS", 0):
+            yield
+
+    def test_measure_needs_seconds_or_a_command(self, runner, manager):
+        for args in (("pi-a",), ("pi-a", "--seconds", "1", "--", "true")):
+            result = self.invoke(runner, manager, "measure", *args)
+            assert result.exit_code == 2, args
+            assert "either --seconds or a command" in result.output
+
+    def test_measure_refuses_without_a_poller(self, runner, manager):
+        from labctl.power.samples import watch_ends
+
+        result = self.invoke(
+            runner, manager, "measure", "pi-a", "--seconds", "1", "--json"
+        )
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "no_poller"
+        assert watch_ends(manager.db, manager.get_sbc_by_name("pi-a").id) is None
+
+    def test_measure_refuses_an_outlet_that_cannot_meter(self, runner, manager):
+        self.heartbeat(manager, {"pi-a": {"state": "not_metering", "message": "no"}})
+
+        result = self.invoke(
+            runner, manager, "measure", "pi-a", "--seconds", "1", "--json"
+        )
+
+        assert json.loads(result.stdout)["error"] == "not_metering"
+
+    def test_measure_seconds(self, runner, manager, quick):
+        from labctl.power.samples import watch_ends
+
+        # Readings on both sides of the short run, close enough to cover it.
+        self.store(manager, "pi-a", [-3, 5])
+        self.heartbeat(manager)
+
+        result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "0.2")
+
+        assert result.exit_code == 0, result.output
+        assert "mean 6.000 W" in result.output
+        assert "covering 100.0% of the window" in result.output
+        assert watch_ends(manager.db, manager.get_sbc_by_name("pi-a").id) is None
+        actions = [
+            r["action"]
+            for r in manager.db.execute(
+                "SELECT action FROM audit_log WHERE action LIKE 'power_%watch'"
+                " ORDER BY id"
+            )
+        ]
+        assert actions == ["power_watch", "power_unwatch"]
+
+    def test_measure_command_keeps_the_callers_other_watch(
+        self, runner, manager, quick
+    ):
+        import sys
+
+        from labctl.power.samples import watch_ends
+
+        self.store(manager, "pi-a", [-3, 8])
+        self.heartbeat(manager)
+        sbc_id = manager.get_sbc_by_name("pi-a").id
+        assert self.invoke(runner, manager, "watch", "pi-a").exit_code == 0
+        before = watch_ends(manager.db, sbc_id)
+
+        result = self.invoke(
+            runner,
+            manager,
+            "measure",
+            "pi-a",
+            "--json",
+            "--",
+            sys.executable,
+            "-c",
+            "import sys; sys.exit(3)",
+        )
+
+        assert result.exit_code == 3, result.output
+        data = json.loads(result.stdout)
+        assert data["run"]["exit_status"] == 3
+        assert data["run"]["command"][0] == sys.executable
+        assert data["mean_watts"] == pytest.approx(6.0)
+        # Its own watch is over; the `power watch` above still runs.
+        assert watch_ends(manager.db, sbc_id) == before
+
+    def test_measure_command_that_cannot_start(self, runner, manager, quick):
+        from labctl.power.samples import watch_ends
+
+        self.heartbeat(manager)
+
+        result = self.invoke(
+            runner, manager, "measure", "pi-a", "--json", "--", "/nonexistent/x"
+        )
+
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["error"] == "command_failed"
+        assert watch_ends(manager.db, manager.get_sbc_by_name("pi-a").id) is None

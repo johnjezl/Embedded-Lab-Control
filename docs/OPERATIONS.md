@@ -243,8 +243,11 @@ exactly like the commands they stand for.
 | `power cycle` | destructive | yes | `--dry-run`; the outlet's minimum (largest stored cycle delay among its boards, 3 s for one without) is the default and a floor; sets pre_power relays as `power on` |
 | `power off` | destructive | yes |  |
 | `power on` | hardware |  | Sets pre_power relays first, as MCP `power_on` |
+| `power measure` | db-write |  | Watches the board for a timed run or a command run on this host, then summarizes the window from stored readings; ends its own watch (#94) |
 | `power read` | read |  | The plug outlet's energy meter now (#94) |
+| `power samples` | read |  | Summarizes stored readings over a window (#94) |
 | `power status` | read |  |  |
+| `power watch` | db-write |  | A `power_watches` row (`--stop` ends the caller's own); recorded, not counted by custody (#94) |
 | `power-all` | destructive | yes | Every SBC (or a project) at once; `on` sets pre_power relays as `power on` |
 | `proxy list` | read |  |  |
 | `proxy start` | shared-resource |  | Holds the console session; writes proxy state/logs; `--allow-write` lets clients type |
@@ -301,6 +304,13 @@ commands (CLI and MCP) read a card that is already on the host in place
 and leave it there, with no power check: the board isn't using it.
 
 ## Web UI and REST API
+
+**Power readings (#94):** `GET /api/sbcs/<name>/power/samples` and
+`GET /api/power/latest` read the database only (read); `POST
+/api/sbcs/<name>/power/watch` writes a `power_watches` row (db-write).
+None is claim-gated. The dashboard's watts come from the stored readings:
+the page asks the database, never the plug, for them (the on/off state
+still comes from the plug, as before).
 
 **Claims (D013):** a request that operates or reconfigures a board is
 refused when another user has claimed it: the REST API answers `409`

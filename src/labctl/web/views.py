@@ -30,6 +30,63 @@ from labctl.web.api import (
 
 views_bp = Blueprint("views", __name__)
 
+#: How often the dashboard refreshes its watts (the baseline interval).
+POWER_REFRESH_SECONDS = 5
+
+
+def power_label(entry: dict, poller_running: bool) -> dict:
+    """What the dashboard shows for a board's watts: ``text`` and a
+    ``title`` (tooltip), from its :func:`latest_power` entry. Built here
+    once, for the first render and for the refreshes alike."""
+    state = entry.get("state")
+    if entry.get("watts") is not None:
+        title = f"At the wall, {entry['age_seconds']:g} s ago"
+        if entry.get("watched"):
+            title += "; watched (about 3 readings a second)"
+        return {
+            "text": f"{entry['watts']:.2f} W",
+            "title": title,
+            "watched": bool(entry.get("watched")),
+        }
+    if state == "not_metering":
+        return {"text": "", "title": "This plug outlet can't meter power"}
+    if not poller_running:
+        return {
+            "text": "– W",
+            "title": "No power poller running (the monitor daemon samples power)",
+        }
+    if entry.get("measured_at"):
+        title = f"No reading for {entry['age_seconds']:g} s"
+    else:
+        title = "No reading yet"
+    if state and state != "sampling":
+        title += f" (poller: {state})"
+    return {"text": "– W", "title": title}
+
+
+def _power_labels() -> dict[str, dict]:
+    """Each plugged board's watts label, from the stored readings only (the
+    page never reads a plug for them)."""
+    from labctl.power.samples import latest_power
+
+    try:
+        now = latest_power(
+            g.manager,
+            sample_interval_seconds=g.config.power_sampling.sample_interval_seconds,
+        )
+    except Exception:  # the page still renders without watts
+        current_app.logger.exception("reading the latest power samples")
+        return {}
+    running = now["poller"]["running"]
+    return {name: power_label(e, running) for name, e in now["boards"].items()}
+
+
+@views_bp.route("/power/latest.json")
+def power_latest():
+    """The dashboard's watts refresh (session-authenticated, unlike
+    ``/api/power/latest``, which wants an API key when auth is on)."""
+    return {"boards": _power_labels()}
+
 
 @views_bp.route("/")
 def index():
@@ -53,6 +110,8 @@ def index():
         "dashboard.html",
         sbcs=sbcs,
         power_states=power_states,
+        power_labels=_power_labels(),
+        power_refresh_seconds=POWER_REFRESH_SECONDS,
         claims_by_sbc=claims_by_sbc,
         PowerState=PowerState,
     )
@@ -81,6 +140,8 @@ def sbc_detail(name: str):
         "sbc_detail.html",
         sbc=sbc,
         power_state=power_state,
+        power_labels=_power_labels() if sbc.power_plug else {},
+        power_refresh_seconds=POWER_REFRESH_SECONDS,
         active_claim=active_claim,
         PowerState=PowerState,
         Status=Status,

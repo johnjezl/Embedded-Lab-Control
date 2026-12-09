@@ -600,6 +600,76 @@ def sbc_window(
     return result
 
 
+#: How far back latest_power looks for a board's last reading (a reading
+#: older than that is long stale anyway, and the bound keeps the scan small).
+LATEST_LOOKBACK = timedelta(minutes=10)
+
+
+def latest_power(
+    manager: "ResourceManager", *, sample_interval_seconds: float
+) -> dict[str, Any]:
+    """Every plugged board's latest stored reading, for the dashboard and
+    REST ``GET /power/latest`` (#94 part 3). It reads only the database,
+    never a plug: the poller already reads every metered outlet, and the
+    strip's query budget is shared with switching.
+
+    Returns ``server_time``, ``poller`` (``running``, ``heartbeat_at``) and
+    ``boards``: for each board with a plug, ``watts`` (None without a
+    fresh reading), ``measured_at`` and ``age_seconds`` of its last reading
+    in the past 10 minutes (None without one), ``fresh`` (taken within
+    three baseline intervals, the limit power_samples counts as covered),
+    ``outlet_on``, ``watched`` and ``state`` (the poller's sampling state
+    for it: ``sampling``, ``not_metering``, ``error``..., or None).
+    """
+    now = timeutil.now()
+    status = poller_status(manager.db, now)
+    interval = _poller_config(status).get(
+        "sample_interval_seconds", sample_interval_seconds
+    )
+    fresh_limit = max_gap_seconds(interval)
+    rows = manager.db.execute(
+        "SELECT p.sbc_id, p.measured_at, p.watts, p.outlet_on"
+        " FROM power_samples p JOIN ("
+        "  SELECT sbc_id, MAX(measured_at) AS last FROM power_samples"
+        "  WHERE measured_at >= ? GROUP BY sbc_id"
+        " ) m ON p.sbc_id = m.sbc_id AND p.measured_at = m.last",
+        (timeutil.to_db(now - LATEST_LOOKBACK),),
+    )
+    last = {r["sbc_id"]: r for r in rows}
+    watched = watched_sbc_ids(manager.db, now)
+    states = status.get("status", {}).get("boards", {})
+    boards: dict[str, Any] = {}
+    for sbc in sorted(manager.list_sbcs(), key=lambda s: s.name):
+        if sbc.power_plug is None:
+            continue
+        row = last.get(sbc.id)
+        at = timeutil.from_db(row["measured_at"]) if row else None
+        age = (now - at).total_seconds() if at else None
+        fresh = age is not None and age <= fresh_limit
+        state = states.get(sbc.name)
+        boards[sbc.name] = {
+            "watts": row["watts"] if fresh else None,
+            "measured_at": timeutil.iso(at),
+            "age_seconds": None if age is None else round(max(age, 0.0), 1),
+            "fresh": fresh,
+            "outlet_on": (
+                None
+                if not fresh or row["outlet_on"] is None
+                else bool(row["outlet_on"])
+            ),
+            "watched": sbc.id in watched,
+            "state": state.get("state") if isinstance(state, dict) else None,
+        }
+    return {
+        "server_time": timeutil.iso(timeutil.now()),
+        "poller": {
+            "running": status["running"],
+            "heartbeat_at": status["heartbeat_at"],
+        },
+        "boards": boards,
+    }
+
+
 def _pending_seconds(
     samples: list[Sample],
     until: datetime,

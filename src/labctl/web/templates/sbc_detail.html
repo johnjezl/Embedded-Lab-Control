@@ -2,6 +2,10 @@
 
 {% block title %}{{ sbc.name }} - Lab Controller{% endblock %}
 
+{% block scripts %}
+<script>startPowerRefresh("{{ url_for('views.power_latest') }}", {{ power_refresh_seconds }});</script>
+{% endblock %}
+
 {% block content %}
 <div class="page-header">
     <a href="{{ url_for('views.index') }}" class="back-link">&larr; Back to Dashboard</a>
@@ -123,6 +127,13 @@
                     {{ power_state.value.upper() if power_state else 'UNKNOWN' }}
                 </td>
             </tr>
+            {% set pl = power_labels.get(sbc.name) %}
+            {% if pl and pl.text %}
+            <tr>
+                <th>Power</th>
+                <td><span class="power-watts{% if pl.watched %} power-watched{% endif %}" data-power-watts="{{ sbc.name }}" title="{{ pl.title }}">{{ pl.text }}</span></td>
+            </tr>
+            {% endif %}
         </table>
         <div class="power-actions-large">
             <form action="{{ url_for('views.sbc_power_action', name=sbc.name, action='on') }}" method="post" class="inline-form">

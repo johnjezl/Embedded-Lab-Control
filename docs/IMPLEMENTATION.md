@@ -996,7 +996,10 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     7 days), MCP `power_samples(sbc, since, until)` with trapezoidal
     energy, coverage and gaps, a heartbeat for the `no_poller` error, and
     `power_watch` recorded off custody's list
-  - ☐ Part 3: CLI and REST sampling, dashboard watts column, docs
+  - ✅ Part 3: `labctl power samples` / `watch` / `measure`, REST
+    `GET /sbcs/<name>/power/samples`, `POST /sbcs/<name>/power/watch`,
+    `GET /power/latest`, dashboard and board-page watts from the stored
+    readings (`latest_power`), accuracy notes
   - ✅ 30-minute soak at the chosen poll rate with power cycles on the
     other outlets (2026-12-08, default rates, outlet 2 watched, outlet 6
     switched 28 times: no switch failures, no poller errors, no gap over
