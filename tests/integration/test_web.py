@@ -1313,6 +1313,19 @@ class TestPowerSamplingEndpoints:
         assert list(data["boards"]) == ["test-pi"]
         assert data["boards"]["test-pi"]["watts"] == 4.25
 
+    def test_latest_failure_is_json(self, client):
+        with patch(
+            "labctl.power.samples.latest_power",
+            side_effect=RuntimeError("database is locked"),
+        ):
+            response = client.get("/api/power/latest")
+
+        assert response.status_code == 500
+        assert json.loads(response.data) == {
+            "error": "database is locked",
+            "code": "internal_error",
+        }
+
 
 class TestDashboardWatts:
     """The dashboard's watts, from the stored readings (#94 part 3)."""

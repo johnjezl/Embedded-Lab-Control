@@ -363,12 +363,17 @@ def get_power_latest():
     dashboard's watts show. Reads only the database, never a plug."""
     from labctl.power.samples import latest_power
 
-    return jsonify(
-        latest_power(
-            g.manager,
-            sample_interval_seconds=g.config.power_sampling.sample_interval_seconds,
+    try:
+        return jsonify(
+            latest_power(
+                g.manager,
+                sample_interval_seconds=(
+                    g.config.power_sampling.sample_interval_seconds
+                ),
+            )
         )
-    )
+    except Exception as e:  # always JSON, as the other power routes are
+        return jsonify({"error": str(e), "code": "internal_error"}), 500
 
 
 @api_bp.route("/sbcs/<name>/power", methods=["POST"])

@@ -259,13 +259,16 @@ def stop_watches(
     requested_by: Optional[str] = None,
 ) -> int:
     """End the running watches on a board now: those ``requested_by``
-    asked for, or every one when it is None. Returns how many."""
+    asked for (with the ``labctl power measure`` watches it started,
+    ``<requested_by>#measure-<pid>``, which a killed measure may have
+    left running), or every one when it is None. Returns how many."""
     at = timeutil.to_db(now or timeutil.now())
     sql = "UPDATE power_watches SET expires_at = ? WHERE sbc_id = ? AND expires_at > ?"
     params: tuple = (at, sbc_id, at)
     if requested_by is not None:
-        sql += " AND requested_by IS ?"
-        params += (requested_by,)
+        prefix = f"{requested_by}#measure-"
+        sql += " AND (requested_by IS ? OR substr(requested_by, 1, ?) = ?)"
+        params += (requested_by, len(prefix), prefix)
     with db.connect() as conn:
         return conn.execute(sql, params).rowcount
 
