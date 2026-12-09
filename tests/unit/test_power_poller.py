@@ -181,6 +181,23 @@ class TestPoll:
 
         assert len(poller.collected) >= 8
 
+    def test_watched_outlets_share_what_the_baseline_leaves(self):
+        """#107 review: two watched outlets on one strip report what they
+        can get, not each the full watch rate."""
+        poller = fake_poller(interval=5.0, watch_hz=3.0, qps=4.0)
+        worker = self.worker(poller, 1, 2, 3, 4, 5, 6)
+        poller.watched = {20, 30}
+
+        hot = worker.expected_rate(2, {2, 3})
+        cold = worker.expected_rate(1, {2, 3})
+
+        # 4/s - 0.1 (sysinfo) - 4 x 0.2 (baseline) = 3.1, shared by two.
+        assert hot == pytest.approx(1.55)
+        assert cold == 0.2
+        # One watched: 4 - 0.1 - 5 x 0.2 = 2.9/s (the soak saw ~2.8 live).
+        assert worker.expected_rate(2, {2}) == pytest.approx(2.9)
+        assert self.worker(poller, 1, 2).expected_rate(2, {2}) == 3.0
+
     def test_budget_caps_the_rate(self):
         poller = fake_poller(interval=0.01, watch_hz=1000.0, qps=20.0)
         worker = self.worker(poller, 1, 2, 3)
@@ -405,6 +422,40 @@ class TestGenericSession:
 
         assert worker.board_states()["b1"]["rate_hz"] == 1.0
 
+    def test_reads_run_on_the_pollers_own_threads(self):
+        """#107 review: slow read_power() calls get their own pool, so the
+        heartbeat and store steps always have a thread."""
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        from labctl.power.base import PowerMeter
+
+        names = []
+
+        class Plug(PowerMeter):
+            def read_power(self):
+                names.append(threading.current_thread().name)
+                return reading()
+
+        poller = fake_poller(interval=0.05)
+        poller.read_executor = ThreadPoolExecutor(1, thread_name_prefix="reads")
+        worker = DeviceWorker(
+            poller,
+            Device(
+                key=("shelly", "10.0.0.5"),
+                plug_type="shelly",
+                address="10.0.0.5",
+                outlets={1: Outlet(1, (10,), ("b1",))},
+            ),
+        )
+        try:
+            with patch("labctl.power.base.get_controller", return_value=Plug()):
+                run_for(worker.run(), 0.3)
+        finally:
+            poller.read_executor.shutdown()
+
+        assert names and all(n.startswith("reads") for n in names)
+
     def test_a_failed_read_is_this_outlets_error(self):
         worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
 
@@ -604,7 +655,9 @@ class TestPowerPoller:
         from labctl.power.samples import write_heartbeat
 
         write_heartbeat(manager.db, timeutil.now(), {})
-        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        manager.db.execute(
+            "UPDATE power_poller SET instance = 'other', hostname = 'elsewhere'"
+        )
         poller = PowerPoller(manager, PowerSamplingConfig())
         with patch.object(DeviceWorker, "_session", self.fake_session()):
             poller.start()
@@ -645,7 +698,9 @@ class TestPowerPoller:
                     > 0
                 )
                 write_heartbeat(manager.db, timeutil.now(), {})
-                manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+                manager.db.execute(
+                    "UPDATE power_poller SET instance = 'other', hostname = 'elsewhere'"
+                )
                 assert self.wait_for(lambda: poller.refused_by is not None)
                 n = manager.db.execute_one("SELECT COUNT(*) AS n FROM power_samples")[
                     "n"
@@ -708,6 +763,48 @@ class TestPowerPoller:
         assert "can't claim the heartbeat (database)" in caplog.text
         assert "another is running" not in caplog.text
         assert poller.refused_by is None
+
+    def test_dropping_readings_warns_once_until_stored_again(self, manager, caplog):
+        from labctl.power import poller as poller_module
+
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        outlet = Outlet(3, (manager.get_sbc_by_name("pi-a").id,), ("pi-a",))
+        with patch.object(poller_module, "MAX_BUFFERED", 2):
+            for _ in range(10):
+                poller.collect(outlet, reading())
+        assert caplog.text.count("isn't taking readings") == 1
+
+        asyncio.run(poller._flush())
+
+        assert "storing again; 8 readings were dropped" in caplog.text
+
+    def test_the_last_heartbeat_finishes_before_the_row_is_cleared(self, manager):
+        """#107 review: a claim already running in its thread when the
+        poller stops is waited for, so it can't rewrite the row after it
+        is cleared."""
+        from labctl.power import poller as poller_module
+
+        finished = []
+
+        def slow_claim(*args, **kwargs):
+            time.sleep(0.4)
+            finished.append(time.monotonic())
+            return True
+
+        poller = PowerPoller(manager, PowerSamplingConfig())
+
+        async def main():
+            done = asyncio.Event()
+            task = asyncio.create_task(poller._heartbeat_loop(done))
+            await _real_sleep(0.05)  # the first claim is in its thread
+            done.set()
+            await task
+            return time.monotonic()
+
+        with patch.object(poller_module, "claim_heartbeat", slow_claim):
+            ended = asyncio.run(main())
+
+        assert finished and finished[0] <= ended
 
     def test_readings_taken_before_a_takeover_are_stored(self, manager):
         poller = PowerPoller(manager, PowerSamplingConfig())

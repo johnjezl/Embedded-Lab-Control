@@ -8,6 +8,7 @@ import contextvars
 import errno
 import hmac
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -148,7 +149,12 @@ def _positive_number(section: dict, key: str, default: float) -> float:
     value = section.get(key)
     if value is None:
         return default
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
         _warn_once(
             "Config: %s must be a number above 0, got %r; using %s",
             key,

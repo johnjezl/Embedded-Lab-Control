@@ -315,7 +315,7 @@ class TestHeartbeat:
         assert poller_status(manager.db)["heartbeat_at"] is None
 
         write_heartbeat(manager.db, at(0), {})
-        manager.db.execute("UPDATE power_poller SET pid = pid + 1")
+        manager.db.execute("UPDATE power_poller SET instance = 'other'")
         clear_heartbeat(manager.db)
         assert poller_status(manager.db)["heartbeat_at"] is not None
 
@@ -323,7 +323,9 @@ class TestHeartbeat:
         write_heartbeat(manager.db, timeutil.now(), {})
         assert other_poller_running(manager.db) is None  # this process
 
-        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        manager.db.execute(
+            "UPDATE power_poller SET instance = 'other', hostname = 'elsewhere'"
+        )
         assert other_poller_running(manager.db) == f"elsewhere pid {os.getpid()}"
 
     def test_claim_when_free_stale_or_own(self, manager):
@@ -331,7 +333,9 @@ class TestHeartbeat:
 
         assert claim_heartbeat(manager.db, at(0), {}, now=at(0))  # absent
         assert claim_heartbeat(manager.db, at(0), {}, now=at(1))  # own
-        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        manager.db.execute(
+            "UPDATE power_poller SET instance = 'other', hostname = 'elsewhere'"
+        )
         assert not claim_heartbeat(manager.db, at(0), {}, now=at(10))  # fresh
         assert claim_heartbeat(manager.db, at(0), {}, now=at(40))  # stale
         assert poller_status(manager.db, now=at(40))["hostname"] != "elsewhere"
@@ -341,16 +345,23 @@ class TestHeartbeat:
         from labctl.power.samples import claim_heartbeat
 
         write_heartbeat(manager.db, timeutil.now(), {"boards": {"x": {}}})
-        manager.db.execute("UPDATE power_poller SET hostname = 'elsewhere'")
+        manager.db.execute(
+            "UPDATE power_poller SET instance = 'other', hostname = 'elsewhere'"
+        )
 
         assert not claim_heartbeat(manager.db, timeutil.now(), {})
         row = manager.db.execute_one("SELECT hostname, status_json FROM power_poller")
         assert row["hostname"] == "elsewhere"  # untouched
         assert "x" in row["status_json"]
 
-    def test_a_dead_process_on_this_host_is_not_another_poller(self, manager):
+    def test_a_fresh_heartbeat_is_respected_whatever_its_pid(self, manager):
+        """#107 review: a pid that looks dead from here may be alive in
+        another pid namespace (a container with the host's name): a fresh
+        heartbeat of another instance is never taken over."""
         import subprocess
         import sys
+
+        from labctl.power.samples import claim_heartbeat
 
         done = subprocess.run(
             [sys.executable, "-c", "import os; print(os.getpid())"],
@@ -358,15 +369,20 @@ class TestHeartbeat:
             text=True,
             check=True,
         )
-        dead = int(done.stdout)
-        write_heartbeat(manager.db, timeutil.now(), {})
-        manager.db.execute("UPDATE power_poller SET pid = ?", (dead,))
+        write_heartbeat(manager.db, timeutil.now(), {}, instance="container")
+        manager.db.execute("UPDATE power_poller SET pid = ?", (int(done.stdout),))
 
-        assert other_poller_running(manager.db) is None
+        assert other_poller_running(manager.db) is not None
+        assert not claim_heartbeat(manager.db, timeutil.now(), {})
 
+    def test_the_same_pid_in_another_instance_is_not_this_poller(self, manager):
         from labctl.power.samples import claim_heartbeat
 
-        assert claim_heartbeat(manager.db, timeutil.now(), {})
+        write_heartbeat(manager.db, timeutil.now(), {}, instance="other-ns")
+
+        assert poller_status(manager.db)["pid"] == os.getpid()
+        assert other_poller_running(manager.db) is not None
+        assert not claim_heartbeat(manager.db, timeutil.now(), {})
 
 
 class TestWatches:
@@ -520,13 +536,58 @@ class TestSbcWindow:
                 for s in (2, 7, 12)
             ],
         )
-        write_heartbeat(manager.db, now, {})
+        write_heartbeat(manager.db, now, {"boards": {"pi-a": {"state": "sampling"}}})
 
         result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=12)))
 
         assert result["readings_pending"] is True
         assert "ask again in about 3 s" in result["note"]
         assert result["coverage"] < 1.0
+
+    @pytest.mark.parametrize(
+        "heartbeat",
+        [None, {"boards": {"pi-a": {"state": "error", "message": "refused"}}}],
+    )
+    def test_nothing_pending_when_no_reading_is_coming(self, manager, heartbeat):
+        """#107 review: no poller, or the outlet in error backoff: don't
+        tell the agent to ask again in a second."""
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in (2, 7, 12)
+            ],
+        )
+        if heartbeat is not None:
+            write_heartbeat(manager.db, now, heartbeat)
+
+        result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=12)))
+
+        assert "readings_pending" not in result
+
+    def test_readings_from_an_earlier_longer_interval_are_covered(self, manager):
+        """#107 review: readings 10 s apart (an earlier config) aren't all
+        gaps under today's 2 s interval."""
+        now = timeutil.now()
+        b = sbc(manager, "pi-a")
+        insert_samples(
+            manager.db,
+            [
+                (b.id, PowerReading(5.0, 120.0, 0.04, now - timedelta(seconds=s)))
+                for s in range(0, 101, 10)
+            ],
+        )
+        write_heartbeat(manager.db, now, {"config": {"sample_interval_seconds": 2.0}})
+
+        result = self.window(
+            manager,
+            since=timeutil.iso(now - timedelta(seconds=100)),
+            until=timeutil.iso(now),
+        )
+
+        assert result["coverage"] == 1.0
 
     def test_an_older_window_has_nothing_pending(self, manager):
         newest = self.fill(manager)

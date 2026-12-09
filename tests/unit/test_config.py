@@ -897,6 +897,8 @@ class TestPowerSamplingConfig:
             ("retention_days", -2, 7),
             ("max_watch_minutes", 0, 120),
             ("enabled", "no", True),
+            ("sample_interval_seconds", float("nan"), 5.0),
+            ("strip_queries_per_second", float("inf"), 4.0),
         ],
     )
     def test_bad_values_keep_the_default(self, key, value, default, caplog):
