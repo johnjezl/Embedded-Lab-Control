@@ -4310,8 +4310,13 @@ def _power_time_arg(text: str | None, now) -> str | None:
         return text
     from datetime import timedelta
 
+    from labctl.power.samples import InvalidWindowError
+
     seconds = float(match[1]) * _TIME_AGO_SECONDS[match[2].lower()]
-    return timeutil.iso(now - timedelta(seconds=seconds))
+    try:
+        return timeutil.iso(now - timedelta(seconds=seconds))
+    except OverflowError:
+        raise InvalidWindowError(f"{text!r} is too long ago") from None
 
 
 def _power_local(iso_text: str | None, fmt: str = "%Y-%m-%d %H:%M:%S %Z") -> str:
@@ -4560,6 +4565,47 @@ MEASURE_WATCH_SETTLE_SECONDS = 1.5
 MEASURE_WATCH_MARGIN_SECONDS = 30.0
 
 
+class _MeasureSignal(BaseException):
+    """SIGTERM or SIGHUP during ``power measure`` (a BaseException, like
+    KeyboardInterrupt, so only the measure's own handlers catch it)."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _measure_signal_handlers() -> dict:
+    """Turn SIGTERM and SIGHUP into :class:`_MeasureSignal` (so the watch
+    is ended and the summary printed); returns the old handlers."""
+    import signal
+
+    def raise_signal(signum, _frame):
+        raise _MeasureSignal(signum)
+
+    old = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None:
+            continue
+        try:
+            old[signum] = signal.signal(signum, raise_signal)
+        except ValueError:  # not the main thread
+            pass
+    return old
+
+
+def _restore_signal_handlers(old: dict) -> None:
+    import signal
+
+    for signum, handler in old.items():
+        signal.signal(signum, handler)
+
+
+def _interrupt_status(exc: BaseException) -> int:
+    """The shell's exit status for an interrupted run: 128 + the signal."""
+    return 128 + exc.signum if isinstance(exc, _MeasureSignal) else 130
+
+
 @power_group.command("measure")
 @click.argument("sbc_name")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -4593,10 +4639,13 @@ def power_measure_cmd(
     the window, and prints its summary (as 'labctl power samples'). Then
     it ends the watch it started; your other watches keep running. The
     command's output passes through, and its exit status becomes this
-    one's. Ctrl-C ends the run early and still prints the summary (exit
-    status 130). With --json the summary is JSON on stdout, with "run":
-    seconds or command, exit_status, interrupted. A command that can't
-    start is error command_failed (exit status 1).
+    one's (128 + the signal when a signal killed it). Ctrl-C, SIGTERM or
+    SIGHUP end the run early and still print the summary (exit status
+    130, or 128 + the signal); pressed while it waits for the closing
+    readings, Ctrl-C stops the wait. With --json the summary is JSON on
+    stdout and the command's output goes to stderr; "run" has seconds or
+    command, exit_status, signal, interrupted. A command that can't start
+    is error command_failed (exit status 1).
     """
     from labctl.power.samples import poller_status, sbc_watch, sbc_window
 
@@ -4650,18 +4699,48 @@ def power_measure_cmd(
             requested_by=watcher,
         )
 
+    # The poller's own interval (its heartbeat), as power_samples uses.
+    interval = status.get("status", {}).get("config", {}).get("sample_interval_seconds")
+    if not isinstance(interval, (int, float)) or interval <= 0:
+        interval = sampling.sample_interval_seconds
+
+    def window(since, until) -> dict:
+        return sbc_window(
+            manager,
+            sbc,
+            timeutil.iso(since),
+            timeutil.iso(until),
+            sample_interval_seconds=sampling.sample_interval_seconds,
+            include_samples=show_samples,
+        )
+
     run: dict = {"seconds": seconds} if seconds is not None else {"command": command}
     exit_status = 0
+    watching = False
+    # SIGTERM / SIGHUP (a closed terminal, a dropped ssh session) end the
+    # run like Ctrl-C, so the watch is still ended rather than left at
+    # the watch rate for up to max_watch_minutes.
+    old_handlers = _measure_signal_handlers()
     try:
         watched = watch(minutes)
-        time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
+        watching = True
+        try:
+            time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
+        except (KeyboardInterrupt, _MeasureSignal) as e:
+            # Nothing measured yet: no summary.
+            click.echo("Interrupted before the run started", err=True)
+            sys.exit(_interrupt_status(e))
         since = timeutil.now()
         try:
             if seconds is not None:
                 time.sleep(seconds)
             else:
                 try:
-                    exit_status = subprocess.run(list(command)).returncode
+                    # With --json, stdout carries only the summary: the
+                    # command's output goes to stderr.
+                    exit_status = subprocess.run(
+                        list(command), stdout=2 if json_out else None
+                    ).returncode
                 except OSError as e:  # not found, not executable
                     _power_fail(
                         sbc_name,
@@ -4670,34 +4749,36 @@ def power_measure_cmd(
                         f"can't run {command[0]!r}: {e}",
                     )
                 run["exit_status"] = exit_status
-        except KeyboardInterrupt:
+                if exit_status < 0:  # killed by a signal, as a shell says it
+                    run["signal"] = -exit_status
+                    exit_status = 128 - exit_status
+        except (KeyboardInterrupt, _MeasureSignal) as e:
             run["interrupted"] = True
-            exit_status = 130
+            exit_status = _interrupt_status(e)
         until = timeutil.now()
         # The readings just after the run close the window: wait for them
-        # (power_samples says when they're still to come).
+        # (power_samples says when they're still to come). Another Ctrl-C
+        # stops waiting and prints what there is.
         from labctl.power.samples import max_gap_seconds
 
-        deadline = time.monotonic() + max_gap_seconds(sampling.sample_interval_seconds)
-        while True:
-            result = sbc_window(
-                manager,
-                sbc,
-                timeutil.iso(since),
-                timeutil.iso(until),
-                sample_interval_seconds=sampling.sample_interval_seconds,
-                include_samples=show_samples,
-            )
-            if not result.get("readings_pending") or time.monotonic() >= deadline:
-                break
-            time.sleep(0.5)
+        result = window(since, until)
+        deadline = time.monotonic() + max_gap_seconds(interval)
+        try:
+            while result.get("readings_pending") and time.monotonic() < deadline:
+                time.sleep(0.5)
+                result = window(since, until)
+        except (KeyboardInterrupt, _MeasureSignal) as e:
+            run["interrupted"] = True
+            exit_status = exit_status or _interrupt_status(e)
     except Exception as e:  # every failure is reported, by its code
         _power_error_exit(e, sbc_name, json_out)
     finally:
-        try:
-            watch(0)
-        except Exception as e:  # noqa: BLE001 - the watch expires anyway
-            click.echo(f"Warning: couldn't end the watch: {e}", err=True)
+        _restore_signal_handlers(old_handlers)
+        if watching:
+            try:
+                watch(0)
+            except Exception as e:  # noqa: BLE001 - the watch expires anyway
+                click.echo(f"Warning: couldn't end the watch: {e}", err=True)
 
     result["run"] = run
     watch_end = timeutil.from_db(watched.get("until"))
@@ -4714,10 +4795,12 @@ def power_measure_cmd(
         if watched.get("note"):
             click.echo(f"Note:      {watched['note']}")
         _print_power_window(result)
-        if "exit_status" in run:
+        if "signal" in run:
+            click.echo(f"Command:   killed by signal {run['signal']}")
+        elif "exit_status" in run:
             click.echo(f"Command:   exit status {run['exit_status']}")
         if run.get("interrupted"):
-            click.echo("Run:       interrupted (Ctrl-C)")
+            click.echo("Run:       interrupted")
     if exit_status:
         sys.exit(exit_status)
 
