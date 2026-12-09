@@ -4722,15 +4722,23 @@ def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
         if can_block:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
+    # The mask is restored on every path: with another thread running, an
+    # interrupt can reach Python at any point here, not just at unblock().
     try:
-        proc = subprocess.Popen(
-            list(command),
-            stdout=2 if json_out else None,
-            preexec_fn=unblock if can_block else None,  # the child's mask
-        )
-    except BaseException:
+        return _wait_measured_command(command, json_out, unblock, can_block)
+    finally:
         unblock()
-        raise
+
+
+def _wait_measured_command(command, json_out, unblock, can_block) -> int:
+    """_run_measured_command's start, wait and stop (see there)."""
+    import signal
+
+    proc = subprocess.Popen(
+        list(command),
+        stdout=2 if json_out else None,
+        preexec_fn=unblock if can_block else None,  # the child's mask
+    )
     try:
         unblock()  # an interrupt held off is raised here, with proc known
         return proc.wait()
