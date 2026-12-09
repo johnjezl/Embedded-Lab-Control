@@ -58,7 +58,7 @@ def power_label(entry: dict, poller_running: bool) -> dict:
     if entry.get("measured_at"):
         title = f"No reading for {entry['age_seconds']:g} s"
     else:
-        title = "No reading yet"
+        title = "No reading in the last 10 minutes"
     if state and state != "sampling":
         title += f" (poller: {state})"
     return {"text": "– W", "title": title}

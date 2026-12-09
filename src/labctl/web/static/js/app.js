@@ -83,29 +83,39 @@ function startPowerRefresh(url, seconds) {
     if (!cells().length) {
         return;
     }
+    function show(el, label) {
+        el.textContent = label ? label.text : '';
+        el.title = label ? label.title : '';
+        el.classList.toggle('power-watched', Boolean(label && label.watched));
+        const row = el.closest('[data-power-row]');
+        if (row) {
+            row.hidden = !el.textContent;
+        }
+    }
+    // A failed refresh mustn't leave old watts looking current.
+    const stale = { text: '\u2013 W', title: "Couldn't refresh the power readings" };
     async function refresh() {
         if (document.hidden) {
             return;
         }
+        let boards = null;
         try {
             const response = await fetch(url, { credentials: 'same-origin' });
-            if (!response.ok) {
-                return;
+            // An expired session redirects to the login page (HTML).
+            const type = response.headers.get('Content-Type') || '';
+            if (response.ok && !response.redirected && type.includes('json')) {
+                boards = (await response.json()).boards || {};
             }
-            const boards = (await response.json()).boards || {};
-            cells().forEach((el) => {
-                const label = boards[el.dataset.powerWatts];
-                el.textContent = label ? label.text : '';
-                el.title = label ? label.title : '';
-                el.classList.toggle('power-watched', Boolean(label && label.watched));
-                const row = el.closest('[data-power-row]');
-                if (row) {
-                    row.hidden = !el.textContent;
-                }
-            });
         } catch (error) {
             console.error('Failed to refresh power readings:', error);
         }
+        cells().forEach((el) => {
+            if (boards) {
+                show(el, boards[el.dataset.powerWatts]);
+            } else if (el.textContent) {
+                show(el, stale);
+            }
+        });
     }
     setInterval(refresh, seconds * 1000);
 }
