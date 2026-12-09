@@ -7,7 +7,7 @@ import threading
 import time
 from urllib.parse import parse_qs
 
-from flask import Blueprint, Response, g, jsonify, request
+from flask import Blueprint, Response, current_app, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from labctl import __version__
@@ -252,28 +252,33 @@ def get_power_reading(name: str):
     (409: the plug can't report power), missing_extra (500), read_failed
     (502: the plug didn't answer), internal_error (500).
     """
-    from labctl.power.metering import error_code, read_sbc_power
-
-    def error(code: str, message: str, status: int):
-        # The REST API's convention: "error" is the message, and the code
-        # MCP and the CLI give as "error" is "code" here.
-        body = {"error": message, "code": code, "sbc_name": name}
-        return jsonify(body), status
+    from labctl.power.metering import read_sbc_power
 
     sbc = g.manager.get_sbc_by_name(name)
     if not sbc:
-        return error("sbc_not_found", f"SBC '{name}' not found", 404)
+        return _power_error(name, "sbc_not_found", f"SBC '{name}' not found", 404)
     try:
         return jsonify(read_sbc_power(g.manager, sbc))
     except Exception as e:  # always JSON, as the other power routes are
-        code, status = error_code(e)
-        return error(code, str(e), status)
+        return _power_exception(name, e)
 
 
 def _power_error(name: str, code: str, message: str, status: int):
     """A power route's error, in the REST API's convention: ``error`` is
     the message, and ``code`` the code MCP and the CLI give as ``error``."""
     return jsonify({"error": message, "code": code, "sbc_name": name}), status
+
+
+def _power_exception(name: str, exc: Exception):
+    """A power route's error for an exception, by its code
+    (labctl.power.metering.error_code); labctl's own faults
+    (internal_error) are logged with their traceback."""
+    from labctl.power.metering import error_code
+
+    code, status = error_code(exc)
+    if code == "internal_error":
+        current_app.logger.exception("power route %s failed", request.path)
+    return _power_error(name, code, str(exc), status)
 
 
 @api_bp.route("/sbcs/<name>/power/samples", methods=["GET"])
@@ -288,7 +293,6 @@ def get_power_samples(name: str):
     invalid_window (400), not_metering (409), no_poller (503),
     internal_error (500).
     """
-    from labctl.power.metering import error_code
     from labctl.power.samples import sbc_window
 
     sbc = g.manager.get_sbc_by_name(name)
@@ -320,8 +324,7 @@ def get_power_samples(name: str):
             )
         )
     except Exception as e:  # always JSON, by its code
-        code, status = error_code(e)
-        return _power_error(name, code, str(e), status)
+        return _power_exception(name, e)
 
 
 @api_bp.route("/sbcs/<name>/power/watch", methods=["POST"])
@@ -336,7 +339,6 @@ def watch_power(name: str):
     ``code``: sbc_not_found (404), no_power_plug and invalid_window (400),
     internal_error (500).
     """
-    from labctl.power.metering import error_code
     from labctl.power.samples import sbc_watch
 
     sbc = g.manager.get_sbc_by_name(name)
@@ -355,8 +357,7 @@ def watch_power(name: str):
             )
         )
     except Exception as e:  # always JSON, by its code
-        code, status = error_code(e)
-        return _power_error(name, code, str(e), status)
+        return _power_exception(name, e)
 
 
 @api_bp.route("/power/latest", methods=["GET"])
@@ -375,6 +376,7 @@ def get_power_latest():
             )
         )
     except Exception as e:  # always JSON, as the other power routes are
+        current_app.logger.exception("reading the latest power samples")
         return jsonify({"error": str(e), "code": "internal_error"}), 500
 
 

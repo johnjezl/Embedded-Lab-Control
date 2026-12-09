@@ -4318,7 +4318,8 @@ def _power_sbc_or_fail(manager: ResourceManager, sbc_name: str, json_out: bool):
     return sbc
 
 
-_TIME_AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$", re.IGNORECASE)
+# Lowercase units only: "1M" (a month?) is refused, not read as a minute.
+_TIME_AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$")
 _TIME_AGO_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 
@@ -4937,9 +4938,9 @@ def power_measure_cmd(
                 watching = False  # never started: no stray power_unwatch
                 raise
             time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
+            since = timeutil.now()  # inside: an interrupt here is caught
         except (KeyboardInterrupt, _MeasureSignal) as e:
             interrupted(e, "before the run started")
-        since = timeutil.now()
         try:
             if seconds is not None:
                 time.sleep(seconds)

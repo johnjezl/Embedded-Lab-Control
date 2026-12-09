@@ -318,7 +318,10 @@ def _measure_alive(text: str) -> bool:
     """Whether the measure process named by ``<pid>-<start>`` still runs on
     this host: the pid exists and, when both are known, started at that
     time (a later process may have reused the pid). Unreadable counts as
-    gone."""
+    gone. Without a start time (``-0``: ``/proc`` unreadable, e.g. mounted
+    with ``hidepid``) any process holding the pid counts as the measure,
+    so a reused pid keeps a killed measure's watch until it expires
+    (max_watch_minutes at most)."""
     pid_text, _, start = text.partition("-")
     try:
         pid = int(pid_text)
