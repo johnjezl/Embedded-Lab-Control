@@ -95,11 +95,11 @@ When practical, write tests BEFORE implementation:
 
 **Before ANY commit:**
 ```bash
-# Run full test suite
-pytest tests/ -v
+# Run full test suite (in parallel, one worker per CPU)
+pytest tests/ -n auto
 
 # Check coverage (aim for >80%)
-pytest tests/ --cov=labctl --cov-report=term-missing
+pytest tests/ -n auto --cov=labctl --cov-report=term-missing
 ```
 
 **Tests MUST pass before:**
@@ -507,11 +507,11 @@ Before declaring a milestone COMPLETE:
 ### 10.2 Commands Reference
 
 ```bash
-# Run tests
-pytest tests/ -v
+# Run tests (in parallel, one worker per CPU)
+pytest tests/ -n auto
 
 # Run tests with coverage
-pytest tests/ --cov=labctl --cov-report=term-missing
+pytest tests/ -n auto --cov=labctl --cov-report=term-missing
 
 # Format code
 black src/ tests/

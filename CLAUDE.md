@@ -37,8 +37,8 @@ All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWi
 
 ## Commands Reference
 ```bash
-# Run tests
-pytest tests/ -v
+# Run tests (in parallel, one worker per CPU; about 2 min)
+pytest tests/ -n auto
 
 # Run specific test file
 pytest tests/unit/test_mcp_server.py -v

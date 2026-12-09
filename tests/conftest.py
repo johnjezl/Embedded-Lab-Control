@@ -6,6 +6,7 @@ import errno
 import ipaddress
 import os
 import re
+import shutil
 import site
 import socket
 import subprocess
@@ -246,7 +247,44 @@ def _install_sudo_guard() -> None:
     os.system = guarded_system
 
 
+# Where test files go when nobody chose (_use_memory_temp_root).
+_MEMORY_TEMP_ROOT = "/dev/shm"
+_MEMORY_TEMP_MIN_FREE = 1 << 30
+
+
+def _use_memory_temp_root(config) -> None:
+    """Put tmp_path (pytest's temp root) on a RAM filesystem.
+
+    Nearly every test opens a SQLite database under tmp_path, and labctl
+    opens a connection per operation: closing the last connection to a WAL
+    database checkpoints it and fsyncs. On a spinning disk that was ~50 ms
+    per manager call and most of a full run (52 min on disk, 11 on
+    tmpfs). The tests check behaviour, not durability, so they run the
+    same on tmpfs.
+
+    Only when nobody chose a place: --basetemp, TMPDIR or
+    PYTEST_DEBUG_TEMPROOT win (TMPDIR=/tmp runs on disk), and so does a
+    host without a writable /dev/shm with 1 GiB free. pytest's per-user,
+    numbered run directories are kept, so concurrent runs don't collide.
+    The variable is inherited by pytest-xdist workers.
+    """
+    if config.option.basetemp or any(
+        os.environ.get(name) for name in ("TMPDIR", "PYTEST_DEBUG_TEMPROOT")
+    ):
+        return
+    root = _MEMORY_TEMP_ROOT
+    try:
+        if not os.access(root, os.W_OK | os.X_OK):
+            return
+        if shutil.disk_usage(root).free < _MEMORY_TEMP_MIN_FREE:
+            return
+    except OSError:
+        return
+    os.environ["PYTEST_DEBUG_TEMPROOT"] = root
+
+
 def pytest_configure(config):
+    _use_memory_temp_root(config)
     _install_sudo_guard()
 
 
@@ -345,6 +383,36 @@ def _fresh_audit_context():
     yield
     for var, value in zip(variables, defaults):
         var.set(value)
+
+
+@pytest.fixture(autouse=True)
+def _stop_activity_broadcasters(monkeypatch):
+    """Stop the activity-stream threads a test started.
+
+    create_app() starts an ActivityBroadcaster thread that polls the
+    test's audit_log every 0.5 s until stopped, and nothing stops it in
+    tests: without this, every web test left one behind, and by the end of
+    a run hundreds of them were polling dead test databases, using several
+    cores and slowing every later test (a full run spent most of its CPU
+    in them). Record each one started here, stop it and wait for it at
+    teardown.
+    """
+    from labctl.web.activity_broadcaster import ActivityBroadcaster
+
+    started = []
+    real_start = ActivityBroadcaster.start
+
+    def start(self):
+        started.append(self)
+        return real_start(self)
+
+    monkeypatch.setattr(ActivityBroadcaster, "start", start)
+    yield
+    for broadcaster in started:
+        broadcaster.stop()
+    for broadcaster in started:
+        if broadcaster._thread is not None:
+            broadcaster._thread.join(timeout=5)
 
 
 @pytest.fixture(autouse=True)
