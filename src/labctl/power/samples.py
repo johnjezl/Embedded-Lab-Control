@@ -541,6 +541,13 @@ def sbc_window(
     }
     if clipped:
         result["until_clipped"] = True
+    pending = _pending_seconds(samples, end, now, interval)
+    if pending:
+        result["readings_pending"] = True
+        result["note"] = (
+            "the window ended moments ago and its last readings are still to "
+            f"come: ask again in about {pending:g} s for its end to be covered"
+        )
     shared = sorted(set(sharers) - {sbc.name})
     if shared:
         result["outlet_shared_with"] = shared
@@ -560,6 +567,21 @@ def sbc_window(
         if bucket is not None:
             result["samples_bucket_seconds"] = round(bucket, 3)
     return result
+
+
+def _pending_seconds(
+    samples: list[Sample], until: datetime, now: datetime, interval: float
+) -> float:
+    """When the window has readings but none after ``until`` yet, and
+    ``until`` is so recent that the next one may simply not have been
+    taken: how long to wait for it (whole seconds, at least 1). 0
+    otherwise."""
+    if not samples or samples[-1].measured_at > until:
+        return 0
+    if (now - until).total_seconds() >= max_gap_seconds(interval):
+        return 0
+    due = samples[-1].measured_at + timedelta(seconds=interval) - now
+    return float(max(1, math.ceil(due.total_seconds())))
 
 
 def _poller_config(status: dict[str, Any]) -> dict[str, float]:

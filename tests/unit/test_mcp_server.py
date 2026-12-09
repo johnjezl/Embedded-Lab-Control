@@ -7937,7 +7937,7 @@ class TestPowerReadSkipsTheHardwareLock:
         }
         assert (
             unlocked
-            == {"power_read", "power_samples"}
+            == {"power_read", "power_samples", "power_watch"}
             == set(server._UNLOCKED_READ_TOOLS)
         )
 
@@ -8106,3 +8106,22 @@ class TestMcpPowerWatch:
         from labctl.mcp_server import power_watch
 
         assert json.loads(power_watch(sbc_name="nope"))["error"] == "sbc_not_found"
+
+    def test_does_not_wait_for_the_hardware_lock(self, claims_env):
+        """#107 review: called just before a workload, it mustn't queue
+        behind another board's boot_test."""
+        import threading
+
+        from labctl.mcp_server import _HARDWARE_LOCK, power_watch
+
+        done = threading.Event()
+
+        def watch():
+            power_watch(sbc_name="test-sbc-1", minutes=5)
+            done.set()
+
+        with _HARDWARE_LOCK:
+            t = threading.Thread(target=watch)
+            t.start()
+            assert done.wait(5), "power_watch waited for the hardware lock"
+        t.join()

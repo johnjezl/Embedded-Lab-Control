@@ -423,7 +423,11 @@ cover the time between them; the rest is listed
 in `gaps`, longest first, and `coverage` is the covered share (1.0: no
 gaps). Readings just outside the window carry its edges, so a window
 between two readings is still covered. A window ending in the future is
-cut at now (`until_clipped`).
+cut at now (`until_clipped`). Asked right after `until`, the window's end
+isn't covered yet when the next reading is still to come (up to 5 s
+unwatched, a fraction of a second watched): the result then has
+`readings_pending` and a `note` saying how long to wait before asking
+again.
 
 `poller` says whether the poller is running (its heartbeat, every 5 s)
 and how this board is being sampled (`state`: `sampling`, `not_metering`,
@@ -441,8 +445,10 @@ together; the HS300 serves about 6 a second to switching and reads
 combined. A watched outlet goes ahead of the baseline, but a baseline
 outlet overdue by a whole interval goes first, so watches can't starve
 it; two watched outlets on one strip share the budget (about 2 Hz each).
-The sysinfo (outlet ids, relay states) is re-read every 10 s, so
-`outlet_on` in stored readings may lag a switch by that much. Other
+The sysinfo (outlet ids, relay states) is re-read every 10 s, and at
+once when an outlet starts or stops drawing (0.5 W): the reading that
+crosses has `outlet_on` unknown, and otherwise it may lag a switch by up
+to 10 s. Other
 metering devices (Kasa SMART plugs) are read with a connection each
 time, at most once a second. A lost session is reopened after 1 s, then
 2, 4 … up to 60 s. Only one poller samples at a time: a second monitor
@@ -450,10 +456,12 @@ daemon's poller waits until the first one's heartbeat stops, and a
 poller that finds its heartbeat taken over stops sampling.
 
 Like `power_read`, `power_samples` skips the hardware lock (D017) and is
-neither claim-gated nor recorded. `power_watch` takes the lock like other
-tools, isn't claim-gated (it changes how often labctl reads the outlet,
-not the board), and is recorded as `power_watch` / `power_unwatch`;
-device custody doesn't count it as something done to the board.
+neither claim-gated nor recorded. `power_watch` skips the lock too (it
+writes a database row, no hardware, and is called just before a
+workload), isn't claim-gated (it changes how often labctl reads the
+outlet, not the board), and is recorded as `power_watch` /
+`power_unwatch`; device custody doesn't count it as something done to
+the board.
 
 ### Health Monitoring
 
