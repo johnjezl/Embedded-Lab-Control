@@ -4143,6 +4143,37 @@ class TestPowerSamplingCommands:
         # Not orphaned: it was stopped and reaped, well before its 30 s.
         assert started and started[0].returncode is not None
 
+    def test_an_interrupt_just_before_the_unblock_leaves_nothing_blocked(self):
+        # With another thread running, the kernel may hand it the signal
+        # (it doesn't block it), and Python raises the KeyboardInterrupt in
+        # the main thread wherever it is: here, just before the mask is
+        # restored. The default_sigint fixture fails the test if that left
+        # the mask blocked (seen on CI, Python 3.13).
+        import os
+        import signal
+        import sys
+
+        from labctl.cli import _run_measured_command
+
+        real_sigmask = signal.pthread_sigmask
+        raised = []
+        parent = os.getpid()  # not the child's preexec_fn unblock
+
+        def sigmask(how, mask):
+            if how == signal.SIG_SETMASK and not raised and os.getpid() == parent:
+                raised.append(1)
+                raise KeyboardInterrupt  # before the mask is set
+            return real_sigmask(how, mask)
+
+        with patch("labctl.cli._terminal_reached_child", return_value=False):
+            with patch("signal.pthread_sigmask", sigmask):
+                with pytest.raises(KeyboardInterrupt):
+                    _run_measured_command(
+                        (sys.executable, "-c", "import time; time.sleep(30)"), False
+                    )
+
+        assert raised
+
     def test_nohup_keeps_sighup_ignored(self):
         import signal
 
