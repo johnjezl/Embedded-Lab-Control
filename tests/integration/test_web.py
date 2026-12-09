@@ -1389,6 +1389,16 @@ class TestDashboardWatts:
         assert label["text"] == "– W"
         assert "No power poller running" in label["title"]
 
+    def test_a_failed_refresh_is_an_error_not_no_boards(self, client, plugged_sbc):
+        # A 200 with no boards would clear every cell; a 500 marks them stale.
+        with patch(
+            "labctl.power.samples.latest_power", side_effect=RuntimeError("locked")
+        ):
+            response = client.get("/power/latest.json")
+
+        assert response.status_code == 500
+        assert json.loads(response.data) == {"error": "locked"}
+
     def test_a_broken_database_read_still_renders(self, client, plugged_sbc):
         with patch(
             "labctl.power.samples.latest_power", side_effect=RuntimeError("boom")
