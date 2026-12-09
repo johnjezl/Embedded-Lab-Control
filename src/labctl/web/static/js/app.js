@@ -98,6 +98,10 @@ function startPowerRefresh(url, seconds) {
                 el.textContent = label ? label.text : '';
                 el.title = label ? label.title : '';
                 el.classList.toggle('power-watched', Boolean(label && label.watched));
+                const row = el.closest('[data-power-row]');
+                if (row) {
+                    row.hidden = !el.textContent;
+                }
             });
         } catch (error) {
             console.error('Failed to refresh power readings:', error);

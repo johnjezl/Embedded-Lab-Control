@@ -1358,6 +1358,16 @@ class TestDashboardWatts:
 
         assert "6.50 W" in html
 
+    def test_detail_page_keeps_an_empty_power_row_for_the_refresh(
+        self, client, manager, plugged_sbc
+    ):
+        _heartbeat(manager, {"test-pi": {"state": "not_metering"}})
+
+        html = client.get("/sbc/test-pi").data.decode()
+
+        assert "<tr data-power-row hidden>" in html
+        assert 'data-power-watts="test-pi"' in html
+
     def test_refresh_json(self, client, manager, plugged_sbc):
         from labctl.power.samples import add_watch
 

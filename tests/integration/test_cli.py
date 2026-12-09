@@ -3931,10 +3931,110 @@ class TestPowerSamplingCommands:
 
         with patch("labctl.cli.time.sleep", sleep):
             result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "5")
+            as_json = self.invoke(
+                runner, manager, "measure", "pi-a", "--seconds", "5", "--json"
+            )
 
         assert result.exit_code == 130
-        assert "before the run started" in result.output
+        assert "interrupted before the run started" in result.output
         assert watch_ends(manager.db, manager.get_sbc_by_name("pi-a").id) is None
+        assert as_json.exit_code == 130
+        data = json.loads(as_json.stdout)
+        assert data["error"] == "interrupted"
+        assert data["run"] == {"seconds": 5.0, "interrupted": True}
+
+    def test_measure_interrupted_before_the_first_window(self, runner, manager, quick):
+        self.heartbeat(manager)
+
+        with patch("labctl.power.samples.sbc_window", side_effect=KeyboardInterrupt):
+            result = self.invoke(
+                runner, manager, "measure", "pi-a", "--seconds", "0.1", "--json"
+            )
+
+        assert result.exit_code == 130
+        assert json.loads(result.stdout)["error"] == "interrupted"
+
+    def test_measure_window_failure_keeps_the_commands_status(
+        self, runner, manager, quick
+    ):
+        import sys
+
+        from labctl.power.samples import NoPollerError
+
+        self.heartbeat(manager)
+
+        with patch(
+            "labctl.power.samples.sbc_window", side_effect=NoPollerError("gone")
+        ):
+            result = self.invoke(
+                runner,
+                manager,
+                "measure",
+                "pi-a",
+                "--json",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; sys.exit(3)",
+            )
+
+        assert result.exit_code == 3
+        data = json.loads(result.stdout)
+        assert data["error"] == "no_poller"
+        assert data["run"]["exit_status"] == 3
+
+    def test_measure_notes_a_watch_cut_short(self, runner, manager, quick):
+        from labctl.power.samples import stop_watches
+
+        self.store(manager, "pi-a", [-3, 8])
+        self.heartbeat(manager)
+        sbc_id = manager.get_sbc_by_name("pi-a").id
+        real_sleep = time.sleep
+
+        def sleep(seconds):
+            if seconds == 0.3:  # the run: someone stops every watch
+                stop_watches(manager.db, sbc_id)
+            real_sleep(seconds)
+
+        with patch("labctl.cli.time.sleep", sleep):
+            result = self.invoke(
+                runner, manager, "measure", "pi-a", "--seconds", "0.3", "--json"
+            )
+
+        assert result.exit_code == 0, result.output
+        assert "before the run did" in json.loads(result.stdout)["note"]
+
+    def test_sigterm_is_passed_on_to_the_command(self, tmp_path):
+        import os
+        import signal
+        import sys
+        import threading
+
+        from labctl.cli import (
+            _measure_signal_handlers,
+            _MeasureSignal,
+            _restore_signal_handlers,
+            _run_measured_command,
+        )
+
+        marker = tmp_path / "stopped"
+        child = (
+            "import signal, sys, time\n"
+            f"def stop(*_): open({str(marker)!r}, 'w').write('TERM'); sys.exit(7)\n"
+            "signal.signal(signal.SIGTERM, stop)\n"
+            "time.sleep(30)\n"
+        )
+        old = _measure_signal_handlers()
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGTERM))
+        timer.start()
+        try:
+            with pytest.raises(_MeasureSignal):
+                _run_measured_command((sys.executable, "-c", child), False)
+        finally:
+            timer.cancel()
+            _restore_signal_handlers(old)
+
+        assert marker.read_text() == "TERM"  # stopped cleanly, not killed
 
     def test_measure_does_not_end_a_watch_it_never_started(
         self, runner, manager, quick
@@ -3952,18 +4052,33 @@ class TestPowerSamplingCommands:
         assert watch.call_count == 1  # no power_unwatch for it
 
     def test_watch_stop_ends_a_left_over_measure_watch(self, runner, manager):
-        from labctl.power.samples import add_watch, watch_ends
+        import os
+        import subprocess
+        import sys
 
+        from labctl.power.samples import add_watch, watch_end_for
+
+        # A pid that is surely gone: a process that has exited and been reaped.
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
         sbc_id = manager.get_sbc_by_name("pi-a").id
         assert self.invoke(runner, manager, "watch", "pi-a").exit_code == 0
         actor = manager.db.execute_one("SELECT requested_by FROM power_watches")[0]
-        add_watch(manager.db, sbc_id, 60, f"{actor}#measure-4242")
-        add_watch(manager.db, sbc_id, 5, f"{actor}x#measure-1")  # someone else
+        left_over = f"{actor}#measure-{dead.pid}"
+        running = f"{actor}#measure-{os.getpid()}"  # a measure still running
+        someone_else = f"{actor}x#measure-{dead.pid}"
+        for who in (left_over, running, someone_else):
+            add_watch(manager.db, sbc_id, 60, who)
 
         result = self.invoke(runner, manager, "watch", "pi-a", "--stop")
 
         assert "Stopped 2 watches of yours" in result.output
-        assert watch_ends(manager.db, sbc_id) is not None  # the other's
+        from labctl.core import timeutil
+
+        now = timeutil.now()
+        assert watch_end_for(manager.db, sbc_id, left_over) <= now
+        assert watch_end_for(manager.db, sbc_id, running) > now
+        assert watch_end_for(manager.db, sbc_id, someone_else) > now
 
     def test_samples_too_long_ago_is_an_invalid_window(self, runner, manager):
         result = self.invoke(

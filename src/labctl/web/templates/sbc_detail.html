@@ -128,12 +128,11 @@
                 </td>
             </tr>
             {% set pl = power_labels.get(sbc.name) %}
-            {% if pl and pl.text %}
-            <tr>
+            {# Always rendered, so a refresh can fill it; hidden while empty. #}
+            <tr data-power-row{% if not (pl and pl.text) %} hidden{% endif %}>
                 <th>Power</th>
-                <td><span class="power-watts{% if pl.watched %} power-watched{% endif %}" data-power-watts="{{ sbc.name }}" title="{{ pl.title }}">{{ pl.text }}</span></td>
+                <td><span class="power-watts{% if pl and pl.watched %} power-watched{% endif %}" data-power-watts="{{ sbc.name }}" title="{{ pl.title if pl else '' }}">{{ pl.text if pl else '' }}</span></td>
             </tr>
-            {% endif %}
         </table>
         <div class="power-actions-large">
             <form action="{{ url_for('views.sbc_power_action', name=sbc.name, action='on') }}" method="post" class="inline-form">

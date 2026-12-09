@@ -259,18 +259,64 @@ def stop_watches(
     requested_by: Optional[str] = None,
 ) -> int:
     """End the running watches on a board now: those ``requested_by``
-    asked for (with the ``labctl power measure`` watches it started,
-    ``<requested_by>#measure-<pid>``, which a killed measure may have
-    left running), or every one when it is None. Returns how many."""
+    asked for, or every one when it is None. Returns how many.
+
+    The caller's ``labctl power measure`` watches
+    (``<requested_by>#measure-<pid>``) are ended too, but only once their
+    process is gone (a measure killed with SIGKILL leaves its watch
+    behind); a measure still running keeps its watch. The pid is checked
+    on this host, where measure runs (it uses the database directly)."""
     at = timeutil.to_db(now or timeutil.now())
     sql = "UPDATE power_watches SET expires_at = ? WHERE sbc_id = ? AND expires_at > ?"
     params: tuple = (at, sbc_id, at)
-    if requested_by is not None:
-        prefix = f"{requested_by}#measure-"
-        sql += " AND (requested_by IS ? OR substr(requested_by, 1, ?) = ?)"
-        params += (requested_by, len(prefix), prefix)
     with db.connect() as conn:
-        return conn.execute(sql, params).rowcount
+        if requested_by is None:
+            return conn.execute(sql, params).rowcount
+        stopped = conn.execute(
+            sql + " AND requested_by IS ?", params + (requested_by,)
+        ).rowcount
+        prefix = f"{requested_by}#measure-"
+        rows = conn.execute(
+            "SELECT id, requested_by FROM power_watches"
+            " WHERE sbc_id = ? AND expires_at > ? AND substr(requested_by, 1, ?) = ?",
+            (sbc_id, at, len(prefix), prefix),
+        ).fetchall()
+        for row in rows:
+            if not _pid_alive(row["requested_by"][len(prefix) :]):
+                stopped += conn.execute(
+                    "UPDATE power_watches SET expires_at = ? WHERE id = ?",
+                    (at, row["id"]),
+                ).rowcount
+        return stopped
+
+
+def _pid_alive(text: str) -> bool:
+    """Whether the process with this pid (text) runs on this host; an
+    unreadable pid counts as gone."""
+    try:
+        pid = int(text)
+    except ValueError:
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # another user's process
+        return True
+    return True
+
+
+def watch_end_for(db: "Database", sbc_id: int, requested_by: str) -> Optional[datetime]:
+    """When ``requested_by``'s last watch on the board ends (or ended: a
+    stop sets it to the stop time), or None without one."""
+    row = db.execute_one(
+        "SELECT MAX(expires_at) AS ends FROM power_watches"
+        " WHERE sbc_id = ? AND requested_by IS ?",
+        (sbc_id, requested_by),
+    )
+    return timeutil.from_db(row["ends"]) if row and row["ends"] else None
 
 
 def watch_ends(
@@ -642,15 +688,20 @@ def latest_power(
     watched = watched_sbc_ids(manager.db, now)
     states = status.get("status", {}).get("boards", {})
     boards: dict[str, Any] = {}
-    for sbc in sorted(manager.list_sbcs(), key=lambda s: s.name):
-        if sbc.power_plug is None:
-            continue
-        row = last.get(sbc.id)
+    # One query for the plugged boards (the dashboard asks every 5 s per
+    # open tab; list_sbcs loads every relation of every board).
+    plugged = manager.db.execute(
+        "SELECT s.id, s.name FROM sbcs s JOIN power_plugs p ON p.sbc_id = s.id"
+        " ORDER BY s.name"
+    )
+    for sbc in plugged:
+        sbc_id, name = sbc["id"], sbc["name"]
+        row = last.get(sbc_id)
         at = timeutil.from_db(row["measured_at"]) if row else None
         age = (now - at).total_seconds() if at else None
         fresh = age is not None and age <= fresh_limit
-        state = states.get(sbc.name)
-        boards[sbc.name] = {
+        state = states.get(name)
+        boards[name] = {
             "watts": row["watts"] if fresh else None,
             "measured_at": timeutil.iso(at),
             "age_seconds": None if age is None else round(max(age, 0.0), 1),
@@ -660,7 +711,7 @@ def latest_power(
                 if not fresh or row["outlet_on"] is None
                 else bool(row["outlet_on"])
             ),
-            "watched": sbc.id in watched,
+            "watched": sbc_id in watched,
             "state": state.get("state") if isinstance(state, dict) else None,
         }
     return {

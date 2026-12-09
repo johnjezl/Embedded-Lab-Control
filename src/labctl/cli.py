@@ -4265,26 +4265,50 @@ _POWER_HINTS = {
 
 
 def _power_fail(
-    sbc_name: str, json_out: bool, code: str, message: str, hint: str | None = None
+    sbc_name: str,
+    json_out: bool,
+    code: str,
+    message: str,
+    hint: str | None = None,
+    *,
+    status: int = 1,
+    extra: dict | None = None,
 ) -> NoReturn:
-    """Report a power command's error and exit 1: JSON on stdout with
-    --json (``error`` is the code, as MCP gives it), else text on stderr."""
+    """Report a power command's error and exit with ``status``: JSON on
+    stdout with --json (``error`` is the code, as MCP gives it, plus
+    ``extra``), else text on stderr."""
     if json_out:
         payload = {"error": code, "sbc_name": sbc_name, "message": message}
+        payload.update(extra or {})
         click.echo(json.dumps(payload, indent=2))
     else:
         click.echo(f"Error: {message}", err=True)
         if hint:
             click.echo(hint, err=True)
-    sys.exit(1)
+    sys.exit(status)
 
 
-def _power_error_exit(exc: BaseException, sbc_name: str, json_out: bool) -> NoReturn:
+def _power_error_exit(
+    exc: BaseException,
+    sbc_name: str,
+    json_out: bool,
+    *,
+    status: int = 1,
+    extra: dict | None = None,
+) -> NoReturn:
     """Report a failed power read, window or watch by its error code."""
     from labctl.power.metering import error_code
 
     code = error_code(exc)[0]
-    _power_fail(sbc_name, json_out, code, str(exc), _POWER_HINTS.get(code))
+    _power_fail(
+        sbc_name,
+        json_out,
+        code,
+        str(exc),
+        _POWER_HINTS.get(code),
+        status=status,
+        extra=extra,
+    )
 
 
 def _power_sbc_or_fail(manager: ResourceManager, sbc_name: str, json_out: bool):
@@ -4606,6 +4630,34 @@ def _interrupt_status(exc: BaseException) -> int:
     return 128 + exc.signum if isinstance(exc, _MeasureSignal) else 130
 
 
+#: How long an interrupted ``power measure`` gives its command to stop
+#: before killing it.
+MEASURE_CHILD_GRACE_SECONDS = 10.0
+
+
+def _run_measured_command(command: tuple[str, ...], json_out: bool) -> int:
+    """Run ``power measure``'s command; its return code (negative: killed
+    by that signal). With --json its stdout goes to stderr, so stdout
+    carries only the summary.
+
+    Interrupted, the command is stopped the way the run was: a SIGTERM or
+    SIGHUP is passed on to it (Ctrl-C at a terminal has already reached
+    it, as SIGINT); it gets MEASURE_CHILD_GRACE_SECONDS to finish, then
+    is killed. The interrupt is then re-raised."""
+    proc = subprocess.Popen(list(command), stdout=2 if json_out else None)
+    try:
+        return proc.wait()
+    except (KeyboardInterrupt, _MeasureSignal) as e:
+        try:
+            if isinstance(e, _MeasureSignal):
+                proc.send_signal(e.signum)
+            proc.wait(timeout=MEASURE_CHILD_GRACE_SECONDS)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, _MeasureSignal):
+            proc.kill()
+            proc.wait()
+        raise
+
+
 @power_group.command("measure")
 @click.argument("sbc_name")
 @click.argument("command", nargs=-1, type=click.UNPROCESSED)
@@ -4641,11 +4693,14 @@ def power_measure_cmd(
     command's output passes through, and its exit status becomes this
     one's (128 + the signal when a signal killed it). Ctrl-C, SIGTERM or
     SIGHUP end the run early and still print the summary (exit status
-    130, or 128 + the signal); pressed while it waits for the closing
-    readings, Ctrl-C stops the wait. With --json the summary is JSON on
-    stdout and the command's output goes to stderr; "run" has seconds or
-    command, exit_status, signal, interrupted. A command that can't start
-    is error command_failed (exit status 1).
+    130, or 128 + the signal); a SIGTERM or SIGHUP is passed on to the
+    command, which gets 10 s to stop before it is killed. Pressed while
+    it waits for the closing readings, Ctrl-C stops the wait; before the
+    run starts, it is error interrupted. With --json the summary is JSON
+    on stdout and the command's output goes to stderr; "run" has seconds
+    or command, exit_status, signal, interrupted. A command that can't
+    start is error command_failed (exit status 1); a window that fails
+    after the run exits with the command's status when it failed.
     """
     from labctl.power.samples import poller_status, sbc_watch, sbc_window
 
@@ -4710,37 +4765,45 @@ def power_measure_cmd(
             sbc,
             timeutil.iso(since),
             timeutil.iso(until),
-            sample_interval_seconds=sampling.sample_interval_seconds,
+            sample_interval_seconds=interval,
             include_samples=show_samples,
         )
 
     run: dict = {"seconds": seconds} if seconds is not None else {"command": command}
+
+    def interrupted(e: BaseException, when: str) -> NoReturn:
+        # No window to summarize: an error (JSON on stdout with --json).
+        _power_fail(
+            sbc_name,
+            json_out,
+            "interrupted",
+            f"interrupted {when}",
+            status=_interrupt_status(e),
+            extra={"run": dict(run, interrupted=True)},
+        )
+
     exit_status = 0
-    watching = False
+    watching = ran = False
+    result: dict | None = None
+    own_end = None
     # SIGTERM / SIGHUP (a closed terminal, a dropped ssh session) end the
     # run like Ctrl-C, so the watch is still ended rather than left at
     # the watch rate for up to max_watch_minutes.
     old_handlers = _measure_signal_handlers()
     try:
-        watched = watch(minutes)
-        watching = True
         try:
+            watched = watch(minutes)
+            watching = True
             time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
         except (KeyboardInterrupt, _MeasureSignal) as e:
-            # Nothing measured yet: no summary.
-            click.echo("Interrupted before the run started", err=True)
-            sys.exit(_interrupt_status(e))
+            interrupted(e, "before the run started")
         since = timeutil.now()
         try:
             if seconds is not None:
                 time.sleep(seconds)
             else:
                 try:
-                    # With --json, stdout carries only the summary: the
-                    # command's output goes to stderr.
-                    exit_status = subprocess.run(
-                        list(command), stdout=2 if json_out else None
-                    ).returncode
+                    exit_status = _run_measured_command(command, json_out)
                 except OSError as e:  # not found, not executable
                     _power_fail(
                         sbc_name,
@@ -4756,22 +4819,33 @@ def power_measure_cmd(
             run["interrupted"] = True
             exit_status = _interrupt_status(e)
         until = timeutil.now()
+        ran = True
         # The readings just after the run close the window: wait for them
         # (power_samples says when they're still to come). Another Ctrl-C
         # stops waiting and prints what there is.
-        from labctl.power.samples import max_gap_seconds
+        from labctl.power.samples import max_gap_seconds, watch_end_for
 
-        result = window(since, until)
-        deadline = time.monotonic() + max_gap_seconds(interval)
         try:
+            own_end = watch_end_for(manager.db, sbc.id, watcher)
+            result = window(since, until)
+            deadline = time.monotonic() + max_gap_seconds(interval)
             while result.get("readings_pending") and time.monotonic() < deadline:
                 time.sleep(0.5)
                 result = window(since, until)
         except (KeyboardInterrupt, _MeasureSignal) as e:
             run["interrupted"] = True
             exit_status = exit_status or _interrupt_status(e)
+            if result is None:
+                interrupted(e, "before the window could be summarized")
     except Exception as e:  # every failure is reported, by its code
-        _power_error_exit(e, sbc_name, json_out)
+        # After the run, its exit status still wins (with "run" in --json).
+        _power_error_exit(
+            e,
+            sbc_name,
+            json_out,
+            status=exit_status or 1,
+            extra={"run": run} if ran else None,
+        )
     finally:
         _restore_signal_handlers(old_handlers)
         if watching:
@@ -4781,13 +4855,13 @@ def power_measure_cmd(
                 click.echo(f"Warning: couldn't end the watch: {e}", err=True)
 
     result["run"] = run
-    watch_end = timeutil.from_db(watched.get("until"))
-    if watch_end is not None and watch_end < until:
+    if own_end is not None and own_end < until:
+        # Capped at max_watch_minutes, or stopped by someone else.
         result.setdefault(
             "note",
-            f"the run outlasted the watch (it ended {watched['until']}): the "
-            "board was read about every "
-            f"{sampling.sample_interval_seconds:g} s after that",
+            f"the measure's watch ended at {timeutil.iso(own_end)}, before the "
+            "run did: after that the board was read about every "
+            f"{interval:g} s",
         )
     if json_out:
         click.echo(json.dumps(result, indent=2))
