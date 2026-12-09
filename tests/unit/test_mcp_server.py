@@ -4419,6 +4419,25 @@ class TestDestructiveConfirmation:
         assert "expired" in result["error"]
         power.power_off.assert_not_called()
 
+    def test_expired_tokens_are_dropped_when_one_is_issued(self, env):
+        """Tokens never redeemed don't pile up: issuing one drops those
+        past their expiry, and keeps those still live."""
+        from labctl import mcp_server
+        from labctl.mcp_server import power_off
+
+        stale = self._plan(power_off(sbc_name="test-sbc-1"))["confirm_token"]
+        later = mcp_server._time_mod.monotonic() + 60
+        with patch.object(mcp_server._time_mod, "monotonic", return_value=later):
+            live = self._plan(power_off(sbc_name="test-sbc-1"))["confirm_token"]
+        assert {stale, live} <= set(mcp_server._pending_confirmations)
+
+        later = mcp_server._time_mod.monotonic() + 121
+        with patch.object(mcp_server._time_mod, "monotonic", return_value=later):
+            fresh = self._plan(power_off(sbc_name="test-sbc-1"))["confirm_token"]
+
+        assert stale not in mcp_server._pending_confirmations
+        assert {live, fresh} <= set(mcp_server._pending_confirmations)
+
     def test_unknown_token_refused(self, env):
         from labctl.mcp_server import power_off
 

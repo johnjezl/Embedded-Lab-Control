@@ -882,8 +882,10 @@ without `sudo -u labctl`.
 ## Development
 
 ```bash
-# Run tests
-pytest tests/ -v
+# Run tests (in parallel, one worker per CPU; drop -n auto to run them
+# in one process). Their temporary files go to /dev/shm when it's
+# writable; set TMPDIR (or pass --basetemp) to put them elsewhere.
+pytest tests/ -n auto
 
 # Format code
 black src/ tests/

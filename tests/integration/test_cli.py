@@ -4117,10 +4117,10 @@ class TestPowerSamplingCommands:
         assert not marker.exists()
 
     def test_an_interrupt_while_the_command_starts_still_reaches_it(self):
-        import os
         import signal
         import subprocess
         import sys
+        import threading
 
         from labctl.cli import _run_measured_command
 
@@ -4130,7 +4130,12 @@ class TestPowerSamplingCommands:
         def popen(*args, **kwargs):
             proc = real_popen(*args, **kwargs)
             started.append(proc)
-            os.kill(os.getpid(), signal.SIGINT)  # held off until proc is known
+            # Held off until proc is known. Sent to the main thread (where
+            # labctl, single-threaded, would get a Ctrl-C): sent to the
+            # process, the kernel hands a signal the main thread blocks to
+            # another thread if there is one (pytest-xdist's), and the main
+            # thread then sits in wait() until the command ends by itself.
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
             return proc
 
         with patch("labctl.cli.subprocess.Popen", popen):
@@ -4140,8 +4145,10 @@ class TestPowerSamplingCommands:
                         (sys.executable, "-c", "import time; time.sleep(30)"), False
                     )
 
-        # Not orphaned: it was stopped and reaped, well before its 30 s.
+        # Not orphaned: it was stopped (killed by the signal passed on, not
+        # left to finish its 30 s) and reaped.
         assert started and started[0].returncode is not None
+        assert started[0].returncode != 0
 
     def test_an_interrupt_just_before_the_unblock_leaves_nothing_blocked(self):
         # With another thread running, the kernel may hand it the signal

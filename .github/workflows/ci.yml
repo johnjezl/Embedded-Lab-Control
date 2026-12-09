@@ -67,6 +67,7 @@ jobs:
       - name: pytest
         run: >-
           pytest tests/
+          -n auto
           --cov=labctl
           --cov-report=term-missing:skip-covered
           --cov-report=xml:coverage.xml
