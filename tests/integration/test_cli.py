@@ -3917,9 +3917,12 @@ class TestPowerSamplingCommands:
                     runner, manager, "measure", "pi-a", "--seconds", "1", "--json"
                 )
 
-        assert result.exit_code == 130, result.output
+        # It only stops the wait: the run's status (0) stands.
+        assert result.exit_code == 0, result.output
         data = json.loads(result.stdout)
-        assert data["readings_pending"] is True and data["run"]["interrupted"]
+        assert data["readings_pending"] is True
+        assert data["run"]["wait_interrupted"] is True
+        assert "interrupted" not in data["run"]
 
     def test_measure_ctrl_c_before_the_run(self, runner, manager):
         from labctl.power.samples import watch_ends
@@ -4002,7 +4005,79 @@ class TestPowerSamplingCommands:
             )
 
         assert result.exit_code == 0, result.output
-        assert "before the run did" in json.loads(result.stdout)["note"]
+        assert "before the run did" in json.loads(result.stdout)["watch_note"]
+
+    def test_measure_summary_on_a_dead_terminal_keeps_the_status(
+        self, runner, manager, quick
+    ):
+        self.store(manager, "pi-a", [-3, 8, 18, 28])
+        self.heartbeat(manager)
+
+        with patch("labctl.cli._print_power_window", side_effect=OSError(5, "EIO")):
+            result = self.invoke(runner, manager, "measure", "pi-a", "--seconds", "0.1")
+
+        assert result.exit_code == 0
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+
+    def _sigint_child(self, marker):
+        return (
+            "import signal, sys, time\n"
+            f"def stop(*_): open({str(marker)!r}, 'w').write('INT'); sys.exit(7)\n"
+            "signal.signal(signal.SIGINT, stop)\n"
+            "time.sleep(30)\n"
+        )
+
+    def test_ctrl_c_at_a_terminal_is_not_sent_twice(self, tmp_path):
+        import os
+        import signal
+        import sys
+        import threading
+
+        from labctl.cli import _run_measured_command
+
+        marker = tmp_path / "stopped"
+        timer = threading.Timer(1.0, os.kill, (os.getpid(), signal.SIGINT))
+        timer.start()
+        try:
+            with patch("labctl.cli._terminal_reached_child", return_value=True):
+                with patch("labctl.cli.MEASURE_CHILD_GRACE_SECONDS", 0.5):
+                    with pytest.raises(KeyboardInterrupt):
+                        _run_measured_command(
+                            (sys.executable, "-c", self._sigint_child(marker)), False
+                        )
+        finally:
+            timer.cancel()
+
+        # The terminal's own SIGINT would have reached it; labctl sent none,
+        # so it was killed after the grace period.
+        assert not marker.exists()
+
+    def test_an_interrupt_while_the_command_starts_still_reaches_it(self):
+        import os
+        import signal
+        import subprocess
+        import sys
+
+        from labctl.cli import _run_measured_command
+
+        real_popen = subprocess.Popen
+        started = []
+
+        def popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            started.append(proc)
+            os.kill(os.getpid(), signal.SIGINT)  # held off until proc is known
+            return proc
+
+        with patch("labctl.cli.subprocess.Popen", popen):
+            with patch("labctl.cli._terminal_reached_child", return_value=False):
+                with pytest.raises(KeyboardInterrupt):
+                    _run_measured_command(
+                        (sys.executable, "-c", "import time; time.sleep(30)"), False
+                    )
+
+        # Not orphaned: it was stopped and reaped, well before its 30 s.
+        assert started and started[0].returncode is not None
 
     def test_sigterm_is_passed_on_to_the_command(self, tmp_path):
         import os

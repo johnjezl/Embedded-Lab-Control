@@ -706,24 +706,27 @@ def latest_power(
         "sample_interval_seconds", sample_interval_seconds
     )
     fresh_limit = max_gap_seconds(interval)
-    rows = manager.db.execute(
-        "SELECT p.sbc_id, p.measured_at, p.watts, p.outlet_on"
-        " FROM power_samples p JOIN ("
-        "  SELECT sbc_id, MAX(measured_at) AS last FROM power_samples"
-        "  WHERE measured_at >= ? GROUP BY sbc_id"
-        " ) m ON p.sbc_id = m.sbc_id AND p.measured_at = m.last",
-        (timeutil.to_db(now - LATEST_LOOKBACK),),
-    )
-    last = {r["sbc_id"]: r for r in rows}
+    lookback = timeutil.to_db(now - LATEST_LOOKBACK)
+    # The dashboard asks every 5 s per open tab: one query for the plugged
+    # boards (list_sbcs loads every relation of every board), then one
+    # index seek each for its newest reading (a GROUP BY over the window
+    # scans the whole 7-day index instead).
+    last: dict[int, Any] = {}
+    with manager.db.snapshot() as conn:
+        plugged = conn.execute(
+            "SELECT s.id, s.name FROM sbcs s JOIN power_plugs p ON p.sbc_id = s.id"
+            " ORDER BY s.name"
+        ).fetchall()
+        for sbc in plugged:
+            last[sbc["id"]] = conn.execute(
+                "SELECT measured_at, watts, outlet_on FROM power_samples"
+                " WHERE sbc_id = ? AND measured_at >= ?"
+                " ORDER BY measured_at DESC LIMIT 1",
+                (sbc["id"], lookback),
+            ).fetchone()
     watched = watched_sbc_ids(manager.db, now)
     states = status.get("status", {}).get("boards", {})
     boards: dict[str, Any] = {}
-    # One query for the plugged boards (the dashboard asks every 5 s per
-    # open tab; list_sbcs loads every relation of every board).
-    plugged = manager.db.execute(
-        "SELECT s.id, s.name FROM sbcs s JOIN power_plugs p ON p.sbc_id = s.id"
-        " ORDER BY s.name"
-    )
     for sbc in plugged:
         sbc_id, name = sbc["id"], sbc["name"]
         row = last.get(sbc_id)
