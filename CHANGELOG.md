@@ -195,10 +195,11 @@ agents.
   connection per operation fsyncs on every close of a WAL database
   (`TMPDIR` or `--basetemp` still win). Tests run in parallel with
   pytest-xdist (`pytest tests/ -n auto`, now in the `dev` extra and CI).
-  The Ctrl-C-at-start test of `power measure` now signals the main
-  thread, as a terminal would single-threaded labctl, and checks the
-  command was stopped, not just reaped; expired MCP confirmation tokens
-  have a test of their own.
+  The `power measure` tests that send a Ctrl-C while interrupts are held
+  off now signal the main thread, as a terminal would single-threaded
+  labctl (sent to the process, xdist's threads could take it), and the
+  one at the command's start checks the command was stopped, not just
+  reaped; expired MCP confirmation tokens have a test of their own.
 - The test suite passes with python-kasa 0.13.0, which CI started
   installing on Python 3.11+ (#90). 0.13 reads the protocol's config to
   size IOT update queries (about 2 KiB per request over KLAP); the Kasa
