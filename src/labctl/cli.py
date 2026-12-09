@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import NoReturn
 
 import click
 
@@ -4254,6 +4255,133 @@ def power_status_cmd(ctx: click.Context, sbc_name: str) -> None:
     click.echo(f"State:  {state.value.upper()}")
 
 
+_POWER_HINTS = {
+    "no_power_plug": "Use 'labctl plug assign' to assign a power plug first.",
+    "no_poller": (
+        "The monitor daemon samples power: start the labctl-monitor service "
+        "(or 'labctl monitor')."
+    ),
+}
+
+
+def _power_fail(
+    sbc_name: str, json_out: bool, code: str, message: str, hint: str | None = None
+) -> NoReturn:
+    """Report a power command's error and exit 1: JSON on stdout with
+    --json (``error`` is the code, as MCP gives it), else text on stderr."""
+    if json_out:
+        payload = {"error": code, "sbc_name": sbc_name, "message": message}
+        click.echo(json.dumps(payload, indent=2))
+    else:
+        click.echo(f"Error: {message}", err=True)
+        if hint:
+            click.echo(hint, err=True)
+    sys.exit(1)
+
+
+def _power_error_exit(exc: BaseException, sbc_name: str, json_out: bool) -> NoReturn:
+    """Report a failed power read, window or watch by its error code."""
+    from labctl.power.metering import error_code
+
+    code = error_code(exc)[0]
+    _power_fail(sbc_name, json_out, code, str(exc), _POWER_HINTS.get(code))
+
+
+def _power_sbc_or_fail(manager: ResourceManager, sbc_name: str, json_out: bool):
+    sbc = manager.get_sbc_by_name(sbc_name)
+    if not sbc:
+        _power_fail(sbc_name, json_out, "sbc_not_found", f"SBC '{sbc_name}' not found")
+    return sbc
+
+
+_TIME_AGO = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd])\s*$", re.IGNORECASE)
+_TIME_AGO_SECONDS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def _power_time_arg(text: str | None, now) -> str | None:
+    """A window time for ``power samples``: ISO-8601 text passes through
+    (UTC without an offset, as ``server_time`` gives it); a time ago
+    (``90s``, ``10m``, ``2h``, ``1d``) becomes the ISO time that long
+    before ``now``."""
+    if text is None:
+        return None
+    match = _TIME_AGO.match(text)
+    if not match:
+        return text
+    from datetime import timedelta
+
+    seconds = float(match[1]) * _TIME_AGO_SECONDS[match[2].lower()]
+    return timeutil.iso(now - timedelta(seconds=seconds))
+
+
+def _power_local(iso_text: str | None, fmt: str = "%Y-%m-%d %H:%M:%S %Z") -> str:
+    return timeutil.local(timeutil.from_db(iso_text), fmt) if iso_text else "-"
+
+
+def _print_power_window(result: dict) -> None:
+    """``power samples`` / ``power measure`` output for people."""
+    click.echo(f"SBC:       {result['sbc_name']}")
+    window = (
+        f"{_power_local(result['since'])} to {_power_local(result['until'])}"
+        f" ({result['window_seconds']:g} s)"
+    )
+    if result.get("until_clipped"):
+        window += ", end clipped to now"
+    click.echo(f"Window:    {window}")
+    energy = result.get("energy_joules")
+    if energy is None:
+        click.echo("Energy:    none: no readings cover this window")
+    else:
+        click.echo(f"Energy:    {energy:.1f} J ({energy / 3600:.4f} Wh)")
+        power = f"mean {result['mean_watts']:.3f} W"
+        if result.get("min_watts") is not None:
+            power += (
+                f", min {result['min_watts']:.3f} W,"
+                f" max {result['max_watts']:.3f} W"
+            )
+        click.echo(f"Power:     {power}")
+    click.echo(
+        f"Readings:  {result['sample_count']}, covering"
+        f" {result['coverage'] * 100:.1f}% of the window"
+    )
+    if result.get("gap_count"):
+        click.echo(
+            f"Gaps:      {result['gap_count']}, the longest"
+            f" {result['longest_gap_seconds']:.1f} s"
+        )
+        for gap in result.get("gaps", [])[:3]:
+            click.echo(
+                f"           {_power_local(gap['start'], '%H:%M:%S')} to"
+                f" {_power_local(gap['end'], '%H:%M:%S')} ({gap['seconds']:.1f} s)"
+            )
+    poller = result.get("poller") or {}
+    line = "running" if poller.get("running") else "NOT running"
+    sampling = poller.get("sampling")
+    if isinstance(sampling, dict) and sampling.get("state"):
+        line += f"; this board: {sampling['state']}"
+        if sampling.get("rate_hz"):
+            line += f" at {sampling['rate_hz']:g} Hz"
+        if sampling.get("watched"):
+            line += " (watched)"
+    click.echo(f"Poller:    {line}")
+    if result.get("outlet_shared_with"):
+        others = ", ".join(result["outlet_shared_with"])
+        click.echo(f"Note:      the outlet also feeds {others}; they're included")
+    if result.get("note"):
+        click.echo(f"Note:      {result['note']}")
+    if result.get("warning"):
+        click.echo(f"Warning:   {result['warning']}")
+    if "samples" in result:
+        bucket = result.get("samples_bucket_seconds")
+        heading = "Readings" + (
+            f" (averaged over {bucket:g} s buckets):" if bucket else ":"
+        )
+        click.echo(heading)
+        for point in result["samples"]:
+            at = _power_local(point["at"], "%H:%M:%S.%f")[:-3]
+            click.echo(f"  {at}  {point['watts']:8.3f} W")
+
+
 @power_group.command("read")
 @click.argument("sbc_name")
 @click.option("--json", "json_out", is_flag=True, help="Print the reading as JSON")
@@ -4268,32 +4396,14 @@ def power_read_cmd(ctx: click.Context, sbc_name: str, json_out: bool) -> None:
     With --json, an error is JSON on stdout too (``error`` is the code, as
     MCP power_read gives it), and the exit status is 1.
     """
-    from labctl.power.metering import error_code, read_sbc_power
-
-    def fail(code: str, message: str, hint: str | None = None) -> None:
-        if json_out:
-            payload = {"error": code, "sbc_name": sbc_name, "message": message}
-            click.echo(json.dumps(payload, indent=2))
-        else:
-            click.echo(f"Error: {message}", err=True)
-            if hint:
-                click.echo(hint, err=True)
-        sys.exit(1)
+    from labctl.power.metering import read_sbc_power
 
     manager = _get_manager(ctx)
-    sbc = manager.get_sbc_by_name(sbc_name)
-    if not sbc:
-        fail("sbc_not_found", f"SBC '{sbc_name}' not found")
+    sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
     try:
         reading = read_sbc_power(manager, sbc)
     except Exception as e:  # every failure is reported, by its code
-        code = error_code(e)[0]
-        hint = (
-            "Use 'labctl plug assign' to assign a power plug first."
-            if code == "no_power_plug"
-            else None
-        )
-        fail(code, str(e), hint)
+        _power_error_exit(e, sbc_name, json_out)
 
     if json_out:
         click.echo(json.dumps(reading, indent=2))
@@ -4314,6 +4424,302 @@ def power_read_cmd(ctx: click.Context, sbc_name: str, json_out: bool) -> None:
     if reading.get("outlet_shared_with"):
         others = ", ".join(reading["outlet_shared_with"])
         click.echo(f"Note:   the outlet also feeds {others}; they're included")
+
+
+_WINDOW_TIME_HELP = (
+    "labctl's clock: ISO-8601 (UTC without an offset, as server_time gives "
+    "it) or a time ago: 90s, 10m, 2h, 1d"
+)
+
+
+@power_group.command("samples")
+@click.argument("sbc_name")
+@click.option("--since", required=True, help=f"Window start: {_WINDOW_TIME_HELP}")
+@click.option("--until", default=None, help="Window end (default: now); as --since")
+@click.option("--samples", "show_samples", is_flag=True, help="List the readings too")
+@click.option(
+    "--max-samples",
+    type=click.IntRange(1, 2000),
+    default=200,
+    show_default=True,
+    help="The most readings listed (past it, averaged into equal buckets)",
+)
+@click.option("--json", "json_out", is_flag=True, help="Print the summary as JSON")
+@click.pass_context
+def power_samples_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    since: str,
+    until: str | None,
+    show_samples: bool,
+    max_samples: int,
+    json_out: bool,
+) -> None:
+    """An SBC's power over a time window, from the readings the monitor
+    daemon stored: energy, mean/min/max watts, and how much of the window
+    the readings cover.
+
+    The daemon reads every metered outlet about every 5 s, and a watched
+    one ('labctl power watch') about 3 times a second. Energy is
+    integrated over the covered time only; coverage under 100% lists the
+    gaps. Windows are at most 7 days. The same summary as MCP
+    power_samples (--json gives its fields; an error is JSON on stdout
+    too, with exit status 1).
+
+    \b
+    Examples:
+      labctl power samples pi-5-2 --since 10m
+      labctl power samples pi-5-2 --since 2026-12-09T01:05:14Z \\
+          --until 2026-12-09T01:06:29Z
+    """
+    from labctl.power.samples import sbc_window
+
+    manager = _get_manager(ctx)
+    sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
+    now = timeutil.now()
+    try:
+        result = sbc_window(
+            manager,
+            sbc,
+            _power_time_arg(since, now),
+            _power_time_arg(until, now),
+            sample_interval_seconds=(
+                ctx.obj["config"].power_sampling.sample_interval_seconds
+            ),
+            include_samples=show_samples,
+            max_samples=max_samples,
+        )
+    except Exception as e:  # every failure is reported, by its code
+        _power_error_exit(e, sbc_name, json_out)
+    if json_out:
+        click.echo(json.dumps(result, indent=2))
+    else:
+        _print_power_window(result)
+
+
+@power_group.command("watch")
+@click.argument("sbc_name")
+@click.option(
+    "--minutes",
+    type=click.FloatRange(min=0),
+    default=10.0,
+    show_default=True,
+    help="How long (at most power_sampling.max_watch_minutes; 0 stops)",
+)
+@click.option("--stop", is_flag=True, help="Stop your watches on the board now")
+@click.option("--json", "json_out", is_flag=True, help="Print the result as JSON")
+@click.pass_context
+def power_watch_cmd(
+    ctx: click.Context, sbc_name: str, minutes: float, stop: bool, json_out: bool
+) -> None:
+    """Sample an SBC's power about 3 times a second for a while, instead
+    of about every 5 s: start it before a workload, then ask 'labctl power
+    samples' for the window.
+
+    Watched outlets on one strip share its query budget. Recorded in the
+    activity stream; not claim-gated (it changes nothing on the board).
+    --stop ends only your own watches (other callers' keep running).
+    """
+    from labctl.power.samples import sbc_watch
+
+    manager = _get_manager(ctx)
+    sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
+    sampling = ctx.obj["config"].power_sampling
+    try:
+        result = sbc_watch(
+            manager,
+            sbc,
+            0 if stop else minutes,
+            max_minutes=sampling.max_watch_minutes,
+            watch_hz=sampling.watch_hz,
+        )
+    except Exception as e:  # every failure is reported, by its code
+        _power_error_exit(e, sbc_name, json_out)
+    if json_out:
+        click.echo(json.dumps(result, indent=2))
+        return
+    if "stopped" in result:
+        n = result["stopped"]
+        click.echo(f"Stopped {n} watch{'es' if n != 1 else ''} of yours on {sbc_name}")
+    else:
+        click.echo(
+            f"Watching {sbc_name} at {result['watch_hz']:g} Hz until"
+            f" {_power_local(result['until'])}"
+        )
+    click.echo(f"labctl time now: {result['server_time']}")
+    if result.get("note"):
+        click.echo(f"Note: {result['note']}")
+    if result.get("warning"):
+        click.echo(f"Warning: {result['warning']}", err=True)
+
+
+#: How long ``power measure`` waits after starting its watch, for the
+#: poller to pick it up (it re-reads the watches about every second).
+MEASURE_WATCH_SETTLE_SECONDS = 1.5
+#: Extra watch time past a ``--seconds`` run, for the readings that close it.
+MEASURE_WATCH_MARGIN_SECONDS = 30.0
+
+
+@power_group.command("measure")
+@click.argument("sbc_name")
+@click.argument("command", nargs=-1, type=click.UNPROCESSED)
+@click.option(
+    "--seconds",
+    type=click.FloatRange(min=0, min_open=True, max=7 * 86400),
+    default=None,
+    help="Measure for this long (instead of a command)",
+)
+@click.option("--samples", "show_samples", is_flag=True, help="List the readings too")
+@click.option("--json", "json_out", is_flag=True, help="Print the summary as JSON")
+@click.pass_context
+def power_measure_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    command: tuple[str, ...],
+    seconds: float | None,
+    show_samples: bool,
+    json_out: bool,
+) -> None:
+    """Measure an SBC's energy over a run: a fixed time, or a command run
+    on this host (put it after --).
+
+    \b
+    Examples:
+      labctl power measure jetson-nano-1 --seconds 60
+      labctl power measure jetson-nano-1 -- ssh jetson ./bench.sh
+
+    It watches the board (about 3 readings a second), takes labctl's time
+    just before and just after the run, waits for the readings that close
+    the window, and prints its summary (as 'labctl power samples'). Then
+    it ends the watch it started; your other watches keep running. The
+    command's output passes through, and its exit status becomes this
+    one's. Ctrl-C ends the run early and still prints the summary (exit
+    status 130). With --json the summary is JSON on stdout, with "run":
+    seconds or command, exit_status, interrupted. A command that can't
+    start is error command_failed (exit status 1).
+    """
+    from labctl.power.samples import poller_status, sbc_watch, sbc_window
+
+    if bool(command) == (seconds is not None):
+        raise click.UsageError("give either --seconds or a command (after --)")
+    manager = _get_manager(ctx)
+    sbc = _power_sbc_or_fail(manager, sbc_name, json_out)
+    if sbc.power_plug is None:
+        _power_fail(
+            sbc_name,
+            json_out,
+            "no_power_plug",
+            f"No power plug assigned to '{sbc_name}'",
+            _POWER_HINTS["no_power_plug"],
+        )
+    status = poller_status(manager.db)
+    if not status["running"]:
+        _power_fail(
+            sbc_name,
+            json_out,
+            "no_poller",
+            "no power poller running (the monitor daemon samples power)",
+            _POWER_HINTS["no_poller"],
+        )
+    board = status.get("status", {}).get("boards", {}).get(sbc_name)
+    if isinstance(board, dict) and board.get("state") == "not_metering":
+        _power_fail(
+            sbc_name,
+            json_out,
+            "not_metering",
+            board.get("message") or f"The plug outlet of '{sbc_name}' can't be metered",
+        )
+
+    sampling = ctx.obj["config"].power_sampling
+    # Its own watch identity, so ending it leaves the caller's other
+    # watches (a 'labctl power watch' running alongside) alone.
+    watcher = f"{audit.current_actor()}#measure-{os.getpid()}"
+    minutes = (
+        sampling.max_watch_minutes
+        if seconds is None
+        else (seconds + MEASURE_WATCH_MARGIN_SECONDS) / 60.0
+    )
+
+    def watch(m: float) -> dict:
+        return sbc_watch(
+            manager,
+            sbc,
+            m,
+            max_minutes=sampling.max_watch_minutes,
+            watch_hz=sampling.watch_hz,
+            requested_by=watcher,
+        )
+
+    run: dict = {"seconds": seconds} if seconds is not None else {"command": command}
+    exit_status = 0
+    try:
+        watched = watch(minutes)
+        time.sleep(MEASURE_WATCH_SETTLE_SECONDS)
+        since = timeutil.now()
+        try:
+            if seconds is not None:
+                time.sleep(seconds)
+            else:
+                try:
+                    exit_status = subprocess.run(list(command)).returncode
+                except OSError as e:  # not found, not executable
+                    _power_fail(
+                        sbc_name,
+                        json_out,
+                        "command_failed",
+                        f"can't run {command[0]!r}: {e}",
+                    )
+                run["exit_status"] = exit_status
+        except KeyboardInterrupt:
+            run["interrupted"] = True
+            exit_status = 130
+        until = timeutil.now()
+        # The readings just after the run close the window: wait for them
+        # (power_samples says when they're still to come).
+        from labctl.power.samples import max_gap_seconds
+
+        deadline = time.monotonic() + max_gap_seconds(sampling.sample_interval_seconds)
+        while True:
+            result = sbc_window(
+                manager,
+                sbc,
+                timeutil.iso(since),
+                timeutil.iso(until),
+                sample_interval_seconds=sampling.sample_interval_seconds,
+                include_samples=show_samples,
+            )
+            if not result.get("readings_pending") or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
+    except Exception as e:  # every failure is reported, by its code
+        _power_error_exit(e, sbc_name, json_out)
+    finally:
+        try:
+            watch(0)
+        except Exception as e:  # noqa: BLE001 - the watch expires anyway
+            click.echo(f"Warning: couldn't end the watch: {e}", err=True)
+
+    result["run"] = run
+    watch_end = timeutil.from_db(watched.get("until"))
+    if watch_end is not None and watch_end < until:
+        result.setdefault(
+            "note",
+            f"the run outlasted the watch (it ended {watched['until']}): the "
+            "board was read about every "
+            f"{sampling.sample_interval_seconds:g} s after that",
+        )
+    if json_out:
+        click.echo(json.dumps(result, indent=2))
+    else:
+        if watched.get("note"):
+            click.echo(f"Note:      {watched['note']}")
+        _print_power_window(result)
+        if "exit_status" in run:
+            click.echo(f"Command:   exit status {run['exit_status']}")
+        if run.get("interrupted"):
+            click.echo("Run:       interrupted (Ctrl-C)")
+    if exit_status:
+        sys.exit(exit_status)
 
 
 @main.command("power-all")

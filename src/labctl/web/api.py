@@ -270,6 +270,107 @@ def get_power_reading(name: str):
         return error(code, str(e), status)
 
 
+def _power_error(name: str, code: str, message: str, status: int):
+    """A power route's error, in the REST API's convention: ``error`` is
+    the message, and ``code`` the code MCP and the CLI give as ``error``."""
+    return jsonify({"error": message, "code": code, "sbc_name": name}), status
+
+
+@api_bp.route("/sbcs/<name>/power/samples", methods=["GET"])
+def get_power_samples(name: str):
+    """An SBC's power over a window, from the stored readings (#94).
+
+    Query: ``since`` (required), ``until`` (default now): labctl's clock,
+    ISO-8601, UTC without an offset; ``include_samples`` (true/1),
+    ``max_samples`` (1-2000, default 200). The same fields as MCP
+    power_samples. Read-only: never claim-gated, records no activity.
+    Errors carry a ``code``: sbc_not_found (404), no_power_plug and
+    invalid_window (400), not_metering (409), no_poller (503),
+    internal_error (500).
+    """
+    from labctl.power.metering import error_code
+    from labctl.power.samples import sbc_window
+
+    sbc = g.manager.get_sbc_by_name(name)
+    if not sbc:
+        return _power_error(name, "sbc_not_found", f"SBC '{name}' not found", 404)
+    include = request.args.get("include_samples", "").lower() in ("1", "true", "yes")
+    try:
+        max_samples = int(request.args.get("max_samples", 200))
+    except ValueError:
+        return _power_error(
+            name, "invalid_window", "max_samples must be a whole number", 400
+        )
+    if not 1 <= max_samples <= 2000:
+        return _power_error(
+            name, "invalid_window", "max_samples must be from 1 to 2000", 400
+        )
+    try:
+        return jsonify(
+            sbc_window(
+                g.manager,
+                sbc,
+                request.args.get("since"),
+                request.args.get("until"),
+                sample_interval_seconds=(
+                    g.config.power_sampling.sample_interval_seconds
+                ),
+                include_samples=include,
+                max_samples=max_samples,
+            )
+        )
+    except Exception as e:  # always JSON, by its code
+        code, status = error_code(e)
+        return _power_error(name, code, str(e), status)
+
+
+@api_bp.route("/sbcs/<name>/power/watch", methods=["POST"])
+def watch_power(name: str):
+    """Sample an SBC's power at the watch rate (about 3 Hz) for a while
+    (#94). Body: ``{"minutes": N}`` (default 10, at most
+    power_sampling.max_watch_minutes; 0 stops the caller's own watches).
+    The same fields as MCP power_watch. Recorded in the activity stream;
+    not claim-gated (it changes nothing on the board). Errors carry a
+    ``code``: sbc_not_found (404), no_power_plug and invalid_window (400),
+    internal_error (500).
+    """
+    from labctl.power.metering import error_code
+    from labctl.power.samples import sbc_watch
+
+    sbc = g.manager.get_sbc_by_name(name)
+    if not sbc:
+        return _power_error(name, "sbc_not_found", f"SBC '{name}' not found", 404)
+    minutes = _json_body().get("minutes", 10)
+    sampling = g.config.power_sampling
+    try:
+        return jsonify(
+            sbc_watch(
+                g.manager,
+                sbc,
+                minutes,
+                max_minutes=sampling.max_watch_minutes,
+                watch_hz=sampling.watch_hz,
+            )
+        )
+    except Exception as e:  # always JSON, by its code
+        code, status = error_code(e)
+        return _power_error(name, code, str(e), status)
+
+
+@api_bp.route("/power/latest", methods=["GET"])
+def get_power_latest():
+    """Every plugged board's latest stored reading (#94 part 3): what the
+    dashboard's watts show. Reads only the database, never a plug."""
+    from labctl.power.samples import latest_power
+
+    return jsonify(
+        latest_power(
+            g.manager,
+            sample_interval_seconds=g.config.power_sampling.sample_interval_seconds,
+        )
+    )
+
+
 @api_bp.route("/sbcs/<name>/power", methods=["POST"])
 def control_power(name: str):
     """Control power for SBC."""

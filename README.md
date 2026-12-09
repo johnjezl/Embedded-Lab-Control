@@ -380,6 +380,9 @@ check on its own with `sudo ./scripts/check-sdwire-sudo.sh labctl $USER`.
 | `labctl power cycle <sbc> [--delay N] [--dry-run]` | Off, wait, set pre_power relays, on. The delay is 0–86400 s (negative is an error); the default and minimum are the SBC's `--cycle-delay`, otherwise 3 s, or a larger one of a board sharing its plug outlet (smaller values are raised to it, with a warning naming that board). |
 | `labctl power status <sbc>` | Check power state |
 | `labctl power read <sbc> [--json]` | Watts, volts and amps at the board's plug outlet now (needs a metering plug: a Kasa HS300 outlet, KP115, EP25; see below) |
+| `labctl power samples <sbc> --since T [--until T] [--samples] [--json]` | Energy, mean/min/max watts and coverage over a window, from the stored readings. `T` is ISO-8601 (UTC without an offset) or a time ago: `90s`, `10m`, `2h`, `1d` |
+| `labctl power watch <sbc> [--minutes N] [--stop]` | Read the board's outlet about 3 times a second for N minutes (default 10); `--stop` ends your own watches |
+| `labctl power measure <sbc> (--seconds N \| -- <command>)` | Watch the board, run for N seconds or run a command on this host, then print the window's energy; the command's exit status is passed on |
 | `labctl power-all on/off` | Control all SBCs (claimed boards are skipped) |
 
 **Power readings** (`labctl power read`, MCP `power_read`, `GET
@@ -393,14 +396,31 @@ plugs, and Tasmota and Shelly plugs, return a `not_metering` error. Each
 result carries `server_time`, labctl's clock: to time a workload, read it
 just before and just after rather than using another machine's clock.
 
-**Power over a window** (MCP `power_samples`): the monitor daemon samples
-every metering outlet about every 5 s and keeps the readings for 7 days
-(`power_sampling` in the config). `power_watch` raises one board's outlet
-to about 3 readings a second for a while; `power_samples(sbc, since,
-until)` then returns the energy in joules, mean/min/max watts and how
-much of the window the readings cover (MCP_SERVER.md, "Power over a
-window"). `labctl monitor --no-power-sampling` runs the daemon without
-the poller.
+**Power over a window** (`labctl power samples`, MCP `power_samples`,
+`GET /sbcs/<name>/power/samples`): the monitor daemon samples every
+metering outlet about every 5 s and keeps the readings for 7 days
+(`power_sampling` in the config). A watch (`labctl power watch`, MCP
+`power_watch`, `POST /sbcs/<name>/power/watch`) raises one board's outlet
+to about 3 readings a second for a while; the window query then returns
+the energy in joules, mean/min/max watts and how much of the window the
+readings cover (MCP_SERVER.md, "Power over a window"). `labctl power
+measure` does the whole sequence for a timed run or a command:
+
+```bash
+labctl power measure jetson-nano-1 -- ssh jetson ./bench.sh
+```
+
+The dashboard shows each board's latest watts (refreshed every 5 s, from
+the stored readings, never by asking the plug; ● marks a watched board).
+`labctl monitor --no-power-sampling` runs the daemon without the poller.
+
+Accuracy: the HS300 reports milliwatts but is a consumer meter. It is
+steady to about 1% at 6 W; loads under a few watts are noisier, so prefer
+windows of 30 s or more, and subtract an idle baseline measured in the
+same session. Use `watts`, not volts × amps (the supply's power factor
+makes them differ). Expect a ratio to on-board sensors such as
+`tegrastats`, not a match: the wall includes the supply's loss and
+anything else on the outlet.
 
 ### Relays, Bindings and Recovery
 
@@ -661,6 +681,9 @@ Key activity and claims endpoints:
 | `/sbcs/<name>/power` | GET | Get power state |
 | `/sbcs/<name>/power` | POST | Control power (see below) |
 | `/sbcs/<name>/power/reading` | GET | Power reading at the plug outlet (as MCP `power_read`; `code`: `sbc_not_found` 404, `no_power_plug` 400, `not_metering` 409, `read_failed` 502, `missing_extra` and `internal_error` 500) |
+| `/sbcs/<name>/power/samples` | GET | Power over a window from the stored readings (as MCP `power_samples`). Query: `since` (required), `until`, `include_samples`, `max_samples`; `code`: `sbc_not_found` 404, `no_power_plug` and `invalid_window` 400, `not_metering` 409, `no_poller` 503 |
+| `/sbcs/<name>/power/watch` | POST | Read the outlet about 3 times a second for a while (as MCP `power_watch`). Body: `{"minutes": N}` (default 10; 0 stops your own watches) |
+| `/power/latest` | GET | Every plugged board's latest stored reading (`watts` is null without one in the last three baseline intervals); reads the database only |
 | `/sbcs/<name>/ports` | POST | Assign a serial port |
 | `/sbcs/<name>/console/info` | GET | Console connection info (TCP port, baud rate, and the proxy *settings* from config: `port_base`, write policy, client limit; not a running proxy's port) |
 | `/sbcs/<name>/history` | GET | Status history |

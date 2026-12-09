@@ -415,6 +415,11 @@ for 7 days (`retention_days`). To measure a workload:
    again just after it.
 3. `power_samples(sbc_name, since=<first>, until=<second>)`.
 
+The CLI and REST API give the same results: `labctl power samples` /
+`GET /api/sbcs/<name>/power/samples`, `labctl power watch` / `POST
+/api/sbcs/<name>/power/watch`. On the lab host, `labctl power measure
+<sbc> -- <command>` runs all three steps around a command.
+
 `energy_joules` is the energy over the covered part of the window, with
 power taken as changing linearly between readings; `mean_watts` is that
 energy over the covered time. Two readings no more than three baseline

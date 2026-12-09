@@ -1138,3 +1138,274 @@ class TestPowerReadingEndpoint:
         assert response.status_code == 409
         assert data["code"] == "not_metering"
         assert "zigbee" in data["error"]
+
+
+def _store_readings(manager, name, offsets, watts=6.0):
+    """Readings of ``name`` at ``offsets`` seconds from now."""
+    from datetime import timedelta
+
+    from labctl.core import timeutil
+    from labctl.power.base import PowerReading
+    from labctl.power.samples import insert_samples
+
+    sbc_id = manager.get_sbc_by_name(name).id
+    now = timeutil.now()
+    insert_samples(
+        manager.db,
+        [
+            (sbc_id, PowerReading(watts, 120.0, 0.05, now + timedelta(seconds=s)))
+            for s in offsets
+        ],
+    )
+
+
+def _hour_ago():
+    from datetime import timedelta
+
+    from labctl.core import timeutil
+
+    return timeutil.iso(timeutil.now() - timedelta(hours=1))
+
+
+def _heartbeat(manager, boards=None):
+    from labctl.core import timeutil
+    from labctl.power.samples import write_heartbeat
+
+    write_heartbeat(manager.db, timeutil.now(), {"boards": boards or {}})
+
+
+@pytest.fixture
+def plugged_sbc(manager, sample_sbc):
+    manager.assign_power_plug(
+        sample_sbc.id, plug_type=PlugType.KASA, address="192.168.4.140", plug_index=3
+    )
+    return manager.get_sbc_by_name(sample_sbc.name)
+
+
+class TestPowerSamplingEndpoints:
+    """GET /api/sbcs/<name>/power/samples, POST .../power/watch and GET
+    /api/power/latest (#94 part 3). None of them reads a plug."""
+
+    @pytest.fixture(autouse=True)
+    def no_plug_reads(self):
+        with patch(
+            "labctl.power.base.PowerController.from_plug",
+            side_effect=AssertionError("a plug was read"),
+        ):
+            yield
+
+    def test_samples(self, client, manager, plugged_sbc):
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        _store_readings(manager, "test-pi", range(-12, 3))
+        _heartbeat(manager)
+        since = timeutil.iso(timeutil.now() - timedelta(seconds=10))
+
+        response = client.get(
+            "/api/sbcs/test-pi/power/samples",
+            query_string={"since": since, "include_samples": "true", "max_samples": 4},
+        )
+        data = json.loads(response.data)
+
+        assert response.status_code == 200, data
+        assert data["energy_joules"] == pytest.approx(60.0, abs=0.2)
+        assert data["coverage"] == 1.0
+        assert len(data["samples"]) <= 4
+        assert data["server_time"].endswith("Z")
+
+    @pytest.mark.parametrize(
+        "name,query,status,code",
+        [
+            ("nope", {"since": "2026-12-01T00:00:00Z"}, 404, "sbc_not_found"),
+            ("test-pi", {}, 400, "invalid_window"),
+            ("test-pi", {"since": "never"}, 400, "invalid_window"),
+            ("test-pi", {"since": "1h", "max_samples": "x"}, 400, "invalid_window"),
+            ("test-pi", {"since": "1h", "max_samples": "0"}, 400, "invalid_window"),
+        ],
+    )
+    def test_samples_errors(
+        self, client, manager, plugged_sbc, name, query, status, code
+    ):
+        response = client.get(f"/api/sbcs/{name}/power/samples", query_string=query)
+        data = json.loads(response.data)
+
+        assert response.status_code == status
+        assert data["code"] == code
+        assert data["sbc_name"] == name
+        assert isinstance(data["error"], str)  # the REST convention: the message
+
+    def test_samples_without_a_poller(self, client, manager, plugged_sbc):
+        response = client.get(
+            "/api/sbcs/test-pi/power/samples",
+            query_string={"since": _hour_ago()},
+        )
+
+        assert response.status_code == 503
+        assert json.loads(response.data)["code"] == "no_poller"
+
+    def test_samples_no_plug(self, client, sample_sbc):
+        response = client.get(
+            "/api/sbcs/test-pi/power/samples",
+            query_string={"since": _hour_ago()},
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data)["code"] == "no_power_plug"
+
+    def test_watch_and_stop(self, client, manager, plugged_sbc):
+        from labctl.power.samples import watch_ends
+
+        _heartbeat(manager)
+
+        response = client.post("/api/sbcs/test-pi/power/watch", json={"minutes": 5})
+        data = json.loads(response.data)
+
+        assert response.status_code == 200, data
+        assert data["watching"] is True and data["watch_hz"] == 3.0
+        assert "warning" not in data
+        assert watch_ends(manager.db, plugged_sbc.id) is not None
+        row = manager.db.execute_one(
+            "SELECT actor FROM audit_log WHERE action = 'power_watch'"
+        )
+        assert row["actor"].startswith("api:")
+
+        response = client.post("/api/sbcs/test-pi/power/watch", json={"minutes": 0})
+        data = json.loads(response.data)
+
+        assert data["watching"] is False and data["stopped"] == 1
+        assert watch_ends(manager.db, plugged_sbc.id) is None
+
+    def test_watch_defaults_to_ten_minutes(self, client, manager, plugged_sbc):
+        from labctl.core import timeutil
+
+        response = client.post("/api/sbcs/test-pi/power/watch")
+        data = json.loads(response.data)
+
+        left = timeutil.from_db(data["until"]) - timeutil.now()
+        assert 9 * 60 < left.total_seconds() <= 10 * 60
+        assert "no power poller running" in data["warning"]
+
+    @pytest.mark.parametrize("minutes", [-1, "ten", True, None])
+    def test_watch_rejects_bad_minutes(self, client, plugged_sbc, minutes):
+        response = client.post(
+            "/api/sbcs/test-pi/power/watch", json={"minutes": minutes}
+        )
+
+        assert response.status_code == 400
+        assert json.loads(response.data)["code"] == "invalid_window"
+
+    def test_watch_unknown_board(self, client):
+        response = client.post("/api/sbcs/nope/power/watch", json={"minutes": 1})
+
+        assert response.status_code == 404
+        assert json.loads(response.data)["code"] == "sbc_not_found"
+
+    def test_latest(self, client, manager, plugged_sbc):
+        manager.create_sbc(name="bare")
+        _store_readings(manager, "test-pi", [-1], watts=4.25)
+        _heartbeat(manager, {"test-pi": {"state": "sampling"}})
+
+        data = json.loads(client.get("/api/power/latest").data)
+
+        assert data["poller"]["running"] is True
+        assert list(data["boards"]) == ["test-pi"]
+        assert data["boards"]["test-pi"]["watts"] == 4.25
+
+
+class TestDashboardWatts:
+    """The dashboard's watts, from the stored readings (#94 part 3)."""
+
+    @pytest.fixture(autouse=True)
+    def plug_state(self):
+        # The dashboard still asks the plug for on/off (as before); the
+        # watts must come from the database.
+        controller = MagicMock()
+        controller.get_state.return_value = PowerState.ON
+        with patch("labctl.web.views.PowerController") as cls:
+            cls.from_plug.return_value = controller
+            yield
+
+    def test_dashboard_shows_watts(self, client, manager, plugged_sbc):
+        _store_readings(manager, "test-pi", [-1], watts=6.5)
+        _heartbeat(manager)
+
+        html = client.get("/").data.decode()
+
+        assert 'data-power-watts="test-pi"' in html
+        assert "6.50 W" in html
+        assert "startPowerRefresh(" in html
+
+    def test_detail_page_shows_watts(self, client, manager, plugged_sbc):
+        _store_readings(manager, "test-pi", [-1], watts=6.5)
+        _heartbeat(manager)
+
+        html = client.get("/sbc/test-pi").data.decode()
+
+        assert "6.50 W" in html
+
+    def test_refresh_json(self, client, manager, plugged_sbc):
+        from labctl.power.samples import add_watch
+
+        _store_readings(manager, "test-pi", [-1], watts=6.5)
+        add_watch(manager.db, plugged_sbc.id, 5, "test")
+        _heartbeat(manager)
+
+        data = json.loads(client.get("/power/latest.json").data)
+
+        label = data["boards"]["test-pi"]
+        assert label["text"] == "6.50 W"
+        assert label["watched"] is True
+        assert "watched" in label["title"]
+
+    def test_no_poller(self, client, manager, plugged_sbc):
+        data = json.loads(client.get("/power/latest.json").data)
+
+        label = data["boards"]["test-pi"]
+        assert label["text"] == "– W"
+        assert "No power poller running" in label["title"]
+
+    def test_a_broken_database_read_still_renders(self, client, plugged_sbc):
+        with patch(
+            "labctl.power.samples.latest_power", side_effect=RuntimeError("boom")
+        ):
+            response = client.get("/")
+
+        assert response.status_code == 200
+        assert b"test-pi" in response.data
+
+
+class TestPowerLabel:
+    """power_label: the dashboard's watts text and tooltip."""
+
+    def label(self, poller_running=True, **entry):
+        from labctl.web.views import power_label
+
+        return power_label(entry, poller_running)
+
+    def test_fresh_reading(self):
+        got = self.label(watts=3.254, age_seconds=1.2, state="sampling")
+        assert got == {
+            "text": "3.25 W",
+            "title": "At the wall, 1.2 s ago",
+            "watched": False,
+        }
+
+    def test_watched(self):
+        got = self.label(watts=3.0, age_seconds=0.3, watched=True)
+        assert got["watched"] is True and "watched" in got["title"]
+
+    def test_not_metering_shows_nothing(self):
+        assert self.label(state="not_metering")["text"] == ""
+
+    def test_stale_reading(self):
+        got = self.label(measured_at="x", age_seconds=42.0, state="error")
+        assert got == {"text": "– W", "title": "No reading for 42 s (poller: error)"}
+
+    def test_no_reading_yet(self):
+        assert self.label(state="sampling")["title"] == "No reading yet"
+
+    def test_no_poller(self):
+        got = self.label(poller_running=False, measured_at="x", age_seconds=99)
+        assert "No power poller running" in got["title"]

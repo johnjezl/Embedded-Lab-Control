@@ -3,12 +3,13 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: power readings (#94, D017), part 2 of 3. Custody
+- **Sub-task**: power readings (#94, D017), part 3 of 3. Custody
   Phase 1 (#85) merged; custody Phase 2 (#86) is paused until #94 is done
-- **Status**: `main` has everything merged through PR #102 (#94 part 1),
-  deployed 2026-12-08 with custody Phase 1 (schema v16); 0.3.0
-  published. #94 part 2 (schema v17) is in a PR from
-  `feat/power-samples-94`. See `docs/IMPLEMENTATION.md`.
+- **Status**: `main` has everything merged through PR #107 (#94 part 2,
+  schema v17), deployed 2026-12-08 and checked live (`power_watch` +
+  `power_samples` over a pi-5-2 boot: 211 J, 99.8% coverage); 0.3.0
+  published. #94 part 3 is in a PR from `feat/power-cli-94`. See
+  `docs/IMPLEMENTATION.md`.
 - **Open follow-ups**: #19 (remaining by-path root operations in the
   install/update scripts), #38 (BoardPower refactor: one board-level
   power operation with a structured result, and a lab-wide per-outlet
@@ -17,7 +18,21 @@
 ## Last Session
 
 - **Date**: 2026-12-08
-- **Branch**: `feat/power-samples-94` (#94 part 2), PR open
+- **Branch**: `feat/power-cli-94` (#94 part 3), PR open
+- **Completed**:
+  - #94 part 2 deployed and checked live through MCP
+  - #94 part 3: `labctl power samples` / `watch` / `measure`, REST
+    samples / watch / latest, dashboard and board-page watts from the
+    stored readings (`latest_power`), README accuracy notes, D017.13
+- **Next**: review and merge part 3; deploy; close #94 and resume
+  custody Phase 2 (#86). Watched outlets get ~2.4 readings/s against the
+  2.9 the poller reports (baseline reads take the watched outlet's slot);
+  worth a follow-up issue
+
+## Previous Session (#94 part 2)
+
+- **Date**: 2026-12-08
+- **Branch**: `feat/power-samples-94` (#94 part 2), PR #107 merged
 - **Completed**:
   - #94 part 2: the monitor daemon's power poller (`labctl.power.poller`),
     stored samples and window summaries (`labctl.power.samples`, schema

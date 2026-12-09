@@ -19,6 +19,15 @@ agents.
 
 ### Added
 
+- Power over a window, part 3 (#94): `labctl power samples <sbc> --since
+  10m` (ISO times or a time ago), `labctl power watch <sbc> [--minutes N]
+  [--stop]`, and `labctl power measure <sbc> (--seconds N | -- <command>)`,
+  which watches the board, runs, and prints the window's energy, passing
+  on the command's exit status. REST `GET /api/sbcs/<name>/power/samples`,
+  `POST /api/sbcs/<name>/power/watch` and `GET /api/power/latest`. The
+  dashboard and board pages show each board's latest watts, refreshed
+  every 5 s from the stored readings (never by asking the plug). README
+  accuracy notes for wall readings.
 - Power over a window, part 2 (#94): the monitor daemon runs a power
   poller that reads every metering plug outlet about every 5 s over one
   open session per strip and keeps the readings for 7 days (schema v17).

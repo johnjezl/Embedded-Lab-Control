@@ -69,6 +69,8 @@
                 <div class="power-status">
                     <span class="power-indicator power-{{ power.value if power else 'unknown' }}"></span>
                     <span>{{ power.value.upper() if power else 'UNKNOWN' }}</span>
+                    {% set pl = power_labels.get(sbc.name) %}
+                    <span class="power-watts{% if pl and pl.watched %} power-watched{% endif %}" data-power-watts="{{ sbc.name }}" title="{{ pl.title if pl else '' }}">{{ pl.text if pl else '' }}</span>
                 </div>
                 <div class="power-actions">
                     <form action="{{ url_for('views.sbc_power_action', name=sbc.name, action='on') }}" method="post" class="inline-form">
@@ -99,4 +101,8 @@
     <p>Use <code>labctl add &lt;name&gt;</code> to add an SBC.</p>
 </div>
 {% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>startPowerRefresh("{{ url_for('views.power_latest') }}", {{ power_refresh_seconds }});</script>
 {% endblock %}
