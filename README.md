@@ -1,12 +1,13 @@
 # Embedded Lab Control (labctl)
 
-Centralized management system for embedded development lab resources. Provides deterministic USB serial access, power control, SD card multiplexing, relay-driven board straps, and resource tracking for multiple single-board computers (SBCs), with a web UI, REST API, and MCP server for AI agents.
+Centralized management system for embedded development lab resources. Provides deterministic USB serial access, power control and measurement, SD card multiplexing, relay-driven board straps, and resource tracking for multiple single-board computers (SBCs), with a web UI, REST API, and MCP server for AI agents.
 
 ## Features
 
 - **Deterministic USB Serial Naming** - udev rules create stable `/dev/lab/<sbc>` symlinks
 - **Remote Serial Console** - TCP access via ser2net with multi-client support
 - **Smart Plug Power Control** - Supports Tasmota, Kasa, and Shelly devices
+- **Power Measurement** - Watts at the wall from metering plug outlets (Kasa HS300, KP115, EP25): the monitor daemon keeps the readings, and you get a board's energy over any window, a ~3 Hz watch for benchmarks, and `labctl power measure` to time a run or a command ([details](#power-control))
 - **SD Card Multiplexing** - SDWire control: switch the card between host and board, flash images, and list, read, copy or delete files on its partitions without touching the card
 - **USB Relay Actuators** - Drive board straps and buttons (recovery mode, boot select, reset) through LCUS-1 relays bound per board; `pre_power` straps are driven to their desired state before every power-on
 - **Boot Testing** - Optionally deploy a file to the SD card, then power-cycle N times, and count the boots that print an expected pattern
@@ -475,7 +476,7 @@ people do not silently bypass the shared session.
 | `labctl health-check` | Run all health checks |
 | `labctl health-check --type ping` | Ping check only |
 | `labctl health-check --sbc <name>` | Check single SBC |
-| `labctl monitor` | Run the monitoring daemon in the foreground (`-i` interval, `--no-alerts`) |
+| `labctl monitor` | Run the monitoring daemon in the foreground (`-i` interval, `--no-alerts`); it also samples power from metering outlets (`--no-power-sampling` turns that off) |
 | `labctl services status` | Show the state of `labctl-monitor`, `labctl-mcp`, `labctl-web` and `ser2net` (exit 1 if any is not running) |
 
 ### User Management
@@ -558,6 +559,16 @@ log_level: WARNING
 # a transaction will wait for an exclusive lock before giving up.
 database:
   timeout_seconds: 10.0
+
+# Power measurement: the monitor daemon reads every metering plug outlet
+# and keeps the samples (see Power Control)
+power_sampling:
+  enabled: true
+  sample_interval_seconds: 5.0   # each metering outlet, always
+  watch_hz: 3.0                  # a watched outlet (power watch / measure)
+  strip_queries_per_second: 4.0  # one strip's budget, all outlets together
+  retention_days: 7              # samples kept; 0 keeps all of them
+  max_watch_minutes: 120
 ```
 
 > **Note on backups:** WAL mode creates `-wal` and `-shm` sidecar files
@@ -576,7 +587,8 @@ labctl web --port 5000
 Access at `http://localhost:5000`
 
 Features:
-- Dashboard with SBC status overview
+- Dashboard with SBC status overview, including each board's latest
+  watts at the wall (from the stored readings, refreshed every 5 s)
 - Power control buttons
 - Web-based serial console (xterm.js)
 - Live `/activity` page backed by Server-Sent Events
