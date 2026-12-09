@@ -395,9 +395,14 @@ def _stop_activity_broadcasters(monkeypatch):
     a run hundreds of them were polling dead test databases, using several
     cores and slowing every later test (a full run spent most of its CPU
     in them). Record each one started here, stop it and wait for it at
-    teardown.
+    teardown. Without the web extra (no Flask: importing labctl.web loads
+    the app) there is no web app to start one.
     """
-    from labctl.web.activity_broadcaster import ActivityBroadcaster
+    try:
+        from labctl.web.activity_broadcaster import ActivityBroadcaster
+    except ImportError:
+        yield
+        return
 
     started = []
     real_start = ActivityBroadcaster.start
