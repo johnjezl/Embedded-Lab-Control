@@ -252,15 +252,22 @@ def add_watch(
     return max(expires, watch_ends(db, sbc_id, start) or expires)
 
 
-def stop_watches(db: "Database", sbc_id: int, now: Optional[datetime] = None) -> int:
-    """End every running watch on a board now. Returns how many."""
+def stop_watches(
+    db: "Database",
+    sbc_id: int,
+    now: Optional[datetime] = None,
+    requested_by: Optional[str] = None,
+) -> int:
+    """End the running watches on a board now: those ``requested_by``
+    asked for, or every one when it is None. Returns how many."""
     at = timeutil.to_db(now or timeutil.now())
+    sql = "UPDATE power_watches SET expires_at = ? WHERE sbc_id = ? AND expires_at > ?"
+    params: tuple = (at, sbc_id, at)
+    if requested_by is not None:
+        sql += " AND requested_by IS ?"
+        params += (requested_by,)
     with db.connect() as conn:
-        return conn.execute(
-            "UPDATE power_watches SET expires_at = ?"
-            " WHERE sbc_id = ? AND expires_at > ?",
-            (at, sbc_id, at),
-        ).rowcount
+        return conn.execute(sql, params).rowcount
 
 
 def watch_ends(
@@ -323,16 +330,29 @@ def fetch_samples(
     ]
 
 
-def _max_gap(samples: list[Sample], interval: float) -> float:
+#: Readings inside a window needed before their own spacing is trusted.
+MIN_SPACED_READINGS = 5
+#: The longest reading spacing taken to be a sampling interval (above it,
+#: a spacing is an outage, not an interval).
+MAX_TRUSTED_INTERVAL = 60.0
+
+
+def _max_gap(
+    samples: list[Sample], start: datetime, end: datetime, interval: float
+) -> float:
     """The coverage gap limit for these readings: from the poller's
-    interval now, or from the readings' own spacing (their median), when
-    they were taken under an earlier, longer interval."""
-    spacing = sorted(
-        (b.measured_at - a.measured_at).total_seconds()
-        for a, b in zip(samples, samples[1:])
-    )
-    median = spacing[len(spacing) // 2] if spacing else 0.0
-    return max(max_gap_seconds(interval), max_gap_seconds(median))
+    interval now, or, when they were taken under an earlier, longer
+    interval, from their own spacing: the median spacing of the readings
+    inside the window (the edge readings outside it may be an outage
+    apart), with at least MIN_SPACED_READINGS of them, and at most
+    MAX_TRUSTED_INTERVAL."""
+    inside = [s.measured_at for s in samples if start <= s.measured_at <= end]
+    limit = max_gap_seconds(interval)
+    if len(inside) < MIN_SPACED_READINGS:
+        return limit
+    spacing = sorted((b - a).total_seconds() for a, b in zip(inside, inside[1:]))
+    median = min(spacing[len(spacing) // 2], MAX_TRUSTED_INTERVAL)
+    return max(limit, max_gap_seconds(median))
 
 
 def max_gap_seconds(sample_interval_seconds: float) -> float:
@@ -507,7 +527,7 @@ def sbc_window(
         "sample_interval_seconds", sample_interval_seconds
     )
     samples = fetch_samples(manager.db, sbc.id, start, end)
-    summary = summarize(samples, start, end, _max_gap(samples, interval))
+    summary = summarize(samples, start, end, _max_gap(samples, start, end, interval))
     board_state = status.get("status", {}).get("boards", {}).get(sbc.name)
     if summary["sample_count"] == 0 and summary["covered_seconds"] == 0:
         if not status["running"]:
@@ -545,7 +565,9 @@ def sbc_window(
     if clipped:
         result["until_clipped"] = True
     pending = (
-        _pending_seconds(samples, end, now, interval)
+        _pending_seconds(
+            samples, end, now, interval, _board_period(board_state, interval)
+        )
         if status["running"]
         and isinstance(board_state, dict)
         and board_state.get("state") == "sampling"
@@ -579,18 +601,32 @@ def sbc_window(
 
 
 def _pending_seconds(
-    samples: list[Sample], until: datetime, now: datetime, interval: float
+    samples: list[Sample],
+    until: datetime,
+    now: datetime,
+    interval: float,
+    period: float,
 ) -> float:
     """When the window has readings but none after ``until`` yet, and
     ``until`` is so recent that the next one may simply not have been
-    taken: how long to wait for it (whole seconds, at least 1). 0
-    otherwise."""
+    taken: how long to wait for it, the board's reading ``period`` after
+    its last (in tenths of a second, at least 0.5). 0 otherwise."""
     if not samples or samples[-1].measured_at > until:
         return 0
     if (now - until).total_seconds() >= max_gap_seconds(interval):
         return 0
-    due = samples[-1].measured_at + timedelta(seconds=interval) - now
-    return float(max(1, math.ceil(due.total_seconds())))
+    due = samples[-1].measured_at + timedelta(seconds=period) - now
+    return max(0.5, math.ceil(due.total_seconds() * 10) / 10)
+
+
+def _board_period(board_state: Any, fallback: float = 0.0) -> float:
+    """Seconds between the board's readings, from the rate the poller
+    reports for it (watched or not); ``fallback`` without one."""
+    if isinstance(board_state, dict):
+        rate = board_state.get("rate_hz")
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool) and rate > 0:
+            return 1.0 / rate
+    return fallback
 
 
 def _poller_config(status: dict[str, Any]) -> dict[str, float]:
@@ -635,8 +671,12 @@ def sbc_watch(
     now = timeutil.now()
     status = poller_status(manager.db, now)
     result: dict[str, Any] = {"sbc_name": sbc.name}
+    actor = requested_by or audit.current_actor()
     if minutes == 0:
-        stopped = stop_watches(manager.db, sbc.id, now)
+        # Only the caller's: another agent's watch may be timing its
+        # benchmark, and power_watch isn't claim-gated.
+        stopped = stop_watches(manager.db, sbc.id, now, requested_by=actor)
+        others = watch_ends(manager.db, sbc.id, now)
         audit.emit(
             manager.db,
             action="power_unwatch",
@@ -645,12 +685,16 @@ def sbc_watch(
             entity_name=sbc.name,
             details={"stopped": stopped},
         )
-        result.update(watching=False, stopped=stopped)
+        result.update(watching=others is not None, stopped=stopped)
+        if others is not None:
+            result["until"] = timeutil.iso(others)
+            result["note"] = (
+                "other callers' watches on this board keep running until "
+                f"{timeutil.iso(others)}"
+            )
     else:
         granted = min(float(minutes), float(max_minutes))
-        ends = add_watch(
-            manager.db, sbc.id, granted, requested_by or audit.current_actor(), now
-        )
+        ends = add_watch(manager.db, sbc.id, granted, actor, now)
         audit.emit(
             manager.db,
             action="power_watch",

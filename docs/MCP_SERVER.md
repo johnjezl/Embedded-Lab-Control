@@ -427,7 +427,8 @@ cut at now (`until_clipped`). Asked right after `until`, the window's end
 isn't covered yet when the next reading is still to come (up to 5 s
 unwatched, a fraction of a second watched): the result then has
 `readings_pending` and a `note` saying how long to wait before asking
-again.
+again. `power_watch(minutes=0)` ends only the caller's own watches;
+another caller's keep running (the result says until when).
 
 `poller` says whether the poller is running (its heartbeat, every 5 s)
 and how this board is being sampled (`state`: `sampling`, `not_metering`,

@@ -33,6 +33,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from labctl.core import timeutil
@@ -41,6 +42,7 @@ from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
 from labctl.power.base import MeteringNotSupportedError, PowerMeter, PowerReading
 from labctl.power.samples import (
     HEARTBEAT_SECONDS,
+    POLLER_STALE_SECONDS,
     claim_heartbeat,
     clear_heartbeat,
     insert_samples,
@@ -263,6 +265,10 @@ class DeviceWorker:
                 backoff = 1.0
             except asyncio.CancelledError:
                 raise
+            except _NothingToMeter:
+                self._set_all("not_metering", None)
+                await asyncio.sleep(RECHECK_SECONDS)
+                continue
             except Exception as e:  # noqa: BLE001 - reported, then retried
                 if isinstance(e, (MissingExtraError, BrokenExtraError)):
                     self._set_all("missing_extra", str(e))
@@ -433,6 +439,11 @@ class DeviceWorker:
             except MeteringNotSupportedError as e:
                 self.outlet_state[index] = ("not_metering", str(e))
                 self.scheduler.pause(index, time.monotonic() + RECHECK_SECONDS)
+                if all(
+                    self.outlet_state.get(i, ("",))[0] == "not_metering"
+                    for i in self.device.outlets
+                ):
+                    raise _NothingToMeter()
             except (MissingExtraError, BrokenExtraError, ImportError):
                 raise  # the device's library: run() reports it
             except (RuntimeError, _OutletFailed) as e:
@@ -459,6 +470,11 @@ class _OutletFailed(Exception):
     """One outlet's read failed; the session is fine."""
 
 
+class _NothingToMeter(Exception):
+    """No outlet of the device meters: close its session until the
+    recheck, rather than keep re-reading its sysinfo."""
+
+
 async def _timed(awaitable: Awaitable[Any]) -> Any:
     return await asyncio.wait_for(awaitable, QUERY_TIMEOUT)
 
@@ -473,6 +489,7 @@ class PowerPoller:
         self.watched: set[int] = set()
         self.refused_by: Optional[str] = None
         self._lost = False  # another poller took the heartbeat row
+        self._owned_at = timeutil.now()  # when this poller last held it
         self._dropped = 0  # readings dropped while the database refused them
         # Reads by read_power() block a thread each (timeout x retries):
         # their own pool, so the heartbeat and store steps always get one.
@@ -550,9 +567,11 @@ class PowerPoller:
         while not self._stop.is_set():
             self._started_at = timeutil.now()
             try:
+                at = timeutil.now()
                 if await asyncio.to_thread(
-                    claim_heartbeat, db, self._started_at, self.status()
+                    claim_heartbeat, db, self._started_at, self.status(), at
                 ):
+                    self._owned_at = at
                     self.refused_by = None
                     return True
                 other = await asyncio.to_thread(other_poller_running, db)
@@ -613,14 +632,21 @@ class PowerPoller:
                 beat, *(t for _, t in self._workers.values()), return_exceptions=True
             )
             self._workers.clear()
-            # Readings taken before another poller took over are still this
-            # poller's to store (the other one starts sampling only now).
+            if self._lost:
+                self._drop_after_takeover()
             await self._step("store", self._flush)
             if not self._lost:
                 await self._step(
                     "heartbeat", lambda: asyncio.to_thread(clear_heartbeat, db)
                 )
             logger.info("power poller stopped")
+
+    def _drop_after_takeover(self) -> None:
+        """The other poller could claim the row only once this one's
+        heartbeat was POLLER_STALE_SECONDS old: readings from before then
+        are this poller's to store; later ones the other may have taken."""
+        cutoff = self._owned_at + timedelta(seconds=POLLER_STALE_SECONDS)
+        self._buffer = [(i, r) for i, r in self._buffer if r.measured_at <= cutoff]
 
     async def _heartbeat_loop(self, done: asyncio.Event) -> None:
         while not done.is_set() and not self._stop.is_set() and not self._lost:
@@ -696,10 +722,13 @@ class PowerPoller:
         }
 
     async def _heartbeat(self) -> None:
+        at = timeutil.now()
         owned = await asyncio.to_thread(
-            claim_heartbeat, self.manager.db, self._started_at, self.status()
+            claim_heartbeat, self.manager.db, self._started_at, self.status(), at
         )
-        if not owned:
+        if owned:
+            self._owned_at = at
+        else:
             self._lost = True
 
     async def _prune(self) -> None:

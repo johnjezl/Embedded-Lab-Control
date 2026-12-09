@@ -4,6 +4,7 @@ the poller's storage and heartbeat."""
 
 import asyncio
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -25,8 +26,8 @@ from labctl.power.poller import (
 _real_sleep = asyncio.sleep
 
 
-def reading(watts=5.0):
-    return PowerReading(watts, 120.0, 0.04, timeutil.now(), True)
+def reading(watts=5.0, at=None):
+    return PowerReading(watts, 120.0, 0.04, at or timeutil.now(), True)
 
 
 class TestScheduler:
@@ -456,6 +457,32 @@ class TestGenericSession:
 
         assert names and all(n.startswith("reads") for n in names)
 
+    def test_a_device_with_no_meter_is_left_alone(self):
+        """#107 review: when no outlet meters, the session closes until the
+        recheck instead of re-reading the sysinfo every 10 s."""
+        from labctl.power import poller as poller_module
+
+        poller = fake_poller(interval=0.05)
+        worker = DeviceWorker(poller, device(1, 2))
+        refreshes = []
+
+        async def read(index):
+            raise MeteringNotSupportedError("no meter")
+
+        async def refresh():
+            refreshes.append(1)
+
+        async def session():
+            await worker._poll(read, refresh, lambda: not refreshes, 0.01)
+
+        worker._session = session
+        with patch.object(poller_module, "RECHECK_SECONDS", 30):
+            run_for(worker.run(), 0.3)
+
+        states = worker.board_states()
+        assert {s["state"] for s in states.values()} == {"not_metering"}
+        assert len(refreshes) == 1
+
     def test_a_failed_read_is_this_outlets_error(self):
         worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
 
@@ -805,6 +832,26 @@ class TestPowerPoller:
             ended = asyncio.run(main())
 
         assert finished and finished[0] <= ended
+
+    def test_readings_after_a_possible_takeover_are_dropped(self, manager):
+        """#107 review: the other poller may have sampled from
+        POLLER_STALE_SECONDS after this one's last owned heartbeat."""
+        from labctl.power.samples import POLLER_STALE_SECONDS
+
+        poller = PowerPoller(manager, PowerSamplingConfig())
+        outlet = Outlet(3, (manager.get_sbc_by_name("pi-a").id,), ("pi-a",))
+        owned = timeutil.now() - timedelta(seconds=60)
+        poller._owned_at = owned
+        poller.collect(outlet, reading(at=owned + timedelta(seconds=10)))
+        poller.collect(
+            outlet, reading(at=owned + timedelta(seconds=POLLER_STALE_SECONDS + 5))
+        )
+        poller._drop_after_takeover()
+        asyncio.run(poller._flush())
+
+        assert (
+            manager.db.execute_one("SELECT COUNT(*) AS n FROM power_samples")["n"] == 1
+        )
 
     def test_readings_taken_before_a_takeover_are_stored(self, manager):
         poller = PowerPoller(manager, PowerSamplingConfig())
