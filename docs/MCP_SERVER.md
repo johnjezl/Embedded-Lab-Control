@@ -481,7 +481,7 @@ the board.
 |------|------------|-------------|
 | `add_sbc` | `name`, `project`, `description`, `ssh_user` | Create a new SBC record |
 | `remove_sbc` | `name` | Delete an SBC and all its assignments |
-| `update_sbc` | `name`, `rename`, `project`, `description`, `ssh_user`, `status` | Edit SBC properties |
+| `update_sbc` | `name`, `rename`, `project`, `description`, `ssh_user`, `status`, `custody_ack_required` | Edit SBC properties. `custody_ack_required` (a boolean, default off) makes a claim after a release that said `functional: no` need `acknowledge_nonfunctional` ([below](#custody)); anything but a boolean is `invalid_custody_ack_required` |
 
 ### Resource Assignment
 
@@ -663,7 +663,7 @@ it has none. The result names the board it came from.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)) |
+| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)), and `acknowledge_nonfunctional` (default false), needed on a board with `custody_ack_required` whose last release said `functional: no` ([below](#custody)) |
 | `release_sbc` | `sbc_name`, `summary`, `functional_state`, `functional` (`yes`/`no`/`unknown`), `fingerprint` (all optional) | Release your claim (this session, or your user over authenticated HTTP), with a release statement for the next holder ([below](#custody)). The result adds `statement` and `observed` |
 | `record_change` | `sbc_name`, `category` (`software`, `boot`, `storage`, `firmware`, `config`, `hardware`, `other`), `description` (at most 1024 bytes as UTF-8), `revert_hint` (optional, at most 1024 bytes; blank means none) | Declare a change you made to a board you hold, for its later holders ([below](#custody)). Needs your own active claim on the board: this session, or your user from any session over authenticated HTTP (D013); a `custody_id` grants nothing and there is no operator override. Append-only, at most 100 per claim. The result is `{"status": "recorded", "sbc_name", "change"}`. The three texts are strings, recorded as given (text that looks like JSON included); a missing, null or non-string `category` or `description` is refused by the MCP SDK's argument validation, not with a labctl code. Refused, with nothing recorded: `invalid_category` (a category string not in the list; with `valid_categories`), `invalid_change` (blank or over-long text, or a lone surrogate; with `field`), `unknown_sbc`, `claim_not_found`, `not_claimant`, `too_many_changes` |
 | `renew_sbc_claim` | `sbc_name`, `duration_minutes` | Extend an active claim's deadline. A session claim is only heartbeated: `duration_minutes` is not applied (the result's `note` says so) |
@@ -921,6 +921,24 @@ and actions on it (or on hardware it shares) outside their claims.
   claim's `custody_id` when you hold the board (the CLI: this user's
   CLI claim; REST: the same claim session), else `cli:<user>` or
   `api:<user>`. They remember nothing between calls.
+- **Acknowledgement (opt-in per board).** On a board with
+  `custody_ack_required` (off by default; `update_sbc`, `labctl edit
+  --custody-ack-required`, the REST SBC update, the web edit form), a
+  claim is refused while the board's most recent release statement
+  says `functional: no`, unless it passes `acknowledge_nonfunctional:
+  true`. Only a statement clears it: a later release with `yes` or
+  `unknown` (a plain release is `unknown`); a claim that expired, lost
+  its session or was force-released neither triggers nor clears it.
+  Everyone acknowledges, the holder that released `no` included; a
+  call that finds you already holding the board is not refused. The
+  refusal is `{"error": "nonfunctional_unacknowledged", "message",
+  "sbc_name", "last_release": {claim_id, agent_name, custody_id,
+  released_at, functional_state}, "custody"}` (REST: 409), recorded as
+  `claim_refused` (reason `nonfunctional_unacknowledged`); nothing is
+  claimed. An acknowledged claim's result has
+  `acknowledged_nonfunctional: true` and its activity row records the
+  acknowledgement. With the setting off nothing changes and the flag is
+  ignored (D018).
 - **With claims disabled** (`claims.enabled: false`) `claim_sbc` makes
   no claim, so it sets no new baseline: `activity_since_your_release`
   stays true unless an older claim of yours is the baseline. Claims
