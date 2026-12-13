@@ -1,7 +1,7 @@
 """Custody phase 3 (#87, spec #84): the core parts of the dashboard's
 custody timeline.
 
-- get_custody with no identity (custody_id None): the board's history,
+- get_custody(board_history=True): no identity, the board's history,
   nobody's custody.
 - ``actions_by_period``: the full block's actions placed between and
   during the holders.
@@ -103,9 +103,19 @@ def _history(m, clock):
 
 
 class TestNoIdentity:
+    def test_none_without_board_history_is_refused(self, manager):
+        from labctl.core.models import InvalidCustodyIdError
+
+        with pytest.raises(InvalidCustodyIdError):
+            manager.get_custody("pi-1", None, full=True)
+
+    def test_board_history_takes_no_custody_id(self, manager):
+        with pytest.raises(TypeError):
+            manager.get_custody("pi-1", "me", full=True, board_history=True)
+
     def test_every_claim_is_a_holder(self, manager, clock):
         _history(manager, clock)
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert [h["agent_name"] for h in block["holders_since"]] == ["C", "B", "A"]
         assert block["baseline"] is None
         assert block["history_complete"] is False
@@ -115,7 +125,7 @@ class TestNoIdentity:
         """Each holder's own rows are under its claim (dropped as the
         holder's); every other row counts, whoever made it."""
         _history(manager, clock)
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert block["actions_since"] == [
             {"actor": "cli:bob", "counts": {"update_sbc": 1}},
             {
@@ -129,10 +139,12 @@ class TestNoIdentity:
         no claim on the board reports (the CLI's agreement)."""
         _history(manager, clock)
         since = timeutil.iso(timeutil.now() - timedelta(days=30))
-        nobody = manager.get_custody("pi-1", None, since=since, full=True)
+        nobody = manager.get_custody(
+            "pi-1", None, since=since, full=True, board_history=True
+        )
         stranger = manager.get_custody("pi-1", "stranger", since=since, full=True)
         assert nobody == stranger
-        horizon = manager.get_custody("pi-1", None, full=True)
+        horizon = manager.get_custody("pi-1", None, full=True, board_history=True)
         for key in ("holders_since", "actions_since", "last_fingerprint"):
             assert horizon[key] == nobody[key]
 
@@ -142,7 +154,7 @@ class TestNoIdentity:
         _history(manager, clock)
         as_a = manager.get_custody("pi-1", "a", full=True)
         assert [h["agent_name"] for h in as_a["holders_since"]] == ["C", "B"]
-        nobody = manager.get_custody("pi-1", None, full=True)
+        nobody = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert "A" in [h["agent_name"] for h in nobody["holders_since"]]
 
     def test_claim_without_custody_id_is_a_holder(self, manager, clock):
@@ -151,16 +163,16 @@ class TestNoIdentity:
         clock.advance(5)
         _release(manager, session=MCP_A)
         manager.db.execute("UPDATE claims SET custody_id = NULL")
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert [h["custody_id"] for h in block["holders_since"]] == [None]
-        compact = manager.get_custody("pi-1", None)
+        compact = manager.get_custody("pi-1", None, board_history=True)
         assert [h["custody_id"] for h in compact["holders_since"]] == [None]
 
     def test_warning_names_the_last_holder(self, manager, clock):
         _claim(manager, session=MCP_A, custody="a", agent="A")
         clock.advance(5)
         _release(manager, session=MCP_A, functional="no", functional_state="dead")
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert block["warning"] == "last holder A released it as not functional: dead"
         # With the holder's own identity it is "you".
         assert manager.get_custody("pi-1", "a", full=True)["warning"].startswith(
@@ -169,19 +181,21 @@ class TestNoIdentity:
 
     def test_compact_mode(self, manager, clock):
         _history(manager, clock)
-        compact = manager.get_custody("pi-1", None)
+        compact = manager.get_custody("pi-1", None, board_history=True)
         assert [h["agent_name"] for h in compact["holders_since"]] == ["C", "B", "A"]
         assert "actions_by_period" not in compact
 
     def test_since(self, manager, clock):
         _history(manager, clock)
         since = timeutil.now() - timedelta(seconds=135)  # after B ended
-        block = manager.get_custody("pi-1", None, since=since, full=True)
+        block = manager.get_custody(
+            "pi-1", None, since=since, full=True, board_history=True
+        )
         assert [h["agent_name"] for h in block["holders_since"]] == ["C"]
         assert block["baseline"] == timeutil.iso(since)
 
     def test_board_without_history(self, manager):
-        block = manager.get_custody("pi-2", None, full=True)
+        block = manager.get_custody("pi-2", None, full=True, board_history=True)
         assert block["holders_since"] == []
         assert block["actions_since"] == []
         assert block["actions_by_period"] == []
@@ -195,7 +209,7 @@ class TestNoIdentity:
 class TestActionsByPeriod:
     def test_periods_are_placed_newest_first(self, manager, clock):
         _history(manager, clock)
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         holders = {h["agent_name"]: h for h in block["holders_since"]}
         a, c = holders["A"], holders["C"]
         b = holders["B"]
@@ -228,8 +242,11 @@ class TestActionsByPeriod:
 
     def test_sums_equal_actions_since(self, manager, clock):
         _history(manager, clock)
-        for custody in (None, "a", "b", "stranger"):
-            block = manager.get_custody("pi-1", custody, full=True)
+        blocks = [manager.get_custody("pi-1", None, full=True, board_history=True)]
+        blocks += [
+            manager.get_custody("pi-1", c, full=True) for c in ("a", "b", "stranger")
+        ]
+        for block in blocks:
             assert _period_totals(block) == _totals(block["actions_since"])
 
     def test_with_a_baseline_the_first_gap_starts_there(self, manager, clock):
@@ -247,7 +264,7 @@ class TestActionsByPeriod:
         _claim(manager, session=MCP_B, custody="b", agent="B")
         clock.advance(5)
         _act(manager, "pi-1", "cli:eve", "power_on")
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         [holder] = block["holders_since"]
         assert block["actions_by_period"] == [
             {
@@ -262,7 +279,7 @@ class TestActionsByPeriod:
         _claim(manager, session=MCP_B, custody="b", agent="B")
         clock.advance(5)
         _act(manager, "pi-1", MCP_B, "power_on")
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         assert block["actions_since"] == []
         assert block["actions_by_period"] == []
 
@@ -274,7 +291,7 @@ class TestActionsByPeriod:
             manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.9", 1)
         clock.advance(5)
         _cycle(manager, "pi-2", "cli:eve")
-        block = manager.get_custody("pi-1", None, full=True)
+        block = manager.get_custody("pi-1", None, full=True, board_history=True)
         cycles = [
             e
             for p in block["actions_by_period"]
@@ -311,7 +328,7 @@ class TestCustodyStatus:
         return m.custody_status()[sbc]
 
     def _same_warning_as_custody(self, m, sbc="pi-1"):
-        block = m.get_custody(sbc, None, full=True)
+        block = m.get_custody(sbc, None, full=True, board_history=True)
         assert self._status(m, sbc).warning == block.get("warning")
 
     def test_no_history(self, manager):
@@ -429,6 +446,31 @@ class TestCustodyStatus:
         manager.update_sbc(sbc.id, custody_ack_required=False)
         status = self._status(manager)
         assert status.ack_pending is False and status.kind == "no_statement"
+
+    def test_ends_stored_to_the_second(self, manager, clock):
+        """Claims ended before v16 (times without a fraction)."""
+        _claim(manager, session=MCP_A, agent="A")
+        clock.advance(5)
+        _release(manager, session=MCP_A, functional="no")
+        clock.advance(5)
+        _claim(manager, session=MCP_B, agent="B", seconds=60)
+        clock.advance(300)  # B is past its deadline, unswept
+        manager.db.execute(
+            "UPDATE claims SET acquired_at = substr(acquired_at, 1, 19),"
+            " expires_at = substr(expires_at, 1, 19),"
+            " released_at = substr(released_at, 1, 19)"
+        )
+        rows = manager.db.execute("SELECT expires_at, released_at FROM claims")
+        assert all("." not in str(v) for r in rows for v in r if v)
+        status = self._status(manager)
+        assert status.kind == "no_statement"
+        assert "B ended without a statement (expired)" in status.warning
+        self._same_warning_as_custody(manager)
+        # B's end gone: A's release, to the second, is the last ended.
+        manager.db.execute("DELETE FROM claims WHERE agent_name = 'B'")
+        status = self._status(manager)
+        assert status.kind == "not_functional"
+        self._same_warning_as_custody(manager)
 
     def test_warning_text_is_the_one_definition(self, manager, clock):
         """The badge's text is warning_text's, with no caller identity:

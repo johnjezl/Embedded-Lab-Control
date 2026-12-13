@@ -14,10 +14,10 @@
     {% for sbc in sbcs %}
     <div class="sbc-card">
         <div class="sbc-header">
-            <h2><a href="{{ url_for('views.sbc_detail', name=sbc.name) }}">{{ sbc.name }}</a></h2>
+            <h2 class="board-name"><a href="{{ url_for('views.sbc_detail', name=sbc.name) }}" title="{{ sbc.name }}">{{ sbc.name }}</a></h2>
             <div class="badge-row">
-                {{ custody_ui.badges(custody_status.get(sbc.name), url_for('views.sbc_detail', name=sbc.name) ~ '#custody') }}
                 <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
+                {{ custody_ui.badges(custody_status.get(sbc.name), url_for('views.sbc_detail', name=sbc.name) ~ '#custody') }}
             </div>
         </div>
 

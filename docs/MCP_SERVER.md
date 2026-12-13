@@ -913,7 +913,11 @@ and actions on it (or on hardware it shares) outside their claims.
   true: actions by others while it held the board) and the gaps around
   them; `to` null is now, and a `from` null is the start of the record
   (the retention horizon, without a baseline). Summed over the periods,
-  the counts are `actions_since`'s. Without a
+  the counts are `actions_since`'s. The web dashboard's custody card
+  (#87) shows the same full block for nobody's custody
+  (`ResourceManager.get_custody(..., board_history=True)`: every claim in
+  the window a holder, since the retention horizon), which equals this
+  record for a `custody_id` with no claim on the board. Without a
   `custody_id` (or with a blank one) it reports by the rule above
   (steps 1, 3 and 4; a refused claim, or a claim on another board,
   changes nothing remembered). An

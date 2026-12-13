@@ -10,8 +10,10 @@ attributes), not substring-matched.
 """
 
 import json
+import re
 from datetime import timedelta
 from html.parser import HTMLParser
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -24,6 +26,7 @@ from labctl.core.custody import CUSTODY_RECORDED_ONLY, short_custody_id
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import PlugType, ReleaseStatement
 from labctl.web.app import create_app
+from labctl.web.views import CUSTODY_MAX_ACTORS, CUSTODY_MAX_HOLDERS, observed_parts
 from tests.integration.test_custody_surfaces import _write_config
 from tests.integration.test_web_claim_enforcement import _login, _make
 
@@ -114,6 +117,11 @@ def _holders(node):
             "ended_at": h.attrs["data-ended-at"] or None,
             "ended": h.attrs["data-ended"],
             "functional": h.attrs["data-functional"] or None,
+            "observed": (
+                json.loads(h.attrs["data-observed"])
+                if "data-observed" in h.attrs
+                else "absent"
+            ),
             "changes": [
                 {
                     "category": c.attrs["data-category"],
@@ -163,6 +171,7 @@ def _block_holders(block):
             "ended_at": h["ended_at"],
             "ended": h["ended"],
             "functional": (h["statement"] or {}).get("functional"),
+            "observed": h.get("observed", "absent"),
             "changes": [
                 {
                     "category": c["category"],
@@ -362,6 +371,16 @@ class TestAgreementWithTheCli:
 
         assert _holders(card) == _block_holders(block)
         assert len(block["holders_since"]) == holders
+        # A released holder's observed state is on the page, as a line.
+        released = [h for h in block["holders_since"] if "observed" in h]
+        assert released
+        by_agent = {h.attrs["data-agent"]: h for h in card.find_all("data-holder")}
+        for holder in released:
+            node = by_agent[holder["agent_name"]]
+            line = node.find("data-observed-line").text()
+            assert line == "At release: " + (
+                " · ".join(observed_parts(holder["observed"])) or "nothing recorded"
+            )
         # Every period, as the CLI's JSON places it, and the totals.
         assert _window_start(_periods(card), block) == block["actions_by_period"]
         page_totals = {}
@@ -412,6 +431,37 @@ class TestAgreementWithTheCli:
         assert call.args[1] is None
         assert call.kwargs["since"] is None and call.kwargs["full"] is True
         assert call.kwargs["retention_days"] == 30
+        assert call.kwargs["board_history"] is True
+
+    def test_one_snapshot(self, env, clock):
+        """The block, the badge's status and the last not-functional
+        release are read from one database snapshot (one connection)."""
+        manager, cfg = env
+        _seed(manager, clock)
+        seen = {}
+
+        def spying(name):
+            original = getattr(ResourceManager, name)
+
+            def wrapper(self, *args, **kwargs):
+                seen[name] = self.db._snapshot.get()
+                return original(self, *args, **kwargs)
+
+            return patch.object(ResourceManager, name, wrapper)
+
+        with (
+            spying("get_custody"),
+            spying("custody_status"),
+            spying("last_nonfunctional_release"),
+        ):
+            _page(cfg)
+        assert set(seen) == {
+            "get_custody",
+            "custody_status",
+            "last_nonfunctional_release",
+        }
+        conns = set(map(id, seen.values()))
+        assert None not in seen.values() and len(conns) == 1
 
 
 # -------------------------------------------------------------- the content
@@ -812,24 +862,34 @@ class TestBadges:
         assert _badges(parse(_page(cfg)).root) == {}
 
     def test_ack_indicator(self, env, clock):
+        """Configured only: nothing on the dashboard, a quiet "Ack on
+        not-functional" on the detail page. A claim needing it now: "Ack
+        needed to claim" on both."""
         manager, cfg = env
         manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
 
         def indicator(page):
             tree = parse(_client(cfg).get(page).get_data(as_text=True)).root
             scope = _card_of(tree, "pi") if page == "/" else tree
-            found = scope.find_all("data-ack-required")
-            return [n.attrs["data-ack-required"] for n in found]
+            return [
+                (n.attrs["data-ack-required"], n.text(), n.attrs["class"])
+                for n in scope.find_all("data-ack-required")
+            ]
 
-        assert indicator("/") == ["set"]
-        assert indicator("/sbc/pi") == ["set"]
+        assert indicator("/") == []
+        assert indicator("/sbc/pi") == [
+            ("set", "Ack on not-functional", "status-badge status-custody-ack-set")
+        ]
         _claim(manager, "mcp-stdio:a", "A")
         clock.advance(5)
         manager.release_claim(
             "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
         )
-        assert indicator("/") == ["pending"]
-        assert indicator("/sbc/pi") == ["pending"]
+        pending = [
+            ("pending", "Ack needed to claim", "status-badge status-custody-ack-needed")
+        ]
+        assert indicator("/") == pending
+        assert indicator("/sbc/pi") == pending
         tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
         assert _card_of(tree, "pi2").find_all("data-ack-required") == []
 
@@ -936,3 +996,229 @@ class TestAccess:
     def test_open_without_auth(self, env):
         manager, cfg = env
         assert _custody_card(_page(cfg)) is not None
+
+
+# ------------------------------------------- review follow-ups (#87 round 2)
+
+
+class TestObservedLine:
+    def test_parts(self):
+        observed = {
+            "power": {"state": "on", "at": "x", "source": "action"},
+            "sdwire": {"name": "sw", "position": "dut"},
+            "image_flashed": {"image": "foo.img", "sha256": None},
+            "relays": [
+                {"purpose": "reset", "state": "off"},
+                {"purpose": "recovery", "state": None},
+            ],
+        }
+        assert observed_parts(observed) == [
+            "power on",
+            "SD card dut",
+            "image foo.img",
+            "relays reset=off, recovery=unknown",
+        ]
+        assert observed_parts(None) == []
+        assert observed_parts({"power": None, "relays": []}) == []
+
+    def test_on_the_page(self, env, clock):
+        manager, cfg = env
+        _act(manager, "pi", "cli:eve", "power_on")
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="yes")
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B")
+        manager.force_release_claim("pi", "stuck")
+        card = _custody_card(_page(cfg))
+        by_agent = {h.attrs["data-agent"]: h for h in card.find_all("data-holder")}
+        line = by_agent["A"].find("data-observed-line")
+        assert line.text() == "At release: power on"
+        assert "custody-meta" in line.attrs["class"]
+        # Ended without a release: no observed state, no line.
+        assert by_agent["B"].find("data-observed-line") is None
+
+
+class TestBadgeOrderAndShape:
+    def test_status_badge_first_everywhere(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        dash = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        detail = parse(_page(cfg)).root
+        header = next(
+            n for n in detail.walk() if "page-header" in n.attrs.get("class", "")
+        )
+        for scope in (_card_of(dash, "pi"), header):
+            row = next(n for n in scope.walk() if n.attrs.get("class") == "badge-row")
+            classes = [c.attrs.get("class", "") for c in row.children]
+            assert classes[0].startswith("status-badge status-unknown")
+            assert all(c.split()[0] == "status-badge" for c in classes)
+            assert "status-custody-not-functional" in classes[1]
+
+    def test_newest_active_previous_expired(self, env, clock):
+        """The newest claim holds the board; the one before expired: the
+        badge is about the expired one (no statement)."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        clock.advance(300)
+        manager.expire_stale_claims(grace_seconds=0)
+        _claim(manager, "mcp-stdio:b", "B")
+        tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        badges = _badges(_card_of(tree, "pi"))
+        assert list(badges) == ["no_statement"]
+        assert "last holder A ended without a statement (expired)" in (
+            badges["no_statement"].attrs["title"]
+        )
+
+    def test_detail_badge_is_the_blocks_warning(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock)
+        tree = parse(_page(cfg)).root
+        header = next(
+            n for n in tree.walk() if "page-header" in n.attrs.get("class", "")
+        )
+        [badge] = _badges(header).values()
+        warning = tree.by_id("custody").find("data-custody-warning").text()
+        assert warning == "Warning: " + badge.attrs["title"]
+
+
+class TestTexts:
+    def test_empty_board_one_line(self, env):
+        manager, cfg = env
+        card = _custody_card(_page(cfg))
+        [line] = card.find_all("data-custody-empty")
+        assert line.attrs["class"] == "text-muted"
+        text = line.text()
+        assert text.startswith("Nothing recorded since ")
+        assert text.endswith("(labctl keeps no older custody history).")
+        assert card.find("data-history-incomplete") is None
+        assert card.find("data-fingerprint-none") is None
+
+    def test_release_without_fingerprint(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="yes")
+        )
+        card = _custody_card(_page(cfg))
+        assert card.find("data-fingerprint-none").text() == (
+            "The last release gave no fingerprint."
+        )
+
+    def test_no_release_in_the_window(self, env, clock):
+        manager, cfg = env
+        _act(manager, "pi", "cli:eve", "power_on")
+        card = _custody_card(_page(cfg))
+        assert (
+            card.find("data-fingerprint-none")
+            .text()
+            .startswith("No release recorded since ")
+        )
+
+
+class TestBounds:
+    def test_at_most_fifty_holders(self, env, clock):
+        manager, cfg = env
+        total = CUSTODY_MAX_HOLDERS + 4
+        for i in range(total):
+            _claim(manager, f"mcp-stdio:{i}", f"h{i}")
+            clock.advance(2)
+            _act(manager, "pi", "cli:eve", "power_on")  # under h{i}: by others
+            manager.release_claim("pi", f"mcp-stdio:{i}")
+            clock.advance(2)
+            _act(manager, "pi", "cli:eve", "power_off")  # between holders
+            clock.advance(2)
+        card = _custody_card(_page(cfg))
+        holders = card.find_all("data-holder")
+        assert len(holders) == CUSTODY_MAX_HOLDERS
+        assert holders[0].attrs["data-agent"] == f"h{total - 1}"
+        [line] = card.find_all("data-custody-omitted")
+        assert line.attrs["data-custody-omitted"] == "4"
+        text = " ".join(line.text().split())
+        assert text.startswith("+4 more holders and 7 periods of actions: see ")
+        assert "labctl custody pi --json" in text
+        assert "GET /api/claims/pi/custody" in text
+        # 5 shown, 45 in the details.
+        earlier = next(
+            n for n in card.walk() if "custody-earlier" in n.attrs.get("class", "")
+        )
+        assert len(earlier.find_all("data-holder")) == CUSTODY_MAX_HOLDERS - 5
+        summary = next(n for n in earlier.children if n.tag == "summary")
+        assert summary.text() == f"Show {CUSTODY_MAX_HOLDERS - 5} earlier holders"
+
+    def test_actors_per_period_capped(self, env, clock):
+        manager, cfg = env
+        total = CUSTODY_MAX_ACTORS + 3
+        for i in range(total):
+            _act(manager, "pi", f"cli:user{i:03d}", "power_on")
+        card = _custody_card(_page(cfg))
+        [period] = card.find_all("data-period")
+        assert len(period.find_all("data-actor")) == CUSTODY_MAX_ACTORS
+        omitted = period.find("data-actors-omitted")
+        assert omitted.attrs["data-actors-omitted"] == "3"
+        assert "+3 more actors: see labctl custody pi --json" in " ".join(
+            omitted.text().split()
+        )
+
+
+class TestSecondPrecision:
+    def test_flagged_holder_released_to_the_second(self, env, clock):
+        """A release stored before v16 (no fraction) still matches its
+        holder."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "breaker")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        manager.db.execute(
+            "UPDATE claims SET released_at = substr(released_at, 1, 19),"
+            " acquired_at = substr(acquired_at, 1, 19)"
+        )
+        assert "." not in manager.db.execute_one("SELECT released_at FROM claims")[0]
+        tree = parse(_page(cfg)).root
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert "custody-holder-flagged" in holder.attrs["class"]
+        flag = tree.by_id("last-release-nonfunctional")
+        link = next(n for n in flag.walk() if n.tag == "a")
+        assert link.attrs["href"] == f"#{holder.attrs['id']}"
+
+
+class TestNarrowScreenCss:
+    CSS = (
+        Path(__file__).resolve().parents[2] / "src/labctl/web/static/css/style.css"
+    ).read_text()
+
+    def _rule(self, selector, css=None):
+        css = self.CSS if css is None else css
+        match = re.search(
+            r"(?:^|\}|,|\*/)\s*" + re.escape(selector) + r"\s*(?:,[^{]*)?\{([^}]*)\}",
+            css,
+        )
+        assert match, selector
+        return match.group(1)
+
+    def test_long_text_wraps(self):
+        assert "overflow-wrap: anywhere" in self._rule(".custody-text")
+        assert "white-space: pre-wrap" in self._rule(".custody-text")
+        assert "overflow-wrap: anywhere" in self._rule(".custody-id")
+
+    def test_badge_row_wraps_and_names_dont_break(self):
+        assert "flex-wrap: wrap" in self._rule(".badge-row")
+        assert "flex-wrap: wrap" in self._rule(".sbc-header")
+        name = self._rule(".board-name")
+        assert "white-space: nowrap" in name and "min-width: 0" in name
+
+    def test_narrow_rules(self):
+        blocks = re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+        narrow = "\n".join(blocks)
+        assert ".custody-entry" in narrow
+        assert "display: block" in self._rule(".custody-kv td", narrow)

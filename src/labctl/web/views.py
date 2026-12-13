@@ -2,6 +2,8 @@
 Web views for lab controller dashboard.
 """
 
+from dataclasses import replace
+
 from flask import (
     Blueprint,
     Response,
@@ -102,6 +104,39 @@ def _custody_status(sbc_name=None) -> dict:
 CUSTODY_SHOWN_HOLDERS = custody_rules.CUSTODY_COMPACT_MAX_HOLDERS
 CUSTODY_SHOWN_CHANGES = 3
 CUSTODY_SHOWN_ACTORS = 3
+#: The most holders the page renders (shown and in "show more"), and the
+#: most actors per period: the rest is a line pointing at the CLI and REST,
+#: which have it all. A board's declared changes per holder are already
+#: capped (CHANGES_MAX_PER_CLAIM); periods follow the holders rendered.
+CUSTODY_MAX_HOLDERS = 50
+CUSTODY_MAX_ACTORS = 50
+
+
+def observed_parts(observed) -> list:
+    """A released holder's ``observed`` state (what labctl recorded at the
+    release, ResourceManager.observed_state) as short parts for one line:
+    power state, SD card position, image flashed, relay states. [] when
+    nothing was recorded."""
+    if not isinstance(observed, dict):
+        return []
+    parts = []
+    power = observed.get("power")
+    if isinstance(power, dict):
+        parts.append(f"power {power.get('state') or 'unknown'}")
+    sdwire = observed.get("sdwire")
+    if isinstance(sdwire, dict):
+        parts.append(f"SD card {sdwire.get('position') or 'unknown'}")
+    image = observed.get("image_flashed")
+    if isinstance(image, dict):
+        parts.append(f"image {image.get('image')}")
+    relays = [
+        f"{r.get('purpose')}={r.get('state') or 'unknown'}"
+        for r in observed.get("relays") or []
+        if isinstance(r, dict)
+    ]
+    if relays:
+        parts.append("relays " + ", ".join(relays))
+    return parts
 
 
 def _flagged_holder(holders: list, nonfunctional) -> "int | None":
@@ -124,23 +159,41 @@ def _flagged_holder(holders: list, nonfunctional) -> "int | None":
     return None
 
 
+def _period_view(period: dict) -> dict:
+    """A period of ``actions_by_period`` as the page lays it out: the
+    first actors shown, then up to CUSTODY_MAX_ACTORS in a "show more",
+    and how many more are left out."""
+    actions = period.get("actions") or []
+    return {
+        "period": period,
+        "shown": actions[:CUSTODY_SHOWN_ACTORS],
+        "more": actions[CUSTODY_SHOWN_ACTORS:CUSTODY_MAX_ACTORS],
+        "omitted": max(0, len(actions) - CUSTODY_MAX_ACTORS),
+    }
+
+
 def custody_timeline(block: dict, nonfunctional=None) -> dict:
     """The custody timeline's layout, from a full custody block with no
-    caller identity (ResourceManager.get_custody(sbc, None, full=True)).
+    caller identity (ResourceManager.get_custody(..., board_history=True)).
     It only arranges the block: every holder, change and count shown is
     the block's.
 
-    The items, newest first: each holder (``kind`` "holder", with the
-    period of actions by others while it held the board, if any) and each
-    period of actions outside any claim (``kind`` "gap"), placed where
-    ``actions_by_period`` puts it: the period after the newest holder
-    (``to`` null) first, then each holder followed by the gap before it
-    (whose ``to`` is the holder's ``acquired_at``). ``shown`` and
-    ``earlier`` are the items split before the holder past
+    The items, newest first: each holder (``kind`` "holder", with its
+    observed state as parts and the period of actions by others while it
+    held the board, if any) and each period of actions outside any claim
+    (``kind`` "gap"), placed where ``actions_by_period`` puts it: the
+    period after the newest holder (``to`` null) first, then each holder
+    followed by the gap before it (whose ``to`` is the holder's
+    ``acquired_at``). At most CUSTODY_MAX_HOLDERS holders (and their
+    periods) are laid out; ``omitted_holders`` and ``omitted_periods``
+    count the rest.
+
+    ``shown`` and ``earlier`` are the items split before the holder past
     CUSTODY_SHOWN_HOLDERS (``earlier_holders``: how many holders are in
     ``earlier``). ``flagged``: the index of the not-functional release's
-    holder (``flagged_shown``: it is in ``shown``). ``empty``: nothing on
-    record.
+    holder (``flagged_shown``: it is in ``shown``). ``released``: a holder
+    in the window released the board with a statement. ``empty``: nothing
+    on record.
     """
     holders = block.get("holders_since") or []
     periods = block.get("actions_by_period") or []
@@ -171,58 +224,118 @@ def custody_timeline(block: dict, nonfunctional=None) -> dict:
     flagged = _flagged_holder(holders, nonfunctional)
 
     def gap(period: dict) -> dict:
-        return {"kind": "gap", "period": period}
+        return {"kind": "gap", **_period_view(period)}
 
     items = [gap(p) for p in top]
+    rendered_periods = len(top)
     split = None
-    for i, holder in enumerate(holders):
+    laid_out = holders[:CUSTODY_MAX_HOLDERS]
+    for i, holder in enumerate(laid_out):
         if i == CUSTODY_SHOWN_HOLDERS:
             split = len(items)
+        period = during.get(i)
         items.append(
             {
                 "kind": "holder",
                 "index": i,
                 "holder": holder,
-                "period": during.get(i),
+                "observed": (
+                    observed_parts(holder.get("observed"))
+                    if "observed" in holder
+                    else None
+                ),
+                "during": _period_view(period) if period else None,
                 "flagged": i == flagged,
             }
         )
+        rendered_periods += period is not None
         if i in gap_before:
             items.append(gap(gap_before[i]))
-    items.extend(gap(p) for p in unplaced)
+            rendered_periods += 1
+    if len(laid_out) == len(holders):
+        items.extend(gap(p) for p in unplaced)
+        rendered_periods += len(unplaced)
     if split is None:
         split = len(items)
     return {
         "shown": items[:split],
         "earlier": items[split:],
-        "earlier_holders": max(0, len(holders) - CUSTODY_SHOWN_HOLDERS),
+        "earlier_holders": max(0, len(laid_out) - CUSTODY_SHOWN_HOLDERS),
+        "omitted_holders": len(holders) - len(laid_out),
+        "omitted_periods": len(periods) - rendered_periods,
         "flagged": flagged,
         "flagged_shown": flagged is not None and flagged < CUSTODY_SHOWN_HOLDERS,
+        "released": any(h.get("ended") == "released" for h in holders),
         "empty": not (
             holders or periods or block.get("last_fingerprint") or block.get("warning")
         ),
     }
 
 
-def _custody_section(sbc, nonfunctional) -> dict:
+def _custody_section(sbc) -> dict:
     """The detail page's custody card (#87): the board's history over the
-    window labctl keeps, nobody's custody (get_custody with no identity,
-    no since). A failure gives ``error`` (the page still renders)."""
+    window labctl keeps, nobody's custody (get_custody with
+    ``board_history``, no since), its badge, and the last release's
+    "not functional" statement.
+
+    All three are read in one database snapshot (db.snapshot nests: the
+    manager's own snapshots join it), so a release recorded meanwhile is
+    in all of them or none. The badge's text is the block's ``warning``;
+    its kind (and the acknowledgement state) is custody_status's, from the
+    same snapshot and the same warning_text. Each part that fails is
+    logged and left out; the page still renders.
+    """
     retention_days = g.config.claims.auto_prune_released_after_days
-    try:
-        block = g.manager.get_custody(
-            sbc.name, None, since=None, full=True, retention_days=retention_days
-        )
-    except Exception:  # noqa: BLE001 - the page still shows the rest
-        current_app.logger.exception("Custody of '%s' unavailable", sbc.name)
-        return {"error": True}
-    horizon = custody_rules.custody_horizon(timeutil.now(), retention_days)
-    return {
-        "block": block,
-        "horizon": timeutil.iso(horizon),
-        "timeline": custody_timeline(block, nonfunctional),
+    found = {
+        "error": False,
+        "block": None,
+        "nonfunctional": None,
+        "badge": None,
         "claims_enabled": g.config.claims.enabled,
     }
+    status = None
+    try:
+        with g.manager.db.snapshot():
+            try:
+                found["block"] = g.manager.get_custody(
+                    sbc.name,
+                    None,
+                    since=None,
+                    full=True,
+                    retention_days=retention_days,
+                    board_history=True,
+                )
+            except Exception:  # noqa: BLE001 - the page still shows the rest
+                current_app.logger.exception("Custody of '%s' unavailable", sbc.name)
+            try:
+                found["nonfunctional"] = g.manager.last_nonfunctional_release(sbc.name)
+            except Exception:  # noqa: BLE001 - the page still shows the rest
+                current_app.logger.warning(
+                    "Last release of '%s' unavailable", sbc.name, exc_info=True
+                )
+            try:
+                status = g.manager.custody_status(sbc.name).get(sbc.name)
+            except Exception:  # noqa: BLE001 - the page still shows the rest
+                current_app.logger.exception(
+                    "Custody status of '%s' unavailable", sbc.name
+                )
+    except Exception:  # noqa: BLE001 - the snapshot itself failed
+        current_app.logger.exception("Custody of '%s' unavailable", sbc.name)
+    block = found["block"]
+    if status is not None:
+        warning = block.get("warning") if block is not None else status.warning
+        found["badge"] = replace(
+            status,
+            warning=warning,
+            kind=status.kind if warning else None,
+        )
+    if block is None:
+        found["error"] = True
+        return found
+    horizon = custody_rules.custody_horizon(timeutil.now(), retention_days)
+    found["horizon"] = timeutil.iso(horizon)
+    found["timeline"] = custody_timeline(block, found["nonfunctional"])
+    return found
 
 
 @views_bp.route("/power/latest.json")
@@ -285,29 +398,23 @@ def sbc_detail(name: str):
 
     # Load active claim for this SBC
     active_claim = g.manager.get_active_claim(sbc.name)
-    # #84 §7: the board's last release statement, when it said "not
-    # functional" (the one a claim must acknowledge where required).
-    try:
-        nonfunctional = g.manager.last_nonfunctional_release(sbc.name)
-    except Exception:  # noqa: BLE001 - the page still shows the rest
-        current_app.logger.warning(
-            "Last release of '%s' unavailable", sbc.name, exc_info=True
-        )
-        nonfunctional = None
+    # #84 §7, #87: the custody card, its badge and the last release's "not
+    # functional" statement (the one a claim must acknowledge where
+    # required), from one snapshot.
+    custody = _custody_section(sbc)
 
     return render_template(
         "sbc_detail.html",
         sbc=sbc,
-        custody_status=_custody_status(sbc.name).get(sbc.name),
-        custody=_custody_section(sbc, nonfunctional),
+        custody_status=custody["badge"],
+        custody=custody,
         shown_changes=CUSTODY_SHOWN_CHANGES,
-        shown_actors=CUSTODY_SHOWN_ACTORS,
         custody_recorded_only=custody_rules.CUSTODY_RECORDED_ONLY,
         power_state=power_state,
         power_labels=_power_labels() if sbc.power_plug else {},
         power_refresh_seconds=POWER_REFRESH_SECONDS,
         active_claim=active_claim,
-        nonfunctional=nonfunctional,
+        nonfunctional=custody["nonfunctional"],
         PowerState=PowerState,
         Status=Status,
         PortType=PortType,
