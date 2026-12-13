@@ -5246,7 +5246,8 @@ def record_change(
             blank means none; at most 1024 bytes)
 
     All three are strings, recorded as given. A missing or non-string
-    category or description is refused by the MCP argument validation.
+    category or description is refused by the MCP argument validation,
+    and so is a null revert_hint: leave it out (or send "") for none.
 
     Refused, with nothing recorded: invalid_category (a category not in
     the list; the result lists valid_categories), invalid_change (blank
