@@ -32,12 +32,77 @@ At the start of each development session, the agent MUST:
    - State the current milestone and sub-task to the user
    - Confirm understanding before proceeding
 
-3. **Verify environment**
+3. **Set up the scratch environment** (see 1.2)
+   - `eval "$(scripts/dev-scratch.sh)"` before running any labctl code
+     outside pytest; never let it reach the production config, database
+     or ports
+
+4. **Verify environment**
    - Confirm project directory exists and is accessible
    - Verify git status (clean working tree or note uncommitted changes)
    - Check that tests pass before making changes
 
-### 1.2 Task Execution Flow
+### 1.2 Production Safety
+
+This machine is the production lab host as well as a development machine:
+labctl's default config, `/etc/labctl/config.yaml`, points at the live
+database (`/var/lib/labctl/labctl.db`), and the services listen on ports
+5000 (web) and 8080 (MCP). On 2026-12-13 a sub-agent's one-off probe ran
+labctl code without `-c`, upgraded the production database's schema and
+took labctl down until the new code was deployed (#112, #113).
+`tests/conftest.py` isolates pytest; nothing else is isolated.
+
+**The rule.** Every agent follows it, and every sub-agent brief carries it
+as written here:
+
+> 1. Never run labctl code outside pytest (the CLI, `CliRunner`,
+>    `python -c`, a dev server, a probe script) without `-c` (or the
+>    environment `scripts/dev-scratch.sh` prints) pointing at a config in a
+>    scratch directory with a scratch `database_path`.
+> 2. Never start the web or MCP server against the production database or
+>    on its ports (5000, 8080).
+> 3. Don't call the labctl MCP tools while developing unless the task is to
+>    act on hardware: they act on real boards.
+> 4. Sub-agent briefs (builders, critics, reviewers) repeat this rule word
+>    for word; a summary doesn't count.
+
+**The scratch environment in one command.** `scripts/dev-scratch.sh [DIR]`
+creates DIR (default: a new temporary directory) with a `config.yaml` whose
+database, logs and generated files are inside DIR and whose listening ports
+are free high ports, never 5000 or 8080, and prints the exports to use it:
+
+```bash
+eval "$(scripts/dev-scratch.sh)"             # a new temporary directory
+eval "$(scripts/dev-scratch.sh ~/labctl-scratch)"  # or a directory to keep
+
+labctl list                                  # scratch config and database only
+labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
+labctl mcp --http "$LABCTL_SCRATCH_MCP_PORT"
+```
+
+| Export | Effect |
+|--------|--------|
+| `LABCTL_CONFIG=DIR/config.yaml` | The config to load |
+| `LABCTL_CONFIG_EXCLUSIVE=1` | Load only that file, as `-c` does: no fallback to `~/.config/labctl` or `/etc/labctl` |
+| `LABCTL_SYSTEM_CONFIG=DIR/no-system-config.yaml` | A file that doesn't exist, in place of `/etc/labctl/config.yaml`, for code that skips `LABCTL_CONFIG` (as `tests/conftest.py` does) |
+| `LABCTL_DATABASE_PATH=DIR/labctl.db` | Overrides a database path inherited from your environment |
+| `LABCTL_SCRATCH_DIR`, `LABCTL_SCRATCH_WEB_PORT`, `LABCTL_SCRATCH_MCP_PORT` | The directory, and ports for `labctl web --port` and `labctl mcp --http` (they take ports as options, not from the config) |
+
+- Run on an existing DIR, it changes nothing and prints the same exports.
+  It writes only inside DIR, refuses a `config.yaml` it did not write, and
+  refuses `/etc/labctl` and `/var/lib/labctl`.
+- The exports last as long as the shell. An agent whose shell commands
+  don't share environment variables (each Bash tool call is a new shell)
+  evals in the same command as the labctl call, e.g.
+  `eval "$(scripts/dev-scratch.sh "$DIR")" && labctl list`, or passes
+  `-c "$DIR/config.yaml"` explicitly. With `CliRunner`, pass
+  `["-c", config_path, ...]`.
+- `LABCTL_SYSTEM_CONFIG` is read when labctl is imported: export it before
+  starting Python, not from inside it.
+- Before running anything, check: `echo "$LABCTL_CONFIG"` names the
+  scratch config. If it is empty, stop.
+
+### 1.3 Task Execution Flow
 
 For each numbered sub-milestone item:
 
@@ -56,7 +121,7 @@ For each numbered sub-milestone item:
 └─────────────────────────────────────────────────────────────┘
 ```
 
-### 1.3 Completion Criteria
+### 1.4 Completion Criteria
 
 A task is NOT complete until:
 
@@ -101,6 +166,10 @@ pytest tests/ -n auto
 # Check coverage (aim for >80%)
 pytest tests/ -n auto --cov=labctl --cov-report=term-missing
 ```
+
+`tests/conftest.py` keeps every test, and every process a test starts,
+away from the machine's real config and database. Anything run outside
+pytest is not covered: see 1.2.
 
 **Tests MUST pass before:**
 - Marking a TODO as ✅
@@ -485,6 +554,9 @@ Before declaring a milestone COMPLETE:
 ### 9.3 Files Agent Should NOT Modify
 
 - `.git/` directory
+- The production config, database and services
+  (`/etc/labctl/config.yaml`, `/var/lib/labctl/labctl.db`, ports 5000 and
+  8080; see 1.2)
 - User configuration files
 - System files outside project
 - Credentials or secrets
@@ -513,6 +585,11 @@ pytest tests/ -n auto
 # Run tests with coverage
 pytest tests/ -n auto --cov=labctl --cov-report=term-missing
 
+# Anything else that runs labctl code (CLI, servers, probes): scratch first (1.2)
+eval "$(scripts/dev-scratch.sh)"
+labctl list
+labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
+
 # Format code
 black src/ tests/
 isort src/ tests/
@@ -536,6 +613,10 @@ git commit -m "message"
 When multiple agents work against the same lab hardware, use the claims
 system to prevent collisions. See `docs/RESOLVED_SPEC_claims.md` for the full
 design.
+
+These commands and tools act on the production lab on purpose. Use them
+only when the task is to act on hardware, not while developing labctl
+itself (1.2, rule 3).
 
 ### 11.1 Agent Workflow
 
@@ -592,11 +673,15 @@ tool call.
 
 ## Summary: The Golden Rules
 
-1. **Test before you commit** - All tests must pass
-2. **Document as you go** - Don't defer documentation
-3. **Branch, push, PR** - Never merge your own PR; the user merges
-4. **Update TODOs immediately** - Keep IMPLEMENTATION.md current
-5. **Report blockers fast** - Don't spin on problems
-6. **Small, focused commits** - One sub-milestone per commit
-7. **Communicate clearly** - State what you did, what's next
-8. **When in doubt, ask** - User oversight is a feature, not a bug
+1. **Stay off production** - Outside pytest, labctl code runs only with a
+   scratch config (`eval "$(scripts/dev-scratch.sh)"`), never on ports 5000
+   or 8080, no labctl MCP tools unless the task is hardware, and every
+   sub-agent brief carries the rule in 1.2 word for word
+2. **Test before you commit** - All tests must pass
+3. **Document as you go** - Don't defer documentation
+4. **Branch, push, PR** - Never merge your own PR; the user merges
+5. **Update TODOs immediately** - Keep IMPLEMENTATION.md current
+6. **Report blockers fast** - Don't spin on problems
+7. **Small, focused commits** - One sub-milestone per commit
+8. **Communicate clearly** - State what you did, what's next
+9. **When in doubt, ask** - User oversight is a feature, not a bug

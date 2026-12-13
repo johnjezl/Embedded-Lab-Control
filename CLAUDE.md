@@ -13,6 +13,7 @@ Centralized management system for embedded development lab resources. Provides d
 
 ## Development Rules (Summary)
 1. Read `docs/AGENT_RULES.md` before starting any work
+   - **Production safety (AGENT_RULES 1.2):** this host runs the live lab; outside pytest, run labctl code only in a scratch environment (`eval "$(scripts/dev-scratch.sh)"`), and copy the rule word for word into every sub-agent brief
 2. Follow the TODO list in `docs/IMPLEMENTATION.md`
 3. Update TODO icons: ☐ → ✅ when complete, ⏸️ if deferred
 4. Write tests for all code
@@ -52,6 +53,11 @@ flake8 src/ tests/
 
 # Install with all extras
 pip install -e ".[dev,web,mcp,kasa,sdwire,actuators]"
+
+# Scratch environment for running labctl outside pytest (AGENT_RULES 1.2):
+# scratch config + database, free high ports, no fallback to /etc/labctl
+eval "$(scripts/dev-scratch.sh)"     # or scripts/dev-scratch.sh DIR, reusable
+labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
 ```
 
 ## Key Architecture
