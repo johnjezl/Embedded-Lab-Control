@@ -6929,12 +6929,15 @@ def release_cmd(
 @click.option(
     "--category",
     required=True,
-    type=click.Choice(_CHANGE_CATEGORIES),
+    # Not click.Choice: it echoes a bad value whole. ChangeDeclaration
+    # refuses it, quoting it shortened, with the valid list.
+    metavar="[" + "|".join(_CHANGE_CATEGORIES) + "]",
     help=(
-        "software (packages, services, files on the board's OS), boot (boot "
-        "entries, boot order, bootloader config), storage (images written, "
-        "partitions, filesystems), firmware, config (network or other "
-        "settings), hardware (cables, attached peripherals), other"
+        "One of: software (packages, services, files on the board's OS), "
+        "boot (boot entries, boot order, bootloader config), storage "
+        "(images written, partitions, filesystems), firmware, config "
+        "(network or other settings), hardware (cables, attached "
+        "peripherals), other"
     ),
 )
 @click.option("--revert-hint", default=None, help="How to undo the change")
@@ -6968,9 +6971,10 @@ def record_change_cmd(
             sbc_name, _cli_session_id(), category, description, revert_hint
         )
     except InvalidChangeError as exc:
-        hint = "DESCRIPTION" if exc.field == "description" else "--revert-hint"
-        if exc.field == "category":
-            hint = "--category"
+        hint = {
+            "category": "--category",
+            "description": "DESCRIPTION",
+        }.get(exc.field, "--revert-hint")
         raise click.BadParameter(
             f"{exc}. Nothing was recorded.", param_hint=f"'{hint}'"
         )

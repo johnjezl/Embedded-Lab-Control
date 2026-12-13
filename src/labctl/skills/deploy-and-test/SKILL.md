@@ -167,11 +167,11 @@ Release the claim when the test is done (Step 1b).
 
 ## Error Handling
 
-In every case below that stops the workflow after Step 1b, call `release_sbc(sbc_name=<sbc>)` before you finish.
+In every case below that stops the workflow after Step 1b, call `release_sbc(sbc_name=<sbc>, ...)` with the release statement Step 1b describes (`summary`, `functional_state`, `functional`, `fingerprint`; `functional="no"` or `"unknown"` if the failure may have left the board broken) before you finish.
 
 - **Build failure**: Show the last 30 lines of build output. Do not proceed to deploy. (The board isn't claimed yet.)
 - **Deploy failure**: Report the MCP tool error and release the claim. Common causes: SDWire not assigned, block device not found, SD card not in host mode, a source path outside `mcp.allowed_read_paths`, or an image name that was never uploaded.
-- **Claim refused**: Another agent holds the board. Report the holder and stop. Optionally call `request_sbc_release(sbc_name=<sbc>, reason=...)` to ask them to release it.
+- **Claim refused**: Another agent holds the board (`sbc_claimed`). Report the holder and stop. Optionally call `request_sbc_release(sbc_name=<sbc>, reason=...)` to ask them to release it. If the refusal is `nonfunctional_unacknowledged`, the board was last released as not functional: read the custody block in the answer (tell the user what it says), and only then claim again with `acknowledge_nonfunctional=true`.
 - **Claim lost or taken mid-run**: `boot_test` starts with `Stopped: <reason>`, or `sdwire_update`/`flash_image` say the board was left off (not power cycled or powered on) and why. Your claim was released, or someone else claimed the board or one sharing its hardware: report it (the board may be off) and stop; don't re-claim it to carry on.
 - **Confirmation required**: This is not an error. Repeat the call with the returned `confirm_token`. If you decide not to confirm, release the claim.
 - **Boot timeout**: Report the last few lines of captured output (helps diagnose where boot stalled). Mark as FAIL, and release the claim once you are done.

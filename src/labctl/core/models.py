@@ -406,8 +406,22 @@ class InvalidReleaseStatementError(ValueError):
         self.field = field
 
 
-def _utf8_len(text: str) -> int:
-    return len(text.encode("utf-8"))
+def _utf8_len(text: str, name: str, error: type) -> int:
+    """``text``'s size in UTF-8 bytes. Text that has no UTF-8 form (a lone
+    surrogate such as "\\ud800", which JSON and surrogateescaped argv
+    can carry) raises ``error(name, ...)``: it could be neither measured
+    nor stored, so it is refused, naming the field, instead of
+    crashing."""
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        bad = text[exc.start : exc.end]
+        raise error(
+            name,
+            f"{name} is not valid text: it has {bad!r} at character "
+            f"{exc.start}, which has no UTF-8 form (a lone surrogate); "
+            "remove it",
+        ) from None
 
 
 def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
@@ -420,7 +434,7 @@ def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
     text = value.strip()
     if not text:
         return None
-    size = _utf8_len(text)
+    size = _utf8_len(text, name, InvalidReleaseStatementError)
     if size > limit:
         raise InvalidReleaseStatementError(
             name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"
@@ -528,7 +542,9 @@ class ReleaseStatement:
                     f"{type(item).__name__}",
                 )
         copy = dict(value)  # later changes to the caller's dict don't count
-        size = _utf8_len(fingerprint_json(copy))
+        size = _utf8_len(
+            fingerprint_json(copy), "fingerprint", InvalidReleaseStatementError
+        )
         if size > FINGERPRINT_MAX_BYTES:
             raise InvalidReleaseStatementError(
                 "fingerprint",
@@ -619,7 +635,7 @@ def _change_text(name: str, value: Any, limit: int, *, required: bool) -> Option
         if required:
             raise InvalidChangeError(name, f"{name} must not be blank")
         return None
-    size = _utf8_len(text)
+    size = _utf8_len(text, name, InvalidChangeError)
     if size > limit:
         raise InvalidChangeError(
             name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"

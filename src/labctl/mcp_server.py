@@ -5192,7 +5192,13 @@ def record_change(
             }
         )
     except TooManyChangesError as exc:
-        return json.dumps({"error": exc.code, "message": str(exc), "limit": exc.limit})
+        return json.dumps(
+            {
+                "error": exc.code,
+                "message": f"{exc}. Nothing was recorded.",
+                "limit": exc.limit,
+            }
+        )
     _note_claim_board(sbc_name)
     return json.dumps(
         {"status": "recorded", "sbc_name": sbc_name, "change": change.to_dict()}

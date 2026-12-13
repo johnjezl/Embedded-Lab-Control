@@ -948,3 +948,46 @@ class TestErrorMessages:
         assert exc.value.field == "description"
         assert str(exc.value).startswith("description is required")
         assert "None" not in str(exc.value)
+
+
+class TestLoneSurrogates:
+    """Text with no UTF-8 form is refused, naming its field, instead of
+    crashing (#86 review 2); release statements share the helper."""
+
+    @pytest.mark.parametrize(
+        "args,field",
+        [
+            (("other", "x\ud800"), "description"),
+            (("other", "x", "\udcff"), "revert_hint"),
+        ],
+    )
+    def test_change(self, args, field):
+        with pytest.raises(InvalidChangeError) as exc:
+            ChangeDeclaration(*args)
+        assert exc.value.field == field
+        assert "surrogate" in str(exc.value)
+        assert "\\ud" in str(exc.value)  # quoted escaped, not raw
+
+    def test_record_change_writes_nothing(self, manager):
+        _claim(manager)
+        with pytest.raises(InvalidChangeError):
+            _record(manager, description="\ud800")
+        assert _changes(manager) == []
+
+    @pytest.mark.parametrize(
+        "kw,field",
+        [
+            ({"summary": "x\ud800"}, "summary"),
+            ({"functional_state": "\udc00"}, "functional_state"),
+            ({"fingerprint": {"k": "v\ud800"}}, "fingerprint"),
+            ({"fingerprint": {"\ud800": "v"}}, "fingerprint"),
+        ],
+    )
+    def test_release_statement(self, manager, kw, field):
+        from labctl.core.models import InvalidReleaseStatementError
+
+        with pytest.raises(InvalidReleaseStatementError) as exc:
+            ReleaseStatement(**kw)
+        assert exc.value.field == field
+        claim = _claim(manager)
+        assert manager.get_active_claim("pi-1").id == claim.id  # nothing released
