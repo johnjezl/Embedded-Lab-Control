@@ -48,13 +48,16 @@ agents.
   `LABCTL_SYSTEM_CONFIG`, `LABCTL_DATABASE_PATH` and scratch web/MCP
   ports. Idempotent on an existing DIR; writes nothing outside it.
 - Device custody, Phase 3 (#87, D019; no schema change):
-  - A custody timeline on the SBC detail page: every holder within the
-    history labctl keeps, newest first (five shown, up to 45 more behind
-    "Show earlier holders", then a pointer to `labctl custody --json`),
-    with agent, reason, shortened custody ID, window, how the claim
-    ended, the release statement, the state recorded at release and the
-    declared changes; actions labctl recorded outside claims, placed
-    during or between holders; the last fingerprint, naming the release it came from; "history incomplete
+  - A custody timeline on the SBC detail page, as a table in the style
+    of the status history: every holder within the history labctl keeps,
+    newest first (five shown, up to 45 more behind "Show earlier
+    holders", then a pointer to `labctl custody --json`), one row each
+    with the holder (agent, shortened custody ID), window, how the claim
+    ended, what it said (functional) and how many changes it declared,
+    and an expandable row under it with the reason, the release
+    statement, the state recorded at release, the declared changes and
+    the fingerprint; actions labctl recorded outside claims as a thin row
+    between holders, and those during a claim in its details; the last fingerprint, naming the release it came from; "history incomplete
     before <date>" (or "since the board was added on <date>" for newer
     boards); and the note that custody shows only recorded
     activity. Free text past 300 characters collapses behind "Show all".
@@ -63,7 +66,8 @@ agents.
     functional" (the board's last release statement said `no`), "No
     statement" (its most recent ended claim ended without one: expired, session
     lost or force-released; both can show) and "Ack needed to claim"
-    (Phase 2's acknowledgement condition, claims enabled), and on the
+    (Phase 2's acknowledgement condition, claims enabled; "Ack needed" in
+    the compact dashboard badges, which fit one line of a card), and on the
     dashboard a quiet "Ack required" on boards with
     `custody_ack_required` when none is pending, from one batched lookup,
     `ResourceManager.custody_status`. Phase 2's "Last released not

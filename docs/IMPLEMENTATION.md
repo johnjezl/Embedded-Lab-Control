@@ -989,7 +989,8 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     (`nonfunctional_unacknowledged`, audited), and the board page's
     "last released not functional" state. No web acknowledgement step:
     the web UI has no claim flow
-  - ✅ #87 Phase 3 (D019): the SBC detail page's custody timeline
+  - ✅ #87 Phase 3 (D019): the SBC detail page's custody timeline, a
+    history table with a row per holder and its details underneath
     (every holder in the history labctl keeps, release statements,
     recorded state at release, declared changes, actions during and
     between holders, last fingerprint, "history incomplete before"),

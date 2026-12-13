@@ -4,7 +4,7 @@
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
 - **Sub-task**: custody Phase 3 (#87, D019): dashboard custody timeline
-  on `feat/custody-timeline-87`; PR for review (not merged). Phase 2
+  on branch `feat/custody-timeline-87`, in review (no PR yet). Phase 2
   (#86, PR #111) merged and deployed (schema v18)
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
@@ -18,16 +18,17 @@
 ## Last Session
 
 - **Date**: 2026-12-13
-- **Branch**: `feat/custody-timeline-87` (#87), PR for review
+- **Branch**: `feat/custody-timeline-87` (#87), in review (no PR yet)
 - **Completed**:
-  - Custody timeline on the SBC detail page from
+  - Custody timeline on the SBC detail page, as a history table (a row
+    per holder, details in an expandable row under it), from
     `get_custody(board_history=True, max_holders=50)`; `actions_by_period`
     in full blocks; badges from one batched `custody_status`; Phase 2's
     notice folded into a one-line alert; D019
   - Built by a builder agent and looped past a blind critic that seeded
     a scratch database, rendered the pages through pytest and compared
     screenshots at 1440 and 390 px with the established pages
-- **Next**: review and merge the PR; deploy (no schema change). Seen on
+- **Next**: finish review, open the PR and merge it; deploy (no schema change). Seen on
   main and left alone: at 390 px the navbar and a detail page with a
   serial port are wider than the screen; the dashboard grid shows one
   column at 1440 (the body is a flex container)
