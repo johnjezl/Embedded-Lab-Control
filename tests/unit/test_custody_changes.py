@@ -753,6 +753,16 @@ def _block(holders, changes, actions=(), fingerprint=None):
 
 
 class TestCompactChanges:
+    def test_count_never_under_reports(self):
+        """More rows than record_change's cap (written around it, e.g. by
+        hand): the count is what is there, not the cap (#86 review 4)."""
+        holder = _holder(1)
+        many = [_change(1, n, "x" * 80) for n in range(CHANGES_MAX_PER_CLAIM + 50)]
+        block = _block([holder], {1: many})
+        (entry,) = block["holders_since"]
+        assert entry["changes"] == CHANGES_MAX_PER_CLAIM + 50
+        assert compact_size(block) <= CUSTODY_COMPACT_MAX_BYTES
+
     def test_texts_cut_to_compact_caps(self):
         holder = _holder(1)
         change = _change(1, 1, "é" * 500, "😀" * 100)

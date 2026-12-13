@@ -5178,25 +5178,23 @@ def release_sbc(
     )
 
 
-# record_change's text arguments. Typed Any (with a JSON schema type of
-# string as a hint), defaulting to None: the SDK's argument validation
-# would otherwise refuse a missing, null or non-string value with a
-# generic validation error before the tool runs, while ChangeDeclaration
-# refuses it as invalid_category (with valid_categories) or
-# invalid_change (with field).
+# record_change's text arguments are typed Any and default to None, so
+# that the SDK's argument validation (a pydantic model built from the
+# signature) lets a missing, null or non-string value through to the tool:
+# otherwise a client would get the SDK's generic validation error instead
+# of labctl's invalid_category (with valid_categories) or invalid_change
+# (with field), which ChangeDeclaration raises. The schema published to
+# clients is fixed after registration (_publish_record_change_schema).
 def _change_field(description: str) -> Any:
     return Field(description=description, json_schema_extra={"type": "string"})
 
 
 _ChangeCategoryArg = Annotated[
     Any,
-    _change_field(
-        "Required. One of: software, boot, storage, firmware, config, "
-        "hardware, other"
-    ),
+    _change_field("One of: software, boot, storage, firmware, config, hardware, other"),
 ]
 _ChangeDescriptionArg = Annotated[
-    Any, _change_field("Required. What you changed (at most 1024 bytes as UTF-8)")
+    Any, _change_field("What you changed (at most 1024 bytes as UTF-8)")
 ]
 _RevertHintArg = Annotated[
     Any, _change_field("How to undo it (optional; at most 1024 bytes)")
@@ -5303,7 +5301,8 @@ def record_change(
         return json.dumps(
             {
                 "error": exc.code,
-                "message": f"{exc}. Nothing was recorded.",
+                "message": exc.text("release_sbc's summary")
+                + ". Nothing was recorded.",
                 "limit": exc.limit,
             }
         )
@@ -5311,6 +5310,35 @@ def record_change(
     return json.dumps(
         {"status": "recorded", "sbc_name": sbc_name, "change": change.to_dict()}
     )
+
+
+def _publish_record_change_schema() -> None:
+    """Publish record_change's input schema as the tool is (S9, #84 §4):
+    ``category`` and ``description`` required, ``category`` an enum of
+    ChangeCategory's values, neither with the ``null`` default the Any
+    typing above gives them.
+
+    The SDK builds the published schema (the registered Tool's
+    ``parameters``) from the signature, the same model it validates
+    arguments with, so the two can't differ there; but it doesn't
+    validate arguments against ``parameters``. So the published schema is
+    edited here, after registration, and validation stays permissive: a
+    client that ignores the schema still gets labctl's own error codes.
+    tests/integration/test_custody_changes_surfaces.py checks both the
+    published schema and the codes through the SDK, so an SDK change that
+    breaks this fails there."""
+    from labctl.core.models import ChangeCategory
+
+    tool = mcp._tool_manager.get_tool("record_change")
+    schema = tool.parameters
+    properties = schema["properties"]
+    for name in ("category", "description"):
+        properties[name].pop("default", None)
+    properties["category"]["enum"] = [c.value for c in ChangeCategory]
+    schema["required"] = ["sbc_name", "category", "description"]
+
+
+_publish_record_change_schema()
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["renew_sbc_claim"])

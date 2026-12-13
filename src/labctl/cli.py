@@ -6718,6 +6718,13 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
         click.echo(f"  +{hidden} more actor(s)")
 
 
+def _hanging(text: object, indent: str) -> str:
+    """``text`` with each line after the first indented by ``indent``, so
+    that a multi-line description stays visibly one entry. Single-line
+    text is unchanged."""
+    return f"\n{indent}".join(str(text).splitlines() or [""])
+
+
 def _print_compact_changes(holder: dict) -> None:
     """A compact block's holder's declared changes (#86): each one on a
     line, or their count when the block had no room for the texts.
@@ -6730,7 +6737,7 @@ def _print_compact_changes(holder: dict) -> None:
         line = f"    declared [{change.get('category')}] {change.get('description')}"
         if change.get("revert_hint"):
             line += f" (revert: {change['revert_hint']})"
-        click.echo(line)
+        click.echo(_hanging(line, "      "))
 
 
 def _show_claim_custody(
@@ -6806,9 +6813,11 @@ def _print_custody(
             click.echo(f"      reason: {holder['reason']}")
         statement = holder.get("statement") or {}
         if statement.get("summary"):
-            click.echo(f"      summary: {statement['summary']}")
+            click.echo(_hanging(f"      summary: {statement['summary']}", " " * 8))
         if statement.get("functional_state"):
-            click.echo(f"      at power-on: {statement['functional_state']}")
+            click.echo(
+                _hanging(f"      at power-on: {statement['functional_state']}", " " * 8)
+            )
         if "observed" in holder:
             click.echo(
                 f"      recorded at release: {_observed_text(holder['observed'])}"
@@ -6816,11 +6825,16 @@ def _print_custody(
         for change in holder.get("changes") or []:
             at = timeutil.db_local(change.get("recorded_at"))
             click.echo(
-                f"      declared [{change.get('category')}] at {at}: "
-                f"{change.get('description')}"
+                _hanging(
+                    f"      declared [{change.get('category')}] at {at}: "
+                    f"{change.get('description')}",
+                    " " * 8,
+                )
             )
             if change.get("revert_hint"):
-                click.echo(f"        revert: {change['revert_hint']}")
+                click.echo(
+                    _hanging(f"        revert: {change['revert_hint']}", " " * 10)
+                )
     actions = block.get("actions_since") or []
     click.echo(f"Actions outside those claims: {len(actions) or 'none'}")
     for entry in actions:
@@ -7075,6 +7089,8 @@ def record_change_cmd(
         message = f"Error: {exc}"
         if isinstance(exc, ClaimNotFoundError):
             message += f". Claim it first with 'labctl claim {sbc_name}'."
+        if isinstance(exc, TooManyChangesError):
+            message = "Error: " + exc.text("'labctl release --summary'")
         click.echo(message, err=True)
         sys.exit(1)
     if json_out:

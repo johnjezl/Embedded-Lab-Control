@@ -24,7 +24,6 @@ from typing import Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 from labctl.core import timeutil
 from labctl.core.audit import ACTIVITY_RETENTION_DAYS
 from labctl.core.models import (
-    CHANGES_MAX_PER_CLAIM,
     Claim,
     ClaimActor,
     CustodyChange,
@@ -244,6 +243,8 @@ FULL_CAPS = Caps(warning_state=120)
 #: - ``holders_since`` with one holder, observed state included:     891
 #: - that holder's declared changes (#86) as their count,
 #:   ``,"changes":100`` (CHANGES_MAX_PER_CLAIM):                       14
+#:   (a count is never cut: rows written past record_change's cap take
+#:   a byte a digit, and up to 999999 still fit the 8 bytes left)
 #: - ``holders_more`` and ``actions_more``:                       2 x 46
 #: - one actor: actor 34, via 24, 4 labels and ``other``:            262
 #: - ``last_fingerprint``, as "32 keys: get_custody":                 41
@@ -985,7 +986,8 @@ def compact_block(
     for i, claim in enumerate(holders[: len(entries)]):
         declared = (changes or {}).get(claim.id) or []
         if declared:
-            texts[i] = [compact_change(c) for c in declared[:CHANGES_MAX_PER_CLAIM]]
+            # All of them, so that a count never under-reports.
+            texts[i] = [compact_change(c) for c in declared]
             entries[i]["changes"] = texts[i]
     shown_actions = [compact_action(a) for a in actions]
     shown_fingerprint: object = fingerprint

@@ -1403,7 +1403,15 @@ def record_change(sbc_name: str):
         return jsonify({"error": "not_claimant"}), 403
     except TooManyChangesError as exc:
         return (
-            jsonify({"error": exc.code, "message": str(exc), "limit": exc.limit}),
+            jsonify(
+                {
+                    "error": exc.code,
+                    "message": exc.text(
+                        f"the summary field of POST /api/claims/{sbc_name}/release"
+                    ),
+                    "limit": exc.limit,
+                }
+            ),
             409,
         )
     return (

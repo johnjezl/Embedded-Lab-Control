@@ -1,6 +1,7 @@
 """Schema v18 (#86): declared changes and the per-board acknowledgement
 setting, upgraded from a v17 database with data in it."""
 
+import re
 import sqlite3
 from pathlib import Path
 from unittest.mock import patch
@@ -227,3 +228,64 @@ class TestMigrationV18:
         with patch.object(database, "SCHEMA_VERSION", 17):
             with pytest.raises(SchemaTooNewError):
                 Database(path).initialize()
+
+
+def _normalized_schema(path):
+    """Every table, index, trigger and view (sqlite_master type, name,
+    table and SQL), comments dropped and whitespace normalized; SQLite's
+    own internal objects left out."""
+
+    def norm(sql):
+        if sql is None:  # an automatic index has no SQL
+            return None
+        sql = re.sub(r"--[^\n]*", "", sql)
+        # ALTER TABLE ADD COLUMN leaves "REAL , x" where a fresh CREATE
+        # has "REAL, x", and a fresh CREATE ends "x )" where it ends "x)".
+        sql = re.sub(r"\s*([,()])\s*", r"\1", sql)
+        return re.sub(r"\s+", " ", sql).strip()
+
+    return sorted(
+        (type_, name, table, norm(sql))
+        for type_, name, table, sql in _dump(
+            path,
+            "SELECT type, name, tbl_name, sql FROM sqlite_master"
+            " WHERE name NOT LIKE 'sqlite_%'",
+        )
+    )
+
+
+class TestUpgradedIsV18:
+    """#86 review 4: an upgraded v17 database is a v18 database."""
+
+    def test_every_table_and_index_matches_a_fresh_database(self, tmp_path):
+        upgraded = tmp_path / "upgraded.db"
+        _at_v17(upgraded)
+        Database(upgraded).initialize()
+        fresh = tmp_path / "fresh.db"
+        Database(fresh).initialize()
+        got, want = _normalized_schema(upgraded), _normalized_schema(fresh)
+        assert [r[:3] for r in got] == [r[:3] for r in want]
+        assert got == want
+        names = {r[1] for r in want}
+        assert {"custody_changes", "idx_custody_changes_claim"} <= names
+
+    def test_record_change_on_a_claim_open_before_the_upgrade(self, tmp_path):
+        from labctl.core.manager import ResourceManager
+
+        path = tmp_path / "labctl.db"
+        _at_v17(path)  # claim 2: jetson, open, session cli-john@lab
+        db = Database(path)
+        db.initialize()
+        manager = ResourceManager(db)
+        change = manager.record_change(
+            "jetson", "cli-john@lab", "boot", "BootOrder 0001", "efibootmgr -o 0"
+        )
+        assert (change.claim_id, change.category) == (2, "boot")
+        assert _dump(
+            path,
+            "SELECT claim_id, category, description, revert_hint"
+            " FROM custody_changes",
+        ) == [(2, "boot", "BootOrder 0001", "efibootmgr -o 0")]
+        claim = manager.get_active_claim("jetson")
+        assert claim is not None and claim.id == 2
+        assert claim.custody_id == "cli:john"
