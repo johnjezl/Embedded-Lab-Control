@@ -31,6 +31,7 @@ from labctl.core.custody import (
 from labctl.core.database import DEFAULT_TIMEOUT_SECONDS as DEFAULT_DB_TIMEOUT
 from labctl.core.database import Database, get_database
 from labctl.core.models import (
+    CHANGES_MAX_PER_CLAIM,
     POST_POWER_REFUSED,
     SBC,
     Actuator,
@@ -38,6 +39,7 @@ from labctl.core.models import (
     ActuatorKind,
     AddressType,
     Binding,
+    ChangeDeclaration,
     ChannelState,
     Claim,
     ClaimActor,
@@ -46,6 +48,7 @@ from labctl.core.models import (
     ClaimNotFoundError,
     ClaimRequest,
     ClaimRequiredError,
+    CustodyChange,
     DesiredState,
     DriverName,
     NetworkAddress,
@@ -63,6 +66,7 @@ from labctl.core.models import (
     SessionKind,
     ShapeMode,
     Status,
+    TooManyChangesError,
     UnknownSBCError,
     custody_key,
     derived_custody_id,
@@ -2461,6 +2465,142 @@ class ResourceManager:
         if not released:
             raise ClaimNotFoundError(f"No active claim on SBC '{claim.sbc_name}'")
 
+    def record_change(
+        self,
+        sbc_name: str,
+        session_id: str,
+        category: Any,
+        description: Any,
+        revert_hint: Any = None,
+        *,
+        owner: Optional[str] = None,
+    ) -> CustodyChange:
+        """Declare a change the caller made to a board it holds (#84 §4).
+
+        The change is stored under the caller's active claim, append-only,
+        and lives as long as that claim (pruning the claim deletes it). It
+        is shown under that holder in later custody blocks: in full by
+        :meth:`get_custody` with ``full``, within the size cap in a
+        claim's compact block.
+
+        Whose claim: the caller's, by the rule :meth:`release_claim`
+        follows (:class:`ClaimActor`): the same session, or the same
+        authenticated user ``owner`` from any session (D013), so another
+        MCP HTTP connection of that user may declare on the user's claim.
+        Not by custody_id, which grants no claim rights (D016 decision
+        2), and with no operator override: only the holder declares.
+
+        Order and atomicity:
+
+        1. The inputs are checked first (:class:`ChangeDeclaration`):
+           nothing is read or written for a bad one, whatever the board.
+        2. In one write transaction: the claim check, the per-claim cap,
+           the INSERT and the heartbeat. A release or a sweep needs the
+           write lock, so the claim can't end between the check and the
+           INSERT. A claim past its deadline that no sweep has reached is
+           not active, and is refused like no claim.
+        3. The ``record_change`` activity row, after the commit (custody
+           ignores it: CUSTODY_IGNORED_ACTIONS; the change itself is
+           reported as the holder's).
+
+        A refused call changes nothing, its claim's deadline included. A
+        declaration is a call about the board by its claimant, so it
+        heartbeats the claim (D015).
+
+        Args:
+            sbc_name: The board.
+            session_id: The caller's claim session.
+            category: One of :class:`ChangeCategory`'s values, exactly.
+            description: What was changed (at most
+                CHANGE_DESCRIPTION_MAX_BYTES as UTF-8; not blank).
+            revert_hint: How to undo it (optional; at most
+                CHANGE_REVERT_HINT_MAX_BYTES; blank is None).
+            owner: The caller's authenticated username, if any.
+
+        Returns:
+            The stored change.
+
+        Raises:
+            InvalidCategoryError: an unknown category (it lists the valid
+                ones); checked first.
+            InvalidChangeError: description or revert_hint missing, of the
+                wrong type, blank (description) or over its limit.
+            UnknownSBCError: no such board.
+            ClaimNotFoundError: no active claim on the board.
+            NotClaimantError: someone else holds it.
+            TooManyChangesError: the claim already has
+                CHANGES_MAX_PER_CLAIM changes.
+        """
+        change = ChangeDeclaration(category, description, revert_hint)
+        with self.db.write_transaction() as conn:
+            claim = self._release_checked(sbc_name, session_id, owner)
+            count = conn.execute(
+                "SELECT COUNT(*) FROM custody_changes WHERE claim_id = ?",
+                (claim.id,),
+            ).fetchone()[0]
+            if count >= CHANGES_MAX_PER_CLAIM:
+                raise TooManyChangesError(sbc_name)
+            cursor = conn.execute(
+                """
+                INSERT INTO custody_changes
+                    (claim_id, category, description, revert_hint, actor,
+                     recorded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    claim.id,
+                    change.category,
+                    change.description,
+                    change.revert_hint,
+                    audit.current_actor(),
+                    self._fmt_ts(timeutil.now()),
+                ),
+            )
+            stored = CustodyChange.from_row(
+                conn.execute(
+                    "SELECT * FROM custody_changes WHERE id = ?", (cursor.lastrowid,)
+                ).fetchone()
+            )
+            self.touch_claim(claim)
+        summary = change.description
+        if len(summary) > 80:
+            summary = summary[:80] + "…"
+        audit.emit(
+            self.db,
+            action="record_change",
+            entity_type="sbc",
+            entity_id=claim.sbc_id,
+            entity_name=sbc_name,
+            details={
+                "message": f"{change.category} change declared: {summary}",
+                "category": change.category,
+                "change": stored.id,
+                "claim": claim.id,
+            },
+        )
+        return stored
+
+    def _custody_changes(self, claim_ids: Sequence[int]) -> dict[int, list]:
+        """The declared changes of ``claim_ids``, by claim id, each claim's
+        in the order declared (on idx_custody_changes_claim). Claims
+        without any are left out. Asked in chunks, under SQLite's limit on
+        bound parameters (full custody may list thousands of holders)."""
+        found: dict[int, list] = {}
+        ids = sorted(set(claim_ids))
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            rows = self.db.execute(
+                "SELECT * FROM custody_changes"
+                f" WHERE claim_id IN ({', '.join('?' * len(chunk))})"
+                " ORDER BY claim_id, id",
+                tuple(chunk),
+            )
+            for row in rows:
+                found.setdefault(row["claim_id"], []).append(
+                    CustodyChange.from_row(row)
+                )
+        return found
+
     def force_release_claim(
         self, sbc_name: str, reason: str, released_by: str = "operator"
     ) -> Claim:
@@ -3585,6 +3725,14 @@ class ResourceManager:
               no baseline, they are the claims that held the board after
               that point (or after the horizon). A claim holding the board
               now is included. Newest first.
+            - A holder's ``changes``: what it declared with
+              :meth:`record_change`, in the order declared. Full mode lists
+              every holder's (``[]`` for none), each ``{category,
+              description, revert_hint, recorded_at}``. Compact mode adds
+              the key only to a listed holder that declared some, texts
+              cut (:func:`labctl.core.custody.compact_block`), or their
+              count when the texts don't fit; a block in which no listed
+              holder declared any is the same as without the feature.
             - ``actions_since``: CUSTODY_ACTIONS rows from the baseline's
               millisecond on, on the board, or (hardware actions only) on
               a board sharing its hardware, when the action uses the
@@ -3638,8 +3786,8 @@ class ResourceManager:
               ``last_fingerprint``. Texts are shortened. Within
               CUSTODY_COMPACT_MAX_BYTES.
             - Full: every key (``warning`` when it applies), all holders
-              (each released one with its ``observed`` state) and all
-              actions.
+              (each released one with its ``observed`` state, each with
+              its ``changes``) and all actions.
 
         Raises:
             UnknownSBCError: No such board.
@@ -3693,7 +3841,15 @@ class ResourceManager:
                         sbc.id, custody, start, after_id, now
                     ),
                 )
-        return custody_block(selection, rows, full=full)
+            # Declared changes (#86), in the same snapshot: of every holder
+            # in full, of the holders a compact block can list otherwise.
+            listed = (
+                selection.holders
+                if full
+                else selection.holders[:CUSTODY_COMPACT_MAX_HOLDERS]
+            )
+            changes = self._custody_changes([c.id for c in listed])
+        return custody_block(selection, rows, full=full, changes=changes)
 
     # --- Actuator Operations ---
 
