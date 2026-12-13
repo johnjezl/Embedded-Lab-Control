@@ -55,7 +55,8 @@ flake8 src/ tests/
 pip install -e ".[dev,web,mcp,kasa,sdwire,actuators]"
 
 # Scratch environment for running labctl outside pytest (AGENT_RULES 1.2):
-# scratch config + database, free high ports, no fallback to /etc/labctl
+# scratch config + database, free ports in 20000-32767, no fallback to /etc/labctl;
+# fails closed (prints `false`), so chain with &&
 eval "$(scripts/dev-scratch.sh)"     # or scripts/dev-scratch.sh DIR, reusable
 labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
 ```

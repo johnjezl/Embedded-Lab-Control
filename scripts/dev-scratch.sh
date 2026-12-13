@@ -6,7 +6,8 @@
 #   eval "$(scripts/dev-scratch.sh DIR)"     # DIR, created if missing
 #
 # Writes DIR/config.yaml (database, logs and listening ports all scratch:
-# database_path inside DIR, ports free high ones, never 5000 or 8080) and
+# database_path inside DIR, ports a free block in 20000-32767, never 5000
+# or 8080) and
 # DIR/scratch.env, then prints on stdout an `unset` of labctl's other
 # environment overrides (LABCTL_DEV_DIR, LABCTL_PROXY_*, ...), which would
 # beat the config file, and these exports:
@@ -26,12 +27,26 @@
 #                                   --http`, which take ports as options
 #
 # Run again on the same DIR, it changes nothing and prints the same
-# exports. It writes nothing outside DIR, never overwrites a file it did
-# not write (nor reuses a config whose database_path is not in DIR), and
-# refuses the production directories (and a TMPDIR inside them). It does not run
-# labctl: the database is created on first use.
+# exports. On failure it prints a message on stderr and `false` on stdout,
+# so the eval fails too. It writes nothing outside DIR, never overwrites a
+# file it did not write (nor reuses a config whose database_path is not in
+# DIR), and refuses the production directories (and a TMPDIR inside them).
+# It does not run labctl: the database is created on first use.
 
 set -euo pipefail
+# A relative DIR means ./DIR, never a match found through CDPATH.
+unset CDPATH
+
+# Fail closed for `eval`: on any failure (a refusal, or an unexpected error
+# under set -e) stdout ends with `false`, so `eval "$(dev-scratch.sh)" &&
+# labctl ...` stops instead of running labctl on the default config.
+fail_closed() {
+    local rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo false
+    fi
+}
+trap fail_closed EXIT
 
 MARKER="# labctl scratch config, written by scripts/dev-scratch.sh"
 PRODUCTION_PORTS=" 5000 8080 "
@@ -115,20 +130,35 @@ if [ -e "$config" ] || [ -e "$envfile" ]; then
         die "$envfile holds no valid scratch ports"
     fi
 else
-    # Four distinct free ports, from the kernel's ephemeral range (high,
-    # so never 5000 or 8080): web, MCP, proxy base, ser2net base.
-    read -r web_port mcp_port proxy_port serial_port < <(python3 -c '
-import socket
-socks = []
-for _ in range(4):
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    socks.append(s)
-print(*(s.getsockname()[1] for s in socks))
-')
-    for p in "$web_port" "$mcp_port" "$proxy_port" "$serial_port"; do
-        valid_port "$p" || die "could not pick a free high port (got $p)"
-    done
+    # One block of BLOCK consecutive free ports in 20000-32767 (above
+    # 5000 and 8080, below the kernel's ephemeral range), laid out so that
+    # nothing overlaps: web, MCP, then the proxy's port_range (10) and the
+    # ser2net assignments (the rest; base_tcp_port upwards).
+    block="$(python3 -c '
+import random, socket, sys
+BLOCK = 112
+for _ in range(200):
+    base = random.randrange(20000, 32768 - BLOCK)
+    socks = []
+    try:
+        for port in range(base, base + BLOCK):
+            s = socket.socket()
+            socks.append(s)
+            s.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    finally:
+        for s in socks:
+            s.close()
+    print(base)
+    sys.exit(0)
+sys.exit(1)
+')" || die "could not find a block of free ports in 20000-32767"
+    valid_port "$block" || die "could not pick a free high port (got $block)"
+    web_port=$((block))
+    mcp_port=$((block + 1))
+    proxy_port=$((block + 2))   # proxy: proxy_port .. +9
+    serial_port=$((block + 12)) # ser2net: serial_port upwards (100 ports)
 
     tmp="$(mktemp -- "$dir/.config.yaml.XXXXXX")"
     cat >"$tmp" <<EOF

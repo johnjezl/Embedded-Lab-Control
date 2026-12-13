@@ -28,7 +28,8 @@ agents.
   from CLAUDE.md, the session startup protocol and the golden rules. New
   `scripts/dev-scratch.sh [DIR]` sets up the scratch environment in one
   command: `eval "$(scripts/dev-scratch.sh)"` writes a config with its
-  database and files inside DIR and free high ports, unsets inherited
+  database and files inside DIR and one free block of ports in
+  20000-32767, unsets inherited
   `LABCTL_*` overrides, and exports `LABCTL_CONFIG` (exclusive), a
   missing `LABCTL_SYSTEM_CONFIG`, `LABCTL_DATABASE_PATH` and scratch
   web/MCP ports. Idempotent on an existing DIR; writes nothing outside it.
