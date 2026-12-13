@@ -57,11 +57,14 @@ agents.
     and an expandable row under it with the reason, the release
     statement, the state recorded at release, the declared changes and
     the fingerprint; actions labctl recorded outside claims as a thin row
-    between holders, and those during a claim in its details; the last fingerprint, naming the release it came from; "history incomplete
-    before <date>" (or "since the board was added on <date>" for newer
-    boards); and the note that custody shows only recorded
+    between holders, and those during a claim in its details; the last fingerprint, naming the release it came from; one history note
+    ("nothing recorded since …", "since the board was added on <date>"
+    or "history incomplete before <date>", in that precedence); and the note that custody shows only recorded
     activity. Free text past 300 characters collapses behind "Show all".
     With claims disabled it notes that only actions are recorded now.
+    Under 768 px each holder is a stacked block with a label per field,
+    so nothing scrolls sideways on a phone; long names are cut in the
+    middle and wrap.
   - Badges on the dashboard cards and the detail page header: "Not
     functional" (the board's last release statement said `no`), "No
     statement" (its most recent ended claim ended without one: expired, session
@@ -71,7 +74,10 @@ agents.
     dashboard a quiet "Ack required" on boards with
     `custody_ack_required` when none is pending, from one batched lookup,
     `ResourceManager.custody_status`. Phase 2's "Last released not
-    functional" section is now a one-line alert linking to that holder.
+    functional" section is now an alert under the header that always
+    says what is broken (the not-functional state, how the last claim
+    ended without a statement, the acknowledgement needed), each line
+    linking to its holder.
     Each badge links to its own highlighted holder; long agent names are
     shortened (full name on hover).
   - `ResourceManager.get_custody(..., board_history=True)`: the board's
