@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from labctl import __version__
 from labctl.core import audit, timeutil
@@ -2377,7 +2377,7 @@ def update_sbc(
     description: Optional[str] = None,
     ssh_user: Optional[str] = None,
     status: Optional[str] = None,
-    custody_ack_required: Optional[bool] = None,
+    custody_ack_required: Optional[StrictBool] = None,
 ) -> str:
     """Update an SBC's properties.
 
@@ -2391,10 +2391,14 @@ def update_sbc(
         custody_ack_required: true: once the board's last release said
             functional "no", claim_sbc refuses a claim without
             acknowledge_nonfunctional=true; false: never (the default for
-            a new board). Omit to leave it (optional)
+            a new board). Omit (or null) to leave it (optional). A JSON
+            boolean only: a string ("true", "on") or a number is refused
+            and nothing is changed.
     """
     from labctl.core.models import Status
 
+    # Over MCP the SDK refuses a non-boolean first (StrictBool); this
+    # guards a direct call of the function.
     if custody_ack_required is not None and not isinstance(custody_ack_required, bool):
         return json.dumps(
             {
@@ -4714,7 +4718,7 @@ def claim_sbc(
     context: dict | None = None,
     hold: str = "fixed",
     custody_id: str | None = None,
-    acknowledge_nonfunctional: bool = False,
+    acknowledge_nonfunctional: StrictBool = False,
     ctx: Context | None = None,
 ) -> str:
     """Claim exclusive access to an SBC, for a duration or for this session.
@@ -4790,7 +4794,8 @@ def claim_sbc(
         acknowledge_nonfunctional: true: you have read why the board was
             last released as not functional and claim it anyway (needed
             only where the board requires it; otherwise ignored). Default
-            false.
+            false. A JSON boolean only: a string ("true", "yes") or a
+            number is refused and nothing is claimed.
     """
     from labctl.core.models import (
         ClaimConflict,
@@ -4803,6 +4808,8 @@ def claim_sbc(
         validate_custody_id,
     )
 
+    # Over MCP the SDK refuses a non-boolean first (StrictBool); this
+    # guards a direct call of the function.
     if not isinstance(acknowledge_nonfunctional, bool):
         return json.dumps(
             {
