@@ -356,6 +356,20 @@ def short_agent_name(text: Optional[str]) -> Optional[str]:
     return truncate(text, WEB_AGENT_NAME_CAP, _ID_TAIL_BYTES)
 
 
+def preview_text(text: Optional[str], limit: int) -> Optional[str]:
+    """The start of a long free text, for a preview: at most ``limit``
+    characters with the "…". Cut at the last space in the final fifth when
+    there is one (not mid-word), else at the limit (a long word, or text
+    with no spaces)."""
+    if text is None or len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    space = max(cut.rfind(" "), cut.rfind("\n"))
+    if space >= limit * 4 // 5:
+        cut = cut[:space]
+    return cut.rstrip() + "\u2026"
+
+
 def floor_ms(dt: datetime) -> datetime:
     """``dt`` cut to the millisecond, the precision activity is logged at."""
     return dt.replace(microsecond=dt.microsecond // 1000 * 1000)

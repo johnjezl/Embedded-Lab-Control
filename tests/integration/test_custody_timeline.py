@@ -30,8 +30,6 @@ from labctl.web.views import CUSTODY_MAX_ACTORS, CUSTODY_MAX_HOLDERS, observed_p
 from tests.integration.test_custody_surfaces import _write_config
 from tests.integration.test_web_claim_enforcement import _login, _make
 
-NOBODY = "nobody-with-no-claims"
-
 # ------------------------------------------------------------------ parsing
 
 _VOID = {"br", "img", "input", "meta", "link", "hr", "source", "wbr"}
@@ -330,30 +328,11 @@ def _seed(manager, clock, holders=3, changes=5):
     clock.advance(10)
 
 
-def _window_start(periods, block):
-    """The page's periods, a ``from`` at the start of the record (null:
-    the page has no baseline, the window starts at the horizon) as the
-    CLI's block has it: from its ``--since``, its baseline."""
-    return [
-        {**p, "from": block["baseline"]} if p["from"] is None else p for p in periods
-    ]
-
-
-def _cli_block(cfg, since):
-    result = CliRunner().invoke(
-        main,
-        [
-            "-c",
-            str(cfg),
-            "custody",
-            "pi",
-            "--since",
-            since,
-            "--custody-id",
-            NOBODY,
-            "--json",
-        ],
-    )
+def _cli_block(cfg):
+    """``labctl custody pi --json``, the form the page matches (D019
+    decision 2): the CLI's default identity has no claim on the board, so
+    its window starts at the horizon too, with no baseline."""
+    result = CliRunner().invoke(main, ["-c", str(cfg), "custody", "pi", "--json"])
     assert result.exit_code == 0, result.output
     return json.loads(result.output)
 
@@ -373,8 +352,8 @@ class TestAgreementWithTheCli:
         manager, cfg = env
         _seed(manager, clock, holders=holders)
         card = _custody_card(_page(cfg))
-        since = card.attrs["data-window-start"]
-        block = _cli_block(cfg, since)
+        block = _cli_block(cfg)
+        assert block["baseline"] is None
 
         assert _holders(card) == _block_holders(block)
         assert len(block["holders_since"]) == holders
@@ -389,7 +368,7 @@ class TestAgreementWithTheCli:
                 " · ".join(observed_parts(holder["observed"])) or "nothing recorded"
             )
         # Every period, as the CLI's JSON places it, and the totals.
-        assert _window_start(_periods(card), block) == block["actions_by_period"]
+        assert _periods(card) == block["actions_by_period"]
         page_totals = {}
         for period in _periods(card):
             for key, n in _totals(period["actions"]).items():
@@ -414,17 +393,10 @@ class TestAgreementWithTheCli:
         manager, cfg = env
         _seed(manager, clock)
         card = _custody_card(_page(cfg))
-        since = card.attrs["data-window-start"]
-        rest = (
-            _client(cfg)
-            .get(
-                "/api/claims/pi/custody",
-                query_string={"custody_id": NOBODY, "since": since},
-            )
-            .get_json()
-        )
+        rest = _client(cfg).get("/api/claims/pi/custody").get_json()
+        assert rest["baseline"] is None
         assert _holders(card) == _block_holders(rest)
-        assert _window_start(_periods(card), rest) == rest["actions_by_period"]
+        assert _periods(card) == rest["actions_by_period"]
 
     def test_page_uses_no_identity(self, env, clock):
         """The page is nobody's custody: the core call it makes."""
@@ -510,8 +482,14 @@ class TestCard:
         card = _custody_card(_page(cfg))
         by_agent = {h.attrs["data-agent"]: h for h in card.find_all("data-holder")}
         a = by_agent["A"].text()
-        assert "new kernel" in a and "no network" in a and "functional: no" in a
+        assert "new kernel" in a and "no network" in a
         assert by_agent["A"].attrs["data-functional"] == "no"
+        functional = next(
+            n
+            for n in by_agent["A"].walk()
+            if "status-functional-no" in n.attrs.get("class", "")
+        )
+        assert functional.text() == "no"
         b = by_agent["B"].text()
         assert "ended without a statement (force-released); state unknown" in b
         c = by_agent["C"].text()
@@ -700,10 +678,12 @@ class TestShowMore:
             h for h in card.find_all("data-holder") if h.attrs["data-agent"] == "A"
         )
         assert len(a.find_all("data-change")) == changes
+        # Every change is in the holder's details row; the ones past three
+        # in a "more declared changes" inside it.
         in_details = [
             c
             for c in a.find_all("data-change")
-            if any(n.tag == "details" for n in c.ancestors())
+            if sum(n.tag == "details" for n in c.ancestors()) == 2
         ]
         assert len(in_details) == hidden
         if hidden:
@@ -725,17 +705,21 @@ class TestShowMore:
         manager, cfg = env
         _seed(manager, clock)
         card = _custody_card(_page(cfg))
-        fp = next(
-            n for n in card.walk() if "custody-fingerprint" in n.attrs.get("class", "")
-        )
-        assert fp.tag == "details"
-        summary = next(n for n in fp.children if n.tag == "summary")
-        # From A, the newest holder with a statement (B and C have none).
+        # In the details of A, the newest holder with a statement (B and C
+        # have none); the footer says where, linking to it.
         a = next(
             h for h in card.find_all("data-holder") if h.attrs["data-agent"] == "A"
         )
+        fp = a
+        assert a.find("data-fingerprint").text() == "Fingerprint at release (2 keys):"
         when = timeutil.db_local(a.attrs["data-ended-at"])
-        assert summary.text() == f"Last fingerprint · 2 keys · from A at {when}"
+        source = card.find("data-fingerprint-source")
+        assert " ".join(source.text().split()) == (
+            f"Last fingerprint · 2 keys · from A at {when} (in its details)"
+        )
+        link = next(n for n in source.walk() if n.tag == "a")
+        assert link.attrs["href"] == f"#{a.attrs['id']}"
+        assert len(card.find_all("data-fingerprint-key")) == 2
         rows = {
             r.attrs["data-fingerprint-key"]: [c.text() for c in r.children]
             for r in fp.find_all("data-fingerprint-key")
@@ -943,7 +927,7 @@ class TestWarnedHolders:
         }
         assert "custody-holder-flagged" in holders["A"].attrs["class"]
         assert "custody-holder-unstated" in holders["C"].attrs["class"]
-        assert holders["B"].attrs["class"] == "custody-entry custody-holder"
+        assert holders["B"].attrs["class"] == "custody-holder"
         assert holders["A"] in list(tree.by_id("custody-not-functional").ancestors())
         assert holders["C"] in list(tree.by_id("custody-no-statement").ancestors())
         header = next(
@@ -1049,9 +1033,10 @@ class TestBadges:
             "status-custody-no-statement",
             "status-custody-ack-needed",
         ]
-        assert [n.text() for n in card.find_all("data-ack-required")] == [
-            "Ack needed to claim"
-        ]
+        # Compact on the dashboard; the title has the sentence.
+        [ack] = card.find_all("data-ack-required")
+        assert ack.text() == "Ack needed"
+        assert "requires an acknowledgement" in ack.attrs["title"]
         badges = _badges(card)
         assert badges["no_statement"].attrs["title"] == (
             "last holder B ended without a statement (expired); state unknown"
@@ -1097,7 +1082,8 @@ class TestBadges:
     def test_ack_indicator(self, env, clock):
         """Configured only: a quiet "Ack required" on the dashboard,
         nothing on the detail page (its Basic Information row says it). A
-        claim needing it now: "Ack needed to claim" on both."""
+        claim needing it now: "Ack needed" on the dashboard, "Ack needed
+        to claim" on the detail page."""
         manager, cfg = env
         manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
 
@@ -1118,11 +1104,9 @@ class TestBadges:
         manager.release_claim(
             "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
         )
-        pending = [
-            ("pending", "Ack needed to claim", "status-badge status-custody-ack-needed")
-        ]
-        assert indicator("/") == pending
-        assert indicator("/sbc/pi") == pending
+        cls = "status-badge status-custody-ack-needed"
+        assert indicator("/") == [("pending", "Ack needed", cls)]
+        assert indicator("/sbc/pi") == [("pending", "Ack needed to claim", cls)]
         tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
         assert _card_of(tree, "pi2").find_all("data-ack-required") == []
 
@@ -1247,7 +1231,7 @@ class TestObservedLine:
         }
         assert observed_parts(observed) == [
             "power on",
-            "SD card dut",
+            "SD card on dut",
             "image foo.img",
             "relays reset=off, recovery=unknown",
         ]
@@ -1257,9 +1241,9 @@ class TestObservedLine:
         assert observed_parts({"power": None, "relays": []}) == ["power unknown"]
         assert observed_parts({"power": {"at": None}}) == ["power unknown"]
         assert observed_parts({"sdwire": {"name": "sw", "position": None}}) == [
-            "SD card unknown"
+            "SD card on unknown"
         ]
-        assert observed_parts({"sdwire": {"name": "sw"}}) == ["SD card unknown"]
+        assert observed_parts({"sdwire": {"name": "sw"}}) == ["SD card on unknown"]
         assert observed_parts({"sdwire": None, "image_flashed": None}) == []
         assert observed_parts({"relays": []}) == []
         assert observed_parts({"image_flashed": {"sha256": "abc"}}) == []
@@ -1401,8 +1385,7 @@ class TestBounds:
         assert summary.text() == f"Show {CUSTODY_MAX_HOLDERS - 5} earlier holders"
         # The actions before the holders shown are one period; every
         # action is counted once.
-        since = card.attrs["data-window-start"]
-        block = _cli_block(cfg, since)
+        block = _cli_block(cfg)
         totals = {}
         for period in _periods(card):
             for key, n in _totals(period["actions"]).items():
@@ -1487,11 +1470,11 @@ class TestNarrowScreenCss:
     def test_narrow_rules(self):
         blocks = re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
         narrow = "\n".join(blocks)
-        assert ".custody-entry" in narrow
+        assert ".custody-entry" not in self.CSS and ".custody-timeline" not in self.CSS
         assert "display: block" in self._rule(".custody-kv td", narrow)
 
 
-class TestReviewThree:
+class TestOldestGapAndLongNames:
     def test_oldest_gap_starts_at_the_window_start(self, env, clock):
         manager, cfg = env
         _act(manager, "pi", "cli:eve", "power_on")
@@ -1521,9 +1504,7 @@ class TestReviewThree:
         tree = parse(_page(cfg)).root
         [holder] = tree.by_id("custody").find_all("data-holder")
         assert holder.attrs["data-agent"] == name
-        head = next(
-            n for n in holder.walk() if "custody-agent" in n.attrs.get("class", "")
-        )
+        head = next(n for n in holder.walk() if n.tag == "strong")
         assert head.attrs["title"] == name
         assert len(head.text()) <= 64 and "\u2026" in head.text()
         assert head.text().endswith("-end")
@@ -1533,7 +1514,7 @@ class TestReviewThree:
         assert name not in notice.text()
 
 
-class TestReviewFour:
+class TestBoardAgeLongTextsAndStyles:
     def test_board_added_inside_the_window(self, env, clock):
         manager, cfg = env
         manager.create_sbc(name="fresh")
@@ -1609,14 +1590,28 @@ class TestReviewFour:
         longs = holder.find_all("data-long-text")
         assert len(longs) == 5
         for node in longs:
+            assert node.tag == "details"
+            summary = next(n for n in node.children if n.tag == "summary")
             preview = next(
-                n for n in node.walk() if "custody-preview" in n.attrs.get("class", "")
+                n
+                for n in summary.walk()
+                if "custody-preview" in n.attrs.get("class", "")
             )
-            details = next(n for n in node.walk() if n.tag == "details")
-            summary = next(n for n in details.children if n.tag == "summary")
-            assert summary.text() == "Show all"
+            more = next(
+                n
+                for n in summary.walk()
+                if "custody-show-more" in n.attrs.get("class", "")
+            )
+            assert more.text() == "Show all"
             assert len(preview.text()) <= 300 and preview.text().endswith("…")
-            assert details.text().replace("Show all", "", 1) in texts.values()
+            # Open, the full text replaces the preview (CSS hides it): the
+            # body is exactly the full text, once.
+            [body] = [n for n in node.children if n.tag != "summary"]
+            assert body.text() in texts.values()
+            assert (
+                "".join(n.text() for n in node.children if n.tag != "summary")
+                == body.text()
+            )
         # The data attributes still hold exactly the full text.
         change = holder.find("data-change")
         assert change.find("data-change-description").text() == texts["change"]
@@ -1645,6 +1640,191 @@ class TestReviewFour:
         assert "var(--color-info)" in re.search(
             r"\.status-ended-active \{([^}]*)\}", css
         ).group(1)
-        assert "0.14" in re.search(r"\.custody-holder-unstated \{([^}]*)\}", css).group(
-            1
+        # The highlights use the alerts' tints.
+        assert "rgba(251, 191, 36, 0.2)" in re.search(
+            r"\.custody-holder-unstated \{([^}]*)\}", css
+        ).group(1)
+        assert "rgba(248, 113, 113, 0.2)" in re.search(
+            r"\.custody-holder-flagged \{([^}]*)\}", css
+        ).group(1)
+
+
+class TestTableLayout:
+    """The custody card is a history table: a row per holder with its
+    details row under it (one <tbody> each), the actions outside claims
+    as a thin row between holders."""
+
+    def test_rows_columns_and_gaps(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock)
+        card = _custody_card(_page(cfg))
+        [wrap] = [
+            n for n in card.children if n.attrs.get("class") == "custody-table-wrap"
+        ]
+        [table] = [n for n in wrap.children if n.tag == "table"]
+        assert table.attrs["class"] == "detail-table history-table custody-table"
+        thead = next(n for n in table.children if n.tag == "thead")
+        assert [th.text() for th in thead.walk() if th.tag == "th"] == [
+            "Holder",
+            "Window",
+            "Ended",
+            "Functional",
+            "Changes",
+        ]
+        groups = [n for n in table.children if n.tag == "tbody"]
+        kinds = [
+            "holder" if "data-holder" in g.attrs else g.attrs["class"] for g in groups
+        ]
+        # eve's last action (gap after C), C, B, the gap with eve's cycle
+        # of pi2, A, and the gap before A.
+        assert kinds == [
+            "custody-gap",
+            "holder",
+            "holder",
+            "custody-gap",
+            "holder",
+            "custody-gap",
+        ]
+        a = groups[4]
+        row, details_row = [n for n in a.children if n.tag == "tr"]
+        cells = [n for n in row.children if n.tag == "td"]
+        assert [c.text().strip() for c in cells[2:]] == ["released", "no", "5"]
+        assert cells[0].text().strip().startswith("A")
+        [cell] = [n for n in details_row.children if n.tag == "td"]
+        assert cell.attrs["colspan"] == "5"
+        details = next(n for n in cell.children if n.tag == "details")
+        # A's release is the flagged one: its details start open.
+        assert "open" in details.attrs
+        for gap in (groups[0], groups[3], groups[5]):
+            [tr] = [n for n in gap.children if n.tag == "tr"]
+            [td] = [n for n in tr.children if n.tag == "td"]
+            assert td.attrs["colspan"] == "5" and td.find("data-period") is not None
+
+    def test_anchors_land_on_the_holder_rows(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock)
+        tree = parse(_page(cfg)).root
+        for anchor, agent in (
+            ("custody-not-functional", "A"),
+            ("custody-no-statement", "C"),
+        ):
+            node = tree.by_id(anchor)
+            group = next(n for n in node.ancestors() if n.tag == "tbody")
+            assert group.attrs["data-agent"] == agent
+            # In the holder's own row, not its details.
+            row = next(n for n in node.ancestors() if n.tag == "tr")
+            assert row is [n for n in group.children if n.tag == "tr"][0]
+
+    def test_earlier_holders_in_a_second_table(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock, holders=8)
+        card = _custody_card(_page(cfg))
+        earlier = next(
+            n for n in card.walk() if "custody-earlier" in n.attrs.get("class", "")
         )
+        [table] = [
+            n
+            for n in earlier.walk()
+            if n.tag == "table" and "custody-table" in n.attrs.get("class", "")
+        ]
+        assert len(table.find_all("data-holder")) == 3
+        assert len(card.find_all("data-holder")) == 8
+
+    def test_styles_reuse_the_history_table(self):
+        css = (
+            Path(__file__).resolve().parents[2] / "src/labctl/web/static/css/style.css"
+        ).read_text()
+        assert ".history-table {" in css
+        history = (
+            Path(__file__).resolve().parents[2]
+            / "src/labctl/web/templates/status_history.html"
+        ).read_text()
+        assert "<style>" not in history  # its rules moved to style.css
+        for gone in (".custody-timeline", ".custody-entry", "::before"):
+            assert gone not in css.split("/* Custody on the SBC detail page")[1]
+
+
+class TestTextPreview:
+    def test_cut_at_the_limit_without_spaces(self):
+        from labctl.core.custody import preview_text
+
+        text = "word " * 14 + "x" * 400  # a space at ~70, then no more
+        preview = preview_text(text, 300)
+        assert len(preview) == 300 and preview.endswith("…")
+        assert text.startswith(preview[:-1])
+
+    def test_cut_at_a_late_space(self):
+        from labctl.core.custody import preview_text
+
+        text = "y" * 280 + " tail of the text " + "z" * 100
+        preview = preview_text(text, 300)
+        assert preview == "y" * 280 + " tail of the text…"
+        assert preview_text("short", 300) == "short"
+        assert preview_text(None, 300) is None
+
+    def test_on_the_page(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        summary = "word " * 14 + "x" * 400
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(summary=summary)
+        )
+        [holder] = _custody_card(_page(cfg)).find_all("data-holder")
+        preview = next(
+            n for n in holder.walk() if "custody-preview" in n.attrs.get("class", "")
+        )
+        assert len(preview.text()) == 300
+
+
+class TestMoreEndsAndEscapes:
+    def test_session_lost_shown_with_its_badge(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:gone", "ghost")
+        clock.advance(5)
+        [ended] = manager.end_session_claims("mcp-stdio:gone")
+        assert ended.agent_name == "ghost"
+        tree = parse(_page(cfg)).root
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert holder.attrs["data-ended"] == "session-lost"
+        badge = next(
+            n
+            for n in holder.walk()
+            if "status-ended-session-lost" in n.attrs.get("class", "")
+        )
+        assert badge.text() == "session-lost"
+        assert "custody-holder-unstated" in holder.attrs["class"]
+        assert "ended without a statement (session-lost)" in holder.text()
+        dash = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        assert list(_badges(_card_of(dash, "pi"))) == ["no_statement"]
+
+    def test_claims_disabled_no_quiet_ack_on_the_dashboard(self, tmp_path, clock):
+        db, cfg = _write_config(tmp_path, enabled=False)
+        manager = get_manager(db)
+        manager.create_sbc(name="pi")
+        manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
+        tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        assert _card_of(tree, "pi").find_all("data-ack-required") == []
+        assert "Ack required" not in _card_of(tree, "pi").text()
+
+    def test_observed_attribute_escapes_quotes(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim("pi", "mcp-stdio:a")
+        observed = {
+            "power": {"state": "on'" + HOSTILE},
+            "sdwire": {"name": "it's", "position": "host"},
+            "image_flashed": {"image": "a'b" + HOSTILE, "sha256": None},
+            "relays": [{"purpose": "'reset'", "state": "off"}],
+        }
+        manager.db.execute(
+            "UPDATE claims SET release_observed = ?", (json.dumps(observed),)
+        )
+        html = _page(cfg)
+        assert "<script>alert" not in html and "<img src=x" not in html
+        [holder] = _custody_card(html).find_all("data-holder")
+        assert json.loads(holder.attrs["data-observed"]) == observed
+        # The attribute is single-quoted: tojson escapes every quote in it.
+        raw = html[html.index("data-observed='") + len("data-observed='") :]
+        assert raw.index("'") == raw.index("'>")

@@ -364,19 +364,16 @@
     {% elif not block.history_complete %}
     <p class="text-muted custody-notice" data-history-incomplete>History incomplete before {{ custody.horizon | localtime }}: labctl keeps no older custody history.</p>
     {% endif %}
+    {% set fp = block.last_fingerprint %}
     {% if tl.shown %}
-    <ol class="custody-timeline">
-        {{ custody_ui.timeline_items(tl.shown, shown_changes, sbc.name, custody.horizon) }}
-    </ol>
+    {{ custody_ui.table(tl.shown, shown_changes, sbc.name, custody.horizon, fp) }}
     {% else %}
     <p class="text-muted">No holders or actions recorded since {{ (custody.added_at or custody.horizon) | localtime }}.</p>
     {% endif %}
     {% if tl.earlier %}
     <details class="custody-more custody-earlier">
         <summary>Show {{ tl.earlier_holders }} earlier holder{{ 's' if tl.earlier_holders != 1 }}</summary>
-        <ol class="custody-timeline">
-            {{ custody_ui.timeline_items(tl.earlier, shown_changes, sbc.name, custody.horizon) }}
-        </ol>
+        {{ custody_ui.table(tl.earlier, shown_changes, sbc.name, custody.horizon, fp) }}
     </details>
     {% endif %}
     {% if tl.omitted_holders or tl.omitted_periods %}
@@ -384,15 +381,14 @@
         {%- if tl.omitted_holders %}+{{ tl.omitted_holders }} more holder{{ 's' if tl.omitted_holders != 1 }}{% if tl.omitted_periods %} and {{ tl.omitted_periods }} period{{ 's' if tl.omitted_periods != 1 }} of actions{% endif %}{% else %}+{{ tl.omitted_periods }} more period{{ 's' if tl.omitted_periods != 1 }} of actions{% endif %}: see <code>labctl custody {{ sbc.name }} --json</code> or <code>GET /api/claims/{{ sbc.name }}/custody</code>
     </p>
     {% endif %}
-    {% set fp = block.last_fingerprint %}
-    {% if fp %}
+    {% set fpi = tl.fingerprint_index %}
+    {% if fp and fpi is not none %}
+    {#- In the details of the holder it came from: say where. -#}
+    <p class="text-muted custody-notice custody-fingerprint" data-fingerprint-source>Last fingerprint · {{ fp | length }} key{{ 's' if fp | length != 1 }} · from <a href="#custody-holder-{{ fpi + 1 }}" title="{{ tl.fingerprint_from.agent_name }}">{{ tl.fingerprint_from.agent_name | custody_short_name }} at {{ tl.fingerprint_from.ended_at | localtime if tl.fingerprint_from.ended_at else 'an unknown time' }}</a> (in its details)</p>
+    {% elif fp %}
     <details class="custody-fingerprint">
-        <summary>Last fingerprint · {{ fp | length }} key{{ 's' if fp | length != 1 }} · {% if tl.fingerprint_from %}from <span title="{{ tl.fingerprint_from.agent_name }}">{{ tl.fingerprint_from.agent_name | custody_short_name }}</span> at {{ tl.fingerprint_from.ended_at | localtime if tl.fingerprint_from.ended_at else 'an unknown time' }}{% elif block.holders_omitted %}from a release before the holders shown{% else %}from a release before {{ (custody.added_at or custody.horizon) | localtime }}{% endif %}</summary>
-        <table class="detail-table custody-kv">
-            {% for key, value in fp.items() %}
-            <tr data-fingerprint-key="{{ key }}"><th class="custody-text">{{ key }}</th><td class="custody-text">{{ value }}</td></tr>
-            {% endfor %}
-        </table>
+        <summary>Last fingerprint · {{ fp | length }} key{{ 's' if fp | length != 1 }} · {% if block.holders_omitted %}from a release before the holders shown{% else %}from a release before {{ (custody.added_at or custody.horizon) | localtime }}{% endif %}</summary>
+        {{ custody_ui.fingerprint_table(fp) }}
     </details>
     {% elif tl.released %}
     <p class="text-muted custody-notice" data-fingerprint-none>The last release gave no fingerprint.</p>

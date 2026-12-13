@@ -506,6 +506,7 @@ code {
    own, right-aligned. That line takes no width of its own (contain:
    inline-size), so badges never make the card wider. */
 .sbc-name {
+    flex: 1 1 0;
     min-width: 0;
     white-space: nowrap;
     overflow: hidden;
@@ -521,6 +522,14 @@ code {
     min-width: 0;
     contain: inline-size;
     justify-content: flex-end;
+    gap: 0.3rem;
+}
+
+/* Compact, so that all three fit one line of a 320px card */
+.sbc-custody-badges .status-badge {
+    padding: 0.2rem 0.5rem;
+    font-size: 0.75rem;
+    text-transform: none;
 }
 
 .badge-row .status-badge,
@@ -558,9 +567,34 @@ a.status-badge:hover {
     border: 1px solid var(--color-warning);
 }
 
-/* Custody timeline on the SBC detail page. Sizes follow the detail
-   page: the holder's name is the entry's heading, its values (reason,
-   summary, state at power-on) one size, everything else muted meta. */
+/* The status history table (status history page; the custody table on
+   the SBC detail page uses it too) */
+.history-table {
+    width: 100%;
+}
+/* Its own rows only: a table nested in a cell keeps its look. */
+.history-table > thead > tr > th {
+    text-align: left;
+    padding: 0.5rem;
+    border-bottom: 2px solid #ddd;
+}
+.history-table > tbody > tr > td {
+    padding: 0.5rem;
+    border-bottom: 1px solid #eee;
+}
+.history-table .timestamp {
+    white-space: nowrap;
+    font-family: monospace;
+    color: #666;
+}
+.history-table .details {
+    font-size: 0.9em;
+    color: #555;
+}
+
+/* Custody on the SBC detail page (#87): a history table, a row per
+   holder with its details under it (one <tbody> each), the actions
+   outside claims as a row between them. */
 .custody-card {
     margin-top: 1.5rem;
 }
@@ -585,72 +619,35 @@ a.status-badge:hover {
     margin-bottom: 0.5rem;
 }
 
-.custody-timeline {
-    list-style: none;
-    margin: 0.5rem 0 0;
-    padding: 0;
+/* Columns as narrow as their content (detail-table gives th 120px). */
+.custody-table > thead > tr > th {
+    width: auto;
 }
 
-.custody-entry {
-    position: relative;
-    margin-left: 0.35rem;
-    padding: 0.6rem 0 0.6rem 1.1rem;
-    border-left: 2px solid var(--color-primary);
+/* Never wider than the card: on a very narrow screen the table scrolls
+   in place rather than widening the page (contain: its width isn't the
+   page's minimum). */
+.custody-table-wrap {
+    overflow-x: auto;
+    contain: inline-size;
 }
 
-.custody-holder::before {
-    content: "";
-    position: absolute;
-    left: -6px;
-    top: 1rem;
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    background: var(--color-info);
+.custody-table .details {
+    color: inherit;
 }
 
+/* The highlighted holders, in the alerts' tints */
 .custody-holder-flagged {
-    background: rgba(248, 113, 113, 0.08);
-    border-left-color: var(--color-danger);
-}
-
-.custody-holder-flagged::before {
-    background: var(--color-danger);
+    background: rgba(248, 113, 113, 0.2);
 }
 
 .custody-holder-unstated {
-    background: rgba(251, 191, 36, 0.14);
-    border-left-color: var(--color-warning);
-}
-
-.custody-holder-unstated::before {
-    background: var(--color-warning);
-}
-
-.custody-gap {
-    padding-top: 0.25rem;
-    padding-bottom: 0.25rem;
-}
-
-.custody-holder-head {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.4rem;
-}
-
-.custody-agent {
-    font-size: 1.05rem;
-    font-weight: 600;
+    background: rgba(251, 191, 36, 0.2);
 }
 
 .custody-id {
     font-size: 0.8rem;
     overflow-wrap: anywhere;
-}
-
-.custody-holder-head .status-badge {
-    white-space: nowrap;
 }
 
 /* A declared change's category: the site's inline code look */
@@ -665,7 +662,6 @@ a.status-badge:hover {
 
 .custody-value {
     margin-top: 0.15rem;
-    font-size: 0.9rem;
 }
 
 .custody-meta {
@@ -681,21 +677,8 @@ a.status-badge:hover {
 }
 
 .custody-changes {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-}
-
-.custody-change {
-    margin-top: 0.25rem;
-    padding: 0.1rem 0 0.1rem 0.6rem;
-    border-left: 2px solid var(--color-primary);
-    font-size: 0.9rem;
-}
-
-.custody-period,
-.custody-actor {
-    font-size: 0.9rem;
+    margin: 0.25rem 0 0;
+    padding-left: 1.2rem;
 }
 
 .custody-actor {
@@ -706,10 +689,6 @@ a.status-badge:hover {
 .custody-count {
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-}
-
-.custody-more {
-    margin-top: 0.35rem;
 }
 
 .custody-more > summary,
@@ -725,11 +704,21 @@ a.status-badge:hover {
     margin-top: 1rem;
 }
 
-/* Free text past 300 characters: its start, then "Show all" */
+/* Free text past 300 characters: its start and "Show all"; open, the
+   full text in place of the start. */
 .custody-show-all > summary {
     cursor: pointer;
+}
+
+.custody-show-label {
     color: var(--color-info);
     font-size: 0.85rem;
+}
+
+.custody-show-all[open] > summary .custody-preview,
+.custody-show-all[open] .custody-show-more,
+.custody-show-all:not([open]) .custody-show-less {
+    display: none;
 }
 
 .custody-kv {
@@ -748,9 +737,18 @@ a.status-badge:hover {
 }
 
 @media (max-width: 768px) {
-    .custody-entry {
-        margin-left: 0.25rem;
-        padding-left: 0.8rem;
+    .custody-table {
+        font-size: 0.85rem;
+    }
+
+    .custody-table > thead > tr > th,
+    .custody-table > tbody > tr > td {
+        padding: 0.4rem 0.2rem;
+    }
+
+    .custody-table .status-badge {
+        padding: 0.15rem 0.4rem;
+        font-size: 0.7rem;
     }
 
     .custody-kv th,
