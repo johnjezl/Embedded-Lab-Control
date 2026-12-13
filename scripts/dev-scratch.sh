@@ -7,7 +7,9 @@
 #
 # Writes DIR/config.yaml (database, logs and listening ports all scratch:
 # database_path inside DIR, ports free high ones, never 5000 or 8080) and
-# DIR/scratch.env, then prints shell exports on stdout:
+# DIR/scratch.env, then prints on stdout an `unset` of labctl's other
+# environment overrides (LABCTL_DEV_DIR, LABCTL_PROXY_*, ...), which would
+# beat the config file, and these exports:
 #
 #   LABCTL_CONFIG=DIR/config.yaml   the config to load
 #   LABCTL_CONFIG_EXCLUSIVE=1       ...and only that file: no fallback to
@@ -25,7 +27,8 @@
 #
 # Run again on the same DIR, it changes nothing and prints the same
 # exports. It writes nothing outside DIR, never overwrites a file it did
-# not write, and refuses the production directories. It does not run
+# not write (nor reuses a config whose database_path is not in DIR), and
+# refuses the production directories (and a TMPDIR inside them). It does not run
 # labctl: the database is created on first use.
 
 set -euo pipefail
@@ -58,6 +61,7 @@ if [ $# -eq 1 ]; then
     mkdir -p -- "$1"
     dir="$(cd -- "$1" && pwd -P)"
 else
+    refuse_production "$(realpath -m -- "${TMPDIR:-/tmp}")"
     dir="$(mktemp -d -t labctl-scratch.XXXXXX)"
     dir="$(cd -- "$dir" && pwd -P)"
 fi
@@ -81,9 +85,12 @@ if [ -e "$system_config" ] || [ -L "$system_config" ]; then
     die "$system_config exists; it must not, so that no system config can load"
 fi
 
+# JSON strings are valid YAML: quote every path that way.
+q() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
+
 valid_port() {
     case "$1" in
-        '' | *[!0-9]*) return 1 ;;
+        '' | *[!0-9]* | 0*) return 1 ;;
     esac
     if [ "$1" -lt 1024 ] || [ "$1" -gt 65000 ]; then
         return 1
@@ -100,6 +107,8 @@ if [ -e "$config" ] || [ -e "$envfile" ]; then
     fi
     [ "$(head -n 1 -- "$config")" = "$MARKER" ] ||
         die "refusing $config: not written by this script"
+    [ "$(sed -n 's/^database_path: //p' "$config")" = "$(q "$dir/labctl.db")" ] ||
+        die "refusing $config: its database_path is not $dir/labctl.db"
     web_port="$(sed -n 's/^LABCTL_SCRATCH_WEB_PORT=//p' "$envfile")"
     mcp_port="$(sed -n 's/^LABCTL_SCRATCH_MCP_PORT=//p' "$envfile")"
     if ! valid_port "$web_port" || ! valid_port "$mcp_port"; then
@@ -121,9 +130,6 @@ print(*(s.getsockname()[1] for s in socks))
         valid_port "$p" || die "could not pick a free high port (got $p)"
     done
 
-    # JSON strings are valid YAML: quote every path that way.
-    q() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
-
     tmp="$(mktemp -- "$dir/.config.yaml.XXXXXX")"
     cat >"$tmp" <<EOF
 $MARKER
@@ -132,6 +138,7 @@ $MARKER
 database_path: $(q "$dir/labctl.db")
 log_level: WARNING
 serial:
+  dev_dir: $(q "$dir/dev")
   base_tcp_port: $serial_port
 ser2net:
   config_file: $(q "$dir/ser2net.yaml")
@@ -153,6 +160,11 @@ EOF
     mv -f -- "$tmp" "$envfile"
 fi
 
+# Environment overrides beat the config file: drop any inherited from the
+# caller, so the config above is what applies.
+echo "unset LABCTL_DEV_DIR LABCTL_BASE_TCP_PORT LABCTL_DATABASE_TIMEOUT" \
+    "LABCTL_LOG_LEVEL LABCTL_PROXY_ENABLED LABCTL_PROXY_PORT_BASE" \
+    "LABCTL_PROXY_WRITE_POLICY LABCTL_PROXY_LOG_DIR"
 emit() { printf 'export %s=%q\n' "$1" "$2"; }
 emit LABCTL_CONFIG "$config"
 emit LABCTL_CONFIG_EXCLUSIVE 1

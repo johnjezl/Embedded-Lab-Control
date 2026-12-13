@@ -68,8 +68,9 @@ as written here:
 
 **The scratch environment in one command.** `scripts/dev-scratch.sh [DIR]`
 creates DIR (default: a new temporary directory) with a `config.yaml` whose
-database, logs and generated files are inside DIR and whose listening ports
-are free high ports, never 5000 or 8080, and prints the exports to use it:
+database, logs, generated files and serial device directory are inside DIR
+and whose listening ports are free high ports, never 5000 or 8080, and
+prints the shell lines to use it:
 
 ```bash
 eval "$(scripts/dev-scratch.sh)"             # a new temporary directory
@@ -80,22 +81,28 @@ labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
 labctl mcp --http "$LABCTL_SCRATCH_MCP_PORT"
 ```
 
-| Export | Effect |
-|--------|--------|
+| Line | Effect |
+|------|--------|
+| `unset LABCTL_DEV_DIR LABCTL_BASE_TCP_PORT ... LABCTL_PROXY_LOG_DIR` | Drops labctl's other environment overrides inherited from your shell, which would beat the config file |
 | `LABCTL_CONFIG=DIR/config.yaml` | The config to load |
 | `LABCTL_CONFIG_EXCLUSIVE=1` | Load only that file, as `-c` does: no fallback to `~/.config/labctl` or `/etc/labctl` |
 | `LABCTL_SYSTEM_CONFIG=DIR/no-system-config.yaml` | A file that doesn't exist, in place of `/etc/labctl/config.yaml`, for code that skips `LABCTL_CONFIG` (as `tests/conftest.py` does) |
 | `LABCTL_DATABASE_PATH=DIR/labctl.db` | Overrides a database path inherited from your environment |
 | `LABCTL_SCRATCH_DIR`, `LABCTL_SCRATCH_WEB_PORT`, `LABCTL_SCRATCH_MCP_PORT` | The directory, and ports for `labctl web --port` and `labctl mcp --http` (they take ports as options, not from the config) |
 
-- Run on an existing DIR, it changes nothing and prints the same exports.
-  It writes only inside DIR, refuses a `config.yaml` it did not write, and
-  refuses `/etc/labctl` and `/var/lib/labctl`.
+- `labctl web` without `--port` binds 5000, the production port: always
+  pass `--port "$LABCTL_SCRATCH_WEB_PORT"` (and `labctl mcp --http
+  "$LABCTL_SCRATCH_MCP_PORT"`).
+- Run on an existing DIR, it changes nothing and prints the same lines.
+  It writes only inside DIR, refuses a `config.yaml` it did not write or
+  whose `database_path` has left DIR, and refuses `/etc/labctl` and
+  `/var/lib/labctl` (also as `TMPDIR`).
 - The exports last as long as the shell. An agent whose shell commands
   don't share environment variables (each Bash tool call is a new shell)
   evals in the same command as the labctl call, e.g.
-  `eval "$(scripts/dev-scratch.sh "$DIR")" && labctl list`, or passes
-  `-c "$DIR/config.yaml"` explicitly. With `CliRunner`, pass
+  `eval "$(scripts/dev-scratch.sh "$DIR")" && labctl list` (preferred: it
+  also clears inherited overrides), or passes `-c "$DIR/config.yaml"`
+  explicitly. With `CliRunner`, pass
   `["-c", config_path, ...]`.
 - `LABCTL_SYSTEM_CONFIG` is read when labctl is imported: export it before
   starting Python, not from inside it.
