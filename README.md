@@ -604,6 +604,19 @@ Features:
 - Live `/activity` page backed by Server-Sent Events
 - Claim badges on the dashboard and SBC detail pages; changes to a board
   someone else has claimed are refused (operators may override, logged)
+- Custody on the dashboard (#87): each board card shows "Not functional"
+  when its last holder released it as not functional, "No statement" when
+  its last claim ended without one (expired, session lost or
+  force-released), and "Ack needed to claim" when claiming it requires an
+  acknowledgement. The SBC detail page has a custody timeline: every
+  holder within the history labctl keeps (newest first, five shown and
+  the rest behind "Show earlier holders"), with who held it, the window,
+  how the claim ended, the release statement, the state recorded at
+  release and the declared changes, plus the actions labctl recorded
+  outside claims, placed during or between holders, and the last
+  fingerprint. It is the same data as `labctl custody <sbc> --json`
+  (and the REST custody route) for that window. Like every custody
+  view, it shows only activity recorded through labctl
 - Settings and configuration view
 - Optional login authentication (enable `auth.enabled` in config)
 - Optional HTTPS with SSL/TLS certificates

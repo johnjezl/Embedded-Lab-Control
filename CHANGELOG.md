@@ -47,6 +47,30 @@ agents.
   overrides, and exports `LABCTL_CONFIG` (exclusive), a missing
   `LABCTL_SYSTEM_CONFIG`, `LABCTL_DATABASE_PATH` and scratch web/MCP
   ports. Idempotent on an existing DIR; writes nothing outside it.
+- Device custody, Phase 3 (#87, D019; no schema change):
+  - A custody timeline on the SBC detail page: every holder within the
+    history labctl keeps, newest first (five shown, up to 45 more behind
+    "Show earlier holders", then a pointer to `labctl custody --json`),
+    with agent, reason, shortened custody ID, window, how the claim
+    ended, the release statement, the state recorded at release and the
+    declared changes; actions labctl recorded outside claims, placed
+    during or between holders; the last fingerprint; "history incomplete
+    before <date>"; and the note that custody shows only recorded
+    activity. With claims disabled it notes that it shows actions only.
+  - Badges on the dashboard cards and the detail page header: "Not
+    functional" / "No statement" (the custody warning's rule, about the
+    board's most recent ended claim) and "Ack needed to claim" (Phase 2's
+    acknowledgement condition), from one batched lookup,
+    `ResourceManager.custody_status`. Phase 2's "Last released not
+    functional" section is now a one-line alert linking to that holder.
+  - `ResourceManager.get_custody(..., board_history=True)`: the board's
+    history with no caller identity (every claim a holder), and
+    `max_holders` (full mode) to build only the newest holders, with
+    `holders_omitted` and `actions_before_listed` when some are left out.
+  - Full custody blocks (`get_custody`, `labctl custody --json`, the REST
+    custody route) gain `actions_by_period`: the same actions as
+    `actions_since`, placed in each holder's window or the gaps between.
+    Additive; `claim_sbc`'s compact block is unchanged.
 - Device custody, Phase 2 (#86, D018; schema v18):
   - Declared changes: MCP `record_change(sbc_name, category, description,
     revert_hint)`, `labctl record-change <sbc> --category CAT

@@ -3,8 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: custody Phase 2 (#86, D018, schema v18) integrated on
-  `feat/custody-phase-2`; PR for review (not merged, not deployed)
+- **Sub-task**: custody Phase 3 (#87, D019): dashboard custody timeline
+  on `feat/custody-timeline-87`; PR for review (not merged). Phase 2
+  (#86, PR #111) merged and deployed (schema v18)
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -15,6 +16,23 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-13
+- **Branch**: `feat/custody-timeline-87` (#87), PR for review
+- **Completed**:
+  - Custody timeline on the SBC detail page from
+    `get_custody(board_history=True, max_holders=50)`; `actions_by_period`
+    in full blocks; badges from one batched `custody_status`; Phase 2's
+    notice folded into a one-line alert; D019
+  - Built by a builder agent and looped past a blind critic that seeded
+    a scratch database, rendered the pages through pytest and compared
+    screenshots at 1440 and 390 px with the established pages
+- **Next**: review and merge the PR; deploy (no schema change). Seen on
+  main and left alone: at 390 px the navbar and a detail page with a
+  serial port are wider than the screen; the dashboard grid shows one
+  column at 1440 (the body is a flex container)
+
+## Previous Session (#86)
 
 - **Date**: 2026-12-12
 - **Branch**: `feat/custody-phase-2` (#86), PR for review
