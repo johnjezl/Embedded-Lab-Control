@@ -3,9 +3,16 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: power readings (#94, D017) are done: all three parts
-  merged and deployed. Custody Phase 1 (#85) merged; custody Phase 2
-  (#86) is next
+- **Sub-task**: custody Phase 2 (#86), in progress on
+  `feat/custody-phase-2` (schema v18 + the acknowledgement merged there;
+  `record_change` on `feat/custody-phase-2-record-change`, not merged).
+  No PR yet
+- **Blocker (#86)**: `record_change`'s MCP arguments. The MCP SDK
+  JSON-parses string arguments not typed exactly `str`, so typed
+  `Any` (to return labctl's own error codes for missing/null values)
+  a description like `{"a": 1}` or `null` is mangled; typed `str`, a
+  missing/null category gets the SDK's generic validation error without
+  the category list. Needs the owner's choice (see the session report)
 - **Status**: `main` has everything merged through PR #109 (test
   speed-up); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
