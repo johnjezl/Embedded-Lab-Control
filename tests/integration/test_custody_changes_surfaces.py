@@ -919,7 +919,8 @@ class TestGuidance:
 
 class TestErrorMessagesOnSurfaces:
     """A huge bad category is quoted short; a missing category or
-    description says it is required (#86 review)."""
+    description says it is required on REST (#86 review). Over MCP the
+    SDK refuses those (TestThroughTheSdk)."""
 
     HUGE = "k" * 1_000_000
 
@@ -979,35 +980,6 @@ class TestErrorMessagesOnSurfaces:
         body = resp.get_json()
         assert (body["error"], body["field"]) == ("invalid_change", "description")
         assert body["message"].startswith("description is required")
-
-    def test_mcp_missing_category(self, env):
-        """A client that sends null for a required argument reaches the
-        tool as None."""
-        manager, cfg = env
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category=None,
-            description="x",
-        )
-        assert r["error"] == "invalid_category"
-        assert r["message"].startswith("category is required: one of software")
-        assert r["valid_categories"] == CATEGORIES
-
-    def test_mcp_missing_description(self, env):
-        manager, cfg = env
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category="other",
-            description=None,
-        )
-        assert (r["error"], r["field"]) == ("invalid_change", "description")
-        assert r["message"].startswith("description is required")
 
 
 class TestReviewRound2:
@@ -1164,21 +1136,39 @@ class TestGuidanceRound2:
 
 class TestThroughTheSdk:
     """record_change called as a client calls it, through the MCP SDK's
-    argument handling (mcp.call_tool): a missing, null or wrong-typed
-    argument reaches the tool and is refused with labctl's own code, not
-    the SDK's generic validation error (#86 review 3)."""
+    argument handling (mcp.call_tool). Its three text arguments are
+    exactly ``str``, so the SDK passes strings through as given (it would
+    json.loads a string for any other annotation) and refuses a missing,
+    null or non-string value itself (#86 review 5, the owner's option
+    (a))."""
+
+    def _patched(self, manager, cfg):
+        from tests.integration.test_custody_surfaces import _mcp_patches
+
+        return _mcp_patches(manager, cfg)
 
     def _call(self, manager, cfg, arguments):
         import anyio
 
         from labctl import mcp_server
-        from tests.integration.test_custody_surfaces import _mcp_patches
 
-        p = _mcp_patches(manager, cfg)
+        p = self._patched(manager, cfg)
         with p[0], p[1], p[2], p[3], p[4]:
             result = anyio.run(mcp_server.mcp.call_tool, "record_change", arguments)
         assert not result.is_error, result
         return json.loads(result.content[0].text)
+
+    def _refused_by_sdk(self, manager, cfg, arguments):
+        import anyio
+        from mcp.server.mcpserver.exceptions import ToolError
+
+        from labctl import mcp_server
+
+        p = self._patched(manager, cfg)
+        with p[0], p[1], p[2], p[3], p[4]:
+            with pytest.raises(ToolError) as exc:
+                anyio.run(mcp_server.mcp.call_tool, "record_change", arguments)
+        return str(exc.value)
 
     @pytest.fixture
     def held(self, env):
@@ -1186,51 +1176,142 @@ class TestThroughTheSdk:
         _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
         return manager, cfg
 
-    @pytest.mark.parametrize(
-        "arguments",
-        [
-            {"description": "x"},  # omitted
-            {"category": None, "description": "x"},
-            {"category": 5, "description": "x"},
-            {"category": "bogus", "description": "x"},
-            {"category": ["boot"], "description": "x"},
-        ],
-    )
-    def test_bad_category(self, held, arguments):
-        manager, cfg = held
-        r = self._call(manager, cfg, {"sbc_name": "c", **arguments})
-        assert (r["error"], r["field"]) == ("invalid_category", "category")
-        assert r["valid_categories"] == CATEGORIES
-        assert _changes(manager) == []
+    def test_annotations_are_exactly_str(self):
+        """The SDK pre-parses JSON in any string argument whose annotation
+        is not exactly ``str`` (FuncMetadata.pre_parse_json)."""
+        from labctl.mcp_server import mcp
+
+        tool = mcp._tool_manager.get_tool("record_change")
+        fields = tool.fn_metadata.arg_model.model_fields
+        for name in ("sbc_name", "category", "description", "revert_hint"):
+            assert fields[name].annotation is str, name
 
     @pytest.mark.parametrize(
-        "arguments,field",
+        "arguments,argument",
         [
+            ({"description": "x"}, "category"),  # omitted
+            ({"category": None, "description": "x"}, "category"),
+            ({"category": 5, "description": "x"}, "category"),
+            ({"category": ["boot"], "description": "x"}, "category"),
             ({"category": "other"}, "description"),  # omitted
             ({"category": "other", "description": None}, "description"),
             ({"category": "other", "description": 5}, "description"),
+            ({"category": "other", "description": {"a": 1}}, "description"),
+            (
+                {"category": "other", "description": "x", "revert_hint": None},
+                "revert_hint",
+            ),
             (
                 {"category": "other", "description": "x", "revert_hint": 5},
                 "revert_hint",
             ),
-            (
-                {"category": "other", "description": "x", "revert_hint": {"a": 1}},
-                "revert_hint",
-            ),
+        ],
+    )
+    def test_missing_null_or_non_string_refused_by_the_sdk(
+        self, held, arguments, argument
+    ):
+        """The accepted cost of option (a): the SDK's own validation error,
+        naming the argument, and nothing recorded."""
+        manager, cfg = held
+        message = self._refused_by_sdk(manager, cfg, {"sbc_name": "c", **arguments})
+        assert "validation error" in message
+        assert f"\n{argument}\n" in message
+        assert _changes(manager) == []
+
+    @pytest.mark.parametrize(
+        "category", ["bogus", "null", "[]", "5", "BOOT", " boot", "", "k" * 10_000]
+    )
+    def test_wrong_category_string(self, held, category):
+        manager, cfg = held
+        r = self._call(
+            manager, cfg, {"sbc_name": "c", "category": category, "description": "x"}
+        )
+        assert (r["error"], r["field"]) == ("invalid_category", "category")
+        assert r["valid_categories"] == CATEGORIES
+        assert len(r["message"]) < 300
+        assert _changes(manager) == []
+
+    JSONISH = [
+        "null",
+        "[]",
+        "{}",
+        '["/boot/extlinux.conf"]',
+        '{"BootOrder": "0001"}',
+        '"5"',
+        "5",
+        "true",
+        "1.5",
+    ]
+
+    @pytest.mark.parametrize("text", JSONISH)
+    def test_json_like_text_recorded_verbatim(self, held, text):
+        manager, cfg = held
+        r = self._call(
+            manager,
+            cfg,
+            {
+                "sbc_name": "c",
+                "category": "boot",
+                "description": text,
+                "revert_hint": text,
+            },
+        )
+        assert r["status"] == "recorded"
+        assert (r["change"]["description"], r["change"]["revert_hint"]) == (
+            text,
+            text,
+        )
+        (row,) = _changes(manager)
+        assert (row["description"], row["revert_hint"]) == (text, text)
+
+    @pytest.mark.parametrize(
+        "arguments,field",
+        [
+            ({"description": "  "}, "description"),
+            ({"description": ""}, "description"),
+            ({"description": "é" * 513}, "description"),  # 1026 bytes
+            ({"description": "x", "revert_hint": "x" * 1025}, "revert_hint"),
+            ({"description": "x\ud800"}, "description"),
+            ({"description": "x", "revert_hint": "\udcff undo"}, "revert_hint"),
         ],
     )
     def test_bad_text(self, held, arguments, field):
         manager, cfg = held
-        r = self._call(manager, cfg, {"sbc_name": "c", **arguments})
+        r = self._call(
+            manager, cfg, {"sbc_name": "c", "category": "other", **arguments}
+        )
         assert (r["error"], r["field"]) == ("invalid_change", field)
+        assert r["message"].endswith("Nothing was recorded.")
         assert _changes(manager) == []
 
-    def test_missing_messages(self, held):
+    def test_limits_are_inclusive(self, held):
         manager, cfg = held
-        r = self._call(manager, cfg, {"sbc_name": "c"})
-        assert r["message"].startswith("category is required: one of software")
-        r = self._call(manager, cfg, {"sbc_name": "c", "category": "boot"})
-        assert r["message"].startswith("description is required")
+        r = self._call(
+            manager,
+            cfg,
+            {
+                "sbc_name": "c",
+                "category": "other",
+                "description": "é" * 512,
+                "revert_hint": "x" * 1024,
+            },
+        )
+        assert r["status"] == "recorded"
+
+    @pytest.mark.parametrize("hint", ["", "   "])
+    def test_blank_revert_hint_means_none(self, held, hint):
+        manager, cfg = held
+        r = self._call(
+            manager,
+            cfg,
+            {
+                "sbc_name": "c",
+                "category": "other",
+                "description": "x",
+                "revert_hint": hint,
+            },
+        )
+        assert r["status"] == "recorded" and r["change"]["revert_hint"] is None
 
     def test_a_valid_call_still_works(self, held):
         manager, cfg = held
@@ -1253,23 +1334,15 @@ class TestThroughTheSdk:
         assert r["status"] == "recorded" and r["change"]["revert_hint"] is None
 
     def test_sbc_name_still_required(self, held):
-        import anyio
-
-        from labctl import mcp_server
-
-        with pytest.raises(Exception, match="sbc_name"):
-            anyio.run(
-                mcp_server.mcp.call_tool,
-                "record_change",
-                {"category": "other", "description": "x"},
-            )
+        manager, cfg = held
+        message = self._refused_by_sdk(
+            manager, cfg, {"category": "other", "description": "x"}
+        )
+        assert "sbc_name" in message
 
     def test_schema(self):
-        """The published schema says what the tool needs (#86 review 4):
-        category and description required, category an enum, no null
-        defaults on them; revert_hint optional. The arguments are typed
-        Any so that bad ones reach the tool (the tests above): the schema
-        is fixed after registration."""
+        """The published schema, exactly: category and description
+        required, category an enum, revert_hint optional (blank default)."""
         import anyio
 
         from labctl.mcp_server import mcp
@@ -1284,7 +1357,7 @@ class TestThroughTheSdk:
                 "category": {
                     "title": "Category",
                     "type": "string",
-                    "enum": [c.value for c in ChangeCategory],
+                    "enum": CATEGORIES,
                     "description": "One of: software, boot, storage, firmware,"
                     " config, hardware, other",
                 },
@@ -1296,22 +1369,22 @@ class TestThroughTheSdk:
                 "revert_hint": {
                     "title": "Revert Hint",
                     "type": "string",
-                    "default": None,
-                    "description": "How to undo it (optional; at most 1024 bytes)",
+                    "default": "",
+                    "description": "How to undo it (optional; blank means none;"
+                    " at most 1024 bytes)",
                 },
             },
         }
-        assert tool.input_schema["properties"]["category"]["enum"] == CATEGORIES
 
-    def test_schema_and_validation_are_independent(self):
-        """The registered tool still validates with the permissive model:
-        editing the published schema didn't make the SDK strict."""
-        from labctl.mcp_server import mcp
+    def test_no_edit_of_the_sdk_tool_manager(self):
+        """The schema comes from the signature alone (review 5)."""
+        from pathlib import Path
 
-        tool = mcp._tool_manager.get_tool("record_change")
-        model = tool.fn_metadata.arg_model
-        parsed = model.model_validate({"sbc_name": "c", "category": 5})
-        assert (parsed.category, parsed.description) == (5, None)
+        import labctl.mcp_server as module
+
+        source = Path(module.__file__).read_text()
+        assert "_tool_manager" not in source
+        assert "_publish_record_change_schema" not in source
 
 
 class TestMultiLineText:
@@ -1389,3 +1462,10 @@ class TestMultiLineText:
         assert _hanging("one line", "    ") == "one line"
         assert _hanging("", "    ") == ""
         assert _hanging("a\nb\n", "  ") == "a\n  b"
+        assert _hanging("a\r\nb", "  ") == "a\n  b"
+        # A blank continuation line carries no trailing spaces.
+        assert _hanging("a\n\nb", "  ") == "a\n\n  b"
+        # Only "\n" separates lines, not the other str.splitlines() ones.
+        for sep in ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85"):
+            assert _hanging(f"a{sep}b", "  ") == f"a{sep}b"
+        assert _hanging("a\u2028b\u2029c", "  ") == "a\u2028b\u2029c"
