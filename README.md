@@ -605,10 +605,10 @@ Features:
 - Claim badges on the dashboard and SBC detail pages; changes to a board
   someone else has claimed are refused (operators may override, logged)
 - Custody on the dashboard (#87): each board card shows "Not functional"
-  when its last holder released it as not functional, "No statement" when
-  its last claim ended without one (expired, session lost or
-  force-released), and "Ack needed to claim" when claiming it requires an
-  acknowledgement. The SBC detail page has a custody timeline: every
+  when its last release statement said it is not functional, "No
+  statement" when its last claim ended without one (expired, session lost
+  or force-released; both can show), and "Ack needed to claim" when
+  claiming it requires an acknowledgement. The SBC detail page has a custody timeline: every
   holder within the history labctl keeps (newest first, five shown and
   the rest behind "Show earlier holders"), with who held it, the window,
   how the claim ended, the release statement, the state recorded at
