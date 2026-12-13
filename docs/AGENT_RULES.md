@@ -58,7 +58,10 @@ as written here:
 > 1. Never run labctl code outside pytest (the CLI, `CliRunner`,
 >    `python -c`, a dev server, a probe script) without `-c` (or the
 >    environment `scripts/dev-scratch.sh` prints) pointing at a config in a
->    scratch directory with a scratch `database_path`.
+>    scratch directory with a scratch `database_path`. `-c` alone is not
+>    enough: `LABCTL_*` overrides in the environment (`LABCTL_DATABASE_PATH`
+>    and others) beat the config file, so none may be inherited; use the
+>    script's environment, or unset them first.
 > 2. Never start the web or MCP server against the production database or
 >    on its ports (5000, 8080).
 > 3. Don't call the labctl MCP tools while developing unless the task is to
@@ -105,9 +108,17 @@ eval "$(scripts/dev-scratch.sh "$DIR")" && labctl mcp --http "$LABCTL_SCRATCH_MC
   don't share environment variables (each Bash tool call is a new shell)
   evals in the same command as the labctl call, chained with `&&`:
   `s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl list`
-  (preferred: it also clears inherited overrides, and stops if the script
-  fails), or passes `-c "$DIR/config.yaml"` explicitly. With `CliRunner`,
-  pass `["-c", config_path, ...]`.
+  (it also clears inherited overrides, and stops if the script fails).
+- `-c "$DIR/config.yaml"` on its own does not protect you: labctl applies
+  environment overrides (`LABCTL_DATABASE_PATH`, `LABCTL_DEV_DIR`,
+  `LABCTL_PROXY_*`, ...) after loading the file, so an inherited
+  `LABCTL_DATABASE_PATH` still points at whatever it names. Use `-c` only
+  in the script's environment, or after `unset` of every `LABCTL_*`
+  variable (`env | grep ^LABCTL_` must show none but the script's). With
+  `CliRunner`, pass `["-c", config_path, ...]` and clear the overrides:
+  `env={name: None for name in os.environ if name.startswith("LABCTL_")}`
+  (the script's `LABCTL_SYSTEM_CONFIG` must still be set before Python
+  starts; see below).
 - `LABCTL_SYSTEM_CONFIG` is read when labctl is imported: export it before
   starting Python, not from inside it.
 - Before running anything, check: `echo "$LABCTL_CONFIG"` names the
