@@ -21,6 +21,17 @@ agents.
 
 ### Added
 
+- Production safety for agents (#113): docs/AGENT_RULES.md section 1.2
+  (never run labctl code outside pytest without a scratch config, never
+  use the production database or ports 5000/8080, no labctl MCP tools
+  while developing, sub-agent briefs carry the rule word for word), linked
+  from CLAUDE.md, the session startup protocol and the golden rules. New
+  `scripts/dev-scratch.sh [DIR]` sets up the scratch environment in one
+  command: `eval "$(scripts/dev-scratch.sh)"` writes a config with its
+  database and files inside DIR and free high ports, and exports
+  `LABCTL_CONFIG` (exclusive), a missing `LABCTL_SYSTEM_CONFIG`,
+  `LABCTL_DATABASE_PATH` and scratch web/MCP ports. Idempotent on an
+  existing DIR; writes nothing outside it.
 - Device custody, Phase 2 (#86, D018; schema v18):
   - Declared changes: MCP `record_change(sbc_name, category, description,
     revert_hint)`, `labctl record-change <sbc> --category CAT
