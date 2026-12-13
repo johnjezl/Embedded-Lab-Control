@@ -26,6 +26,7 @@ from labctl.core.config import Config, load_config
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import (
     AddressType,
+    ChangeCategory,
     Claim,
     DriverName,
     PlugType,
@@ -6638,6 +6639,10 @@ _CUSTODY_RECORDED_ONLY = (
 _CLAIM_CUSTODY_LINES = 5
 
 
+# record-change's --category choices (#86): ChangeCategory's values.
+_CHANGE_CATEGORIES = [c.value for c in ChangeCategory]
+
+
 def _cli_custody_id() -> str:
     """The CLI user's custody identity when they name none (#84 §1): the
     activity-log actor of their commands, ``cli:<user>``."""
@@ -6699,6 +6704,7 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
     holders = block.get("holders_since") or []
     for holder in holders[:limit]:
         click.echo(f"  held by {_custody_holder_line(holder)}")
+        _print_compact_changes(holder)
     hidden = len(holders[limit:] if limit is not None else [])
     hidden += _more_count(block.get("holders_more"))
     if hidden:
@@ -6710,6 +6716,21 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
     hidden += _more_count(block.get("actions_more"))
     if hidden:
         click.echo(f"  +{hidden} more actor(s)")
+
+
+def _print_compact_changes(holder: dict) -> None:
+    """A compact block's holder's declared changes (#86): each one on a
+    line, or their count when the block had no room for the texts.
+    Nothing for a holder that declared none (no ``changes`` key)."""
+    changes = holder.get("changes")
+    if isinstance(changes, int) and not isinstance(changes, bool):
+        click.echo(f"    declared {changes} change(s): see 'labctl custody'")
+        return
+    for change in changes if isinstance(changes, list) else []:
+        line = f"    declared [{change.get('category')}] {change.get('description')}"
+        if change.get("revert_hint"):
+            line += f" (revert: {change['revert_hint']})"
+        click.echo(line)
 
 
 def _show_claim_custody(
@@ -6792,6 +6813,14 @@ def _print_custody(
             click.echo(
                 f"      recorded at release: {_observed_text(holder['observed'])}"
             )
+        for change in holder.get("changes") or []:
+            at = timeutil.db_local(change.get("recorded_at"))
+            click.echo(
+                f"      declared [{change.get('category')}] at {at}: "
+                f"{change.get('description')}"
+            )
+            if change.get("revert_hint"):
+                click.echo(f"        revert: {change['revert_hint']}")
     actions = block.get("actions_since") or []
     click.echo(f"Actions outside those claims: {len(actions) or 'none'}")
     for entry in actions:
@@ -6976,6 +7005,76 @@ def release_cmd(
         sys.exit(1)
     click.echo(f"Released claim on '{sbc_name}'")
     click.echo(_recorded_line(released))
+
+
+@main.command("record-change")
+@click.argument("sbc_name")
+@click.argument("description")
+@click.option(
+    "--category",
+    required=True,
+    type=click.Choice(_CHANGE_CATEGORIES),
+    help=(
+        "software (packages, services, files on the board's OS), boot (boot "
+        "entries, boot order, bootloader config), storage (images written, "
+        "partitions, filesystems), firmware, config (network or other "
+        "settings), hardware (cables, attached peripherals), other"
+    ),
+)
+@click.option("--revert-hint", default=None, help="How to undo the change")
+@click.option("--json", "json_out", is_flag=True, help="Print the change as JSON")
+@click.pass_context
+def record_change_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    description: str,
+    category: str,
+    revert_hint: str | None,
+    json_out: bool,
+) -> None:
+    """Declare a change you made to an SBC you hold.
+
+    Later holders see it under your claim in their custody notice and in
+    'labctl custody'. You must hold the board's claim ('labctl claim').
+    DESCRIPTION says what you changed (at most 1024 bytes as UTF-8).
+    """
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidChangeError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    )
+
+    manager = _get_manager(ctx)
+    try:
+        change = manager.record_change(
+            sbc_name, _cli_session_id(), category, description, revert_hint
+        )
+    except InvalidChangeError as exc:
+        hint = "DESCRIPTION" if exc.field == "description" else "--revert-hint"
+        if exc.field == "category":
+            hint = "--category"
+        raise click.BadParameter(
+            f"{exc}. Nothing was recorded.", param_hint=f"'{hint}'"
+        )
+    except (
+        ClaimNotFoundError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    ) as exc:
+        if isinstance(exc, NotClaimantError):
+            manager.record_not_claimant(sbc_name, _labctl_command(ctx))
+        message = f"Error: {exc}"
+        if isinstance(exc, ClaimNotFoundError):
+            message += f". Claim it first with 'labctl claim {sbc_name}'."
+        click.echo(message, err=True)
+        sys.exit(1)
+    if json_out:
+        click.echo(json.dumps({"sbc_name": sbc_name, **change.to_dict()}, indent=2))
+        return
+    click.echo(f"Recorded {change.category} change on '{sbc_name}' (#{change.id})")
 
 
 def _recorded_line(claim: Claim) -> str:

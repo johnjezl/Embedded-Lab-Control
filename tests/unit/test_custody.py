@@ -36,11 +36,13 @@ from labctl.core.custody import (
 from labctl.core.database import get_database
 from labctl.core.manager import ResourceManager
 from labctl.core.models import (
+    CHANGES_MAX_PER_CLAIM,
     ChannelState,
     Claim,
     ClaimActor,
     ClaimConflict,
     ClaimNotFoundError,
+    CustodyChange,
     DriverName,
     InvalidCustodyIdError,
     InvalidReleaseStatementError,
@@ -3567,6 +3569,7 @@ class TestCompactWorstCase:
         "head": 98,
         "warning": 120,
         "holders_since": 891,
+        "changes as their count": 14,
         "holders_more + actions_more": 92,
         "actions_since": 262,
         "last_fingerprint": 41,
@@ -3608,6 +3611,24 @@ class TestCompactWorstCase:
         counts = {label: top - i for i, label in enumerate(labels)}
         return {"actor": fill * 300, "counts": counts, "via": fill * 300}
 
+    def _changes(self, holders, fill="a"):
+        """Each holder's declared changes (#86): the most a claim may
+        have, every text far over its cap, a revert hint on each."""
+        return {
+            c.id: [
+                CustodyChange(
+                    id=n,
+                    claim_id=c.id,
+                    category="firmware",
+                    description=fill * 1024,
+                    revert_hint=fill * 1024,
+                    recorded_at=self.T,
+                )
+                for n in range(CHANGES_MAX_PER_CLAIM)
+            ]
+            for c in holders
+        }
+
     def _head(self):
         return {
             "activity_since_your_release": True,
@@ -3631,14 +3652,21 @@ class TestCompactWorstCase:
             [claim] * 9,
             [self._action()] * 3,
             claim.release_fingerprint,
+            changes=self._changes([claim]),
         )
         holder = block["holders_since"][0]
         holder["observed"]["relays_more"] = 10**10 - 1  # ten digits
+        assert holder["changes"] == CHANGES_MAX_PER_CLAIM
+        changes_part = _size(holder) - _size(
+            {k: v for k, v in holder.items() if k != "changes"}
+        )
         more = "+9999999999 more: get_custody"
         measured = {
             "head": sum(self._kv(k, v) for k, v in self._head().items()),
             "warning": self._kv("warning", block["warning"]),
-            "holders_since": self._kv("holders_since", [holder]),
+            "holders_since": self._kv("holders_since", [holder]) - changes_part,
+            # Its key, the count and the comma before it.
+            "changes as their count": changes_part,
             "holders_more + actions_more": 2 * self._kv("holders_more", more),
             "actions_since": self._kv("actions_since", block["actions_since"]),
             "last_fingerprint": self._kv("last_fingerprint", block["last_fingerprint"]),
@@ -3657,9 +3685,10 @@ class TestCompactWorstCase:
             f"{CUSTODY_COMPACT_MAX_BYTES}: lower a cap in COMPACT_CAPS"
         )
 
+    @pytest.mark.parametrize("declared", [False, True])
     @pytest.mark.parametrize("digits", [10, 13])
     @pytest.mark.parametrize("fill", FILLS)
-    def test_compact_worst_case_fits(self, fill, digits):
+    def test_compact_worst_case_fits(self, fill, digits, declared):
         claim = self._claim(fill)
         block = compact_block(
             self._head(),
@@ -3668,8 +3697,14 @@ class TestCompactWorstCase:
             [claim] * 9,
             [self._action(fill, digits)] * 3,
             claim.release_fingerprint,
+            changes=self._changes([claim], fill) if declared else None,
         )
         assert _size(block) <= CUSTODY_COMPACT_MAX_BYTES
+        # Declared changes (#86): their count, the holder kept.
+        if declared:
+            assert block["holders_since"][0]["changes"] == CHANGES_MAX_PER_CLAIM
+        else:
+            assert "changes" not in block["holders_since"][0]
         # Every step ran: one holder (with observed), one actor, the
         # fingerprint as its key count.
         assert len(block["holders_since"]) == 1
@@ -3767,12 +3802,19 @@ class TestCompactWorstCase:
             "history_complete": False,
         }
         ends = {c.id: self.T for c in holders}
-        blk = compact_block(
-            head, holders[0], ends, holders, actions, holders[0].release_fingerprint
-        )
-        size = len(json.dumps(blk, separators=(",", ":")).encode())
-        assert size <= CUSTODY_COMPACT_MAX_BYTES, (size, blk)
-        assert len(blk["holders_since"][0]["observed"]["relays"]) == 2
+        for changes in (None, self._changes(holders, fill)):
+            blk = compact_block(
+                head,
+                holders[0],
+                ends,
+                holders,
+                actions,
+                holders[0].release_fingerprint,
+                changes=changes,
+            )
+            size = len(json.dumps(blk, separators=(",", ":")).encode())
+            assert size <= CUSTODY_COMPACT_MAX_BYTES, (size, blk)
+            assert len(blk["holders_since"][0]["observed"]["relays"]) == 2
 
 
 class TestCompactIdsStayDistinct:

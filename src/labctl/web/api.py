@@ -1339,6 +1339,81 @@ def release_claim(sbc_name: str):
     )
 
 
+# The fields of a declared change (#86).
+_CHANGE_FIELDS = ("category", "description", "revert_hint")
+
+
+@api_bp.route("/claims/<sbc_name>/changes", methods=["POST"])
+def record_change(sbc_name: str):
+    """Declare a change the caller made to a board it holds (#84 §4).
+
+    ``category`` (one of ``software``, ``boot``, ``storage``,
+    ``firmware``, ``config``, ``hardware``, ``other``), ``description``
+    (at most 1024 bytes as UTF-8) and ``revert_hint`` (optional, 1024).
+    The caller's user must hold the claim (any of its sessions, D013).
+    Later holders see the change under this claim in their custody block.
+
+    ``201`` with the stored change. Refused, with nothing recorded: ``400
+    invalid_category`` (with ``valid_categories``), ``400 invalid_change``
+    (with ``field``; ``body`` for a body that isn't a JSON object, or a
+    form carrying a change field: send it as JSON), ``404`` for an
+    unknown board or ``claim_not_found``, ``403 not_claimant``, ``409
+    too_many_changes``. The body is read as JSON whatever its content
+    type (D016 decision 10).
+    """
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidCategoryError,
+        InvalidChangeError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    )
+
+    data, why = _claim_request_body(_CHANGE_FIELDS)
+    if data is None:
+        return _refused_body(
+            "invalid_change", why, "the change", "Nothing was recorded."
+        )
+    actor = claims.web_actor()
+    try:
+        change = g.manager.record_change(
+            sbc_name,
+            actor.session_id,
+            data.get("category"),
+            data.get("description"),
+            data.get("revert_hint"),
+            owner=actor.owner,
+        )
+    except InvalidChangeError as exc:
+        body = {
+            "error": exc.code,
+            "field": exc.field,
+            "message": f"{exc}. Nothing was recorded.",
+        }
+        if isinstance(exc, InvalidCategoryError):
+            body["valid_categories"] = exc.valid_categories
+        return jsonify(body), 400
+    except UnknownSBCError:
+        return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
+    except ClaimNotFoundError:
+        return jsonify({"error": "claim_not_found"}), 404
+    except NotClaimantError:
+        g.manager.record_not_claimant(sbc_name, f"{request.method} {request.path}")
+        return jsonify({"error": "not_claimant"}), 403
+    except TooManyChangesError as exc:
+        return (
+            jsonify({"error": exc.code, "message": str(exc), "limit": exc.limit}),
+            409,
+        )
+    return (
+        jsonify(
+            {"status": "recorded", "sbc_name": sbc_name, "change": change.to_dict()}
+        ),
+        201,
+    )
+
+
 @api_bp.route("/claims/<sbc_name>/renew", methods=["POST"])
 def renew_claim(sbc_name: str):
     """Renew / extend a claim (the caller's user must hold it)."""

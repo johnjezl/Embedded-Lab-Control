@@ -80,7 +80,19 @@ mcp = _LabctlMCPServer(
         "and release_sbc when done. A tool result about a board you claimed "
         "has a second content block, a JSON object with claim_status "
         "(claim_expires_in), and claim_warnings when a claim of yours is "
-        "about to expire or has lapsed: act on those."
+        "about to expire or has lapsed: act on those. "
+        "Custody: you may modify a board as the task needs. Before "
+        "releasing it, leave it functional, record each change with "
+        "record_change, and pass summary, functional_state, functional and "
+        "a fingerprint to release_sbc. Pass the same custody_id to "
+        "claim_sbc across the sessions of one task. claim_sbc reports only "
+        "activity labctl recorded since your last claim; changes over SSH "
+        "or at the bench are not recorded, so compare the last fingerprint "
+        "with the board before relying on what you remember. A claim "
+        "refused with nonfunctional_unacknowledged (the board was last "
+        "released as not functional and requires an acknowledgement) "
+        "succeeds with acknowledge_nonfunctional=true, once you have read "
+        "the custody block it returned."
     ),
 )
 
@@ -145,6 +157,8 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     # Claims (database only)
     "claim_sbc": ("Claim SBC", False, False, False, False),
     "release_sbc": ("Release own SBC claim", False, False, True, False),
+    # Append-only: each call stores one more declared change (#86).
+    "record_change": ("Record change to claimed SBC", False, False, False, False),
     "renew_sbc_claim": ("Renew SBC claim", False, False, False, False),
     "list_claims": ("List claims", True, False, True, False),
     "get_claim": ("Get claim", True, False, True, False),
@@ -4711,13 +4725,20 @@ def claim_sbc(
 
     The result's "custody" says what labctl recorded about the board since
     your last claim on it ended: activity_since_your_release, and when
-    true the holders since (with what they said when releasing), actions
-    outside any claim, last_fingerprint, and a warning if the last holder
-    left it broken or ended without a statement. get_custody has the full
-    record. Custody reports only activity recorded through labctl, not
-    changes over SSH to the board's OS, direct ser2net connections, or at
-    the bench: "no activity" means none on record, so compare the last
-    fingerprint with the board before relying on what you remember.
+    true the holders since (with what they said when releasing, and the
+    changes they declared with record_change: a list, or their count when
+    the texts don't fit), actions outside any claim, last_fingerprint, and
+    a warning if the last holder left it broken or ended without a
+    statement. get_custody has the full record. Custody reports only
+    activity recorded through labctl, not changes over SSH to the board's
+    OS, direct ser2net connections, or at the bench: "no activity" means
+    none on record, so compare the last fingerprint with the board before
+    relying on what you remember.
+
+    While you hold it you may change the board as your task needs: record
+    each change with record_change, and leave it functional when you
+    release it (release_sbc's statement). Pass the same custody_id on
+    every claim of one task, across sessions.
 
     A board can require an acknowledgement (update_sbc
     custody_ack_required): after its last release said functional "no",
@@ -5066,8 +5087,11 @@ def release_sbc(
     created the claim or, over authenticated HTTP, the same user.
 
     Say what you leave behind: the next holder's claim_sbc shows it in
-    its custody block. labctl also records the state it knows (power,
-    relays, SD card position, image flashed) without probing the board.
+    its custody block, with the changes you declared with record_change
+    (record any you haven't before releasing: afterwards you hold no
+    claim to record them on). Leave the board functional if you can.
+    labctl also records the state it knows (power, relays, SD card
+    position, image flashed) without probing the board.
     Custody reports only activity recorded through labctl, not changes
     over SSH to the board's OS, direct ser2net connections, or at the
     bench, so a fingerprint the next holder can check against the board
@@ -5150,6 +5174,110 @@ def release_sbc(
             "statement": released.statement_dict(),
             "observed": released.release_observed,
         }
+    )
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["record_change"])
+@_with_mcp_activity
+def record_change(
+    sbc_name: str,
+    category: str,
+    description: str,
+    revert_hint: str | None = None,
+) -> str:
+    """Declare a change you made to an SBC you hold, for its next holders.
+
+    You may change a board as your task needs (install packages, edit boot
+    entries, write images); record each change as you make it. Later
+    claimants see your declared changes under your claim in their
+    claim_sbc custody block and in get_custody, so they know what to
+    check or undo. Declarations are append-only and kept as long as your
+    claim's record. Needs your active claim on the board (the session
+    that claimed it or, over authenticated HTTP, the same user); a
+    custody_id is not enough. labctl doesn't check what you declare: it
+    only records it.
+
+    Args:
+        sbc_name: Name of the SBC (you must hold its claim)
+        category: One of "software" (packages, services, files on the
+            board's OS), "boot" (boot entries, boot order, bootloader
+            config), "storage" (images written, partitions, filesystems),
+            "firmware", "config" (network or other settings), "hardware"
+            (cables, attached peripherals), "other"
+        description: What you changed (at most 1024 bytes as UTF-8)
+        revert_hint: How to undo it, e.g. "apt remove ollama" (optional;
+            at most 1024 bytes)
+
+    Refused, with nothing recorded: invalid_category (the result lists
+    valid_categories), invalid_change (naming the field), claim_not_found
+    (no active claim: claim the board first), not_claimant (someone else
+    holds it), too_many_changes (100 per claim: summarize the rest in
+    release_sbc's summary).
+    """
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidCategoryError,
+        InvalidChangeError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    )
+
+    manager = _get_manager()
+    try:
+        change = manager.record_change(
+            sbc_name,
+            _get_session_id(),
+            category,
+            description,
+            revert_hint,
+            owner=_authenticated_user(),
+        )
+    except InvalidCategoryError as exc:
+        return json.dumps(
+            {
+                "error": exc.code,
+                "field": exc.field,
+                "message": f"{exc}. Nothing was recorded.",
+                "valid_categories": exc.valid_categories,
+            }
+        )
+    except InvalidChangeError as exc:
+        return json.dumps(
+            {
+                "error": exc.code,
+                "field": exc.field,
+                "message": f"{exc}. Nothing was recorded.",
+            }
+        )
+    except UnknownSBCError:
+        return json.dumps(
+            {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
+        )
+    except ClaimNotFoundError:
+        return json.dumps(
+            {
+                "error": "claim_not_found",
+                "message": (
+                    f"No active claim on '{sbc_name}': claim it with "
+                    "claim_sbc before recording changes"
+                ),
+            }
+        )
+    except NotClaimantError:
+        if _RECORD_REFUSALS.get():
+            manager.record_not_claimant(sbc_name, _CURRENT_TOOL.get())
+        return json.dumps(
+            {
+                "error": "not_claimant",
+                "message": f"You don't hold the claim on '{sbc_name}'",
+            }
+        )
+    except TooManyChangesError as exc:
+        return json.dumps({"error": exc.code, "message": str(exc), "limit": exc.limit})
+    _note_claim_board(sbc_name)
+    return json.dumps(
+        {"status": "recorded", "sbc_name": sbc_name, "change": change.to_dict()}
     )
 
 
@@ -5290,7 +5418,8 @@ def get_custody(
     or it is older than the history labctl keeps: assume anything
     happened); holders_since (every claim by someone else since, newest
     first, with how it ended, its release statement and the state labctl
-    recorded at the release); actions_since (actions on the board, or on
+    recorded at the release, and its changes: what it declared with
+    record_change, in order); actions_since (actions on the board, or on
     hardware it shares, made outside those claims, counted per actor);
     last_fingerprint (from the board's most recent release); and a
     warning when the last holder left it broken or ended without a

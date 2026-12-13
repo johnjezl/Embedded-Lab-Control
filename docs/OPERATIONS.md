@@ -65,6 +65,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `press` | destructive | yes |  |
 | `release` | destructive | yes |  |
 | `release_sbc` | db-write |  |  |
+| `record_change` | db-write |  | Declare a change to a board you hold (#86) |
 | `remove_network_address` | destructive | yes |  |
 | `remove_power_plug` | destructive | yes |  |
 | `remove_sbc` | destructive | yes |  |
@@ -251,6 +252,7 @@ exactly like the commands they stand for.
 | `power-all` | destructive | yes | Every SBC (or a project) at once; `on` sets pre_power relays as `power on` |
 | `proxy list` | read |  |  |
 | `proxy start` | shared-resource |  | Holds the console session; writes proxy state/logs; `--allow-write` lets clients type |
+| `record-change` | db-write |  | Declare a change to a board you hold (#86) |
 | `release` | db-write |  |  |
 | `remove` | destructive | yes | Deletes the SBC and its data |
 | `renew` | db-write |  |  |
@@ -385,6 +387,24 @@ refused: send it as JSON. That and any other body that isn't a JSON
 object is `400` (`"invalid_request"` on a claim,
 `"invalid_release_statement"` on a release, both with `field: "body"`)
 and changes nothing.
+
+**Declared changes (#86):** the holder declares what it changed on the
+board with `POST /api/claims/<name>/changes` (`category`: one of
+`software`, `boot`, `storage`, `firmware`, `config`, `hardware`,
+`other`; `description`, at most 1024 bytes; optional `revert_hint`,
+1024), answered `201` with the stored `change`. Only the claim's holder
+may (the user's claim from any session; no operator override). Refused,
+with nothing recorded: `400 "invalid_category"` (with
+`valid_categories`), `400 "invalid_change"` (with `field`; `body` for a
+body that isn't a JSON object or a form carrying a change field, read as
+the `POST`s above), `404` (unknown board, `"claim_not_found"`), `403
+"not_claimant"` (recorded as a claim refusal) and `409
+"too_many_changes"` (100 per claim). `labctl record-change <name>
+--category <c> "<description>" [--revert-hint ...]` is the CLI's. The
+changes appear under their holder in later custody blocks (`changes`:
+all of them in the full record; in a claim's compact block their texts
+shortened, or their count when they don't fit) and are pruned with
+their claim.
 
 Not checked: reading (every `GET`), the web serial console, health
 checks, and the claims endpoints themselves.

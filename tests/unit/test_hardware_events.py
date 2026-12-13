@@ -662,6 +662,7 @@ RECORDED_AS = {
     "boot_test": {"boot_test", "power_cycle"},
     "claim_sbc": {"claim"},
     "release_sbc": {"release"},
+    "record_change": {"record_change"},
     "renew_sbc_claim": {"claim_renew"},
     "request_sbc_release": {"release_request"},
     "force_release_sbc": {"force_release"},
