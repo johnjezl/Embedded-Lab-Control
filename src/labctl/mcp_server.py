@@ -27,10 +27,11 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import timedelta
 from functools import wraps
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import Field
 
 from labctl import __version__
 from labctl.core import audit, timeutil
@@ -5095,13 +5096,38 @@ def release_sbc(
     )
 
 
+# record_change's text arguments. Typed Any (with a JSON schema type of
+# string as a hint), defaulting to None: the SDK's argument validation
+# would otherwise refuse a missing, null or non-string value with a
+# generic validation error before the tool runs, while ChangeDeclaration
+# refuses it as invalid_category (with valid_categories) or
+# invalid_change (with field).
+def _change_field(description: str) -> Any:
+    return Field(description=description, json_schema_extra={"type": "string"})
+
+
+_ChangeCategoryArg = Annotated[
+    Any,
+    _change_field(
+        "Required. One of: software, boot, storage, firmware, config, "
+        "hardware, other"
+    ),
+]
+_ChangeDescriptionArg = Annotated[
+    Any, _change_field("Required. What you changed (at most 1024 bytes as UTF-8)")
+]
+_RevertHintArg = Annotated[
+    Any, _change_field("How to undo it (optional; at most 1024 bytes)")
+]
+
+
 @mcp.tool(annotations=TOOL_ANNOTATIONS["record_change"])
 @_with_mcp_activity
 def record_change(
     sbc_name: str,
-    category: str,
-    description: str,
-    revert_hint: str | None = None,
+    category: _ChangeCategoryArg = None,
+    description: _ChangeDescriptionArg = None,
+    revert_hint: _RevertHintArg = None,
 ) -> str:
     """Declare a change you made to an SBC you hold, for its next holders.
 

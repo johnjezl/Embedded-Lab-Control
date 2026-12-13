@@ -388,8 +388,8 @@ agent's `CLAUDE.md`:
   (read-only and not claim-gated; a watch only raises the sampling rate).
 - `release_sbc` as soon as you are done, with `summary`,
   `functional_state`, `functional` (`yes`/`no`/`unknown`) and a
-  `fingerprint` the next holder can check against the board. Over HTTP a session claim lasts
-  while you make tool calls; it expires after
+  `fingerprint` the next holder can check against the board. Over HTTP
+  a session claim lasts while you make tool calls; it expires after
   `claims.session_timeout_minutes` (30) without one. Act on
   `claim_warnings` (in a tool result's second content block): a lapsed
   claim must be claimed again.

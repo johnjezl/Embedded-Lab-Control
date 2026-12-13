@@ -424,22 +424,32 @@ def _utf8_len(text: str, name: str, error: type) -> int:
         ) from None
 
 
-def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
+def _checked_text(
+    name: str, value: Any, limit: int, error: type, *, required: bool = False
+) -> Optional[str]:
+    """A release statement's or declared change's text field, checked:
+    stripped, at most ``limit`` UTF-8 bytes, else ``error(name, ...)``.
+    None, or blank once stripped, is None, unless ``required``, which
+    refuses both."""
     if value is None:
+        if required:
+            raise error(name, f"{name} is required")
         return None
     if not isinstance(value, str):
-        raise InvalidReleaseStatementError(
-            name, f"{name} must be a string, not {type(value).__name__}"
-        )
+        raise error(name, f"{name} must be a string, not {type(value).__name__}")
     text = value.strip()
     if not text:
+        if required:
+            raise error(name, f"{name} must not be blank")
         return None
-    size = _utf8_len(text, name, InvalidReleaseStatementError)
+    size = _utf8_len(text, name, error)
     if size > limit:
-        raise InvalidReleaseStatementError(
-            name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"
-        )
+        raise error(name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes")
     return text
+
+
+def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
+    return _checked_text(name, value, limit, InvalidReleaseStatementError)
 
 
 def fingerprint_json(fingerprint: dict) -> str:
@@ -622,25 +632,7 @@ class TooManyChangesError(ClaimError):
 
 
 def _change_text(name: str, value: Any, limit: int, *, required: bool) -> Optional[str]:
-    if value is None and not required:
-        return None
-    if not isinstance(value, str):
-        if value is None:
-            raise InvalidChangeError(name, f"{name} is required: say what you changed")
-        raise InvalidChangeError(
-            name, f"{name} must be a string, not {type(value).__name__}"
-        )
-    text = value.strip()
-    if not text:
-        if required:
-            raise InvalidChangeError(name, f"{name} must not be blank")
-        return None
-    size = _utf8_len(text, name, InvalidChangeError)
-    if size > limit:
-        raise InvalidChangeError(
-            name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"
-        )
-    return text
+    return _checked_text(name, value, limit, InvalidChangeError, required=required)
 
 
 @dataclass(frozen=True)

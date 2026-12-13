@@ -292,11 +292,9 @@ class TestMcp:
             "description",
             "revert_hint",
         }
-        assert set(tool.input_schema["required"]) == {
-            "sbc_name",
-            "category",
-            "description",
-        }
+        # Only sbc_name: the tool itself refuses a missing category or
+        # description, with labctl's codes (TestThroughTheSdk).
+        assert tool.input_schema["required"] == ["sbc_name"]
         assert _TOOL_ANNOTATION_TABLE["record_change"][1:] == (
             False,  # read-only
             False,  # destructive
@@ -447,6 +445,9 @@ class TestCli:
         _, cfg = env
         res = _run_cli(cfg, "record-change", "c", "x")
         assert res.exit_code == 2 and "--category" in res.output
+        assert "category is required" in res.output
+        for category in CATEGORIES:
+            assert category in res.output
 
     @pytest.mark.parametrize(
         "args,hint",
@@ -1149,3 +1150,122 @@ class TestGuidanceRound2:
             "nonfunctional_unacknowledged",
         ):
             assert phrase in snippet, phrase
+
+
+class TestThroughTheSdk:
+    """record_change called as a client calls it, through the MCP SDK's
+    argument handling (mcp.call_tool): a missing, null or wrong-typed
+    argument reaches the tool and is refused with labctl's own code, not
+    the SDK's generic validation error (#86 review 3)."""
+
+    def _call(self, manager, cfg, arguments):
+        import anyio
+
+        from labctl import mcp_server
+        from tests.integration.test_custody_surfaces import _mcp_patches
+
+        p = _mcp_patches(manager, cfg)
+        with p[0], p[1], p[2], p[3], p[4]:
+            result = anyio.run(mcp_server.mcp.call_tool, "record_change", arguments)
+        assert not result.is_error, result
+        return json.loads(result.content[0].text)
+
+    @pytest.fixture
+    def held(self, env):
+        manager, cfg = env
+        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
+        return manager, cfg
+
+    @pytest.mark.parametrize(
+        "arguments",
+        [
+            {"description": "x"},  # omitted
+            {"category": None, "description": "x"},
+            {"category": 5, "description": "x"},
+            {"category": "bogus", "description": "x"},
+            {"category": ["boot"], "description": "x"},
+        ],
+    )
+    def test_bad_category(self, held, arguments):
+        manager, cfg = held
+        r = self._call(manager, cfg, {"sbc_name": "c", **arguments})
+        assert (r["error"], r["field"]) == ("invalid_category", "category")
+        assert r["valid_categories"] == CATEGORIES
+        assert _changes(manager) == []
+
+    @pytest.mark.parametrize(
+        "arguments,field",
+        [
+            ({"category": "other"}, "description"),  # omitted
+            ({"category": "other", "description": None}, "description"),
+            ({"category": "other", "description": 5}, "description"),
+            (
+                {"category": "other", "description": "x", "revert_hint": 5},
+                "revert_hint",
+            ),
+            (
+                {"category": "other", "description": "x", "revert_hint": {"a": 1}},
+                "revert_hint",
+            ),
+        ],
+    )
+    def test_bad_text(self, held, arguments, field):
+        manager, cfg = held
+        r = self._call(manager, cfg, {"sbc_name": "c", **arguments})
+        assert (r["error"], r["field"]) == ("invalid_change", field)
+        assert _changes(manager) == []
+
+    def test_missing_messages(self, held):
+        manager, cfg = held
+        r = self._call(manager, cfg, {"sbc_name": "c"})
+        assert r["message"].startswith("category is required: one of software")
+        r = self._call(manager, cfg, {"sbc_name": "c", "category": "boot"})
+        assert r["message"].startswith("description is required")
+
+    def test_a_valid_call_still_works(self, held):
+        manager, cfg = held
+        r = self._call(
+            manager,
+            cfg,
+            {
+                "sbc_name": "c",
+                "category": "boot",
+                "description": "BootOrder 0001",
+                "revert_hint": "efibootmgr -o 0000",
+            },
+        )
+        assert r["status"] == "recorded"
+        (row,) = _changes(manager)
+        assert (row["category"], row["revert_hint"]) == ("boot", "efibootmgr -o 0000")
+        r = self._call(
+            manager, cfg, {"sbc_name": "c", "category": "other", "description": "x"}
+        )
+        assert r["status"] == "recorded" and r["change"]["revert_hint"] is None
+
+    def test_sbc_name_still_required(self, held):
+        import anyio
+
+        from labctl import mcp_server
+
+        with pytest.raises(Exception, match="sbc_name"):
+            anyio.run(
+                mcp_server.mcp.call_tool,
+                "record_change",
+                {"category": "other", "description": "x"},
+            )
+
+    def test_schema(self):
+        import anyio
+
+        from labctl.mcp_server import mcp
+
+        tool = {t.name: t for t in anyio.run(mcp.list_tools)}["record_change"]
+        schema = tool.input_schema
+        assert schema["required"] == ["sbc_name"]
+        props = schema["properties"]
+        for name in ("category", "description", "revert_hint"):
+            assert props[name]["type"] == "string"
+        for category in CATEGORIES:
+            assert category in props["category"]["description"]
+        assert props["category"]["description"].startswith("Required.")
+        assert props["description"]["description"].startswith("Required.")
