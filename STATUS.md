@@ -3,16 +3,8 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: custody Phase 2 (#86), in progress on
-  `feat/custody-phase-2` (schema v18 + the acknowledgement merged there;
-  `record_change` on `feat/custody-phase-2-record-change`, not merged).
-  No PR yet
-- **Blocker (#86)**: `record_change`'s MCP arguments. The MCP SDK
-  JSON-parses string arguments not typed exactly `str`, so typed
-  `Any` (to return labctl's own error codes for missing/null values)
-  a description like `{"a": 1}` or `null` is mangled; typed `str`, a
-  missing/null category gets the SDK's generic validation error without
-  the category list. Needs the owner's choice (see the session report)
+- **Sub-task**: custody Phase 2 (#86, D018, schema v18) integrated on
+  `feat/custody-phase-2`; PR open for review (not merged, not deployed)
 - **Status**: `main` has everything merged through PR #109 (test
   speed-up); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -23,6 +15,29 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-12
+- **Branch**: `feat/custody-phase-2` (#86), PR open
+- **Completed**:
+  - Schema v18: `custody_changes` (pruned with its claim) and
+    `sbcs.custody_ack_required`, upgrade tested from a vendored v17
+    schema with data
+  - `record_change` on MCP / CLI / REST; declared changes under each
+    holder in the custody block and `get_custody`; the agent guidance
+    (MCP instructions, deploy-and-test skill, agents guide)
+  - Per-SBC acknowledgement before claiming after a `functional: no`
+    release (MCP, CLI, REST; web edit form and board page; no web
+    claim flow, so no web acknowledgement step)
+  - Owner's choice: `record_change`'s MCP text arguments are plain `str`
+    (the SDK JSON-parses anything else); D018 decision 4
+- **Next**: review and merge the PR; deploy (schema v18: back up the DB,
+  restart every labctl service together, reconnect stdio MCP agents).
+  Follow-ups to file: `release_sbc` text arguments hit the same SDK
+  JSON pre-parse; claim text (`reason`, `agent_name`) with lone
+  surrogates crashes `claim_sbc`; the timing-sensitive
+  `test_web.py::TestPowerSamplingEndpoints::test_samples`
+
+## Previous Session (#94 part 3)
 
 - **Date**: 2026-12-09
 - **Branch**: `feat/power-cli-94` (#94 part 3), PR #108 merged (6 review
