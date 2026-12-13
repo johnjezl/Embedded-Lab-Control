@@ -127,15 +127,17 @@ def test_resolved_config_stays_in_the_scratch_dir(tmp_path):
     assert not [p for p in result["opened"] if p.startswith("/var/lib/labctl")]
     assert not [p for p in result["databases"] if p.startswith("/var/lib/labctl")]
 
-    ports = {
-        int(env["LABCTL_SCRATCH_WEB_PORT"]),
-        int(env["LABCTL_SCRATCH_MCP_PORT"]),
-        result["proxy_port_base"],
-        result["serial_base_tcp_port"],
-    }
-    assert len(ports) == 4
-    assert not ports & PRODUCTION_PORTS
-    assert all(p >= 1024 for p in ports)
+    # Web, MCP, the proxy's range and the ser2net range don't overlap, and
+    # all sit in 20000-32767 (never 5000 or 8080).
+    web, mcp = int(env["LABCTL_SCRATCH_WEB_PORT"]), int(env["LABCTL_SCRATCH_MCP_PORT"])
+    proxy = set(range(result["proxy_port_base"], result["proxy_port_base"] + 10))
+    serial = set(
+        range(result["serial_base_tcp_port"], result["serial_base_tcp_port"] + 100)
+    )
+    used = [{web}, {mcp}, proxy, serial]
+    assert sum(len(r) for r in used) == len(set().union(*used))
+    assert all(20000 <= p <= 32767 for p in set().union(*used))
+    assert not set().union(*used) & PRODUCTION_PORTS
 
 
 def test_inherited_overrides_do_not_escape_dir(tmp_path):
@@ -211,7 +213,7 @@ def test_refuses_a_config_it_did_not_write(tmp_path):
     (scratch / "scratch.env").write_text("LABCTL_SCRATCH_WEB_PORT=40000\n")
     result = run_script(scratch)
     assert result.returncode != 0
-    assert result.stdout == ""  # nothing to eval
+    assert result.stdout == "false\n"  # eval fails closed
     assert "not written by this script" in result.stderr
     assert (scratch / "config.yaml").read_text() == foreign
 
@@ -223,7 +225,7 @@ def test_refuses_a_symlinked_config(tmp_path):
     (scratch / "config.yaml").symlink_to(target)
     result = run_script(scratch)
     assert result.returncode != 0
-    assert result.stdout == ""
+    assert result.stdout == "false\n"
     assert not target.exists()
 
 
@@ -234,7 +236,7 @@ def test_refuses_the_production_directories(path):
     # Refused on the path alone, before anything is created or read.
     result = run_script(path)
     assert result.returncode != 0
-    assert result.stdout == ""
+    assert result.stdout == "false\n"
     assert "refusing" in result.stderr
 
 
@@ -257,7 +259,7 @@ def test_refuses_bad_ports_in_an_existing_dir(tmp_path, port):
     )
     result = run_script(scratch)
     assert result.returncode != 0
-    assert result.stdout == ""
+    assert result.stdout == "false\n"
     assert "no valid scratch ports" in result.stderr
 
 
@@ -276,7 +278,7 @@ def test_refuses_a_config_whose_database_left_dir(tmp_path):
     config.write_text(edited)
     result = run_script(scratch)
     assert result.returncode != 0
-    assert result.stdout == ""
+    assert result.stdout == "false\n"
     assert "database_path" in result.stderr
 
 
@@ -284,5 +286,41 @@ def test_refuses_a_tmpdir_in_the_production_directories():
     env = dict(os.environ, TMPDIR="/etc/labctl")
     result = run_script(env=env)
     assert result.returncode != 0
-    assert result.stdout == ""
+    assert result.stdout == "false\n"
     assert "refusing" in result.stderr
+
+
+def test_a_refusal_stops_an_eval_chain(tmp_path):
+    # `eval "$(script)" && labctl ...` must not reach labctl (and with it
+    # the default config) when the script refuses.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "config.yaml").write_text("database_path: /somewhere/else.db\n")
+    chain = 'eval "$(bash "$1" "$2")" && echo RAN-ANYWAY'
+    result = subprocess.run(
+        ["bash", "-c", chain, "bash", str(SCRIPT), str(scratch)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "RAN-ANYWAY" not in result.stdout
+
+
+def test_cdpath_does_not_redirect_a_relative_dir(tmp_path):
+    decoy = tmp_path / "cdpath" / "scratch"
+    decoy.mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "scratch"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=work,
+        env=dict(os.environ, CDPATH=str(tmp_path / "cdpath")),
+    )
+    assert result.returncode == 0, result.stderr
+    assert (work / "scratch" / "config.yaml").is_file()
+    assert list(decoy.iterdir()) == []
+    assert f"LABCTL_SCRATCH_DIR={work.resolve() / 'scratch'}" in result.stdout

@@ -69,7 +69,8 @@ as written here:
 **The scratch environment in one command.** `scripts/dev-scratch.sh [DIR]`
 creates DIR (default: a new temporary directory) with a `config.yaml` whose
 database, logs, generated files and serial device directory are inside DIR
-and whose listening ports are free high ports, never 5000 or 8080, and
+and whose listening ports are one free block in 20000-32767 (web, MCP,
+proxy and ser2net ranges, not overlapping), never 5000 or 8080, and
 prints the shell lines to use it:
 
 ```bash
@@ -97,13 +98,17 @@ labctl mcp --http "$LABCTL_SCRATCH_MCP_PORT"
   It writes only inside DIR, refuses a `config.yaml` it did not write or
   whose `database_path` has left DIR, and refuses `/etc/labctl` and
   `/var/lib/labctl` (also as `TMPDIR`).
+- It fails closed: on any refusal or error it prints `false` on stdout, so
+  `eval "$(scripts/dev-scratch.sh ...)"` fails too and a following
+  `&& labctl ...` doesn't run. Don't separate the two with `;` or a
+  newline in a script without checking the status.
 - The exports last as long as the shell. An agent whose shell commands
   don't share environment variables (each Bash tool call is a new shell)
-  evals in the same command as the labctl call, e.g.
-  `eval "$(scripts/dev-scratch.sh "$DIR")" && labctl list` (preferred: it
-  also clears inherited overrides), or passes `-c "$DIR/config.yaml"`
-  explicitly. With `CliRunner`, pass
-  `["-c", config_path, ...]`.
+  evals in the same command as the labctl call, chained with `&&`:
+  `s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl list`
+  (preferred: it also clears inherited overrides, and stops if the script
+  fails), or passes `-c "$DIR/config.yaml"` explicitly. With `CliRunner`,
+  pass `["-c", config_path, ...]`.
 - `LABCTL_SYSTEM_CONFIG` is read when labctl is imported: export it before
   starting Python, not from inside it.
 - Before running anything, check: `echo "$LABCTL_CONFIG"` names the
