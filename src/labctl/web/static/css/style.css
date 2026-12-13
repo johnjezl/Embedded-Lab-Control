@@ -487,3 +487,261 @@ code {
     content: " ●";
     color: var(--color-success);
 }
+
+/* Custody (#84, #87): badges on the board list and detail page */
+.badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.4rem;
+}
+
+.sbc-header .badge-row {
+    justify-content: flex-end;
+}
+
+.custody-badge,
+.custody-badge:hover {
+    text-decoration: none;
+}
+
+.custody-badge-danger { background: var(--color-danger); color: #fff; }
+.custody-badge-warning { background: var(--color-warning); color: #000; }
+
+.ack-indicator {
+    padding: 0.1rem 0.5rem;
+    border: 1px solid var(--color-warning);
+    border-radius: 12px;
+    color: var(--color-warning);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    font-weight: 500;
+}
+
+.ack-indicator.ack-pending {
+    background: rgba(251, 191, 36, 0.15);
+}
+
+/* Custody timeline on the SBC detail page */
+.custody-card {
+    margin-top: 1.5rem;
+}
+
+.custody-card .info-row {
+    margin-top: 0.15rem;
+}
+
+.custody-card .info-row .label {
+    color: var(--color-text-muted);
+    margin-right: 0.25rem;
+}
+
+.custody-text {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.custody-flag {
+    margin-bottom: 1rem;
+    padding: 0.6rem 0.8rem;
+    background: rgba(248, 113, 113, 0.1);
+    border-left: 3px solid var(--color-danger);
+    border-radius: 4px;
+}
+
+.custody-warning {
+    margin-bottom: 0.75rem;
+    padding: 0.4rem 0.6rem;
+    background: rgba(251, 191, 36, 0.1);
+    border-left: 3px solid var(--color-warning);
+    border-radius: 4px;
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
+.custody-notice {
+    font-size: 0.9em;
+    margin-bottom: 0.5rem;
+}
+
+.custody-timeline {
+    list-style: none;
+    margin: 0.5rem 0 0;
+    padding: 0;
+}
+
+.custody-entry {
+    position: relative;
+    margin-left: 0.35rem;
+    padding: 0.6rem 0 0.6rem 1.1rem;
+    border-left: 2px solid var(--color-primary);
+}
+
+.custody-holder::before {
+    content: "";
+    position: absolute;
+    left: -6px;
+    top: 1rem;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--color-info);
+}
+
+.custody-holder-flagged {
+    background: rgba(248, 113, 113, 0.08);
+    border-left-color: var(--color-danger);
+}
+
+.custody-holder-flagged::before {
+    background: var(--color-danger);
+}
+
+.custody-gap {
+    padding-top: 0.2rem;
+    padding-bottom: 0.2rem;
+}
+
+.custody-holder-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.4rem;
+}
+
+.custody-agent {
+    font-weight: 600;
+}
+
+.custody-id {
+    font-size: 0.8em;
+    overflow-wrap: anywhere;
+}
+
+.custody-ended,
+.custody-functional,
+.custody-category {
+    padding: 0.05rem 0.45rem;
+    border-radius: 10px;
+    background: var(--color-primary);
+    color: var(--color-text-muted);
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+
+.custody-ended-active { color: var(--color-accent); }
+.custody-ended-expired,
+.custody-ended-session-lost,
+.custody-ended-force-released { color: var(--color-warning); }
+
+.custody-functional-yes { background: rgba(74, 222, 128, 0.15); color: var(--color-success); }
+.custody-functional-no { background: rgba(248, 113, 113, 0.2); color: var(--color-danger); }
+.custody-functional-unknown { color: var(--color-text-muted); }
+
+.custody-window {
+    font-size: 0.85em;
+    font-variant-numeric: tabular-nums;
+}
+
+.custody-note {
+    margin-top: 0.15rem;
+    color: var(--color-warning);
+    font-size: 0.9em;
+}
+
+.custody-changes-caption,
+.custody-period-caption {
+    margin-top: 0.35rem;
+    font-size: 0.85em;
+}
+
+.custody-changes {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.custody-change {
+    margin-top: 0.25rem;
+    padding: 0.1rem 0 0.1rem 0.6rem;
+    border-left: 2px solid var(--color-primary);
+}
+
+.custody-category {
+    border-radius: 4px;
+    margin-right: 0.3rem;
+}
+
+.custody-change-meta {
+    font-size: 0.8em;
+}
+
+.custody-period {
+    font-size: 0.9em;
+}
+
+.custody-gap .custody-period-caption {
+    margin-top: 0;
+}
+
+.custody-actor {
+    padding-left: 0.6rem;
+}
+
+.custody-count {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.custody-more,
+.custody-fingerprint {
+    margin-top: 0.35rem;
+}
+
+.custody-more > summary,
+.custody-fingerprint > summary {
+    cursor: pointer;
+    color: var(--color-info);
+    font-size: 0.85em;
+}
+
+.custody-earlier,
+.custody-fingerprint {
+    margin-top: 1rem;
+}
+
+.custody-kv {
+    table-layout: fixed;
+    margin-top: 0.5rem;
+}
+
+.custody-kv th {
+    width: 35%;
+}
+
+.custody-recorded-only {
+    margin-top: 1rem;
+    font-size: 0.8em;
+}
+
+@media (max-width: 768px) {
+    .custody-card {
+        padding: 1rem;
+    }
+
+    .custody-entry {
+        margin-left: 0.25rem;
+        padding-left: 0.8rem;
+    }
+
+    .custody-kv th,
+    .custody-kv td {
+        display: block;
+        width: auto;
+    }
+
+    .custody-kv th {
+        border-bottom: none;
+        padding-bottom: 0;
+    }
+}

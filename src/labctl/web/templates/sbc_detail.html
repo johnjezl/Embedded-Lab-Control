@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "_custody.html" as custody_ui %}
 
 {% block title %}{{ sbc.name }} - Lab Controller{% endblock %}
 
@@ -10,7 +11,10 @@
 <div class="page-header">
     <a href="{{ url_for('views.index') }}" class="back-link">&larr; Back to Dashboard</a>
     <h1>{{ sbc.name }}</h1>
-    <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
+    <div class="badge-row">
+        <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
+        {{ custody_ui.badges(custody_status, '#custody') }}
+    </div>
 </div>
 
 {% if active_claim %}
@@ -56,28 +60,6 @@
         <input type="hidden" name="reason" value="force-released via web dashboard">
         <button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Force-release this claim?')">Force Release</button>
     </form>
-</div>
-{% endif %}
-
-{% if nonfunctional %}
-<div class="claim-section" id="last-release-nonfunctional">
-    <h3>Last released not functional</h3>
-    <div class="info-row">
-        <span class="label">Released by:</span>
-        <span class="value">{{ nonfunctional.agent_name }}{% if nonfunctional.custody_id %} [{{ nonfunctional.custody_id }}]{% endif %}</span>
-    </div>
-    <div class="info-row">
-        <span class="label">Released at:</span>
-        <span class="value">{{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'unknown' }}</span>
-    </div>
-    <div class="info-row">
-        <span class="label">State:</span>
-        <span class="value">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>
-    </div>
-    <div class="info-row">
-        <span class="label">Claiming:</span>
-        <span class="value">{% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}</span>
-    </div>
 </div>
 {% endif %}
 
@@ -333,6 +315,86 @@
             <button type="button" class="btn btn-secondary" onclick="toggleEdit('network')">Cancel</button>
         </form>
     </div>
+</div>
+
+<!-- Custody (#84, #87): the board's history over the window labctl keeps -->
+<div class="detail-card custody-card" id="custody"{% if custody.horizon %} data-window-start="{{ custody.horizon }}"{% endif %}>
+    <h3>Custody</h3>
+    {% if nonfunctional %}
+    {% set tl = custody.timeline %}
+    <div class="custody-flag" id="last-release-nonfunctional">
+        <strong>Last released not functional</strong>
+        {% if tl and tl.flagged_shown %}
+        by <a href="#custody-holder-{{ tl.flagged + 1 }}">{{ nonfunctional.agent_name }}</a>
+        at {{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'an unknown time' }} (highlighted below).
+        {% else %}
+        <div class="info-row">
+            <span class="label">Released by:</span>
+            <span class="value custody-text">{{ nonfunctional.agent_name }}{% if nonfunctional.custody_id %} <code class="custody-id" title="{{ nonfunctional.custody_id }}">{{ nonfunctional.custody_id | custody_short_id }}</code>{% endif %}</span>
+        </div>
+        <div class="info-row">
+            <span class="label">Released at:</span>
+            <span class="value">{{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'unknown' }}</span>
+        </div>
+        <div class="info-row">
+            <span class="label">State:</span>
+            <span class="value custody-text">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>
+        </div>
+        {% endif %}
+        <div class="info-row">
+            <span class="label">Claiming:</span>
+            <span class="value">{% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}</span>
+        </div>
+    </div>
+    {% endif %}
+    {% if custody.error %}
+    <p class="text-muted">Custody unavailable (see the server log).</p>
+    {% else %}
+    {% set block = custody.block %}
+    {% set tl = custody.timeline %}
+    {% if block.warning and not (nonfunctional and custody_status and custody_status.kind == 'not_functional') %}
+    <div class="custody-warning" data-custody-warning>Warning: {{ block.warning }}</div>
+    {% endif %}
+    {% if not custody.claims_enabled %}
+    <p class="custody-notice text-muted">Claims are disabled: actions only.{% if block.holders_since %} Holders recorded before are still shown.{% endif %}</p>
+    {% endif %}
+    {% if not block.history_complete %}
+    <p class="custody-notice text-muted" data-history-incomplete>History incomplete before {{ custody.horizon | localtime }}: labctl keeps no record older than that.</p>
+    {% endif %}
+    {% if tl.empty %}
+    <p class="text-muted" data-custody-empty>Nothing on record for this board since {{ custody.horizon | localtime }}.</p>
+    {% else %}
+    {% if tl.shown %}
+    <ol class="custody-timeline">
+        {{ custody_ui.timeline_items(tl.shown, shown_changes, shown_actors) }}
+    </ol>
+    {% else %}
+    <p class="text-muted">No holders or actions on record since {{ custody.horizon | localtime }}.</p>
+    {% endif %}
+    {% if tl.earlier %}
+    <details class="custody-more custody-earlier">
+        <summary>Show {{ tl.earlier_holders }} earlier holder{{ 's' if tl.earlier_holders != 1 }}</summary>
+        <ol class="custody-timeline">
+            {{ custody_ui.timeline_items(tl.earlier, shown_changes, shown_actors) }}
+        </ol>
+    </details>
+    {% endif %}
+    {% endif %}
+    {% set fp = block.last_fingerprint %}
+    {% if fp %}
+    <details class="custody-fingerprint">
+        <summary>Last fingerprint · {{ fp | length }} key{{ 's' if fp | length != 1 }}</summary>
+        <table class="detail-table custody-kv">
+            {% for key, value in fp.items() %}
+            <tr data-fingerprint-key="{{ key }}"><th class="custody-text">{{ key }}</th><td class="custody-text">{{ value }}</td></tr>
+            {% endfor %}
+        </table>
+    </details>
+    {% elif not tl.empty %}
+    <p class="text-muted custody-notice">No fingerprint on record.</p>
+    {% endif %}
+    {% endif %}
+    <p class="custody-recorded-only text-muted">{{ custody_recorded_only }}</p>
 </div>
 
 <script>
