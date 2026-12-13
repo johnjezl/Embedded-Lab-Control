@@ -4,9 +4,9 @@
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
 - **Sub-task**: custody Phase 2 (#86, D018, schema v18) integrated on
-  `feat/custody-phase-2`; PR open for review (not merged, not deployed)
-- **Status**: `main` has everything merged through PR #109 (test
-  speed-up); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
+  `feat/custody-phase-2`; PR for review (not merged, not deployed)
+- **Status**: `main` has everything merged through PR #110 (power
+  readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
   See `docs/IMPLEMENTATION.md`.
 - **Open follow-ups**: #19 (remaining by-path root operations in the
@@ -17,7 +17,7 @@
 ## Last Session
 
 - **Date**: 2026-12-12
-- **Branch**: `feat/custody-phase-2` (#86), PR open
+- **Branch**: `feat/custody-phase-2` (#86), PR for review
 - **Completed**:
   - Schema v18: `custody_changes` (pruned with its claim) and
     `sbcs.custody_ack_required`, upgrade tested from a vendored v17
@@ -221,11 +221,12 @@
 
 - **All Milestones Complete!** (M1–M7 plus the features below)
 - 2038 tests collected (2026-10-29); CI runs Python 3.10–3.13
-- Database schema v17 (v8: actuators/bindings, v9: claim owners,
+- Database schema v18 (v8: actuators/bindings, v9: claim owners,
   v10/v11: uploaded images, v12: status history index, v13: activity
   agent name, v14: claim and activity times converted to UTC, v15: claim
   hold for session claims, v16: custody columns and release statements,
-  v17: power samples, watches and the poller heartbeat)
+  v17: power samples, watches and the poller heartbeat, v18: declared
+  changes (custody_changes) and the per-board acknowledgement setting)
 - Schema migration is automatic and preserves existing data
 - Two config files may need to be kept in sync (user + labctl system user)
   - Recommendation: use /etc/labctl/config.yaml as single source of truth
