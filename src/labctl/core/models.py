@@ -151,6 +151,29 @@ class NonfunctionalRelease:
         )
 
 
+@dataclass(frozen=True)
+class CustodyStatus:
+    """A board's custody badges on the web dashboard (#84 §3, §7; #87),
+    from :meth:`ResourceManager.custody_status`.
+
+    - ``warning``: the custody warning about the board's most recent
+      ended claim (:func:`labctl.core.custody.warning_text`, as a block
+      with no caller identity says it), or None.
+    - ``kind``: why there is a warning: ``not_functional`` (released as
+      not functional) or ``no_statement`` (ended without a statement);
+      None without one.
+    - ``ack_required``: the board's ``custody_ack_required``.
+    - ``ack_pending``: a claim must acknowledge the last release
+      statement now (``ack_required`` and that statement said
+      ``functional: no``: the claim gate's condition).
+    """
+
+    warning: Optional[str] = None
+    kind: Optional[str] = None
+    ack_required: bool = False
+    ack_pending: bool = False
+
+
 class NonfunctionalUnacknowledgedError(ClaimError):
     """A claim refused because the board requires an acknowledgement
     (``custody_ack_required``) and its last release statement said

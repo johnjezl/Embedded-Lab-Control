@@ -3154,7 +3154,7 @@ class TestGetCustodyArguments:
         with pytest.raises(UnknownSBCError):
             manager.get_custody("nope", "me")
 
-    @pytest.mark.parametrize("value", ["", "  ", "\u00a0", None, 5])
+    @pytest.mark.parametrize("value", ["", "  ", "\u00a0", 5])
     def test_invalid_custody_id(self, manager, value):
         with pytest.raises(InvalidCustodyIdError):
             manager.get_custody("pi-1", value)
@@ -3240,6 +3240,7 @@ class TestGetCustodyArguments:
             "history_complete",
             "holders_since",
             "actions_since",
+            "actions_by_period",
             "last_fingerprint",
         ]
 

@@ -5483,7 +5483,9 @@ def get_custody(
     recorded at the release, and its changes: what it declared with
     record_change, in order); actions_since (actions on the board, or on
     hardware it shares, made outside those claims, counted per actor);
-    last_fingerprint (from the board's most recent release); and a
+    actions_by_period (the same actions placed in time, newest first:
+    each holder's window and the gaps between, {from, to, during,
+    actions}); last_fingerprint (from the board's most recent release); and a
     warning when the last holder left it broken or ended without a
     statement.
 
