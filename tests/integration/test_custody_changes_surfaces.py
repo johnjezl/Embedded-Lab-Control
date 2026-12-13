@@ -906,3 +906,96 @@ class TestGuidance:
             "`fingerprint`",
         ):
             assert phrase in step, phrase
+
+
+class TestErrorMessagesOnSurfaces:
+    """A huge bad category is quoted short; a missing category or
+    description says it is required (#86 review)."""
+
+    HUGE = "k" * 1_000_000
+
+    def test_mcp_huge_category(self, env):
+        manager, cfg = env
+        r = _call_mcp(
+            manager,
+            cfg,
+            "record_change",
+            sbc_name="c",
+            category=self.HUGE,
+            description="x",
+        )
+        assert r["error"] == "invalid_category"
+        assert len(r["message"]) < 300 and "…" in r["message"]
+        assert r["valid_categories"] == CATEGORIES
+
+    def test_rest_huge_category(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post(
+            "/api/claims/d/changes",
+            json={"category": self.HUGE, "description": "x"},
+            headers=OP,
+        )
+        assert resp.status_code == 400
+        assert len(resp.data) < 1000
+        body = resp.get_json()
+        assert body["error"] == "invalid_category" and "…" in body["message"]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},  # no body at all
+            {"json": {}},
+            {"data": "other=1", "content_type": "application/x-www-form-urlencoded"},
+        ],
+    )
+    def test_rest_missing_category(self, tmp_path, kwargs):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post("/api/claims/d/changes", headers=OP, **kwargs)
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert body["error"] == "invalid_category" and body["field"] == "category"
+        assert body["message"].startswith("category is required: one of software")
+        assert "None" not in body["message"]
+        assert body["valid_categories"] == CATEGORIES
+
+    def test_rest_missing_description(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post(
+            "/api/claims/d/changes", json={"category": "other"}, headers=OP
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert (body["error"], body["field"]) == ("invalid_change", "description")
+        assert body["message"].startswith("description is required")
+
+    def test_mcp_missing_category(self, env):
+        """A client that sends null for a required argument reaches the
+        tool as None."""
+        manager, cfg = env
+        r = _call_mcp(
+            manager,
+            cfg,
+            "record_change",
+            sbc_name="c",
+            category=None,
+            description="x",
+        )
+        assert r["error"] == "invalid_category"
+        assert r["message"].startswith("category is required: one of software")
+        assert r["valid_categories"] == CATEGORIES
+
+    def test_mcp_missing_description(self, env):
+        manager, cfg = env
+        r = _call_mcp(
+            manager,
+            cfg,
+            "record_change",
+            sbc_name="c",
+            category="other",
+            description=None,
+        )
+        assert (r["error"], r["field"]) == ("invalid_change", "description")
+        assert r["message"].startswith("description is required")

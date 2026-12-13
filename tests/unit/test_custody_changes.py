@@ -918,3 +918,33 @@ class TestManagerCompactWorstCase:
         assert all(
             len(h["changes"]) == CHANGES_MAX_PER_CLAIM for h in full["holders_since"]
         )
+
+
+class TestErrorMessages:
+    def test_a_huge_bad_category_is_quoted_short(self):
+        with pytest.raises(InvalidCategoryError) as exc:
+            ChangeDeclaration("x" * 1_000_000, "d")
+        message = str(exc.value)
+        assert len(message) < 200
+        assert message.endswith("…")
+        assert "got 'xxxx" in message
+
+    def test_a_short_bad_category_is_quoted_whole(self):
+        with pytest.raises(InvalidCategoryError) as exc:
+            ChangeDeclaration("kernel", "d")
+        assert str(exc.value).endswith("got 'kernel'")
+
+    def test_missing_category_is_required(self):
+        with pytest.raises(InvalidCategoryError) as exc:
+            ChangeDeclaration(None, "d")
+        message = str(exc.value)
+        assert message.startswith("category is required: one of software, boot")
+        assert "None" not in message
+        assert exc.value.valid_categories == CATEGORIES
+
+    def test_missing_description_is_required(self):
+        with pytest.raises(InvalidChangeError) as exc:
+            ChangeDeclaration("other", None)
+        assert exc.value.field == "description"
+        assert str(exc.value).startswith("description is required")
+        assert "None" not in str(exc.value)
