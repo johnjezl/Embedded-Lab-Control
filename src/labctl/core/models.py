@@ -159,9 +159,12 @@ class CustodyStatus:
     - ``warning``: the custody warning about the board's most recent
       ended claim (:func:`labctl.core.custody.warning_text`, as a block
       with no caller identity says it), or None.
-    - ``kind``: why there is a warning: ``not_functional`` (released as
-      not functional) or ``no_statement`` (ended without a statement);
-      None without one.
+    - ``not_functional``: the board's last release statement said
+      ``functional: no`` (Phase 2's definition, whatever
+      ``custody_ack_required`` is; a later ``yes`` or ``unknown`` clears
+      it).
+    - ``no_statement``: the board's most recent ended claim ended without
+      a statement (expired, force-released, session lost). Both can hold.
     - ``ack_required``: the board's ``custody_ack_required``.
     - ``ack_pending``: a claim must acknowledge the last release
       statement now (``ack_required`` and that statement said
@@ -169,7 +172,8 @@ class CustodyStatus:
     """
 
     warning: Optional[str] = None
-    kind: Optional[str] = None
+    not_functional: bool = False
+    no_statement: bool = False
     ack_required: bool = False
     ack_pending: bool = False
 

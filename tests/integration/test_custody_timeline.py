@@ -20,7 +20,7 @@ import pytest
 from click.testing import CliRunner
 
 from labctl.cli import main
-from labctl.core import audit
+from labctl.core import audit, timeutil
 from labctl.core.config import load_config
 from labctl.core.custody import CUSTODY_RECORDED_ONLY, short_custody_id
 from labctl.core.manager import ResourceManager, get_manager
@@ -573,6 +573,28 @@ class TestCard:
             "cli:eve"
         ]
 
+    def test_claims_disabled_no_ack_badge_nor_claiming_clause(self, tmp_path, clock):
+        db, cfg = _write_config(tmp_path, enabled=True)
+        manager = get_manager(db)
+        manager.create_sbc(name="pi")
+        manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        notice = parse(_page(cfg)).root.by_id("last-release-nonfunctional")
+        assert "Claiming:" in notice.text()
+        cfg.write_text(cfg.read_text().replace("enabled: true", "enabled: false"))
+        for page in ("/", "/sbc/pi"):
+            tree = parse(_client(cfg).get(page).get_data(as_text=True)).root
+            assert tree.find_all("data-ack-required") == []
+            assert list(_badges(tree)) == ["not_functional"]
+        notice = parse(_page(cfg)).root.by_id("last-release-nonfunctional")
+        text = " ".join(notice.text().split())
+        assert text.startswith("Last released not functional by A at ")
+        assert "Claiming" not in text and "acknowledge" not in text
+
     def test_claims_disabled_actions_only(self, tmp_path, clock):
         db, cfg = _write_config(tmp_path, enabled=False)
         manager = get_manager(db)
@@ -585,13 +607,27 @@ class TestCard:
             [{"actor": "cli:eve", "counts": {"power_on": 1}}]
         ]
 
-    def test_warning_line(self, env, clock):
+    def test_warning_carried_by_the_holder(self, env, clock):
+        """The warned holder rendered: its highlight and note say it, the
+        card has no warning line repeating them."""
         manager, cfg = env
         _seed(manager, clock)
         card = _custody_card(_page(cfg))
-        warning = card.find("data-custody-warning")
-        assert warning.text() == (
-            "Warning: last holder C ended without a statement (expired); "
+        assert card.find("data-custody-warning") is None
+        c = next(
+            h for h in card.find_all("data-holder") if h.attrs["data-agent"] == "C"
+        )
+        assert "custody-holder-unstated" in c.attrs["class"]
+        assert "ended without a statement (expired); state unknown" in c.text()
+
+    def test_warning_line_when_the_holder_is_not_rendered(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        clock.advance(timedelta(days=31).total_seconds())
+        card = _custody_card(_page(cfg))
+        assert card.find_all("data-holder") == []
+        assert card.find("data-custody-warning").text() == (
+            "Warning: last holder A ended without a statement (expired); "
             "state unknown"
         )
 
@@ -802,7 +838,11 @@ class TestNotFunctionalNotice:
         assert link.attrs["href"] == "#custody"
 
 
-class TestWarnedHolder:
+class TestWarnedHolders:
+    """Each badge leads to its own holder: #custody-not-functional (the
+    last release statement's, saying no) and #custody-no-statement (the
+    last ended claim's, with none)."""
+
     def test_no_statement_holder_highlighted_and_badge_lands_on_it(self, env, clock):
         manager, cfg = env
         _claim(manager, "mcp-stdio:a", "A")
@@ -823,15 +863,16 @@ class TestWarnedHolder:
         assert "custody-holder-unstated" in holders["B"].attrs["class"]
         assert "custody-holder-unstated" not in holders["C"].attrs["class"]
         assert "custody-holder-unstated" not in holders["A"].attrs["class"]
-        anchor = tree.by_id("custody-warned")
+        anchor = tree.by_id("custody-no-statement")
         assert holders["B"] in list(anchor.ancestors())
+        assert tree.by_id("custody-not-functional") is None
         [badge] = _badges(tree).values()
-        assert badge.attrs["href"] == "#custody-warned"
+        assert badge.attrs["href"] == "#custody-no-statement"
         dash = parse(_client(cfg).get("/").get_data(as_text=True)).root
         [badge] = _badges(_card_of(dash, "pi")).values()
-        assert badge.attrs["href"] == "/sbc/pi#custody-warned"
+        assert badge.attrs["href"] == "/sbc/pi#custody-no-statement"
 
-    def test_not_functional_holder_is_the_warned_one(self, env, clock):
+    def test_not_functional_holder(self, env, clock):
         manager, cfg = env
         _claim(manager, "mcp-stdio:a", "A")
         clock.advance(5)
@@ -841,17 +882,49 @@ class TestWarnedHolder:
         tree = parse(_page(cfg)).root
         [holder] = tree.by_id("custody").find_all("data-holder")
         assert holder.attrs["class"].split()[-1] == "custody-holder-flagged"
-        assert holder in list(tree.by_id("custody-warned").ancestors())
+        assert holder in list(tree.by_id("custody-not-functional").ancestors())
+        assert tree.by_id("custody-no-statement") is None
 
-    def test_anchor_falls_back_to_the_warning_line(self, env, clock):
-        """The warned claim older than the window: the anchor is the
-        card's warning line."""
+    def test_both_holders_highlighted(self, env, clock):
         manager, cfg = env
-        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        _seed(manager, clock)
+        tree = parse(_page(cfg)).root
+        holders = {
+            h.attrs["data-agent"]: h
+            for h in tree.by_id("custody").find_all("data-holder")
+        }
+        assert "custody-holder-flagged" in holders["A"].attrs["class"]
+        assert "custody-holder-unstated" in holders["C"].attrs["class"]
+        assert holders["B"].attrs["class"] == "custody-entry custody-holder"
+        assert holders["A"] in list(tree.by_id("custody-not-functional").ancestors())
+        assert holders["C"] in list(tree.by_id("custody-no-statement").ancestors())
+        header = next(
+            n for n in tree.walk() if "page-header" in n.attrs.get("class", "")
+        )
+        assert [(k, b.attrs["href"]) for k, b in _badges(header).items()] == [
+            ("not_functional", "#custody-not-functional"),
+            ("no_statement", "#custody-no-statement"),
+        ]
+
+    def test_anchors_fall_back_when_not_rendered(self, env, clock):
+        """Both claims older than the window: the not-functional anchor is
+        the notice at the top, the no-statement one the card's warning."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B", seconds=60)
         clock.advance(timedelta(days=31).total_seconds())
         tree = parse(_page(cfg)).root
-        anchor = tree.by_id("custody-warned")
-        assert anchor is not None and "data-custody-warning" in anchor.attrs
+        assert tree.by_id("custody").find_all("data-holder") == []
+        nf = tree.by_id("custody-not-functional")
+        assert tree.by_id("last-release-nonfunctional") in list(nf.ancestors())
+        ns = tree.by_id("custody-no-statement")
+        assert ns is not None and "data-custody-warning" in ns.attrs
+        assert "B ended without a statement" in ns.text()
 
 
 # ------------------------------------------------------------------ badges
@@ -889,9 +962,9 @@ class TestBadges:
         assert list(pi) == ["not_functional"]
         assert pi["not_functional"].text() == "Not functional"
         assert pi["not_functional"].attrs["title"] == (
-            "last holder A released it as not functional: dead"
+            "The last release statement said functional: no"
         )
-        assert pi["not_functional"].attrs["href"] == "/sbc/pi#custody-warned"
+        assert pi["not_functional"].attrs["href"] == "/sbc/pi#custody-not-functional"
         assert _badges(_card_of(tree, "pi2")) == {}
 
         detail = parse(_page(cfg)).root
@@ -899,8 +972,50 @@ class TestBadges:
             n for n in detail.walk() if "page-header" in n.attrs.get("class", "")
         )
         [badge] = _badges(header).values()
-        assert badge.attrs["href"] == "#custody-warned"
+        assert badge.attrs["href"] == "#custody-not-functional"
         assert badge.attrs["title"] == pi["not_functional"].attrs["title"]
+
+    def test_both_on_the_dashboard(self, env, clock):
+        """The last statement said no and the holder after it made none
+        (expired): both badges, in order, after the status badge."""
+        manager, cfg = env
+        manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B", seconds=60, acknowledge_nonfunctional=True)
+        clock.advance(120)
+        tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        card = _card_of(tree, "pi")
+        classes = [
+            n.attrs["class"]
+            for n in card.walk()
+            if n.attrs.get("class", "").startswith("status-badge")
+        ]
+        assert [c.split()[1] for c in classes] == [
+            "status-unknown",
+            "status-custody-not-functional",
+            "status-custody-no-statement",
+            "status-custody-ack-needed",
+        ]
+        badges = _badges(card)
+        assert badges["no_statement"].attrs["title"] == (
+            "last holder B ended without a statement (expired); state unknown"
+        )
+        # A later "yes" clears Not functional (and the ack); no statement
+        # goes as that release is the last end.
+        clock.advance(300)  # past the expiry grace: B can be claimed over
+        _claim(manager, "mcp-stdio:c", "C", acknowledge_nonfunctional=True)
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:c", statement=ReleaseStatement(functional="yes")
+        )
+        tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        assert _badges(_card_of(tree, "pi")) == {}
+        assert _card_of(tree, "pi").find_all("data-ack-required") == []
 
     def test_no_statement(self, env, clock):
         manager, cfg = env
@@ -910,11 +1025,9 @@ class TestBadges:
         badges = _badges(_card_of(tree, "pi"))
         assert list(badges) == ["no_statement"]
         assert badges["no_statement"].text() == "No statement"
-        # The timeline's warning is the same text.
-        card = _custody_card(_page(cfg))
-        assert card.find("data-custody-warning").text() == (
-            "Warning: " + badges["no_statement"].attrs["title"]
-        )
+        # The custody block's warning is the same text.
+        block = manager.get_custody("pi", None, full=True, board_history=True)
+        assert badges["no_statement"].attrs["title"] == block["warning"]
 
     @pytest.mark.parametrize("functional", ["yes", "unknown"])
     def test_no_badge(self, env, clock, functional):
@@ -1083,7 +1196,16 @@ class TestObservedLine:
             "relays reset=off, recovery=unknown",
         ]
         assert observed_parts(None) == []
-        assert observed_parts({"power": None, "relays": []}) == []
+        # Power on record as nothing: unknown, as an SDWire with no
+        # position is; no SDWire, or a part missing: left out.
+        assert observed_parts({"power": None, "relays": []}) == ["power unknown"]
+        assert observed_parts({"power": {"at": None}}) == ["power unknown"]
+        assert observed_parts({"sdwire": {"name": "sw", "position": None}}) == [
+            "SD card unknown"
+        ]
+        assert observed_parts({"sdwire": {"name": "sw"}}) == ["SD card unknown"]
+        assert observed_parts({"sdwire": None, "image_flashed": None}) == []
+        assert observed_parts({"relays": []}) == []
 
     def test_on_the_page(self, env, clock):
         manager, cfg = env
@@ -1150,9 +1272,9 @@ class TestBadgeOrderAndShape:
         header = next(
             n for n in tree.walk() if "page-header" in n.attrs.get("class", "")
         )
-        [badge] = _badges(header).values()
-        warning = tree.by_id("custody").find("data-custody-warning").text()
-        assert warning == "Warning: " + badge.attrs["title"]
+        badge = _badges(header)["no_statement"]
+        block = manager.get_custody("pi", None, full=True, board_history=True)
+        assert badge.attrs["title"] == block["warning"]
 
 
 class TestTexts:
@@ -1309,3 +1431,45 @@ class TestNarrowScreenCss:
         narrow = "\n".join(blocks)
         assert ".custody-entry" in narrow
         assert "display: block" in self._rule(".custody-kv td", narrow)
+
+
+class TestReviewThree:
+    def test_oldest_gap_starts_at_the_window_start(self, env, clock):
+        manager, cfg = env
+        _act(manager, "pi", "cli:eve", "power_on")
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim("pi", "mcp-stdio:a")
+        html = _page(cfg)
+        assert "the start of the record" not in html
+        card = _custody_card(html)
+        [gap] = [p for p in card.find_all("data-period") if not p.attrs["data-from"]]
+        caption = next(
+            n for n in gap.walk() if "custody-meta" in n.attrs.get("class", "")
+        ).text()
+        horizon = timeutil.db_local(card.attrs["data-window-start"])
+        assert caption.startswith(f"Outside any claim, {horizon} → ")
+        assert "History incomplete before" in card.text()
+
+    def test_long_agent_names_shortened(self, env, clock):
+        manager, cfg = env
+        name = "agent-" + "x" * 290 + "-end"
+        _claim(manager, "mcp-stdio:a", name)
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        tree = parse(_page(cfg)).root
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert holder.attrs["data-agent"] == name
+        head = next(
+            n for n in holder.walk() if "custody-agent" in n.attrs.get("class", "")
+        )
+        assert head.attrs["title"] == name
+        assert len(head.text()) <= 64 and "\u2026" in head.text()
+        assert head.text().endswith("-end")
+        notice = tree.by_id("last-release-nonfunctional")
+        named = next(n for n in notice.walk() if n.attrs.get("title") == name)
+        assert named.text() == head.text()
+        assert name not in notice.text()

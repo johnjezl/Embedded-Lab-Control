@@ -2434,16 +2434,18 @@ class ResourceManager:
         (no :meth:`get_custody` per board), from the definitions custody
         already has:
 
-        - ``warning`` and ``kind``: the board's most recent ended claim
-          (:func:`claim_end`, so a claim past its deadline that no sweep
-          has reached counts), told by :func:`warning_text` with no caller
-          identity: the warning a full custody block without one has.
+        - ``warning`` and ``no_statement``: the board's most recent ended
+          claim (:func:`claim_end`, so a claim past its deadline that no
+          sweep has reached counts), told by :func:`warning_text` with no
+          caller identity: the warning a full custody block without one
+          has; ``no_statement`` when that claim ended without a statement.
           Claims on a board are exclusive, so that claim is one of its
           last two (only the newest can still hold it).
+        - ``not_functional``: the board's last release statement (as
+          :meth:`_last_statement` reads it) said ``functional: no``.
         - ``ack_required`` and ``ack_pending``: the board's
-          ``custody_ack_required``, and whether its last release statement
-          (:meth:`_last_statement`) said ``functional: no`` with it on: the
-          claim gate's condition (D018 decision 7).
+          ``custody_ack_required``, and whether ``not_functional`` holds
+          with it on: the claim gate's condition (D018 decision 7).
         """
         where, params = ("WHERE s.name = ?", (sbc_name,)) if sbc_name else ("", ())
         with self.db.snapshot() as conn:
@@ -2482,15 +2484,14 @@ class ResourceManager:
         for board in boards:
             claim, end = last_ended.get(board["id"], (None, None))
             warning = warning_text(claim, end, FULL_CAPS)
-            kind = None
-            if warning is not None:
-                kind = "not_functional" if claim.has_statement else "no_statement"
+            not_functional = broken.get(board["id"], False)
             ack_required = bool(board["custody_ack_required"])
             found[board["name"]] = CustodyStatus(
                 warning=warning,
-                kind=kind,
+                not_functional=not_functional,
+                no_statement=warning is not None and not claim.has_statement,
                 ack_required=ack_required,
-                ack_pending=ack_required and broken.get(board["id"], False),
+                ack_pending=ack_required and not_functional,
             )
         return found
 

@@ -13,7 +13,7 @@
     <h1>{{ sbc.name }}</h1>
     <div class="badge-row">
         <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
-        {{ custody_ui.badges(custody_status, '#custody-warned') }}
+        {{ custody_ui.badges(custody_status) }}
     </div>
 </div>
 
@@ -66,9 +66,10 @@
 {% set tl = custody.timeline %}
 {% if nonfunctional %}
 <div class="alert alert-error custody-alert" id="last-release-nonfunctional">
-    <strong>Last released not functional</strong> by {{ nonfunctional.agent_name }}
+    {% if not (tl and tl.flagged_rendered) %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif %}
+    <strong>Last released not functional</strong> by <span class="custody-text" title="{{ nonfunctional.agent_name }}">{{ nonfunctional.agent_name | custody_short_name }}</span>
     at {{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'an unknown time' }}{% if not (tl and tl.flagged_rendered) %}: <span class="custody-text">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>{% endif %}.
-    Claiming: {% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}.
+    {% if custody.claims_enabled %}Claiming: {% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}.{% endif %}
     {% if tl and tl.flagged_rendered %}<a href="#custody-holder-{{ tl.flagged + 1 }}">See it in custody</a>{% else %}<a href="#custody">Custody</a>{% endif %}
 </div>
 {% endif %}
@@ -334,12 +335,23 @@
     <p class="text-muted">Custody unavailable (see the server log).</p>
     {% else %}
     {% set block = custody.block %}
-    {% set covered = nonfunctional and custody_status and custody_status.kind == 'not_functional' %}
-    {% set anchor_here = custody_status and custody_status.kind and not tl.warned_rendered %}
-    {% if block.warning and not covered %}
-    <div class="alert alert-warning custody-alert" data-custody-warning{% if anchor_here %} id="custody-warned"{% endif %}>Warning: {{ block.warning }}</div>
-    {% elif anchor_here %}
-    <span class="custody-anchor" id="custody-warned"></span>
+    {#- The warning is about the last ended claim. Shown here only when
+        nothing else on the page says it: that claim ended without a
+        statement and isn't rendered, or it is the not-functional release
+        and the notice at the top is missing. -#}
+    {% set no_statement = custody_status and custody_status.no_statement %}
+    {% if no_statement %}
+    {% set show_warning = not tl.unstated_rendered %}
+    {% else %}
+    {% set show_warning = not nonfunctional and not tl.flagged_rendered %}
+    {% endif %}
+    {% if block.warning and show_warning %}
+    <div class="alert alert-warning custody-alert" data-custody-warning{% if no_statement %} id="custody-no-statement"{% endif %}>Warning: {{ block.warning }}</div>
+    {% elif no_statement and not tl.unstated_rendered %}
+    <span class="custody-anchor" id="custody-no-statement"></span>
+    {% endif %}
+    {% if custody_status and custody_status.not_functional and not nonfunctional and not tl.flagged_rendered %}
+    <span class="custody-anchor" id="custody-not-functional"></span>
     {% endif %}
     {% if not custody.claims_enabled %}
     <p class="text-muted custody-notice">Claims are disabled: actions only.{% if block.holders_since %} Holders recorded before are still shown.{% endif %}</p>
@@ -352,7 +364,7 @@
     {% endif %}
     {% if tl.shown %}
     <ol class="custody-timeline">
-        {{ custody_ui.timeline_items(tl.shown, shown_changes, sbc.name) }}
+        {{ custody_ui.timeline_items(tl.shown, shown_changes, sbc.name, custody.horizon) }}
     </ol>
     {% else %}
     <p class="text-muted">No holders or actions recorded since {{ custody.horizon | localtime }}.</p>
@@ -361,7 +373,7 @@
     <details class="custody-more custody-earlier">
         <summary>Show {{ tl.earlier_holders }} earlier holder{{ 's' if tl.earlier_holders != 1 }}</summary>
         <ol class="custody-timeline">
-            {{ custody_ui.timeline_items(tl.earlier, shown_changes, sbc.name) }}
+            {{ custody_ui.timeline_items(tl.earlier, shown_changes, sbc.name, custody.horizon) }}
         </ol>
     </details>
     {% endif %}

@@ -11,7 +11,7 @@ from flask import Flask, g, jsonify, redirect, request, session, url_for
 from labctl import __version__
 from labctl.core import audit, timeutil
 from labctl.core.config import Config, load_config
-from labctl.core.custody import short_custody_id
+from labctl.core.custody import short_agent_name, short_custody_id
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.web.auth import (
     generate_csrf_token,
@@ -56,6 +56,8 @@ def create_app(config: Config | None = None) -> Flask:
     app.jinja_env.filters["localtime"] = timeutil.db_local
     # A custody id as a compact custody block shortens it (#87).
     app.jinja_env.filters["custody_short_id"] = short_custody_id
+    # An agent name cut for a heading; the full name goes in its title.
+    app.jinja_env.filters["custody_short_name"] = short_agent_name
 
     # SECRET_KEY signs the session cookie, which carries the CSRF token even
     # when auth is disabled, so it must never be a known constant. Without a
