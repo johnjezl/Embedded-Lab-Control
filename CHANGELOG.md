@@ -58,9 +58,11 @@ agents.
     before <date>"; and the note that custody shows only recorded
     activity. With claims disabled it notes that it shows actions only.
   - Badges on the dashboard cards and the detail page header: "Not
-    functional" / "No statement" (the custody warning's rule, about the
-    board's most recent ended claim) and "Ack needed to claim" (Phase 2's
-    acknowledgement condition), from one batched lookup,
+    functional" (the board's last release statement said `no`), "No
+    statement" (its most recent claim ended without one: expired, session
+    lost or force-released; both can show) and "Ack needed to claim"
+    (Phase 2's acknowledgement condition, claims enabled), from one
+    batched lookup,
     `ResourceManager.custody_status`. Phase 2's "Last released not
     functional" section is now a one-line alert linking to that holder.
   - `ResourceManager.get_custody(..., board_history=True)`: the board's
