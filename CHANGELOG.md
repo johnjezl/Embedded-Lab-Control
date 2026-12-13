@@ -54,15 +54,18 @@ agents.
     with agent, reason, shortened custody ID, window, how the claim
     ended, the release statement, the state recorded at release and the
     declared changes; actions labctl recorded outside claims, placed
-    during or between holders; the last fingerprint; "history incomplete
-    before <date>"; and the note that custody shows only recorded
-    activity. With claims disabled it notes that it shows actions only.
+    during or between holders; the last fingerprint, naming the release it came from; "history incomplete
+    before <date>" (or "since the board was added on <date>" for newer
+    boards); and the note that custody shows only recorded
+    activity. Free text past 300 characters collapses behind "Show all".
+    With claims disabled it notes that only actions are recorded now.
   - Badges on the dashboard cards and the detail page header: "Not
     functional" (the board's last release statement said `no`), "No
     statement" (its most recent ended claim ended without one: expired, session
     lost or force-released; both can show) and "Ack needed to claim"
-    (Phase 2's acknowledgement condition, claims enabled), from one
-    batched lookup,
+    (Phase 2's acknowledgement condition, claims enabled), and on the
+    dashboard a quiet "Ack required" on boards with
+    `custody_ack_required` when none is pending, from one batched lookup,
     `ResourceManager.custody_status`. Phase 2's "Last released not
     functional" section is now a one-line alert linking to that holder.
     Each badge links to its own highlighted holder; long agent names are
