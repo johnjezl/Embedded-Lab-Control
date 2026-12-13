@@ -16,7 +16,7 @@
         <div class="sbc-header">
             <h2 class="sbc-name"><a href="{{ url_for('views.sbc_detail', name=sbc.name) }}" title="{{ sbc.name }}">{{ sbc.name }}</a></h2>
             <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
-            {% set custody_badges = custody_ui.badges(custody_status.get(sbc.name), url_for('views.sbc_detail', name=sbc.name)) %}
+            {% set custody_badges = custody_ui.badges(custody_status.get(sbc.name), url_for('views.sbc_detail', name=sbc.name), configured=true) %}
             {% if custody_badges | trim %}
             <div class="badge-row sbc-custody-badges">{{ custody_badges }}</div>
             {% endif %}

@@ -214,7 +214,14 @@ def env(tmp_path, clock):
     manager = get_manager(db)
     manager.create_sbc(name="pi")
     manager.create_sbc(name="pi2")
+    _added_long_ago(manager)
     return manager, cfg
+
+
+def _added_long_ago(manager):
+    """Boards added before the window start (as a lab's are): their
+    history before it is gone."""
+    manager.db.execute("UPDATE sbcs SET created_at = '2020-01-01 00:00:00'")
 
 
 def _client(cfg):
@@ -566,7 +573,8 @@ class TestCard:
         cfg.write_text(cfg.read_text().replace("enabled: true", "enabled: false"))
         assert load_config(cfg).claims.enabled is False
         card = _custody_card(_page(cfg))
-        assert "Claims are disabled: actions only." in card.text()
+        assert "Claims are disabled; only actions are recorded now." in card.text()
+        assert "Earlier holders are still shown." in card.text()
         # The holder recorded before is still shown, and the actions.
         assert [h.attrs["data-agent"] for h in card.find_all("data-holder")] == ["A"]
         assert [a.attrs["data-actor"] for a in card.find_all("data-actor")] == [
@@ -585,6 +593,15 @@ class TestCard:
         )
         notice = parse(_page(cfg)).root.by_id("last-release-nonfunctional")
         assert "Claiming:" in notice.text()
+        # And a board needing none now: no quiet "Ack required" either.
+        manager.create_sbc(name="quiet")
+        manager.update_sbc(
+            manager.get_sbc_by_name("quiet").id, custody_ack_required=True
+        )
+        tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        assert [
+            n.text() for n in _card_of(tree, "quiet").find_all("data-ack-required")
+        ] == ["Ack required"]
         cfg.write_text(cfg.read_text().replace("enabled: true", "enabled: false"))
         for page in ("/", "/sbc/pi"):
             tree = parse(_client(cfg).get(page).get_data(as_text=True)).root
@@ -601,7 +618,7 @@ class TestCard:
         manager.create_sbc(name="pi")
         _act(manager, "pi", "cli:eve", "power_on")
         card = _custody_card(_page(cfg))
-        assert "Claims are disabled: actions only." in card.text()
+        assert "Claims are disabled; only actions are recorded now." in card.text()
         assert card.find_all("data-holder") == []
         assert [p["actions"] for p in _periods(card)] == [
             [{"actor": "cli:eve", "counts": {"power_on": 1}}]
@@ -713,7 +730,12 @@ class TestShowMore:
         )
         assert fp.tag == "details"
         summary = next(n for n in fp.children if n.tag == "summary")
-        assert summary.text() == "Last fingerprint · 2 keys"
+        # From A, the newest holder with a statement (B and C have none).
+        a = next(
+            h for h in card.find_all("data-holder") if h.attrs["data-agent"] == "A"
+        )
+        when = timeutil.db_local(a.attrs["data-ended-at"])
+        assert summary.text() == f"Last fingerprint · 2 keys · from A at {when}"
         rows = {
             r.attrs["data-fingerprint-key"]: [c.text() for c in r.children]
             for r in fp.find_all("data-fingerprint-key")
@@ -722,6 +744,32 @@ class TestShowMore:
             "uname -r": ["uname -r", "6.7.0"],
             "esp_sha": ["esp_sha", "abc"],
         }
+
+    def test_fingerprint_from_a_release_before_the_window(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi",
+            "mcp-stdio:a",
+            statement=ReleaseStatement(fingerprint={"k": "v"}),
+        )
+        clock.advance(timedelta(days=31).total_seconds())
+        _claim(manager, "mcp-stdio:b", "B")
+        manager.force_release_claim("pi", "stuck")
+        card = _custody_card(_page(cfg))
+        assert [h.attrs["data-agent"] for h in card.find_all("data-holder")] == ["B"]
+        fp = next(
+            n for n in card.walk() if "custody-fingerprint" in n.attrs.get("class", "")
+        )
+        summary = next(n for n in fp.children if n.tag == "summary")
+        horizon = timeutil.db_local(card.attrs["data-window-start"])
+        assert summary.text() == (
+            f"Last fingerprint · 1 key · from a release before {horizon}"
+        )
+        assert [
+            r.attrs["data-fingerprint-key"] for r in fp.find_all("data-fingerprint-key")
+        ] == ["k"]
 
     def test_long_text_is_not_truncated(self, env, clock):
         manager, cfg = env
@@ -1001,6 +1049,9 @@ class TestBadges:
             "status-custody-no-statement",
             "status-custody-ack-needed",
         ]
+        assert [n.text() for n in card.find_all("data-ack-required")] == [
+            "Ack needed to claim"
+        ]
         badges = _badges(card)
         assert badges["no_statement"].attrs["title"] == (
             "last holder B ended without a statement (expired); state unknown"
@@ -1015,7 +1066,9 @@ class TestBadges:
         )
         tree = parse(_client(cfg).get("/").get_data(as_text=True)).root
         assert _badges(_card_of(tree, "pi")) == {}
-        assert _card_of(tree, "pi").find_all("data-ack-required") == []
+        assert [
+            n.text() for n in _card_of(tree, "pi").find_all("data-ack-required")
+        ] == ["Ack required"]
 
     def test_no_statement(self, env, clock):
         manager, cfg = env
@@ -1042,8 +1095,9 @@ class TestBadges:
         assert _badges(parse(_page(cfg)).root) == {}
 
     def test_ack_indicator(self, env, clock):
-        """Configured only: no badge (the Basic Information row says
-        it). A claim needing it now: "Ack needed to claim" on both."""
+        """Configured only: a quiet "Ack required" on the dashboard,
+        nothing on the detail page (its Basic Information row says it). A
+        claim needing it now: "Ack needed to claim" on both."""
         manager, cfg = env
         manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
 
@@ -1055,7 +1109,9 @@ class TestBadges:
                 for n in scope.find_all("data-ack-required")
             ]
 
-        assert indicator("/") == []
+        assert indicator("/") == [
+            ("set", "Ack required", "status-badge status-custody-ack-set")
+        ]
         assert indicator("/sbc/pi") == []
         _claim(manager, "mcp-stdio:a", "A")
         clock.advance(5)
@@ -1206,6 +1262,8 @@ class TestObservedLine:
         assert observed_parts({"sdwire": {"name": "sw"}}) == ["SD card unknown"]
         assert observed_parts({"sdwire": None, "image_flashed": None}) == []
         assert observed_parts({"relays": []}) == []
+        assert observed_parts({"image_flashed": {"sha256": "abc"}}) == []
+        assert observed_parts({"image_flashed": {"image": None}}) == []
 
     def test_on_the_page(self, env, clock):
         manager, cfg = env
@@ -1473,3 +1531,120 @@ class TestReviewThree:
         named = next(n for n in notice.walk() if n.attrs.get("title") == name)
         assert named.text() == head.text()
         assert name not in notice.text()
+
+
+class TestReviewFour:
+    def test_board_added_inside_the_window(self, env, clock):
+        manager, cfg = env
+        manager.create_sbc(name="fresh")
+        added = timeutil.now() - timedelta(days=2)
+        manager.db.execute(
+            "UPDATE sbcs SET created_at = ? WHERE name = 'fresh'",
+            (added.strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        card = _custody_card(_page(cfg, "fresh"))
+        [line] = card.find_all("data-custody-empty")
+        when = timeutil.db_local(added.strftime("%Y-%m-%d %H:%M:%S"))
+        assert line.text() == f"Nothing recorded since the board was added on {when}."
+        _claim(manager, "mcp-stdio:a", "A", sbc="fresh")
+        card = _custody_card(_page(cfg, "fresh"))
+        assert card.find("data-history-incomplete") is None
+        note = card.find("data-board-added")
+        assert note.text() == f"Since the board was added on {when}."
+        assert "custody-notice" in note.attrs["class"]
+
+    def test_board_added_before_the_window(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        card = _custody_card(_page(cfg))
+        assert card.find("data-board-added") is None
+        assert (
+            card.find("data-history-incomplete")
+            .text()
+            .startswith("History incomplete before ")
+        )
+
+    def test_board_without_created_at_keeps_the_note(self, env, clock):
+        manager, cfg = env
+        manager.db.execute("UPDATE sbcs SET created_at = 'garbage'")
+        _claim(manager, "mcp-stdio:a", "A")
+        card = _custody_card(_page(cfg))
+        assert card.find("data-history-incomplete") is not None
+
+    def _texts(self, n):
+        return {
+            "reason": "r" * n,
+            "summary": "s" * n,
+            "state": "f" * n,
+            "change": "c" * n,
+            "revert": "v" * n,
+        }
+
+    def _seed_texts(self, manager, clock, texts):
+        manager.claim_sbc(
+            sbc_name="pi",
+            agent_name="A",
+            session_id="mcp-stdio:a",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason=texts["reason"],
+        )
+        manager.record_change(
+            "pi", "mcp-stdio:a", "boot", texts["change"], texts["revert"]
+        )
+        clock.advance(5)
+        manager.release_claim(
+            "pi",
+            "mcp-stdio:a",
+            statement=ReleaseStatement(
+                summary=texts["summary"], functional_state=texts["state"]
+            ),
+        )
+
+    def test_long_texts_collapsed(self, env, clock):
+        manager, cfg = env
+        texts = self._texts(301)
+        self._seed_texts(manager, clock, texts)
+        [holder] = _custody_card(_page(cfg)).find_all("data-holder")
+        longs = holder.find_all("data-long-text")
+        assert len(longs) == 5
+        for node in longs:
+            preview = next(
+                n for n in node.walk() if "custody-preview" in n.attrs.get("class", "")
+            )
+            details = next(n for n in node.walk() if n.tag == "details")
+            summary = next(n for n in details.children if n.tag == "summary")
+            assert summary.text() == "Show all"
+            assert len(preview.text()) <= 300 and preview.text().endswith("…")
+            assert details.text().replace("Show all", "", 1) in texts.values()
+        # The data attributes still hold exactly the full text.
+        change = holder.find("data-change")
+        assert change.find("data-change-description").text() == texts["change"]
+        assert change.find("data-change-revert").text() == texts["revert"]
+
+    def test_short_texts_in_full(self, env, clock):
+        manager, cfg = env
+        texts = self._texts(300)
+        self._seed_texts(manager, clock, texts)
+        [holder] = _custody_card(_page(cfg)).find_all("data-holder")
+        assert holder.find_all("data-long-text") == []
+        for value in texts.values():
+            assert value in holder.text()
+
+    def test_footer_notice_spacing(self):
+        css = (
+            Path(__file__).parents[2] / "src/labctl/web/static/css/style.css"
+        ).read_text()
+        rule = re.search(
+            r"([^{}]*\.custody-notice\[data-fingerprint-none\][^{}]*)\{([^}]*)\}",
+            css,
+        )
+        assert rule and ".custody-fingerprint" in rule.group(1)
+        assert "margin-top: 1rem" in rule.group(2)
+        assert css.count(".custody-category {") == 1
+        assert "var(--color-info)" in re.search(
+            r"\.status-ended-active \{([^}]*)\}", css
+        ).group(1)
+        assert "0.14" in re.search(r"\.custody-holder-unstated \{([^}]*)\}", css).group(
+            1
+        )

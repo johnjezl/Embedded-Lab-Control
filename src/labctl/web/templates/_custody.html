@@ -5,7 +5,10 @@
 {#- The custody badges, after the status badge: each independent of the
     other. ``page``: the detail page's URL, each badge leading to its own
     holder there (#custody-not-functional, #custody-no-statement). -#}
-{% macro badges(status, page='') -%}
+{#- ``configured``: also say, quietly, that the board requires an
+    acknowledgement when none is needed now (the dashboard; the detail
+    page's Basic Information row says it). -#}
+{% macro badges(status, page='', configured=false) -%}
 {%- if status and status.not_functional -%}
 <a href="{{ page }}#custody-not-functional" class="status-badge status-custody-not-functional" title="The last release statement said functional: no" data-custody-badge="not_functional">Not functional</a>
 {%- endif -%}
@@ -14,10 +17,25 @@
 {%- endif -%}
 {%- if status and status.ack_pending -%}
 <span class="status-badge status-custody-ack-needed" data-ack-required="pending" title="The last release said not functional: claiming this board requires an acknowledgement">Ack needed to claim</span>
+{%- elif status and status.ack_required and configured -%}
+<span class="status-badge status-custody-ack-set" data-ack-required="set" title="Claiming this board after a release that says not functional requires an acknowledgement">Ack required</span>
 {%- endif -%}
 {%- endmacro %}
 
 {#- ``origin``: what a null start means (the window start), if known. -#}
+{#- Free text: in full up to LONG_TEXT characters; past that its start
+    and the full text in a "Show all". ``attr``: the data attribute of the
+    element holding exactly the full text. -#}
+{% set LONG_TEXT = 300 %}
+{% macro text(value, attr='') -%}
+{%- if value | length > LONG_TEXT -%}
+<span class="custody-text custody-long" data-long-text><span class="custody-preview">{{ value | truncate(LONG_TEXT, false, '…', 0) }}</span>
+<details class="custody-more custody-show-all"><summary>Show all</summary><span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span></details></span>
+{%- else -%}
+<span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span>
+{%- endif -%}
+{%- endmacro %}
+
 {% macro window(start, end, origin=none) -%}
 {%- if start %}{{ start | localtime }}{% elif origin %}{{ origin | localtime }}{% else %}the start of the record{% endif %} → {% if end %}{{ end | localtime }}{% else %}now{% endif -%}
 {%- endmacro %}
@@ -53,9 +71,9 @@
 {% macro change_item(change) -%}
 <li class="custody-change" data-change data-category="{{ change.category }}" data-recorded-at="{{ change.recorded_at or '' }}">
     <span class="custody-category">{{ change.category }}</span>
-    <span class="custody-text" data-change-description>{{ change.description }}</span>
+    {{ text(change.description, 'data-change-description') }}
     <div class="custody-meta">
-        {%- if change.revert_hint %}<span class="custody-text">revert: <span data-change-revert>{{ change.revert_hint }}</span></span> · {% endif -%}
+        {%- if change.revert_hint %}<span class="custody-text">revert: {{ text(change.revert_hint, 'data-change-revert') }}</span> · {% endif -%}
         {{ change.recorded_at | localtime if change.recorded_at else 'time unknown' }}
     </div>
 </li>
@@ -79,14 +97,14 @@
     </div>
     <div class="custody-meta">{{ window(h.acquired_at, h.ended_at) }}</div>
     {% if h.reason %}
-    <div class="custody-value"><span class="label">Reason:</span> <span class="custody-text">{{ h.reason }}</span></div>
+    <div class="custody-value"><span class="label">Reason:</span> {{ text(h.reason) }}</div>
     {% endif %}
     {% if st %}
         {% if st.summary %}
-        <div class="custody-value"><span class="label">Summary:</span> <span class="custody-text">{{ st.summary }}</span></div>
+        <div class="custody-value"><span class="label">Summary:</span> {{ text(st.summary) }}</div>
         {% endif %}
         {% if st.functional_state %}
-        <div class="custody-value"><span class="label">At power-on:</span> <span class="custody-text">{{ st.functional_state }}</span></div>
+        <div class="custody-value"><span class="label">At power-on:</span> {{ text(st.functional_state) }}</div>
         {% endif %}
         {% if not st.summary and not st.functional_state %}
         <div class="custody-value text-muted">Released with no summary or state given.</div>
