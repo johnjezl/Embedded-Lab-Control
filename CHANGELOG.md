@@ -29,9 +29,9 @@ agents.
   `scripts/dev-scratch.sh [DIR]` sets up the scratch environment in one
   command: `eval "$(scripts/dev-scratch.sh)"` writes a config with its
   database and files inside DIR and free high ports, unsets inherited
-  `LABCTL_*` overrides, and exports `LABCTL_CONFIG` (exclusive), a missing `LABCTL_SYSTEM_CONFIG`,
-  `LABCTL_DATABASE_PATH` and scratch web/MCP ports. Idempotent on an
-  existing DIR; writes nothing outside it.
+  `LABCTL_*` overrides, and exports `LABCTL_CONFIG` (exclusive), a
+  missing `LABCTL_SYSTEM_CONFIG`, `LABCTL_DATABASE_PATH` and scratch
+  web/MCP ports. Idempotent on an existing DIR; writes nothing outside it.
 - Device custody, Phase 2 (#86, D018; schema v18):
   - Declared changes: MCP `record_change(sbc_name, category, description,
     revert_hint)`, `labctl record-change <sbc> --category CAT
