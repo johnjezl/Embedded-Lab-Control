@@ -1,0 +1,112 @@
+{#- Custody (#84, #87): the badges on the board list and detail page, and
+    the pieces of the detail page's custody timeline. Every text here is
+    autoescaped: none of it is marked safe. -#}
+
+{% macro badges(status, href) -%}
+{%- if status and status.kind == 'not_functional' -%}
+<a href="{{ href }}" class="status-badge custody-badge custody-badge-danger" title="{{ status.warning }}" data-custody-badge="not_functional">Not functional</a>
+{%- elif status and status.kind == 'no_statement' -%}
+<a href="{{ href }}" class="status-badge custody-badge custody-badge-warning" title="{{ status.warning }}" data-custody-badge="no_statement">No statement</a>
+{%- endif -%}
+{%- if status and status.ack_required -%}
+<span class="ack-indicator{% if status.ack_pending %} ack-pending{% endif %}" data-ack-required="{{ 'pending' if status.ack_pending else 'set' }}" title="{% if status.ack_pending %}The last release said not functional: claiming requires an acknowledgement{% else %}Claiming after a release that says not functional requires an acknowledgement{% endif %}">Ack required</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% macro window(start, end) -%}
+{%- if start %}{{ start | localtime }}{% else %}the start of the record{% endif %} → {% if end %}{{ end | localtime }}{% else %}now{% endif -%}
+{%- endmacro %}
+
+{% macro actor_line(entry) -%}
+<div class="custody-actor" data-actor="{{ entry.actor }}"{% if entry.via %} data-via="{{ entry.via }}"{% endif %}>
+    <span class="custody-actor-name custody-text">{{ entry.actor }}</span>
+    {%- if entry.via %} <span class="text-muted custody-text">on {{ entry.via }}, which shares hardware</span>{% endif %}:
+    {% for label, count in entry.counts.items() -%}
+    <span class="custody-count" data-label="{{ label }}" data-count="{{ count }}">{{ label }} ×{{ count }}</span>{% if not loop.last %}, {% endif %}
+    {%- endfor %}
+</div>
+{%- endmacro %}
+
+{% macro actions(period, shown_actors, caption) -%}
+<div class="custody-period{% if period.during %} custody-period-during{% endif %}" data-period data-from="{{ period['from'] or '' }}" data-to="{{ period.to or '' }}" data-during="{{ 'true' if period.during else 'false' }}">
+    <div class="custody-period-caption text-muted">{{ caption }}</div>
+    {% for entry in period.actions[:shown_actors] %}{{ actor_line(entry) }}{% endfor %}
+    {% if period.actions | length > shown_actors %}
+    <details class="custody-more">
+        <summary>{{ period.actions | length - shown_actors }} more actor{{ 's' if period.actions | length - shown_actors != 1 }}</summary>
+        {% for entry in period.actions[shown_actors:] %}{{ actor_line(entry) }}{% endfor %}
+    </details>
+    {% endif %}
+</div>
+{%- endmacro %}
+
+{% macro change_item(change) -%}
+<li class="custody-change" data-change data-category="{{ change.category }}" data-recorded-at="{{ change.recorded_at or '' }}">
+    <span class="custody-category">{{ change.category }}</span>
+    <span class="custody-text" data-change-description>{{ change.description }}</span>
+    <div class="custody-change-meta text-muted">
+        {%- if change.revert_hint %}<span class="custody-text">revert: <span data-change-revert>{{ change.revert_hint }}</span></span> · {% endif -%}
+        {{ change.recorded_at | localtime if change.recorded_at else 'time unknown' }}
+    </div>
+</li>
+{%- endmacro %}
+
+{% macro holder_item(item, shown_changes, shown_actors) -%}
+{%- set h = item.holder -%}
+{%- set st = h.statement -%}
+<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% endif %}" id="custody-holder-{{ item.index + 1 }}"
+    data-holder data-agent="{{ h.agent_name }}" data-custody-id="{{ h.custody_id or '' }}"
+    data-acquired="{{ h.acquired_at or '' }}" data-ended-at="{{ h.ended_at or '' }}"
+    data-ended="{{ h.ended }}" data-functional="{{ st.functional if st else '' }}">
+    <div class="custody-holder-head">
+        <span class="custody-agent custody-text">{{ h.agent_name }}</span>
+        {% if h.custody_id %}<code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif %}
+        <span class="custody-ended custody-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span>
+        {% if st %}<span class="custody-functional custody-functional-{{ st.functional }}" title="What the holder said at release">functional: {{ st.functional }}</span>{% endif %}
+    </div>
+    <div class="custody-window text-muted">{{ window(h.acquired_at, h.ended_at) }}</div>
+    {% if h.reason %}
+    <div class="info-row"><span class="label">Reason:</span> <span class="value custody-text">{{ h.reason }}</span></div>
+    {% endif %}
+    {% if st %}
+        {% if st.summary %}
+        <div class="info-row"><span class="label">Summary:</span> <span class="value custody-text">{{ st.summary }}</span></div>
+        {% endif %}
+        {% if st.functional_state %}
+        <div class="info-row"><span class="label">At power-on:</span> <span class="value custody-text">{{ st.functional_state }}</span></div>
+        {% endif %}
+        {% if not st.summary and not st.functional_state %}
+        <div class="text-muted">Released with no summary or state given.</div>
+        {% endif %}
+    {% elif h.note %}
+    <div class="custody-note">{{ h.note }}</div>
+    {% endif %}
+    {% if h.changes %}
+    <div class="custody-changes-caption text-muted">Declared {{ h.changes | length }} change{{ 's' if h.changes | length != 1 }}:</div>
+    <ul class="custody-changes">
+        {% for change in h.changes[:shown_changes] %}{{ change_item(change) }}{% endfor %}
+    </ul>
+    {% if h.changes | length > shown_changes %}
+    <details class="custody-more">
+        <summary>{{ h.changes | length - shown_changes }} more declared change{{ 's' if h.changes | length - shown_changes != 1 }}</summary>
+        <ul class="custody-changes">
+            {% for change in h.changes[shown_changes:] %}{{ change_item(change) }}{% endfor %}
+        </ul>
+    </details>
+    {% endif %}
+    {% endif %}
+    {% if item.period %}{{ actions(item.period, shown_actors, 'While held, by others outside this claim:') }}{% endif %}
+</li>
+{%- endmacro %}
+
+{% macro timeline_items(items, shown_changes, shown_actors) -%}
+{% for item in items %}
+    {% if item.kind == 'holder' %}
+    {{ holder_item(item, shown_changes, shown_actors) }}
+    {% else %}
+    <li class="custody-entry custody-gap">
+        {{ actions(item.period, shown_actors, 'Outside any claim, ' ~ window(item.period['from'], item.period.to) ~ ':') }}
+    </li>
+    {% endif %}
+{% endfor %}
+{%- endmacro %}
