@@ -7196,6 +7196,7 @@ class TestMcpGetCustody:
         "history_complete",
         "holders_since",
         "actions_since",
+        "actions_by_period",
         "last_fingerprint",
     }
 

@@ -906,7 +906,14 @@ and actions on it (or on hardware it shares) outside their claims.
 - **`get_custody`** returns the full record, plus `sbc_name`: every
   holder since your baseline, or since the retention horizon without
   one (thousands on a busy board you never claimed; pass `since` to
-  narrow it, there is no paging). Without a
+  narrow it, there is no paging). It also has `actions_by_period`: the
+  actions of `actions_since` placed in time, newest first, one entry per
+  period with actions, `{from, to, during, actions}` (`actions` shaped
+  as `actions_since`). The periods are each holder's window (`during`
+  true: actions by others while it held the board) and the gaps around
+  them; `to` null is now, and a `from` null is the start of the record
+  (the retention horizon, without a baseline). Summed over the periods,
+  the counts are `actions_since`'s. Without a
   `custody_id` (or with a blank one) it reports by the rule above
   (steps 1, 3 and 4; a refused claim, or a claim on another board,
   changes nothing remembered). An

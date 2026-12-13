@@ -19,6 +19,7 @@ from labctl.core.audit import ACTIVITY_RETENTION_DAYS
 from labctl.core.custody import (
     CUSTODY_ACTIONS,
     CUSTODY_COMPACT_MAX_HOLDERS,
+    FULL_CAPS,
     BoardMap,
     Row,
     claim_end,
@@ -27,6 +28,7 @@ from labctl.core.custody import (
     custody_horizon,
     parse_since,
     select_claims,
+    warning_text,
 )
 from labctl.core.database import DEFAULT_TIMEOUT_SECONDS as DEFAULT_DB_TIMEOUT
 from labctl.core.database import Database, get_database
@@ -49,6 +51,7 @@ from labctl.core.models import (
     ClaimRequest,
     ClaimRequiredError,
     CustodyChange,
+    CustodyStatus,
     DesiredState,
     DriverName,
     Functional,
@@ -2421,6 +2424,76 @@ class ResourceManager:
                 raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
             return self._nonfunctional(self._last_statement(conn, row["id"]))
 
+    def custody_status(
+        self, sbc_name: Optional[str] = None
+    ) -> dict[str, CustodyStatus]:
+        """Each board's custody badges (#87), by board name: ``sbc_name``'s
+        only when given (an unknown name gives {}), else every board's.
+
+        A light lookup for the dashboard, three queries for all the boards
+        (no :meth:`get_custody` per board), from the definitions custody
+        already has:
+
+        - ``warning`` and ``kind``: the board's most recent ended claim
+          (:func:`claim_end`, so a claim past its deadline that no sweep
+          has reached counts), told by :func:`warning_text` with no caller
+          identity: the warning a full custody block without one has.
+          Claims on a board are exclusive, so that claim is one of its
+          last two (only the newest can still hold it).
+        - ``ack_required`` and ``ack_pending``: the board's
+          ``custody_ack_required``, and whether its last release statement
+          (:meth:`_last_statement`) said ``functional: no`` with it on: the
+          claim gate's condition (D018 decision 7).
+        """
+        where, params = ("WHERE s.name = ?", (sbc_name,)) if sbc_name else ("", ())
+        with self.db.snapshot() as conn:
+            now = timeutil.now()
+            boards = conn.execute(
+                f"SELECT s.id, s.name, s.custody_ack_required FROM sbcs s {where}",
+                params,
+            ).fetchall()
+            recent = conn.execute(
+                "SELECT c.*, s.name AS sbc_name FROM sbcs s"
+                " JOIN claims c ON c.sbc_id = s.id AND c.id IN"
+                " (SELECT id FROM claims WHERE sbc_id = s.id"
+                f" ORDER BY id DESC LIMIT 2) {where}",
+                params,
+            ).fetchall()
+            statements = conn.execute(
+                "SELECT c.sbc_id, c.id, c.agent_name, c.custody_id,"
+                " c.released_at, c.release_functional,"
+                " c.release_functional_state FROM sbcs s"
+                " JOIN claims c ON c.id ="
+                " (SELECT id FROM claims WHERE sbc_id = s.id"
+                f" AND release_reason = ? ORDER BY id DESC LIMIT 1) {where}",
+                (ReleaseReason.RELEASED.value, *params),
+            ).fetchall()
+        last_ended: dict[int, tuple[Claim, datetime]] = {}
+        for row in recent:
+            claim = Claim.from_row(row)
+            end = claim_end(claim, now)
+            known = last_ended.get(claim.sbc_id)
+            if end is not None and (known is None or claim.id > known[0].id):
+                last_ended[claim.sbc_id] = (claim, end)
+        broken = {
+            row["sbc_id"]: self._nonfunctional(row) is not None for row in statements
+        }
+        found = {}
+        for board in boards:
+            claim, end = last_ended.get(board["id"], (None, None))
+            warning = warning_text(claim, end, FULL_CAPS)
+            kind = None
+            if warning is not None:
+                kind = "not_functional" if claim.has_statement else "no_statement"
+            ack_required = bool(board["custody_ack_required"])
+            found[board["name"]] = CustodyStatus(
+                warning=warning,
+                kind=kind,
+                ack_required=ack_required,
+                ack_pending=ack_required and broken.get(board["id"], False),
+            )
+        return found
+
     @staticmethod
     def _default_custody_id(
         session_id: str, session_kind: str, owner: Optional[str]
@@ -3541,7 +3614,7 @@ class ResourceManager:
     def _custody_start(
         self,
         sbc_id: int,
-        custody: str,
+        custody: Optional[str],
         *,
         since: Optional[datetime],
         now: datetime,
@@ -3550,9 +3623,12 @@ class ResourceManager:
         """Where custody for ``custody`` starts, and its baseline claim's id
         (None with ``since`` or without one): ``since``; else the end of
         ``custody``'s latest ended claim (found on idx_claims_custody);
-        else the horizon. select_claims picks the same."""
+        else the horizon. select_claims picks the same. ``custody`` None
+        (no identity) has no baseline claim."""
         if since is not None:
             return since, None
+        if custody is None:
+            return custody_horizon(now, retention_days), None
         baseline = self._custody_baseline_claim(sbc_id, custody, now)
         if baseline is None:
             return custody_horizon(now, retention_days), None
@@ -3565,7 +3641,7 @@ class ResourceManager:
 
     def _custody_holders_where(
         self,
-        custody: str,
+        custody: Optional[str],
         start: datetime,
         after_id: Optional[int],
         now: datetime,
@@ -3573,10 +3649,14 @@ class ResourceManager:
         """SQL for select_claims' holders: others' claims after the
         baseline claim; else (``start`` is ``since`` or the horizon) those
         still holding the board or ending after ``start``. An end stored
-        to the second (before v16) is padded to compare as its time."""
-        others = "(c.custody_id IS NULL OR c.custody_id != ?)"
+        to the second (before v16) is padded to compare as its time.
+        ``custody`` None (no identity): every claim is another's."""
+        if custody is None:
+            others, mine = "1", ()
+        else:
+            others, mine = "(c.custody_id IS NULL OR c.custody_id != ?)", (custody,)
         if after_id is not None:
-            return f"{others} AND c.id > ?", (custody, after_id)
+            return f"{others} AND c.id > ?", (*mine, after_id)
 
         def at(column: str) -> str:
             return (
@@ -3591,12 +3671,12 @@ class ResourceManager:
             f" OR (c.released_at IS NOT NULL AND {at('released_at')} > ?"
             f" AND {at('expires_at')} > ?))"
         )
-        return sql, (custody, n, x, x, x)
+        return sql, (*mine, n, x, x, x)
 
     def _board_claims(
         self,
         sbc_id: int,
-        custody: str,
+        custody: Optional[str],
         *,
         start: datetime,
         after_id: Optional[int],
@@ -3684,7 +3764,7 @@ class ResourceManager:
     def _custody_holder_count(
         self,
         sbc_id: int,
-        custody: str,
+        custody: Optional[str],
         start: datetime,
         after_id: Optional[int],
         now: datetime,
@@ -3862,7 +3942,7 @@ class ResourceManager:
     def get_custody(
         self,
         sbc_name: str,
-        custody_id: str,
+        custody_id: Optional[str],
         since: Union[str, datetime, None] = None,
         full: bool = False,
         *,
@@ -3913,6 +3993,15 @@ class ResourceManager:
               dropped. A row made under a listed holder's claim is that
               holder's, and is dropped too. The rest are counted per
               (actor, via).
+            - ``actions_by_period`` (full mode only): the rows of
+              ``actions_since`` placed in time, newest first, one entry
+              per period with actions: ``{"from", "to" (None: now),
+              "during" (inside a holder's window), "actions"}``, the
+              actions shaped as ``actions_since``. The periods are the
+              holders' windows, the gaps between them, the gap from the
+              start to the oldest holder and the one after the newest
+              (:func:`labctl.core.custody.actions_by_period`). Summed over
+              the periods, the counts are ``actions_since``'s.
             - ``activity_since_your_release``: any holder, any action, or
               incomplete history.
             - ``last_fingerprint``: from the board's most recent release.
@@ -3939,7 +4028,12 @@ class ResourceManager:
                 (:func:`normalize_custody_key`): stripped, refused
                 characters escaped. So a stored id is found as stored, and a
                 derived id is found from its raw source too. No length
-                limit.
+                limit. None is no identity: the board's history, nobody's
+                custody (the web dashboard's timeline). No claim is own, so
+                there is no baseline (the window starts at ``since``, else
+                the horizon), every claim in the window is a holder, no
+                action is dropped as own work, and the warning names the
+                last holder.
             since: An ISO-8601 timestamp (with an offset, or UTC) or a
                 datetime, used as the baseline instead.
             full: Everything, untruncated. False gives the compact block.
@@ -3958,7 +4052,7 @@ class ResourceManager:
               CUSTODY_COMPACT_MAX_BYTES.
             - Full: every key (``warning`` when it applies), all holders
               (each released one with its ``observed`` state, each with
-              its ``changes``) and all actions.
+              its ``changes``), all actions, and ``actions_by_period``.
 
         Raises:
             UnknownSBCError: No such board.
@@ -3966,7 +4060,7 @@ class ResourceManager:
                 blank.
             ValueError: ``since`` is not a timestamp.
         """
-        custody = custody_key(custody_id)
+        custody = None if custody_id is None else custody_key(custody_id)
         since_at = parse_since(since)
         # One read transaction: the claims, the board's hardware and the
         # activity rows come from one view of the database. A claim or

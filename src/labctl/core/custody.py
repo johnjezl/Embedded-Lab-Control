@@ -193,6 +193,13 @@ CUSTODY_COMPACT_MAX_HOLDERS = 5
 CUSTODY_UNCHANGED_MAX_CHARS = 200
 #: How a claim that ended without a statement reads (#84 §2).
 CUSTODY_NO_STATEMENT_NOTE = "ended without a statement ({reason}); state unknown"
+#: What every full custody display says (``labctl custody``, the web
+#: dashboard's custody timeline): "no activity" is "none on record".
+CUSTODY_RECORDED_ONLY = (
+    "Custody shows only activity recorded through labctl, not changes over "
+    "SSH to the board's OS, direct ser2net connections, or at the bench. "
+    "Compare the last fingerprint with the board before relying on memory."
+)
 
 
 @dataclass(frozen=True)
@@ -332,6 +339,12 @@ def truncate(text: Optional[str], cap: Optional[int], tail: int = 0) -> Optional
     return "".join(_fit(text, budget)) + _ELLIPSIS + "".join(end)
 
 
+def short_custody_id(text: Optional[str]) -> Optional[str]:
+    """A custody id (or actor) shortened as a compact block shows it: cut
+    in the middle to COMPACT_CAPS.custody_id, its tail kept."""
+    return truncate(text, COMPACT_CAPS.custody_id, _ID_TAIL_BYTES)
+
+
 def floor_ms(dt: datetime) -> datetime:
     """``dt`` cut to the millisecond, the precision activity is logged at."""
     return dt.replace(microsecond=dt.microsecond // 1000 * 1000)
@@ -436,14 +449,15 @@ def parse_since(since: Union[str, datetime, None]) -> Optional[datetime]:
 class Selection:
     """The claims a custody block reports on (see :func:`select_claims`).
 
-    ``ends``: each claim's end by id (:func:`claim_end`). ``own``: the
-    caller's claims. ``holders``: the holders since the baseline, newest
-    first. ``start``: where counted activity starts (the baseline, or the
-    horizon without one). ``to_the_second``: ends stored to the second, as
-    (claim id, column).
+    ``custody``: the caller's custody identity; None: no identity (no
+    claim is its own). ``ends``: each claim's end by id
+    (:func:`claim_end`). ``own``: the caller's claims. ``holders``: the
+    holders since the baseline, newest first. ``start``: where counted
+    activity starts (the baseline, or the horizon without one).
+    ``to_the_second``: ends stored to the second, as (claim id, column).
     """
 
-    custody: str
+    custody: Optional[str]
     now: datetime
     claims: list[Claim]
     ends: dict[int, Optional[datetime]]
@@ -487,7 +501,7 @@ def custody_horizon(now: datetime, retention_days: int) -> datetime:
 def select_claims(
     claims: list[Claim],
     to_the_second: Iterable[tuple[int, str]],
-    custody: str,
+    custody: Optional[str],
     *,
     since: Optional[datetime],
     now: datetime,
@@ -497,11 +511,17 @@ def select_claims(
     :meth:`ResourceManager.get_custody`). ``claims`` are the board's, oldest
     first: every one that can matter (:meth:`ResourceManager._board_claims`
     leaves out claims that ended before the start, other than the last
-    one ended and the last one released)."""
+    one ended and the last one released). ``custody`` None is no
+    identity: no claim is its own, so there is no baseline claim and every
+    claim is another holder's."""
     horizon = custody_horizon(now, retention_days)
     ends = {c.id: claim_end(c, now) for c in claims}
-    own = [c for c in claims if c.custody_id == custody]
-    others = [c for c in claims if c.custody_id != custody]
+    if custody is None:
+        own: list[Claim] = []
+        others = list(claims)
+    else:
+        own = [c for c in claims if c.custody_id == custody]
+        others = [c for c in claims if c.custody_id != custody]
     ended_own = [c for c in own if ends[c.id] is not None]
     baseline_claim = max(ended_own, key=lambda c: c.id, default=None)
     if since is not None:
@@ -771,6 +791,80 @@ def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
         }
         for (actor, via), counts in ordered
     ]
+
+
+def actions_by_period(rows: list[Row], selection: Selection) -> list[dict]:
+    """``actions_by_period`` (full mode): ``rows`` (the counted rows of
+    ``actions_since``) placed in time, between and during the holders.
+
+    The periods, oldest to newest: from the start to the oldest holder's
+    ``acquired_at``; each holder's window (``acquired_at`` to
+    ``ended_at``, ``during``: true); the gap from its end to the next
+    holder's ``acquired_at``; after the newest holder (when it has ended),
+    the gap up to now. A gap's ``from`` and ``to`` are the holders' times
+    as their entries give them; ``to`` None is now, and ``from`` at the
+    start is the block's ``baseline`` (None without one: from the horizon,
+    which moves with the clock, so it isn't written).
+
+    A row inside a holder's window (from its ``acquired_at``'s millisecond
+    up to :meth:`Selection.until`: the window :func:`unattributed` uses) is
+    in that holder's period: an action by someone other than the holder
+    while it held the board. Otherwise it is in the gap after the newest
+    holder acquired at or before it. Each row is in exactly one period, so
+    the counts summed over the periods are ``actions_since``'s.
+
+    Newest first, only the periods with actions, each ``{"from", "to",
+    "during", "actions"}``; ``actions`` is shaped as ``actions_since``
+    (:func:`group_actions`).
+    """
+    holders = sorted(selection.holders, key=lambda c: c.id)  # oldest first
+    windows = [
+        (floor_ms(c.acquired_at or selection.start), selection.until(c))
+        for c in holders
+    ]
+    starts = [w[0] for w in windows]
+    # The latest end so far, for the walk back (bisected, so the cost
+    # grows with rows plus holders, as in unattributed).
+    reach = list(accumulate((w[1] for w in windows), max))
+    holding_now = bool(holders) and selection.ends[holders[-1].id] is None
+    # Slot 2*i+1: holder i's window; slot 2*i: the gap before holder i;
+    # slot 2*len(holders): the gap after the newest holder.
+    placed: dict[int, list[tuple[str, Optional[str], str]]] = {}
+    for row in rows:
+        k = bisect_right(starts, row.at)  # holders acquired at or before it
+        slot = 2 * k
+        i = k - 1
+        while i >= 0 and reach[i] >= row.at:  # the newest window wins
+            if windows[i][1] >= row.at:
+                slot = 2 * i + 1
+                break
+            i -= 1
+        if slot == 2 * len(holders) and holding_now:
+            slot -= 1  # after a holder holding now: not expected
+        placed.setdefault(slot, []).append((row.actor, row.via, row.label))
+
+    def bounds(slot: int) -> tuple[Optional[str], Optional[str], bool]:
+        i, during = divmod(slot, 2)
+        if during:
+            claim = holders[i]
+            end = selection.ends[claim.id]
+            return timeutil.iso(claim.acquired_at), timeutil.iso(end), True
+        before = selection.ends[holders[i - 1].id] if i > 0 else selection.baseline
+        after = holders[i].acquired_at if i < len(holders) else None
+        return timeutil.iso(before), timeutil.iso(after), False
+
+    periods = []
+    for slot in sorted(placed, reverse=True):
+        start, end, during = bounds(slot)
+        periods.append(
+            {
+                "from": start,
+                "to": end,
+                "during": during,
+                "actions": group_actions(placed[slot]),
+            }
+        )
+    return periods
 
 
 def holder_entry(
@@ -1044,15 +1138,13 @@ def custody_block(
     listed holder's claim are dropped (:func:`unattributed`). ``changes``:
     the holders' declared changes by claim id (#86); in full mode every
     holder has ``changes`` (``[]`` without any), in compact mode see
-    :func:`compact_block`."""
+    :func:`compact_block`. Full mode also has ``actions_by_period``
+    (:func:`actions_by_period`), the same counted rows as ``actions_since``
+    placed between and during the holders; compact blocks don't."""
     changes = changes or {}
     sel = selection
-    actions = group_actions(
-        [
-            (row.actor, row.via, row.label)
-            for row in unattributed(rows, [*sel.own, *sel.holders], sel)
-        ]
-    )
+    counted = unattributed(rows, [*sel.own, *sel.holders], sel)
+    actions = group_actions([(row.actor, row.via, row.label) for row in counted])
     activity = sel.holder_count > 0 or bool(actions) or not sel.history_complete
     ends = sel.ends
     last_ended = max(
@@ -1065,7 +1157,11 @@ def custody_block(
     )
     fingerprint = last_released.release_fingerprint if last_released else None
     last_end = ends[last_ended.id] if last_ended else None
-    yours = last_ended is not None and last_ended.custody_id == sel.custody
+    yours = (
+        sel.custody is not None
+        and last_ended is not None
+        and last_ended.custody_id == sel.custody
+    )
     head = {
         "activity_since_your_release": activity,
         "baseline": timeutil.iso(sel.baseline),
@@ -1083,6 +1179,7 @@ def custody_block(
             for c in sel.holders
         ]
         block["actions_since"] = actions
+        block["actions_by_period"] = actions_by_period(counted, sel)
         block["last_fingerprint"] = fingerprint
         return block
     if not activity:

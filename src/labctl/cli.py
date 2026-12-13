@@ -23,6 +23,7 @@ from labctl import __version__
 from labctl.actuators.runtime import DEFAULT_CYCLE_DELAY_SECONDS
 from labctl.core import audit, timeutil
 from labctl.core.config import Config, load_config
+from labctl.core.custody import CUSTODY_RECORDED_ONLY
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import (
     AddressType,
@@ -6628,12 +6629,9 @@ def _refuse_nonfunctional(
 
 # --- Custody (#84) ---
 
-# What every full custody display says: "no activity" is "none on record".
-_CUSTODY_RECORDED_ONLY = (
-    "Custody shows only activity recorded through labctl, not changes over "
-    "SSH to the board's OS, direct ser2net connections, or at the bench. "
-    "Compare the last fingerprint with the board before relying on memory."
-)
+# What every full custody display says: "no activity" is "none on record"
+# (the web dashboard's timeline says it too).
+_CUSTODY_RECORDED_ONLY = CUSTODY_RECORDED_ONLY
 # How many holders, actors and declared changes per holder the claim
 # notice lists ('labctl custody' lists them all).
 _CLAIM_CUSTODY_LINES = 5
