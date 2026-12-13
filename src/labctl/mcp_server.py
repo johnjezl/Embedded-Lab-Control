@@ -5243,7 +5243,8 @@ def record_change(
 
     Refused, with nothing recorded: invalid_category (a category not in
     the list; the result lists valid_categories), invalid_change (blank
-    or over-long text, naming the field), claim_not_found
+    or over-long text, or text with a lone surrogate, which has no UTF-8
+    form; naming the field), claim_not_found
     (no active claim: claim the board first), not_claimant (someone else
     holds it), too_many_changes (100 per claim: summarize the rest in
     release_sbc's summary).

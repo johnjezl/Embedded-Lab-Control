@@ -6634,8 +6634,8 @@ _CUSTODY_RECORDED_ONLY = (
     "SSH to the board's OS, direct ser2net connections, or at the bench. "
     "Compare the last fingerprint with the board before relying on memory."
 )
-# How many holders and actors the claim notice lists ('labctl custody'
-# lists them all).
+# How many holders, actors and declared changes per holder the claim
+# notice lists ('labctl custody' lists them all).
 _CLAIM_CUSTODY_LINES = 5
 
 
@@ -6698,13 +6698,14 @@ def _more_count(more: object) -> int:
 
 
 def _print_custody_lists(block: dict, limit: int | None) -> None:
-    """The holders, then the actions outside their claims: ``limit`` of
-    each (None: all), then how many more (with those a compact block left
+    """The holders (each with its declared changes), then the actions
+    outside their claims: ``limit`` of each, and of each holder's changes
+    (None: all), then how many more (with those a compact block left
     out)."""
     holders = block.get("holders_since") or []
     for holder in holders[:limit]:
         click.echo(f"  held by {_custody_holder_line(holder)}")
-        _print_compact_changes(holder)
+        _print_compact_changes(holder, limit)
     hidden = len(holders[limit:] if limit is not None else [])
     hidden += _more_count(block.get("holders_more"))
     if hidden:
@@ -6728,19 +6729,24 @@ def _hanging(text: object, indent: str) -> str:
     return "\n".join([lines[0]] + [indent + line if line else "" for line in lines[1:]])
 
 
-def _print_compact_changes(holder: dict) -> None:
-    """A compact block's holder's declared changes (#86): each one on a
-    line, or their count when the block had no room for the texts.
-    Nothing for a holder that declared none (no ``changes`` key)."""
+def _print_compact_changes(holder: dict, limit: int | None = None) -> None:
+    """A compact block's holder's declared changes (#86): the first
+    ``limit`` (None: all) each on a line, then how many more; or their
+    count when the block had no room for the texts. Nothing for a holder
+    that declared none (no ``changes`` key)."""
     changes = holder.get("changes")
     if isinstance(changes, int) and not isinstance(changes, bool):
         click.echo(f"    declared {changes} change(s): see 'labctl custody'")
         return
-    for change in changes if isinstance(changes, list) else []:
+    changes = changes if isinstance(changes, list) else []
+    for change in changes[:limit]:
         line = f"    declared [{change.get('category')}] {change.get('description')}"
         if change.get("revert_hint"):
             line += f" (revert: {change['revert_hint']})"
         click.echo(_hanging(line, "      "))
+    hidden = len(changes[limit:]) if limit is not None else 0
+    if hidden:
+        click.echo(f"    +{hidden} more declared change(s): see 'labctl custody'")
 
 
 def _show_claim_custody(
@@ -6764,8 +6770,10 @@ def _show_claim_custody(
 
 def _print_claim_custody(sbc_name: str, block: dict) -> None:
     """The custody notice after a claim: one line without activity; with
-    activity, also the holders and actors (at most _CLAIM_CUSTODY_LINES of
-    each). Then the warning, if any."""
+    activity, also the holders, each holder's declared changes and the
+    actors outside their claims (at most _CLAIM_CUSTODY_LINES of each,
+    then how many more), and where the details are. Then the warning, if
+    any."""
     if not block["activity_since_your_release"]:
         click.echo(
             "Custody: no activity recorded since your release at "
@@ -7043,7 +7051,11 @@ def release_cmd(
         "peripherals), other"
     ),
 )
-@click.option("--revert-hint", default=None, help="How to undo the change")
+@click.option(
+    "--revert-hint",
+    default=None,
+    help="How to undo the change (at most 1024 bytes as UTF-8)",
+)
 @click.option("--json", "json_out", is_flag=True, help="Print the change as JSON")
 @click.pass_context
 def record_change_cmd(

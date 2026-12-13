@@ -468,19 +468,20 @@ class InvalidReleaseStatementError(ValueError):
         self.field = field
 
 
-def _utf8_len(text: str, name: str, error: type) -> int:
+def _utf8_len(text: str, name: str, error: type, *, label: Optional[str] = None) -> int:
     """``text``'s size in UTF-8 bytes. Text that has no UTF-8 form (a lone
     surrogate such as "\\ud800", which JSON and surrogateescaped argv
     can carry) raises ``error(name, ...)``: it could be neither measured
     nor stored, so it is refused, naming the field, instead of
-    crashing."""
+    crashing. ``label`` (default ``name``) is what the message calls
+    ``text``, e.g. one key of a fingerprint."""
     try:
         return len(text.encode("utf-8"))
     except UnicodeEncodeError as exc:
         bad = text[exc.start : exc.end]
         raise error(
             name,
-            f"{name} is not valid text: it has {bad!r} at character "
+            f"{label or name} is not valid text: it has {bad!r} at character "
             f"{exc.start}, which has no UTF-8 form (a lone surrogate); "
             "remove it",
         ) from None
@@ -612,6 +613,15 @@ class ReleaseStatement:
                     "fingerprint",
                     f"fingerprint value of {key!r} must be a string, not "
                     f"{type(item).__name__}",
+                )
+            # A lone surrogate is reported where it is, not at its
+            # position in the compact JSON measured below.
+            for text, label in (
+                (key, f"fingerprint key {key!r}"),
+                (item, f"fingerprint value of {key!r}"),
+            ):
+                _utf8_len(
+                    text, "fingerprint", InvalidReleaseStatementError, label=label
                 )
         copy = dict(value)  # later changes to the caller's dict don't count
         size = _utf8_len(

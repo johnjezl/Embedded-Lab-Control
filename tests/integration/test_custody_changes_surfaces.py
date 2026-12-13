@@ -24,6 +24,7 @@ from tests.integration.test_web_claim_enforcement import BOT, OP, _make
 pytest.importorskip("mcp")
 
 CATEGORIES = [c.value for c in ChangeCategory]
+HUGE = "k" * 1_000_000  # a huge bad category is quoted short
 OTHER = "mcp-stdio:someone-else"
 
 
@@ -112,68 +113,6 @@ class TestMcp:
         )
         assert json.loads(event["details"])["change"] == change["id"]
 
-    def test_revert_hint_optional(self, env):
-        manager, cfg = env
-        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category="boot",
-            description="BootOrder 0001",
-        )
-        assert r["change"]["revert_hint"] is None
-
-    @pytest.mark.parametrize("category", ["kernel", "Software", "", " boot"])
-    def test_invalid_category_lists_the_valid_ones(self, env, category):
-        manager, cfg = env
-        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category=category,
-            description="x",
-        )
-        assert r["error"] == "invalid_category" and r["field"] == "category"
-        assert r["valid_categories"] == CATEGORIES
-        assert "Nothing was recorded" in r["message"]
-        assert _changes(manager) == []
-
-    @pytest.mark.parametrize(
-        "kw,field",
-        [
-            ({"description": "  "}, "description"),
-            ({"description": "é" * 513}, "description"),
-            ({"description": "x", "revert_hint": "x" * 1025}, "revert_hint"),
-        ],
-    )
-    def test_invalid_change(self, env, kw, field):
-        manager, cfg = env
-        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
-        r = _call_mcp(
-            manager, cfg, "record_change", sbc_name="c", category="other", **kw
-        )
-        assert r["error"] == "invalid_change" and r["field"] == field
-        assert _changes(manager) == []
-
-    def test_invalid_input_before_the_claim(self, env):
-        """Unclaimed or unknown board: a bad category is still reported as
-        such, before any lookup."""
-        manager, cfg = env
-        for sbc in ("c", "nope"):
-            r = _call_mcp(
-                manager,
-                cfg,
-                "record_change",
-                sbc_name=sbc,
-                category="kernel",
-                description="x",
-            )
-            assert r["error"] == "invalid_category"
-
     def test_unknown_board(self, env):
         manager, cfg = env
         r = _call_mcp(
@@ -259,6 +198,9 @@ class TestMcp:
         )
         assert r["error"] == "too_many_changes"
         assert r["limit"] == CHANGES_MAX_PER_CLAIM
+        assert r["message"].endswith(
+            "describe the rest in release_sbc's summary. Nothing was recorded."
+        )
         assert len(_changes(manager)) == CHANGES_MAX_PER_CLAIM
 
     def test_claim_status_block(self, env):
@@ -279,24 +221,14 @@ class TestMcp:
         notices = json.loads(result.content[1].text)
         assert "c" in notices["claim_status"]
 
-    def test_tool_schema_and_annotations(self):
+    def test_tool_annotations_and_description(self):
+        """The input schema: TestThroughTheSdk.test_schema."""
         import anyio
 
         from labctl.mcp_server import _TOOL_ANNOTATION_TABLE, mcp
 
         tools = {t.name: t for t in anyio.run(mcp.list_tools)}
         tool = tools["record_change"]
-        assert set(tool.input_schema["properties"]) == {
-            "sbc_name",
-            "category",
-            "description",
-            "revert_hint",
-        }
-        assert tool.input_schema["required"] == [
-            "sbc_name",
-            "category",
-            "description",
-        ]
         assert _TOOL_ANNOTATION_TABLE["record_change"][1:] == (
             False,  # read-only
             False,  # destructive
@@ -305,6 +237,8 @@ class TestMcp:
         )
         for category in CATEGORIES:
             assert f'"{category}"' in tool.description
+        refusals = tool.description.split("Refused, with nothing recorded:", 1)[1]
+        assert "lone surrogate" in refusals.split("claim_not_found", 1)[0]
 
 
 class TestMcpHttpSameUser:
@@ -500,6 +434,49 @@ class TestCli:
         assert res.exit_code == 1 and "100 declared changes" in res.output
         assert "describe the rest in 'labctl release --summary'" in res.output
         assert "release_sbc" not in res.output
+
+    def test_huge_category_quoted_short(self, env):
+        manager, cfg = env
+        _run_cli(cfg, "claim", "c", "-r", "x")
+        res = _run_cli(cfg, "record-change", "c", "--category", "k" * 100_000, "x")
+        assert res.exit_code == 2
+        assert len(res.output) < 5000
+        assert "--category" in res.output and "…" in res.output
+        for category in CATEGORIES:
+            assert category in res.output
+        assert _changes(manager) == []
+
+    def test_help_states_the_byte_limits(self, env):
+        _, cfg = env
+        res = _run_cli(cfg, "record-change", "--help")
+        assert res.exit_code == 0
+        text = " ".join(res.output.split())
+        assert "DESCRIPTION says what you changed (at most 1024 bytes" in text
+        assert "How to undo the change (at most 1024 bytes as UTF-8)" in text
+
+    def test_help_lists_the_categories(self, env):
+        _, cfg = env
+        res = _run_cli(cfg, "record-change", "--help")
+        assert res.exit_code == 0
+        for category in CATEGORIES:
+            assert category in res.output
+
+    @pytest.mark.parametrize(
+        "args,hint",
+        [
+            (["x\udc80"], "DESCRIPTION"),
+            (["x", "--revert-hint", "\udc80"], "--revert-hint"),
+        ],
+    )
+    def test_lone_surrogate(self, env, args, hint):
+        """argv decoded with surrogateescape carries lone surrogates."""
+        manager, cfg = env
+        _run_cli(cfg, "claim", "c", "-r", "x")
+        res = _run_cli(cfg, "record-change", "c", "--category", "other", *args)
+        assert res.exit_code == 2, res.output
+        assert hint in res.output and "surrogate" in res.output
+        assert res.exception is None or isinstance(res.exception, SystemExit)
+        assert _changes(manager) == []
 
 
 # ---------------------------------------------------------------------------
@@ -698,6 +675,95 @@ class TestRest:
         )
         assert "release_sbc" not in body["message"]
 
+    def test_huge_category(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post(
+            "/api/claims/d/changes",
+            json={"category": HUGE, "description": "x"},
+            headers=OP,
+        )
+        assert resp.status_code == 400
+        assert len(resp.data) < 1000
+        body = resp.get_json()
+        assert body["error"] == "invalid_category" and "…" in body["message"]
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {},  # no body at all
+            {"json": {}},
+            {"data": "other=1", "content_type": "application/x-www-form-urlencoded"},
+        ],
+    )
+    def test_missing_category(self, tmp_path, kwargs):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post("/api/claims/d/changes", headers=OP, **kwargs)
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert body["error"] == "invalid_category" and body["field"] == "category"
+        assert body["message"].startswith("category is required: one of software")
+        assert "None" not in body["message"]
+        assert body["valid_categories"] == CATEGORIES
+
+    def test_missing_description(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        resp = client.post(
+            "/api/claims/d/changes", json={"category": "other"}, headers=OP
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert (body["error"], body["field"]) == ("invalid_change", "description")
+        assert body["message"].startswith("description is required")
+
+    @pytest.mark.parametrize(
+        "body,field",
+        [
+            ('{"category": "other", "description": "x\\ud800"}', "description"),
+            (
+                '{"category": "other", "description": "x", "revert_hint": "\\udfff"}',
+                "revert_hint",
+            ),
+        ],
+    )
+    def test_lone_surrogate(self, tmp_path, body, field):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
+        resp = client.post(
+            "/api/claims/d/changes",
+            data=body,
+            content_type="application/json",
+            headers=OP,
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert (body["error"], body["field"]) == ("invalid_change", field)
+        assert _changes(manager) == []
+
+    def test_release_statement_lone_surrogate(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
+        for body, field in (
+            ('{"summary": "ok \\ud800"}', "summary"),
+            ('{"functional_state": "\\udc00"}', "functional_state"),
+            ('{"fingerprint": {"k": "v\\ud800"}}', "fingerprint"),
+            ('{"fingerprint": {"\\ud800": "v"}}', "fingerprint"),
+        ):
+            resp = client.post(
+                "/api/claims/d/release",
+                data=body,
+                content_type="application/json",
+                headers=OP,
+            )
+            assert resp.status_code == 400, body
+            out = resp.get_json()
+            assert (out["error"], out["field"]) == ("invalid_release_statement", field)
+            assert manager.get_active_claim("d") is not None  # nothing released
+
 
 # ---------------------------------------------------------------------------
 # The next holder sees them, on every surface
@@ -818,6 +884,63 @@ class TestNextHolder:
         )
         assert "    declared [boot] BootOrder 0001" in res.output
 
+    def test_cli_claim_notice_caps_the_declared_lines(self, env):
+        """The claim notice lists at most _CLAIM_CUSTODY_LINES of a
+        holder's declared changes, then how many more; 'labctl custody'
+        lists them all."""
+        from labctl.cli import _CLAIM_CUSTODY_LINES
+
+        manager, cfg = env
+        a = "mcp-stdio:agent-a"
+        _call_mcp(
+            manager, cfg, "claim_sbc", session=a, sbc_name="c", duration_minutes=5
+        )
+        for i in range(_CLAIM_CUSTODY_LINES + 3):
+            _call_mcp(
+                manager,
+                cfg,
+                "record_change",
+                session=a,
+                sbc_name="c",
+                category="other",
+                description=f"change {i}",
+            )
+        _call_mcp(manager, cfg, "release_sbc", session=a, sbc_name="c")
+        res = _run_cli(cfg, "claim", "c", "-r", "x")
+        assert res.exit_code == 0, res.output
+        declared = [
+            line for line in res.output.splitlines() if "    declared [" in line
+        ]
+        assert declared == [
+            f"    declared [other] change {i}" for i in range(_CLAIM_CUSTODY_LINES)
+        ]
+        assert "    +3 more declared change(s): see 'labctl custody'" in res.output
+        full = _run_cli(cfg, "custody", "c", "--custody-id", "task-b")
+        assert full.output.count("declared [other]") == _CLAIM_CUSTODY_LINES + 3
+
+    def test_cli_claim_notice_at_the_cap_has_no_more_line(self, env):
+        from labctl.cli import _CLAIM_CUSTODY_LINES
+
+        manager, cfg = env
+        a = "mcp-stdio:agent-a"
+        _call_mcp(
+            manager, cfg, "claim_sbc", session=a, sbc_name="c", duration_minutes=5
+        )
+        for i in range(_CLAIM_CUSTODY_LINES):
+            _call_mcp(
+                manager,
+                cfg,
+                "record_change",
+                session=a,
+                sbc_name="c",
+                category="other",
+                description=f"change {i}",
+            )
+        _call_mcp(manager, cfg, "release_sbc", session=a, sbc_name="c")
+        res = _run_cli(cfg, "claim", "c", "-r", "x")
+        assert res.output.count("    declared [other]") == _CLAIM_CUSTODY_LINES
+        assert "more declared" not in res.output
+
     def test_cli_claim_notice_counts(self, env):
         """When the texts don't fit the compact block, the notice gives
         their count and points at 'labctl custody'."""
@@ -916,195 +1039,6 @@ class TestGuidance:
         ):
             assert phrase in step, phrase
 
-
-class TestErrorMessagesOnSurfaces:
-    """A huge bad category is quoted short; a missing category or
-    description says it is required on REST (#86 review). Over MCP the
-    SDK refuses those (TestThroughTheSdk)."""
-
-    HUGE = "k" * 1_000_000
-
-    def test_mcp_huge_category(self, env):
-        manager, cfg = env
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category=self.HUGE,
-            description="x",
-        )
-        assert r["error"] == "invalid_category"
-        assert len(r["message"]) < 300 and "…" in r["message"]
-        assert r["valid_categories"] == CATEGORIES
-
-    def test_rest_huge_category(self, tmp_path):
-        _, client, manager = _make(tmp_path)
-        manager.create_sbc(name="d")
-        resp = client.post(
-            "/api/claims/d/changes",
-            json={"category": self.HUGE, "description": "x"},
-            headers=OP,
-        )
-        assert resp.status_code == 400
-        assert len(resp.data) < 1000
-        body = resp.get_json()
-        assert body["error"] == "invalid_category" and "…" in body["message"]
-
-    @pytest.mark.parametrize(
-        "kwargs",
-        [
-            {},  # no body at all
-            {"json": {}},
-            {"data": "other=1", "content_type": "application/x-www-form-urlencoded"},
-        ],
-    )
-    def test_rest_missing_category(self, tmp_path, kwargs):
-        _, client, manager = _make(tmp_path)
-        manager.create_sbc(name="d")
-        resp = client.post("/api/claims/d/changes", headers=OP, **kwargs)
-        assert resp.status_code == 400
-        body = resp.get_json()
-        assert body["error"] == "invalid_category" and body["field"] == "category"
-        assert body["message"].startswith("category is required: one of software")
-        assert "None" not in body["message"]
-        assert body["valid_categories"] == CATEGORIES
-
-    def test_rest_missing_description(self, tmp_path):
-        _, client, manager = _make(tmp_path)
-        manager.create_sbc(name="d")
-        resp = client.post(
-            "/api/claims/d/changes", json={"category": "other"}, headers=OP
-        )
-        assert resp.status_code == 400
-        body = resp.get_json()
-        assert (body["error"], body["field"]) == ("invalid_change", "description")
-        assert body["message"].startswith("description is required")
-
-
-class TestReviewRound2:
-    """A huge --category on the CLI, lone surrogates on every surface, and
-    the too_many_changes message (#86 review 2)."""
-
-    def test_cli_huge_category_quoted_short(self, env):
-        manager, cfg = env
-        _run_cli(cfg, "claim", "c", "-r", "x")
-        res = _run_cli(cfg, "record-change", "c", "--category", "k" * 100_000, "x")
-        assert res.exit_code == 2
-        assert len(res.output) < 5000
-        assert "--category" in res.output and "…" in res.output
-        for category in CATEGORIES:
-            assert category in res.output
-        assert _changes(manager) == []
-
-    def test_cli_help_lists_the_categories(self, env):
-        _, cfg = env
-        res = _run_cli(cfg, "record-change", "--help")
-        assert res.exit_code == 0
-        for category in CATEGORIES:
-            assert category in res.output
-
-    @pytest.mark.parametrize(
-        "kw,field",
-        [
-            ({"description": "x\ud800"}, "description"),
-            ({"description": "x", "revert_hint": "\udcff undo"}, "revert_hint"),
-        ],
-    )
-    def test_mcp_lone_surrogate(self, env, kw, field):
-        manager, cfg = env
-        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
-        r = _call_mcp(
-            manager, cfg, "record_change", sbc_name="c", category="other", **kw
-        )
-        assert (r["error"], r["field"]) == ("invalid_change", field)
-        assert "surrogate" in r["message"]
-        assert _changes(manager) == []
-
-    @pytest.mark.parametrize(
-        "body,field",
-        [
-            ('{"category": "other", "description": "x\\ud800"}', "description"),
-            (
-                '{"category": "other", "description": "x", "revert_hint": "\\udfff"}',
-                "revert_hint",
-            ),
-        ],
-    )
-    def test_rest_lone_surrogate(self, tmp_path, body, field):
-        _, client, manager = _make(tmp_path)
-        manager.create_sbc(name="d")
-        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
-        resp = client.post(
-            "/api/claims/d/changes",
-            data=body,
-            content_type="application/json",
-            headers=OP,
-        )
-        assert resp.status_code == 400
-        body = resp.get_json()
-        assert (body["error"], body["field"]) == ("invalid_change", field)
-        assert _changes(manager) == []
-
-    @pytest.mark.parametrize(
-        "args,hint",
-        [
-            (["x\udc80"], "DESCRIPTION"),
-            (["x", "--revert-hint", "\udc80"], "--revert-hint"),
-        ],
-    )
-    def test_cli_lone_surrogate(self, env, args, hint):
-        """argv decoded with surrogateescape carries lone surrogates."""
-        manager, cfg = env
-        _run_cli(cfg, "claim", "c", "-r", "x")
-        res = _run_cli(cfg, "record-change", "c", "--category", "other", *args)
-        assert res.exit_code == 2, res.output
-        assert hint in res.output and "surrogate" in res.output
-        assert res.exception is None or isinstance(res.exception, SystemExit)
-        assert _changes(manager) == []
-
-    def test_rest_release_statement_lone_surrogate(self, tmp_path):
-        _, client, manager = _make(tmp_path)
-        manager.create_sbc(name="d")
-        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
-        for body, field in (
-            ('{"summary": "ok \\ud800"}', "summary"),
-            ('{"functional_state": "\\udc00"}', "functional_state"),
-            ('{"fingerprint": {"k": "v\\ud800"}}', "fingerprint"),
-            ('{"fingerprint": {"\\ud800": "v"}}', "fingerprint"),
-        ):
-            resp = client.post(
-                "/api/claims/d/release",
-                data=body,
-                content_type="application/json",
-                headers=OP,
-            )
-            assert resp.status_code == 400, body
-            out = resp.get_json()
-            assert (out["error"], out["field"]) == ("invalid_release_statement", field)
-            assert manager.get_active_claim("d") is not None  # nothing released
-
-    def test_mcp_too_many_message(self, env):
-        manager, cfg = env
-        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
-        claim = manager.get_active_claim("c")
-        for i in range(CHANGES_MAX_PER_CLAIM):
-            manager.record_change("c", claim.session_id, "other", f"c{i}")
-        r = _call_mcp(
-            manager,
-            cfg,
-            "record_change",
-            sbc_name="c",
-            category="other",
-            description="more",
-        )
-        assert r["error"] == "too_many_changes"
-        assert r["message"].endswith(
-            "describe the rest in release_sbc's summary. Nothing was recorded."
-        )
-
-
-class TestGuidanceRound2:
     def test_skill_error_handling(self):
         from labctl import claude_skills
 
@@ -1139,7 +1073,7 @@ class TestThroughTheSdk:
     argument handling (mcp.call_tool). Its three text arguments are
     exactly ``str``, so the SDK passes strings through as given (it would
     json.loads a string for any other annotation) and refuses a missing,
-    null or non-string value itself (#86 review 5, the owner's option
+    null or non-string value itself (#86: the owner's choice, option
     (a))."""
 
     def _patched(self, manager, cfg):
@@ -1219,7 +1153,8 @@ class TestThroughTheSdk:
         assert _changes(manager) == []
 
     @pytest.mark.parametrize(
-        "category", ["bogus", "null", "[]", "5", "BOOT", " boot", "", "k" * 10_000]
+        "category",
+        ["bogus", "kernel", "null", "[]", "5", "BOOT", "Software", " boot", "", HUGE],
     )
     def test_wrong_category_string(self, held, category):
         manager, cfg = held
@@ -1228,8 +1163,22 @@ class TestThroughTheSdk:
         )
         assert (r["error"], r["field"]) == ("invalid_category", "category")
         assert r["valid_categories"] == CATEGORIES
+        assert r["message"].endswith("Nothing was recorded.")
         assert len(r["message"]) < 300
+        assert ("…" in r["message"]) == (len(category) > 64)
         assert _changes(manager) == []
+
+    def test_wrong_category_before_the_claim(self, env):
+        """Unclaimed or unknown board: a bad category is still reported as
+        such, before any lookup."""
+        manager, cfg = env
+        for sbc in ("c", "nope"):
+            r = self._call(
+                manager,
+                cfg,
+                {"sbc_name": sbc, "category": "kernel", "description": "x"},
+            )
+            assert r["error"] == "invalid_category"
 
     JSONISH = [
         "null",
@@ -1282,6 +1231,10 @@ class TestThroughTheSdk:
         )
         assert (r["error"], r["field"]) == ("invalid_change", field)
         assert r["message"].endswith("Nothing was recorded.")
+        surrogate = any(
+            "\ud800" <= ch <= "\udfff" for ch in "".join(arguments.values())
+        )
+        assert ("surrogate" in r["message"]) == surrogate
         assert _changes(manager) == []
 
     def test_limits_are_inclusive(self, held):
@@ -1377,7 +1330,7 @@ class TestThroughTheSdk:
         }
 
     def test_no_edit_of_the_sdk_tool_manager(self):
-        """The schema comes from the signature alone (review 5)."""
+        """The schema comes from the signature alone."""
         from pathlib import Path
 
         import labctl.mcp_server as module
@@ -1390,7 +1343,7 @@ class TestThroughTheSdk:
 class TestMultiLineText:
     """A description or revert hint with newlines is stored as given, and
     the CLI prints its continuation lines indented under their entry
-    (#86 review 4)."""
+    (#86)."""
 
     @pytest.fixture
     def released(self, env):
