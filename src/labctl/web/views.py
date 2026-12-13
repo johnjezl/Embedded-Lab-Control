@@ -222,7 +222,9 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
     comes from (custody_block's last release: the newest claim with a
     statement, which is the newest holder with one when any holder has
     one), else None. ``released``: a holder
-    in the window released the board with a statement. ``empty``: nothing
+    in the window released the board with a statement. ``holders``: how
+    many holders are laid out (none: the actions alone, no table).
+    ``empty``: nothing
     on record.
     """
     holders = block.get("holders_since") or []
@@ -332,6 +334,7 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
         "flagged_rendered": flagged is not None and flagged < CUSTODY_MAX_HOLDERS,
         "unstated": unstated,
         "unstated_rendered": unstated is not None and unstated < CUSTODY_MAX_HOLDERS,
+        "holders": len(laid_out),
         "fingerprint_index": fingerprint_index,
         "fingerprint_from": (
             holders[fingerprint_index] if fingerprint_index is not None else None

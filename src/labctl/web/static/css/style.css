@@ -500,17 +500,14 @@ code {
 }
 
 /* A dashboard card's header: the board name and its status badge, as
-   before custody (the name keeps one line, cut with "…" when longer than
-   the card; the full name is its title; the badge stays right, also when
-   it wraps under the name), then the custody badges on a line of their
+   before custody (a long name wraps; the badge stays right, also when it
+   wraps under the name), then the custody badges on a line of their
    own, right-aligned. That line takes no width of its own (contain:
    inline-size), so badges never make the card wider. */
 .sbc-name {
     flex: 1 1 0;
     min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
 }
 
 .sbc-header > .status-badge {
@@ -594,7 +591,8 @@ a.status-badge:hover {
 
 /* Custody on the SBC detail page (#87): a history table, a row per
    holder with its details under it (one <tbody> each), the actions
-   outside claims as a row between them. */
+   outside claims as a row between them. Under 768px each holder is a
+   stacked block, a label per field (same markup). */
 .custody-card {
     margin-top: 1.5rem;
 }
@@ -619,50 +617,40 @@ a.status-badge:hover {
     margin-bottom: 0.5rem;
 }
 
-/* Columns as narrow as their content (detail-table gives th 120px). */
+/* The dark theme's table borders, as .detail-table has them */
 .custody-table > thead > tr > th {
     width: auto;
+    border-bottom: 2px solid var(--color-primary);
 }
 
-/* Never wider than the card: on a very narrow screen the table scrolls
-   in place rather than widening the page (contain: its width isn't the
-   page's minimum). */
-.custody-table-wrap {
-    overflow-x: auto;
-    contain: inline-size;
+.custody-table > tbody > tr > td {
+    border-bottom: 1px solid var(--color-primary);
 }
 
+.custody-table > tbody > tr > td.details {
+    color: inherit;
+}
+
+/* Fixed column widths, the same in the earlier holders' table */
 .custody-table {
-    min-width: 36rem;
+    table-layout: fixed;
 }
 
-/* A holder's row stays readable: nothing in it breaks inside a word.
-   Badges and timestamps keep one line (the window may break at its
-   arrow); a long agent name or custody id is cut with "…" (the full
-   text is its title). The details row under it wraps as text does. */
-.custody-row .status-badge,
-.custody-time,
-.custody-row .custody-id {
+.custody-col-holder { width: 27%; }
+.custody-col-window { width: 31%; }
+.custody-col-ended { width: 17%; }
+.custody-col-functional { width: 13%; }
+.custody-col-changes { width: 12%; }
+
+/* A time keeps one line (the window breaks at its arrow); the server
+   already cut long names and ids in the middle, and they wrap. */
+.custody-time {
     white-space: nowrap;
-}
-
-.custody-row .custody-meta,
-.custody-row .custody-id {
-    overflow-wrap: normal;
 }
 
 .custody-name,
-.custody-row .custody-id {
-    display: inline-block;
-    max-width: 24rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    vertical-align: bottom;
-}
-
-.custody-table .details {
-    color: inherit;
+.custody-id {
+    overflow-wrap: anywhere;
 }
 
 /* The highlighted holders, in the alerts' tints */
@@ -676,7 +664,6 @@ a.status-badge:hover {
 
 .custody-id {
     font-size: 0.8rem;
-    overflow-wrap: anywhere;
 }
 
 /* A declared change's category: the site's inline code look */
@@ -705,9 +692,21 @@ a.status-badge:hover {
     color: var(--color-warning);
 }
 
+/* Declared changes: no bullets, a rule at the left (one marker) */
 .custody-changes {
+    list-style: none;
     margin: 0.25rem 0 0;
-    padding-left: 1.2rem;
+    padding: 0;
+}
+
+.custody-change {
+    margin-top: 0.25rem;
+    padding-left: 0.6rem;
+    border-left: 2px solid var(--color-primary);
+}
+
+.custody-gap {
+    margin-top: 0.5rem;
 }
 
 .custody-actor {
@@ -733,10 +732,16 @@ a.status-badge:hover {
     margin-top: 1rem;
 }
 
-/* Free text past 300 characters: its start and "Show all"; open, the
-   full text in place of the start. */
+/* Free text past 300 characters: its label and start, then "Show all"
+   (the toggle; no ▶ marker, so the label lines up with the others);
+   open, the full text in place of the start. */
 .custody-show-all > summary {
     cursor: pointer;
+    list-style: none;
+}
+
+.custody-show-all > summary::-webkit-details-marker {
+    display: none;
 }
 
 .custody-show-label {
@@ -766,23 +771,50 @@ a.status-badge:hover {
 }
 
 @media (max-width: 768px) {
-    .custody-table {
-        font-size: 0.85rem;
-    }
-
-    .custody-table > thead > tr > th,
+    /* Each holder a stacked block: its fields one per line, labelled;
+       the details and the actions between holders full width. */
+    .custody-table,
+    .custody-table > tbody,
+    .custody-table > tbody > tr,
     .custody-table > tbody > tr > td {
-        padding: 0.4rem 0.2rem;
+        display: block;
+        width: auto;
     }
 
-    .custody-table .status-badge {
-        padding: 0.15rem 0.4rem;
-        font-size: 0.7rem;
+    .custody-table > colgroup {
+        display: none;
     }
 
-    .custody-name,
-    .custody-row .custody-id {
-        max-width: 12rem;
+    /* Each field carries its header as its label (::before), so the
+       header row is not shown (as a block, the table is no table to
+       assistive technology either). */
+    .custody-table > thead {
+        display: none;
+    }
+
+    .custody-table > tbody {
+        border-bottom: 1px solid var(--color-primary);
+        padding: 0.4rem 0;
+    }
+
+    .custody-table > tbody > tr > td {
+        border-bottom: none;
+        padding: 0.2rem 0.5rem;
+    }
+
+    /* The label in a column of its own at the left; the value wraps
+       beside it. */
+    .custody-table > tbody > tr > td[data-label] {
+        position: relative;
+        padding-left: 6.5rem;
+    }
+
+    .custody-table > tbody > tr > td[data-label]::before {
+        content: attr(data-label);
+        position: absolute;
+        left: 0.5rem;
+        color: var(--color-text-muted);
+        font-size: 0.85rem;
     }
 
     .custody-kv th,
