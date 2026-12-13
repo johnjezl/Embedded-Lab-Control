@@ -370,13 +370,26 @@ agent's `CLAUDE.md`:
   claims, and never pass `--override-claim`.
 - Before touching a board, `claim_sbc` it with `hold="session"` (and a
   short `reason`; leave `agent_name` unset so the claim shows your labctl
-  user). If it is claimed by someone else, wait or call
-  `request_sbc_release`.
+  user) and a `custody_id` naming the task: pass the same `custody_id`
+  across all the sessions of one task. If it is claimed by someone else,
+  wait or call `request_sbc_release`.
+- Read the claim's `custody` block: who held the board since your last
+  claim, what they changed and how they left it. It reports only what
+  labctl recorded (not SSH, direct ser2net or the bench), so compare its
+  last fingerprint with the board before relying on what you remember.
+  If the claim is refused with `nonfunctional_unacknowledged`, read the
+  custody block it returned, then claim again with
+  `acknowledge_nonfunctional=true`.
+- You may change a board as the task needs (packages, boot entries,
+  images), provided you leave it functional. Record each change with
+  `record_change` as you make it.
 - To measure a board's power, `power_watch` it, note `server_time`
   before and after the workload, and ask `power_samples` for that window
   (read-only and not claim-gated; a watch only raises the sampling rate).
-- `release_sbc` as soon as you are done. Over HTTP a session claim lasts
-  while you make tool calls; it expires after
+- `release_sbc` as soon as you are done, with `summary`,
+  `functional_state`, `functional` (`yes`/`no`/`unknown`) and a
+  `fingerprint` the next holder can check against the board. Over HTTP
+  a session claim lasts while you make tool calls; it expires after
   `claims.session_timeout_minutes` (30) without one. Act on
   `claim_warnings` (in a tool result's second content block): a lapsed
   claim must be claimed again.

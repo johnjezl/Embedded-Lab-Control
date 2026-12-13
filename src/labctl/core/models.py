@@ -468,26 +468,51 @@ class InvalidReleaseStatementError(ValueError):
         self.field = field
 
 
-def _utf8_len(text: str) -> int:
-    return len(text.encode("utf-8"))
+def _utf8_len(text: str, name: str, error: type, *, label: Optional[str] = None) -> int:
+    """``text``'s size in UTF-8 bytes. Text that has no UTF-8 form (a lone
+    surrogate such as "\\ud800", which JSON and surrogateescaped argv
+    can carry) raises ``error(name, ...)``: it could be neither measured
+    nor stored, so it is refused, naming the field, instead of
+    crashing. ``label`` (default ``name``) is what the message calls
+    ``text``, e.g. one key of a fingerprint."""
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        bad = text[exc.start : exc.end]
+        raise error(
+            name,
+            f"{label or name} is not valid text: it has {bad!r} at character "
+            f"{exc.start}, which has no UTF-8 form (a lone surrogate); "
+            "remove it",
+        ) from None
+
+
+def _checked_text(
+    name: str, value: Any, limit: int, error: type, *, required: bool = False
+) -> Optional[str]:
+    """A release statement's or declared change's text field, checked:
+    stripped, at most ``limit`` UTF-8 bytes, else ``error(name, ...)``.
+    None, or blank once stripped, is None, unless ``required``, which
+    refuses both."""
+    if value is None:
+        if required:
+            raise error(name, f"{name} is required")
+        return None
+    if not isinstance(value, str):
+        raise error(name, f"{name} must be a string, not {type(value).__name__}")
+    text = value.strip()
+    if not text:
+        if required:
+            raise error(name, f"{name} must not be blank")
+        return None
+    size = _utf8_len(text, name, error)
+    if size > limit:
+        raise error(name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes")
+    return text
 
 
 def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise InvalidReleaseStatementError(
-            name, f"{name} must be a string, not {type(value).__name__}"
-        )
-    text = value.strip()
-    if not text:
-        return None
-    size = _utf8_len(text)
-    if size > limit:
-        raise InvalidReleaseStatementError(
-            name, f"{name} is {size} bytes (UTF-8); the limit is {limit} bytes"
-        )
-    return text
+    return _checked_text(name, value, limit, InvalidReleaseStatementError)
 
 
 def fingerprint_json(fingerprint: dict) -> str:
@@ -589,8 +614,19 @@ class ReleaseStatement:
                     f"fingerprint value of {key!r} must be a string, not "
                     f"{type(item).__name__}",
                 )
+            # A lone surrogate is reported where it is, not at its
+            # position in the compact JSON measured below.
+            for text, label in (
+                (key, f"fingerprint key {key!r}"),
+                (item, f"fingerprint value of {key!r}"),
+            ):
+                _utf8_len(
+                    text, "fingerprint", InvalidReleaseStatementError, label=label
+                )
         copy = dict(value)  # later changes to the caller's dict don't count
-        size = _utf8_len(fingerprint_json(copy))
+        size = _utf8_len(
+            fingerprint_json(copy), "fingerprint", InvalidReleaseStatementError
+        )
         if size > FINGERPRINT_MAX_BYTES:
             raise InvalidReleaseStatementError(
                 "fingerprint",
@@ -598,6 +634,187 @@ class ReleaseStatement:
                 f"{FINGERPRINT_MAX_BYTES} bytes",
             )
         return copy
+
+
+#: Change declaration limits (#84 §4, #86): texts in UTF-8 bytes, as the
+#: release statement's are, and how many changes one claim may declare.
+CHANGE_DESCRIPTION_MAX_BYTES = 1024
+CHANGE_REVERT_HINT_MAX_BYTES = 1024
+CHANGES_MAX_PER_CLAIM = 100
+
+
+class InvalidChangeError(ValueError):
+    """A declared change with a field missing, blank, over a limit or of
+    the wrong type.
+    ``field`` names the offending field and ``code`` is the error code the
+    surfaces return. Nothing is recorded: the caller fixes the change and
+    declares it again."""
+
+    code = "invalid_change"
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+#: How much of a refused value an error message quotes (characters of its
+#: repr): a megabyte of category must not come back as a megabyte error.
+_ECHO_MAX_CHARS = 64
+
+
+def _echo(value: Any) -> str:
+    """``repr(value)``, cut to _ECHO_MAX_CHARS with a "…"."""
+    text = repr(value)
+    if len(text) > _ECHO_MAX_CHARS:
+        text = text[: _ECHO_MAX_CHARS - 1] + "…"
+    return text
+
+
+class InvalidCategoryError(InvalidChangeError):
+    """A declared change's category is missing or not one of
+    ChangeCategory's values. ``valid_categories`` lists them, for the
+    caller to pick from. The message quotes a bad value cut short
+    (:func:`_echo`)."""
+
+    code = "invalid_category"
+
+    def __init__(self, value: Any) -> None:
+        self.valid_categories = [c.value for c in ChangeCategory]
+        valid = ", ".join(self.valid_categories)
+        if value is None:
+            message = f"category is required: one of {valid}"
+        else:
+            message = f"category must be one of {valid}; got {_echo(value)}"
+        super().__init__("category", message)
+
+
+class TooManyChangesError(ClaimError):
+    """The claim already has CHANGES_MAX_PER_CLAIM declared changes. A
+    claim's changes are shown to every later holder, so they are capped:
+    summarize the rest in the release statement. Each surface names its
+    own way to give that summary (:meth:`text`)."""
+
+    code = "too_many_changes"
+
+    def __init__(self, sbc_name: str, limit: int = CHANGES_MAX_PER_CLAIM) -> None:
+        self.sbc_name = sbc_name
+        self.limit = limit
+        super().__init__(self.text("the release statement's summary"))
+
+    def text(self, summary: str) -> str:
+        """The message, naming ``summary``: where the caller gives the
+        release statement's summary on its surface."""
+        return (
+            f"Your claim on '{self.sbc_name}' already has {self.limit} "
+            f"declared changes, the most a claim may have; describe the rest "
+            f"in {summary}"
+        )
+
+
+def _change_text(name: str, value: Any, limit: int, *, required: bool) -> Optional[str]:
+    return _checked_text(name, value, limit, InvalidChangeError, required=required)
+
+
+@dataclass(frozen=True)
+class ChangeDeclaration:
+    """A change a holder declares on the board it holds (#84 §4).
+
+    Constructing one validates and normalizes it, as a ReleaseStatement
+    is (an instance is always within the limits), and raises
+    :class:`InvalidChangeError` (:class:`InvalidCategoryError` for the
+    category):
+
+    - ``category``: exactly one of :class:`ChangeCategory`'s values (no
+      case folding: the set is fixed and short, and the error lists it);
+    - ``description``: required, a string, stripped, not blank, at most
+      CHANGE_DESCRIPTION_MAX_BYTES as UTF-8;
+    - ``revert_hint``: optional, a string, stripped (blank is None), at
+      most CHANGE_REVERT_HINT_MAX_BYTES.
+
+    The fields are checked in that order, so the first bad one is named.
+    """
+
+    category: str
+    description: str
+    revert_hint: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        set_ = object.__setattr__  # frozen: normalize in place once
+        category = self.category
+        if not isinstance(category, str) or category not in {
+            c.value for c in ChangeCategory
+        }:
+            raise InvalidCategoryError(category)
+        set_(
+            self,
+            "description",
+            _change_text(
+                "description",
+                self.description,
+                CHANGE_DESCRIPTION_MAX_BYTES,
+                required=True,
+            ),
+        )
+        set_(
+            self,
+            "revert_hint",
+            _change_text(
+                "revert_hint",
+                self.revert_hint,
+                CHANGE_REVERT_HINT_MAX_BYTES,
+                required=False,
+            ),
+        )
+
+
+@dataclass
+class CustodyChange:
+    """A change declared under a claim (``custody_changes``, schema v18).
+
+    It lives as long as its claim: pruning the claim deletes it (ON
+    DELETE CASCADE). ``actor`` is the activity-log actor that declared it.
+    """
+
+    id: Optional[int] = None
+    claim_id: int = 0
+    category: str = ChangeCategory.OTHER.value
+    description: str = ""
+    revert_hint: Optional[str] = None
+    actor: Optional[str] = None
+    recorded_at: Optional[datetime] = None
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> "CustodyChange":
+        return cls(
+            id=row["id"],
+            claim_id=row["claim_id"],
+            category=row["category"],
+            description=row["description"],
+            revert_hint=row["revert_hint"],
+            actor=row["actor"],
+            recorded_at=_parse_timestamp(row["recorded_at"]),
+        )
+
+    def to_dict(self) -> dict:
+        """The stored change, as record_change returns it."""
+        return {
+            "id": self.id,
+            "claim_id": self.claim_id,
+            "category": self.category,
+            "description": self.description,
+            "revert_hint": self.revert_hint,
+            "actor": self.actor,
+            "recorded_at": timeutil.iso(self.recorded_at),
+        }
+
+    def custody_dict(self) -> dict:
+        """The change as a full custody block lists it under its holder."""
+        return {
+            "category": self.category,
+            "description": self.description,
+            "revert_hint": self.revert_hint,
+            "recorded_at": timeutil.iso(self.recorded_at),
+        }
 
 
 @dataclass

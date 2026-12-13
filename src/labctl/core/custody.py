@@ -1,5 +1,5 @@
 """
-Device custody (#84, #85): what labctl recorded about a board since a
+Device custody (#84, #85, #86): what labctl recorded about a board since a
 holder's last claim on it.
 
 This module is the pure part. It says which activity counts, how an
@@ -19,11 +19,17 @@ from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import accumulate
-from typing import Iterable, Mapping, NamedTuple, Optional, Union
+from typing import Iterable, Mapping, NamedTuple, Optional, Sequence, Union
 
 from labctl.core import timeutil
 from labctl.core.audit import ACTIVITY_RETENTION_DAYS
-from labctl.core.models import Claim, ClaimActor, ReleaseReason, json_object
+from labctl.core.models import (
+    Claim,
+    ClaimActor,
+    CustodyChange,
+    ReleaseReason,
+    json_object,
+)
 
 # Activity that counts for custody (#84 §3).
 #
@@ -127,7 +133,8 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
 
 #: Actions the code records that deliberately don't count:
 #:
-#: - the claim lifecycle: claims are reported as holders instead;
+#: - the claim lifecycle: claims are reported as holders instead (and a
+#:   holder's declared changes, ``record_change``, under it);
 #: - ``safe_drive``: daemon start-up, on no board;
 #: - image uploads and deletions: files on the host, not a board;
 #: - serial-adapter, SDWire and actuator inventory;
@@ -148,6 +155,9 @@ CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
         ("claim_renew", "sbc"),
         ("claim_refused", "sbc"),
         ("claim_override", "sbc"),
+        # Always under the holder's own claim, and reported as that
+        # holder's declared changes (#86).
+        ("record_change", "sbc"),
         ("release_request", "sbc"),
         ("session_lost", "sbc"),
         ("safe_drive", "daemon"),
@@ -192,7 +202,8 @@ class Caps:
     Each cap is in bytes of the text's JSON form (see :func:`truncate`).
     None leaves the text as it is. ``warning_agent`` 0 leaves the agent
     name out of the warning. ``counts_kept`` is how many count labels each
-    actor keeps; the rest are summed as ``other``.
+    actor keeps; the rest are summed as ``other``. ``change_description``
+    and ``change_revert_hint`` cap a declared change's texts (#86).
     """
 
     agent_name: Optional[int] = None
@@ -205,6 +216,8 @@ class Caps:
     actor: Optional[int] = None
     via: Optional[int] = None
     counts_kept: Optional[int] = None
+    change_description: Optional[int] = None
+    change_revert_hint: Optional[int] = None
 
 
 #: Full mode shows everything as recorded. Only the warning's quote of the
@@ -228,13 +241,22 @@ FULL_CAPS = Caps(warning_state=120)
 #: - ``warning``: "last holder " + agent 24 + " released it as not
 #:   functional: " + state 40, with its key:                         120
 #: - ``holders_since`` with one holder, observed state included:     891
+#: - that holder's declared changes (#86) as their count,
+#:   ``,"changes":100`` (CHANGES_MAX_PER_CLAIM):                       14
+#:   (a count is never cut: rows written past record_change's cap take
+#:   a byte a digit, and up to 999999 still fit the 8 bytes left)
 #: - ``holders_more`` and ``actions_more``:                       2 x 46
 #: - one actor: actor 34, via 24, 4 labels and ``other``:            262
 #: - ``last_fingerprint``, as "32 keys: get_custody":                 41
 #: - braces and commas:                                               10
 #:
-#: Total 1514 of 1536. The caps are in bytes, not characters: the same
+#: Total 1528 of 1536. The caps are in bytes, not characters: the same
 #: for ASCII text, and what bounds the block's size.
+#:
+#: Declared changes' texts (description 80, revert hint 48) are not in
+#: the worst case: compact_block turns a holder's change texts into their
+#: count before it drops any holder, and gives a holder its texts back
+#: only where they fit.
 COMPACT_CAPS = Caps(
     agent_name=28,
     custody_id=34,
@@ -246,6 +268,8 @@ COMPACT_CAPS = Caps(
     actor=34,
     via=24,
     counts_kept=4,
+    change_description=80,
+    change_revert_hint=48,
 )
 
 #: The block without activity. Its head takes 107 characters (with the
@@ -750,14 +774,21 @@ def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
 
 
 def holder_entry(
-    claim: Claim, end: Optional[datetime], caps: Caps, *, observed: bool
+    claim: Claim,
+    end: Optional[datetime],
+    caps: Caps,
+    *,
+    observed: bool,
+    changes: Optional[Sequence[CustodyChange]] = None,
 ) -> dict:
     """One ``holders_since`` entry, its texts cut to ``caps``.
 
     The keys: agent_name, custody_id, reason, acquired_at, ended_at, ended,
     statement, and ``note`` when it ended without a statement. With
     ``observed``, a released claim also has the state recorded at its
-    release.
+    release. With ``changes`` (not None), ``changes`` lists them in full
+    (:meth:`CustodyChange.custody_dict`), as full mode shows them; compact
+    mode adds its own form (:func:`compact_block`).
     """
     ended = claim_ended(claim, end)
     entry = {
@@ -779,7 +810,24 @@ def holder_entry(
         entry["note"] = CUSTODY_NO_STATEMENT_NOTE.format(reason=ended)
     if observed and claim.has_statement:
         entry["observed"] = claim.release_observed
+    if changes is not None:
+        entry["changes"] = [change.custody_dict() for change in changes]
     return entry
+
+
+def compact_change(change: CustodyChange) -> dict:
+    """A declared change as a compact block lists it: its category and
+    its texts cut to COMPACT_CAPS; ``revert_hint`` only when there is one,
+    and no time (get_custody has both)."""
+    out = {
+        "category": change.category,
+        "description": truncate(change.description, COMPACT_CAPS.change_description),
+    }
+    if change.revert_hint:
+        out["revert_hint"] = truncate(
+            change.revert_hint, COMPACT_CAPS.change_revert_hint
+        )
+    return out
 
 
 def _observed_text(part: object, key: str, cap: int, tail: int = 0) -> Optional[str]:
@@ -902,18 +950,27 @@ def compact_block(
     *,
     yours: bool = False,
     holder_count: Optional[int] = None,
+    changes: Optional[Mapping[int, Sequence[CustodyChange]]] = None,
 ) -> dict:
     """The compact block with activity (#84 §3), at most
     CUSTODY_COMPACT_MAX_BYTES.
 
     Texts are cut to COMPACT_CAPS; at most 5 holders (newest first, the
-    newest with its compact observed state). While still too big: drop
-    the oldest holders (keeping one, the largest parts), then trailing
-    actors (keeping one; ``actions_more`` says so), then replace the
-    fingerprint by its key count. What is left fits (see COMPACT_CAPS).
-    ``ends``: each claim's end by id; ``yours``: ``last_ended`` is the
-    caller's own claim. ``holder_count``: how many holders there are
-    (default: ``len(holders)``); ``holders`` needs only the newest.
+    newest with its compact observed state). A listed holder that declared
+    changes (``changes``: by claim id) has ``changes``, a list of
+    :func:`compact_change`; one that declared none has no such key, so a
+    block in which no listed holder declared any is exactly the block
+    without the feature. While still too big: turn the holders' change
+    lists into their counts (an int: get_custody has the texts), oldest
+    holder first, before dropping any holder; then drop the oldest
+    holders (keeping one, the largest parts), then trailing actors
+    (keeping one; ``actions_more`` says so), then replace the fingerprint
+    by its key count. After each of those steps a holder left with a
+    count gets its texts back, newest holder first, where they fit. What
+    is left fits (see COMPACT_CAPS). ``ends``: each claim's end by id;
+    ``yours``: ``last_ended`` is the caller's own claim. ``holder_count``:
+    how many holders there are (default: ``len(holders)``); ``holders``
+    needs only the newest.
     """
     total = len(holders) if holder_count is None else holder_count
     last_end = ends.get(last_ended.id) if last_ended else None
@@ -924,6 +981,14 @@ def compact_block(
     ]
     if entries and holders[0].has_statement:
         entries[0]["observed"] = compact_observed(holders[0].release_observed)
+    # Each listed holder's change texts, by its index in ``entries``.
+    texts = {}
+    for i, claim in enumerate(holders[: len(entries)]):
+        declared = (changes or {}).get(claim.id) or []
+        if declared:
+            # All of them, so that a count never under-reports.
+            texts[i] = [compact_change(c) for c in declared]
+            entries[i]["changes"] = texts[i]
     shown_actions = [compact_action(a) for a in actions]
     shown_fingerprint: object = fingerprint
 
@@ -944,19 +1009,43 @@ def compact_block(
     def too_big() -> bool:
         return compact_size(render()) > CUSTODY_COMPACT_MAX_BYTES
 
+    def restore_texts() -> None:
+        for i, entry in enumerate(entries):  # newest first
+            if isinstance(entry.get("changes"), int):
+                entry["changes"] = texts[i]
+                if too_big():
+                    entry["changes"] = len(texts[i])
+
+    for i in sorted(texts, reverse=True):  # oldest listed holder first
+        if not too_big():
+            break
+        entries[i]["changes"] = len(texts[i])
     while too_big() and len(entries) > 1:
         entries.pop()
+    restore_texts()
     while too_big() and len(shown_actions) > 1:
         shown_actions.pop()
+    restore_texts()
     if too_big() and fingerprint:
         shown_fingerprint = f"{len(fingerprint)} keys: get_custody"
+        restore_texts()
     return render()
 
 
-def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
+def custody_block(
+    selection: Selection,
+    rows: list[Row],
+    *,
+    full: bool,
+    changes: Optional[Mapping[int, Sequence[CustodyChange]]] = None,
+) -> dict:
     """The custody block (:meth:`ResourceManager.get_custody`) from the
     chosen claims and the counted rows. Rows made under an own claim or a
-    listed holder's claim are dropped (:func:`unattributed`)."""
+    listed holder's claim are dropped (:func:`unattributed`). ``changes``:
+    the holders' declared changes by claim id (#86); in full mode every
+    holder has ``changes`` (``[]`` without any), in compact mode see
+    :func:`compact_block`."""
+    changes = changes or {}
     sel = selection
     actions = group_actions(
         [
@@ -988,7 +1077,10 @@ def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
         if warning:
             block["warning"] = warning
         block["holders_since"] = [
-            holder_entry(c, ends[c.id], FULL_CAPS, observed=True) for c in sel.holders
+            holder_entry(
+                c, ends[c.id], FULL_CAPS, observed=True, changes=changes.get(c.id, [])
+            )
+            for c in sel.holders
         ]
         block["actions_since"] = actions
         block["last_fingerprint"] = fingerprint
@@ -1004,4 +1096,5 @@ def custody_block(selection: Selection, rows: list[Row], *, full: bool) -> dict:
         fingerprint,
         yours=yours,
         holder_count=sel.holder_count,
+        changes=changes,
     )

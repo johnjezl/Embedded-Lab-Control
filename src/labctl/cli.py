@@ -26,6 +26,7 @@ from labctl.core.config import Config, load_config
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import (
     AddressType,
+    ChangeCategory,
     Claim,
     DriverName,
     PlugType,
@@ -6633,9 +6634,13 @@ _CUSTODY_RECORDED_ONLY = (
     "SSH to the board's OS, direct ser2net connections, or at the bench. "
     "Compare the last fingerprint with the board before relying on memory."
 )
-# How many holders and actors the claim notice lists ('labctl custody'
-# lists them all).
+# How many holders, actors and declared changes per holder the claim
+# notice lists ('labctl custody' lists them all).
 _CLAIM_CUSTODY_LINES = 5
+
+
+# record-change's --category choices (#86): ChangeCategory's values.
+_CHANGE_CATEGORIES = [c.value for c in ChangeCategory]
 
 
 def _cli_custody_id() -> str:
@@ -6693,12 +6698,14 @@ def _more_count(more: object) -> int:
 
 
 def _print_custody_lists(block: dict, limit: int | None) -> None:
-    """The holders, then the actions outside their claims: ``limit`` of
-    each (None: all), then how many more (with those a compact block left
+    """The holders (each with its declared changes), then the actions
+    outside their claims: ``limit`` of each, and of each holder's changes
+    (None: all), then how many more (with those a compact block left
     out)."""
     holders = block.get("holders_since") or []
     for holder in holders[:limit]:
         click.echo(f"  held by {_custody_holder_line(holder)}")
+        _print_compact_changes(holder, limit)
     hidden = len(holders[limit:] if limit is not None else [])
     hidden += _more_count(block.get("holders_more"))
     if hidden:
@@ -6710,6 +6717,36 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
     hidden += _more_count(block.get("actions_more"))
     if hidden:
         click.echo(f"  +{hidden} more actor(s)")
+
+
+def _hanging(text: object, indent: str) -> str:
+    """``text`` with each line after the first indented by ``indent``, so
+    that a multi-line description stays visibly one entry. Single-line
+    text is unchanged. Lines are split on "\\n" (after "\\r\\n" becomes
+    "\\n") only, not on the other separators str.splitlines() knows;
+    trailing line breaks are dropped and a blank line gets no indent."""
+    lines = str(text).replace("\r\n", "\n").rstrip("\n").split("\n")
+    return "\n".join([lines[0]] + [indent + line if line else "" for line in lines[1:]])
+
+
+def _print_compact_changes(holder: dict, limit: int | None = None) -> None:
+    """A compact block's holder's declared changes (#86): the first
+    ``limit`` (None: all) each on a line, then how many more; or their
+    count when the block had no room for the texts. Nothing for a holder
+    that declared none (no ``changes`` key)."""
+    changes = holder.get("changes")
+    if isinstance(changes, int) and not isinstance(changes, bool):
+        click.echo(f"    declared {changes} change(s): see 'labctl custody'")
+        return
+    changes = changes if isinstance(changes, list) else []
+    for change in changes[:limit]:
+        line = f"    declared [{change.get('category')}] {change.get('description')}"
+        if change.get("revert_hint"):
+            line += f" (revert: {change['revert_hint']})"
+        click.echo(_hanging(line, "      "))
+    hidden = len(changes[limit:]) if limit is not None else 0
+    if hidden:
+        click.echo(f"    +{hidden} more declared change(s): see 'labctl custody'")
 
 
 def _show_claim_custody(
@@ -6733,8 +6770,10 @@ def _show_claim_custody(
 
 def _print_claim_custody(sbc_name: str, block: dict) -> None:
     """The custody notice after a claim: one line without activity; with
-    activity, also the holders and actors (at most _CLAIM_CUSTODY_LINES of
-    each). Then the warning, if any."""
+    activity, also the holders, each holder's declared changes and the
+    actors outside their claims (at most _CLAIM_CUSTODY_LINES of each,
+    then how many more), and where the details are. Then the warning, if
+    any."""
     if not block["activity_since_your_release"]:
         click.echo(
             "Custody: no activity recorded since your release at "
@@ -6785,13 +6824,28 @@ def _print_custody(
             click.echo(f"      reason: {holder['reason']}")
         statement = holder.get("statement") or {}
         if statement.get("summary"):
-            click.echo(f"      summary: {statement['summary']}")
+            click.echo(_hanging(f"      summary: {statement['summary']}", " " * 8))
         if statement.get("functional_state"):
-            click.echo(f"      at power-on: {statement['functional_state']}")
+            click.echo(
+                _hanging(f"      at power-on: {statement['functional_state']}", " " * 8)
+            )
         if "observed" in holder:
             click.echo(
                 f"      recorded at release: {_observed_text(holder['observed'])}"
             )
+        for change in holder.get("changes") or []:
+            at = timeutil.db_local(change.get("recorded_at"))
+            click.echo(
+                _hanging(
+                    f"      declared [{change.get('category')}] at {at}: "
+                    f"{change.get('description')}",
+                    " " * 8,
+                )
+            )
+            if change.get("revert_hint"):
+                click.echo(
+                    _hanging(f"        revert: {change['revert_hint']}", " " * 10)
+                )
     actions = block.get("actions_since") or []
     click.echo(f"Actions outside those claims: {len(actions) or 'none'}")
     for entry in actions:
@@ -6976,6 +7030,88 @@ def release_cmd(
         sys.exit(1)
     click.echo(f"Released claim on '{sbc_name}'")
     click.echo(_recorded_line(released))
+
+
+@main.command("record-change")
+@click.argument("sbc_name")
+@click.argument("description")
+@click.option(
+    "--category",
+    default=None,
+    # Required, but neither required=True nor click.Choice: click would
+    # say "Missing option" without the list, and echo a bad value whole.
+    # ChangeDeclaration refuses both, with the valid list (a bad value
+    # quoted shortened).
+    metavar="[" + "|".join(_CHANGE_CATEGORIES) + "]",
+    help=(
+        "Required. One of: software (packages, services, files on the board's OS), "
+        "boot (boot entries, boot order, bootloader config), storage "
+        "(images written, partitions, filesystems), firmware, config "
+        "(network or other settings), hardware (cables, attached "
+        "peripherals), other"
+    ),
+)
+@click.option(
+    "--revert-hint",
+    default=None,
+    help="How to undo the change (at most 1024 bytes as UTF-8)",
+)
+@click.option("--json", "json_out", is_flag=True, help="Print the change as JSON")
+@click.pass_context
+def record_change_cmd(
+    ctx: click.Context,
+    sbc_name: str,
+    description: str,
+    category: str | None,
+    revert_hint: str | None,
+    json_out: bool,
+) -> None:
+    """Declare a change you made to an SBC you hold.
+
+    Later holders see it under your claim in their custody notice and in
+    'labctl custody'. You must hold the board's claim ('labctl claim').
+    DESCRIPTION says what you changed (at most 1024 bytes as UTF-8).
+    """
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidChangeError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    )
+
+    manager = _get_manager(ctx)
+    try:
+        change = manager.record_change(
+            sbc_name, _cli_session_id(), category, description, revert_hint
+        )
+    except InvalidChangeError as exc:
+        hint = {
+            "category": "--category",
+            "description": "DESCRIPTION",
+        }.get(exc.field, "--revert-hint")
+        raise click.BadParameter(
+            f"{exc}. Nothing was recorded.", param_hint=f"'{hint}'"
+        )
+    except (
+        ClaimNotFoundError,
+        NotClaimantError,
+        TooManyChangesError,
+        UnknownSBCError,
+    ) as exc:
+        if isinstance(exc, NotClaimantError):
+            manager.record_not_claimant(sbc_name, _labctl_command(ctx))
+        message = f"Error: {exc}"
+        if isinstance(exc, ClaimNotFoundError):
+            message += f". Claim it first with 'labctl claim {sbc_name}'."
+        if isinstance(exc, TooManyChangesError):
+            message = "Error: " + exc.text("'labctl release --summary'")
+        click.echo(message, err=True)
+        sys.exit(1)
+    if json_out:
+        click.echo(json.dumps({"sbc_name": sbc_name, **change.to_dict()}, indent=2))
+        return
+    click.echo(f"Recorded {change.category} change on '{sbc_name}' (#{change.id})")
 
 
 def _recorded_line(claim: Claim) -> str:
