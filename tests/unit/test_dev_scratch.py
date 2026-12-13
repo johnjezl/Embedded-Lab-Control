@@ -349,3 +349,23 @@ def test_refuses_the_user_labctl_config_dir(tmp_path, via):
     result = run_script(env=dict(env, TMPDIR=str(target)))
     assert result.returncode != 0
     assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("script", ["present-but-refusing", "missing"])
+def test_the_documented_form_stops_when_the_script_fails(tmp_path, script):
+    # The form the docs give, s="$(...)" && eval "$s" && labctl, must stop
+    # both on a refusal and when the script isn't there at all (where a
+    # bare eval "$(...)" of empty output would succeed).
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "config.yaml").write_text("database_path: /somewhere/else.db\n")
+    path = SCRIPT if script == "present-but-refusing" else tmp_path / "nope.sh"
+    chain = 's="$("$1" "$2")" && eval "$s" && echo RAN-ANYWAY'
+    result = subprocess.run(
+        ["bash", "-c", chain, "bash", str(path), str(scratch)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode != 0
+    assert "RAN-ANYWAY" not in result.stdout
