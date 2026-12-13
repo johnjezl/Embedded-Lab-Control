@@ -536,10 +536,16 @@ a.status-badge:hover {
 .status-custody-not-functional { background: var(--color-danger); color: #fff; }
 .status-custody-no-statement { background: var(--color-warning); color: #000; }
 .status-custody-ack-needed { background: var(--color-info); color: #000; }
+/* The board requires an acknowledgement, none needed now: quiet */
+.status-custody-ack-set {
+    background: transparent;
+    color: var(--color-text-muted);
+    box-shadow: inset 0 0 0 1px var(--color-text-muted);
+}
 
 /* A holder's how-it-ended and functional badges */
 .status-ended-released { background: var(--color-primary); color: var(--color-text); }
-.status-ended-active { background: var(--color-accent); color: #fff; }
+.status-ended-active { background: var(--color-info); color: #000; }
 .status-ended-expired,
 .status-ended-session-lost,
 .status-ended-force-released { background: var(--color-warning); color: #000; }
@@ -613,7 +619,7 @@ a.status-badge:hover {
 }
 
 .custody-holder-unstated {
-    background: rgba(251, 191, 36, 0.08);
+    background: rgba(251, 191, 36, 0.14);
     border-left-color: var(--color-warning);
 }
 
@@ -650,6 +656,7 @@ a.status-badge:hover {
 /* A declared change's category: the site's inline code look */
 .custody-category {
     padding: 2px 6px;
+    margin-right: 0.3rem;
     border-radius: 4px;
     background: var(--color-primary);
     font-size: 0.8rem;
@@ -686,10 +693,6 @@ a.status-badge:hover {
     font-size: 0.9rem;
 }
 
-.custody-category {
-    margin-right: 0.3rem;
-}
-
 .custody-period,
 .custody-actor {
     font-size: 0.9rem;
@@ -717,8 +720,16 @@ a.status-badge:hover {
 }
 
 .custody-earlier,
-.custody-fingerprint {
+.custody-fingerprint,
+.custody-notice[data-fingerprint-none] {
     margin-top: 1rem;
+}
+
+/* Free text past 300 characters: its start, then "Show all" */
+.custody-show-all > summary {
+    cursor: pointer;
+    color: var(--color-info);
+    font-size: 0.85rem;
 }
 
 .custody-kv {

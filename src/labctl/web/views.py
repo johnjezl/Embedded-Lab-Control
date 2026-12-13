@@ -89,10 +89,11 @@ def _power_labels(*, quiet: bool = True) -> dict[str, dict]:
 
 
 def _for_this_lab(status):
-    """A board's custody badges as this lab shows them: no "ack needed to
-    claim" when claims are disabled (nothing can be claimed)."""
-    if status is not None and status.ack_pending and not g.config.claims.enabled:
-        return replace(status, ack_pending=False)
+    """A board's custody badges as this lab shows them: no acknowledgement
+    badge ("Ack needed to claim", "Ack required") when claims are disabled
+    (nothing can be claimed)."""
+    if status is not None and status.ack_required and not g.config.claims.enabled:
+        return replace(status, ack_required=False, ack_pending=False)
     return status
 
 
@@ -140,8 +141,8 @@ def observed_parts(observed) -> list:
     if isinstance(sdwire, dict):
         parts.append(f"SD card {sdwire.get('position') or 'unknown'}")
     image = observed.get("image_flashed")
-    if isinstance(image, dict):
-        parts.append(f"image {image.get('image')}")
+    if isinstance(image, dict) and image.get("image"):
+        parts.append(f"image {image['image']}")
     relays = [
         f"{r.get('purpose')}={r.get('state') or 'unknown'}"
         for r in observed.get("relays") or []
@@ -217,7 +218,10 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
     holder (``flagged_rendered``: it is laid out). ``unstated``: with
     ``no_statement`` (the badge), the index of the last ended holder,
     which ended without a statement (``unstated_rendered``: it is laid
-    out). ``released``: a holder
+    out). ``fingerprint_from``: the rendered holder ``last_fingerprint``
+    comes from (custody_block's last release: the newest claim with a
+    statement, which is the newest holder with one when any holder has
+    one), else None. ``released``: a holder
     in the window released the board with a statement. ``empty``: nothing
     on record.
     """
@@ -315,6 +319,9 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
         "flagged_rendered": flagged is not None and flagged < CUSTODY_MAX_HOLDERS,
         "unstated": unstated,
         "unstated_rendered": unstated is not None and unstated < CUSTODY_MAX_HOLDERS,
+        "fingerprint_from": next(
+            (h for h in laid_out if h.get("statement") is not None), None
+        ),
         "released": any(h.get("ended") == "released" for h in holders),
         "empty": not (
             holders or periods or block.get("last_fingerprint") or block.get("warning")
@@ -381,6 +388,9 @@ def _custody_section(sbc) -> dict:
         return found
     horizon = custody_rules.custody_horizon(timeutil.now(), retention_days)
     found["horizon"] = timeutil.iso(horizon)
+    # A board added after the window start has its whole history here.
+    added = timeutil.from_db(getattr(sbc, "created_at", None))
+    found["added_at"] = timeutil.iso(added) if added and added > horizon else None
     found["timeline"] = custody_timeline(
         block,
         found["nonfunctional"],
