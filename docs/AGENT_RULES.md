@@ -33,7 +33,7 @@ At the start of each development session, the agent MUST:
    - Confirm understanding before proceeding
 
 3. **Set up the scratch environment** (see 1.2)
-   - `eval "$(scripts/dev-scratch.sh)" && labctl ...` (chained with `&&`)
+   - `s="$(scripts/dev-scratch.sh)" && eval "$s" && labctl ...` (this form)
      for any labctl code outside pytest; never let it reach the
      production config, database or ports
 
@@ -77,11 +77,11 @@ proxy and ser2net ranges, not overlapping), never 5000 or 8080, and
 prints the shell lines to use it:
 
 ```bash
-# Always chain with &&: if the script refuses, labctl must not run.
-eval "$(scripts/dev-scratch.sh)" && labctl list         # new temp directory
-eval "$(scripts/dev-scratch.sh ~/labctl-scratch)" && labctl list  # kept dir
-eval "$(scripts/dev-scratch.sh "$DIR")" && labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
-eval "$(scripts/dev-scratch.sh "$DIR")" && labctl mcp --http "$LABCTL_SCRATCH_MCP_PORT"
+# Always this form: labctl runs only if the script ran and succeeded.
+s="$(scripts/dev-scratch.sh)" && eval "$s" && labctl list    # new temp directory
+s="$(scripts/dev-scratch.sh ~/labctl-scratch)" && eval "$s" && labctl list  # kept dir
+s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
+s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl mcp --http "$LABCTL_SCRATCH_MCP_PORT"
 ```
 
 | Line | Effect |
@@ -100,10 +100,13 @@ eval "$(scripts/dev-scratch.sh "$DIR")" && labctl mcp --http "$LABCTL_SCRATCH_MC
   It writes only inside DIR, refuses a `config.yaml` it did not write or
   whose `database_path` has left DIR, and refuses `/etc/labctl` and
   `/var/lib/labctl` and your own `~/.config/labctl` (also as `TMPDIR`).
-- It fails closed: on any refusal or error it prints `false` on stdout, so
-  `eval "$(scripts/dev-scratch.sh ...)"` fails too and a following
-  `&& labctl ...` doesn't run. Never separate the two with `;` or a
-  new line: then labctl runs anyway, on the production config.
+- Why that form: `s="$(...)" &&` checks the script's exit status, so
+  labctl doesn't run when the script refuses, fails, is killed or isn't
+  found (wrong directory, not executable). A bare `eval "$(...)"` is not
+  enough: `eval` of empty output succeeds, and labctl would then run on
+  the production config. Never split the chain with `;` or a new line
+  either. (The script also prints `false` when it fails, as a second
+  guard.)
 - The exports last as long as the shell. An agent whose shell commands
   don't share environment variables (each Bash tool call is a new shell)
   evals in the same command as the labctl call, chained with `&&`:
@@ -608,9 +611,9 @@ pytest tests/ -n auto
 pytest tests/ -n auto --cov=labctl --cov-report=term-missing
 
 # Anything else that runs labctl code (CLI, servers, probes): scratch first (1.2)
-# chained with &&, so labctl never runs if the script refuses
-eval "$(scripts/dev-scratch.sh "$DIR")" && labctl list
-eval "$(scripts/dev-scratch.sh "$DIR")" && labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
+# in this form, so labctl never runs if the script fails or isn't found
+s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl list
+s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl web --port "$LABCTL_SCRATCH_WEB_PORT"
 
 # Format code
 black src/ tests/
@@ -696,7 +699,7 @@ tool call.
 ## Summary: The Golden Rules
 
 1. **Stay off production** - Outside pytest, labctl code runs only with a
-   scratch config (`eval "$(scripts/dev-scratch.sh)" && labctl ...`),
+   scratch config (`s="$(scripts/dev-scratch.sh)" && eval "$s" && labctl ...`),
    never on ports 5000 or 8080, no labctl MCP tools unless the task is hardware, and every
    sub-agent brief carries the rule in 1.2 word for word
 2. **Test before you commit** - All tests must pass

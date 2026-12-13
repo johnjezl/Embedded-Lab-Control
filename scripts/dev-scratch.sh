@@ -2,11 +2,13 @@
 # dev-scratch.sh - a scratch labctl environment, away from production (#113)
 #
 # Usage:
-#   eval "$(scripts/dev-scratch.sh)" && labctl list      # new temp directory
-#   eval "$(scripts/dev-scratch.sh DIR)" && labctl list  # DIR, made if missing
+#   s="$(scripts/dev-scratch.sh)" && eval "$s" && labctl list     # new temp dir
+#   s="$(scripts/dev-scratch.sh DIR)" && eval "$s" && labctl list # DIR, made if missing
 #
-# Always chain labctl with && (never `;` or a new line): if the script
-# refuses, the eval fails and labctl must not run on the default config.
+# Always this form: it checks this script's exit status, so labctl doesn't
+# run on the default (production) config when the script refuses, fails or
+# isn't found. A bare `eval "$(...)"` of empty output succeeds; never split
+# the chain with `;` or a new line either.
 #
 # Writes DIR/config.yaml (database, logs and listening ports all scratch:
 # database_path inside DIR, ports a free block in 20000-32767, never 5000
@@ -41,9 +43,9 @@ set -euo pipefail
 # A relative DIR means ./DIR, never a match found through CDPATH.
 unset CDPATH
 
-# Fail closed for `eval`: on any failure (a refusal, or an unexpected error
-# under set -e) stdout ends with `false`, so `eval "$(dev-scratch.sh)" &&
-# labctl ...` stops instead of running labctl on the default config.
+# A second guard for callers that eval without checking the status: on any
+# failure (a refusal, or an unexpected error under set -e) stdout ends with
+# `false`, so the eval fails too. It can't help if this script never runs.
 fail_closed() {
     local rc=$?
     if [ "$rc" -ne 0 ]; then
