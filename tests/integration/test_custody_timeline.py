@@ -22,7 +22,11 @@ from click.testing import CliRunner
 from labctl.cli import main
 from labctl.core import audit, timeutil
 from labctl.core.config import load_config
-from labctl.core.custody import CUSTODY_RECORDED_ONLY, short_custody_id
+from labctl.core.custody import (
+    CUSTODY_RECORDED_ONLY,
+    short_agent_name,
+    short_custody_id,
+)
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import PlugType, ReleaseStatement
 from labctl.web.app import create_app
@@ -616,15 +620,22 @@ class TestCard:
         assert "ended without a statement (expired); state unknown" in c.text()
 
     def test_warning_line_when_the_holder_is_not_rendered(self, env, clock):
+        """The warned holder outside the window: the alert at the top still
+        says how it ended, linking to the card."""
         manager, cfg = env
         _claim(manager, "mcp-stdio:a", "A", seconds=60)
         clock.advance(timedelta(days=31).total_seconds())
-        card = _custody_card(_page(cfg))
+        tree = parse(_page(cfg)).root
+        card = tree.by_id("custody")
         assert card.find_all("data-holder") == []
-        assert card.find("data-custody-warning").text() == (
-            "Warning: last holder A ended without a statement (expired); "
-            "state unknown"
+        line = tree.find("data-custody-warning")
+        assert card not in list(line.ancestors())
+        assert " ".join(line.text().split()) == (
+            "No statement: last holder A ended without a statement (expired); "
+            "state unknown. Custody"
         )
+        link = next(n for n in line.walk() if n.tag == "a")
+        assert link.attrs["href"] == "#custody"
 
     def test_custody_failure_keeps_the_page(self, env, clock):
         manager, cfg = env
@@ -806,13 +817,13 @@ class TestNotFunctionalNotice:
         ]
         ids = [n.attrs.get("id") or "grid" for n in order]
         assert ids.index("last-release-nonfunctional") < ids.index("grid")
-        # Highlighted in the timeline, linked; its state is there, not in
-        # the notice; the card doesn't repeat it.
+        # Highlighted in the timeline and linked; the alert always says
+        # what is broken (its state), also when the holder is shown.
         [holder] = card.find_all("data-holder")
         assert "custody-holder-flagged" in holder.attrs["class"]
         link = next(n for n in notice.walk() if n.tag == "a")
         assert link.attrs["href"] == f"#{holder.attrs['id']}"
-        assert "dead" not in notice.text() and "dead" in holder.text()
+        assert ": dead. See it in custody" in text and "dead" in holder.text()
         assert card.find("data-custody-warning") is None
         assert "Last released not functional" not in card.text()
 
@@ -939,8 +950,8 @@ class TestWarnedHolders:
         ]
 
     def test_anchors_fall_back_when_not_rendered(self, env, clock):
-        """Both claims older than the window: the not-functional anchor is
-        the notice at the top, the no-statement one the card's warning."""
+        """Both claims older than the window: both anchors are the alert's
+        lines at the top."""
         manager, cfg = env
         _claim(manager, "mcp-stdio:a", "A")
         clock.advance(5)
@@ -955,8 +966,9 @@ class TestWarnedHolders:
         nf = tree.by_id("custody-not-functional")
         assert tree.by_id("last-release-nonfunctional") in list(nf.ancestors())
         ns = tree.by_id("custody-no-statement")
-        assert ns is not None and "data-custody-warning" in ns.attrs
-        assert "B ended without a statement" in ns.text()
+        line = next(n for n in ns.ancestors() if "data-custody-warning" in n.attrs)
+        assert tree.by_id("last-release-nonfunctional") in list(line.ancestors())
+        assert "B ended without a statement" in line.text()
 
 
 # ------------------------------------------------------------------ badges
@@ -1457,7 +1469,9 @@ class TestNarrowScreenCss:
         assert "flex-wrap: wrap" in self._rule(".badge-row")
         assert "flex-wrap: wrap" in self._rule(".sbc-header")
         name = self._rule(".sbc-name")
-        assert "white-space: nowrap" in name and "min-width: 0" in name
+        # A long board name wraps (no "…").
+        assert "overflow-wrap: anywhere" in name and "min-width: 0" in name
+        assert "nowrap" not in name and "ellipsis" not in name
         row = self._rule(".sbc-custody-badges")
         assert "contain: inline-size" in row and "justify-content: flex-end" in row
 
@@ -1658,10 +1672,7 @@ class TestTableLayout:
         manager, cfg = env
         _seed(manager, clock)
         card = _custody_card(_page(cfg))
-        [wrap] = [
-            n for n in card.children if n.attrs.get("class") == "custody-table-wrap"
-        ]
-        [table] = [n for n in wrap.children if n.tag == "table"]
+        [table] = [n for n in card.children if n.tag == "table"]
         assert table.attrs["class"] == "detail-table history-table custody-table"
         thead = next(n for n in table.children if n.tag == "thead")
         assert [th.text() for th in thead.walk() if th.tag == "th"] == [
@@ -1740,8 +1751,17 @@ class TestTableLayout:
             / "src/labctl/web/templates/status_history.html"
         ).read_text()
         assert "<style>" not in history  # its rules moved to style.css
-        for gone in (".custody-timeline", ".custody-entry", "::before"):
-            assert gone not in css.split("/* Custody on the SBC detail page")[1]
+        custody = css.split("/* Custody on the SBC detail page")[1]
+        for gone in (".custody-timeline", ".custody-entry", "#ddd", "#eee"):
+            assert gone not in custody
+        # The dark theme's table border colour, as .detail-table's.
+        for rule in (
+            r"\.custody-table > thead > tr > th \{([^}]*)\}",
+            r"\.custody-table > tbody > tr > td \{([^}]*)\}",
+        ):
+            assert "var(--color-primary)" in re.search(rule, custody).group(1)
+        # status_history keeps its look.
+        assert "#ddd" in css.split("/* Custody on the SBC detail page")[0]
 
 
 class TestTextPreview:
@@ -1831,29 +1851,78 @@ class TestMoreEndsAndEscapes:
 
 
 class TestNarrowTableScrolls:
-    """At 390 px the table keeps its columns readable and scrolls inside
-    its wrapper (D019 decision 6) instead of squeezing them."""
+    """Under 768 px each holder is a stacked block, a label per field,
+    from the same markup (D019 decision 6); nothing scrolls sideways."""
 
     CSS = TestNarrowScreenCss.CSS
 
-    def _rule(self, selector):
-        return TestNarrowScreenCss()._rule(selector)
+    def _narrow(self):
+        return "\n".join(
+            re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+        )
 
     def test_css(self):
-        assert "min-width" in self._rule(".custody-table")
-        wrap = self._rule(".custody-table-wrap")
-        assert "overflow-x: auto" in wrap and "contain: inline-size" in wrap
-        nowrap = re.search(
-            r"\.custody-row \.status-badge,\s*\.custody-time,\s*"
-            r"\.custody-row \.custody-id \{([^}]*)\}",
-            self.CSS,
+        narrow = self._narrow()
+        stacked = re.search(
+            r"\.custody-table,\s*\.custody-table > tbody,\s*"
+            r"\.custody-table > tbody > tr,\s*\.custody-table > tbody > tr > td "
+            r"\{([^}]*)\}",
+            narrow,
         )
-        assert nowrap and "white-space: nowrap" in nowrap.group(1)
-        name = re.search(
-            r"\.custody-name,\s*\.custody-row \.custody-id \{([^}]*)\}", self.CSS
+        assert stacked and "display: block" in stacked.group(1)
+        head = re.search(r"\.custody-table > thead \{([^}]*)\}", narrow).group(1)
+        assert "display: none" in head
+        label = re.search(r"td\[data-label\]::before \{([^}]*)\}", narrow).group(1)
+        assert "content: attr(data-label)" in label
+        # No scrolling wrapper and no minimum width any more.
+        assert ".custody-table-wrap" not in self.CSS
+        assert "min-width" not in re.search(
+            r"\n\.custody-table \{([^}]*)\}", self.CSS
         ).group(1)
-        for decl in ("max-width", "overflow: hidden", "text-overflow: ellipsis"):
-            assert decl in name
+
+    def test_same_widths_in_both_tables(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock, holders=8)
+        card = _custody_card(_page(cfg))
+        tables = [
+            n
+            for n in card.walk()
+            if n.tag == "table" and "custody-table" in n.attrs.get("class", "")
+        ]
+        assert len(tables) == 2
+        cols = [[c.attrs["class"] for c in t.walk() if c.tag == "col"] for t in tables]
+        assert cols[0] == cols[1] and len(cols[0]) == 5
+        assert "table-layout: fixed" in re.search(
+            r"\n\.custody-table \{([^}]*)\}", self.CSS
+        ).group(1)
+
+    def test_every_main_cell_has_its_label(self, env, clock):
+        manager, cfg = env
+        _seed(manager, clock)
+        card = _custody_card(_page(cfg))
+        for holder in card.find_all("data-holder"):
+            row = next(n for n in holder.children if n.tag == "tr")
+            cells = [n for n in row.children if n.tag == "td"]
+            assert [c.attrs.get("data-label") for c in cells] == [
+                "Holder",
+                "Window",
+                "Ended",
+                "Functional",
+                "Changes",
+            ]
+
+    def test_names_are_the_server_cut_without_css_clipping(self):
+        """The server cuts long names and ids in the middle; CSS lets the
+        cut text wrap, and clips nothing."""
+        for selector in (".custody-name", ".custody-id"):
+            for match in re.finditer(
+                r"(?:^|\}|\*/)\s*([^{}]*" + re.escape(selector) + r"[^{}]*)\{([^}]*)\}",
+                self.CSS,
+            ):
+                body = match.group(2)
+                for decl in ("text-overflow", "overflow: hidden", "max-width"):
+                    assert decl not in body, (match.group(1), decl)
+        assert "overflow-wrap: anywhere" in TestNarrowScreenCss()._rule(".custody-name")
 
     def test_main_row_cells_never_break_words(self, env, clock):
         manager, cfg = env
@@ -1866,15 +1935,13 @@ class TestNarrowTableScrolls:
         [b, a] = _custody_card(_page(cfg)).find_all("data-holder")
         row = next(n for n in a.children if n.tag == "tr")
         assert row.attrs["class"] == "custody-row"
-        # Nothing in the holder's row uses custody-text (overflow-wrap:
-        # anywhere); the name is cut with "…", the full text its title.
-        assert not any(
-            "custody-text" in n.attrs.get("class", "").split() for n in row.walk()
-        )
+        # The visible name is the server's middle cut (it wraps); the full
+        # text is its title.
         name = next(n for n in row.walk() if n.tag == "strong")
         assert name.attrs["class"] == "custody-name"
         assert name.attrs["title"] == hostile
-        assert len(name.text()) <= 64 and name.text() != hostile
+        assert name.text() == short_agent_name(hostile)
+        assert len(name.text()) <= 64 and "…" in name.text()
         # The window's two times, each kept whole.
         times = [n for n in row.walk() if n.attrs.get("class") == "custody-time"]
         assert [t.text() for t in times][1] != "now"
@@ -1886,3 +1953,125 @@ class TestNarrowTableScrolls:
             if "status-ended-" in n.attrs.get("class", "")
         ]
         assert ended == ["force-released", "expired"]
+
+
+class TestHistoryNote:
+    """D019 decision 1: one note per case; nothing recorded wins, then a
+    board added inside the window, else "History incomplete"."""
+
+    def _fresh(self, manager):
+        manager.create_sbc(name="fresh")
+        added = timeutil.now() - timedelta(days=2)
+        manager.db.execute(
+            "UPDATE sbcs SET created_at = ? WHERE name = 'fresh'",
+            (added.strftime("%Y-%m-%d %H:%M:%S"),),
+        )
+        return timeutil.db_local(added.strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _notes(self, card):
+        return [
+            k
+            for k in (
+                "data-custody-empty",
+                "data-board-added",
+                "data-history-incomplete",
+            )
+            if card.find(k) is not None
+        ]
+
+    def test_nothing_recorded_added_inside_the_window(self, env):
+        manager, cfg = env
+        when = self._fresh(manager)
+        card = _custody_card(_page(cfg, "fresh"))
+        assert self._notes(card) == ["data-custody-empty"]
+        assert card.find("data-custody-empty").text() == (
+            f"Nothing recorded since the board was added on {when}."
+        )
+        assert not [n for n in card.walk() if n.tag in ("table", "th")]
+
+    def test_nothing_recorded_added_before_the_window(self, env):
+        manager, cfg = env
+        card = _custody_card(_page(cfg))
+        assert self._notes(card) == ["data-custody-empty"]
+        text = card.find("data-custody-empty").text()
+        assert text.startswith("Nothing recorded since ")
+        assert text.endswith("(labctl keeps no older custody history).")
+        assert not [n for n in card.walk() if n.tag in ("table", "th")]
+
+    def test_added_inside_the_window(self, env, clock):
+        manager, cfg = env
+        when = self._fresh(manager)
+        _claim(manager, "mcp-stdio:a", "A", sbc="fresh")
+        card = _custody_card(_page(cfg, "fresh"))
+        assert self._notes(card) == ["data-board-added"]
+        assert card.find("data-board-added").text() == (
+            f"Since the board was added on {when}."
+        )
+
+    def test_history_incomplete(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        card = _custody_card(_page(cfg))
+        assert self._notes(card) == ["data-history-incomplete"]
+
+    def test_actions_without_holders_have_no_table(self, env, clock):
+        """Actions but no holder: the note, "No holders since …" and the
+        actions, with no bare table headers."""
+        manager, cfg = env
+        _act(manager, "pi", "cli:eve", "power_on")
+        card = _custody_card(_page(cfg))
+        assert self._notes(card) == ["data-history-incomplete"]
+        line = card.find("data-custody-no-holders")
+        assert line.text().startswith("No holders since ")
+        assert not [n for n in card.walk() if n.tag in ("table", "th")]
+        assert card.find("data-period") is not None
+
+
+class TestTopAlertSaysWhatIsBroken:
+    def test_no_statement_with_the_holder_shown(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        clock.advance(400)
+        tree = parse(_page(cfg)).root
+        alert = tree.by_id("custody-alert")
+        assert alert.attrs["class"] == "alert alert-warning custody-alert"
+        line = alert.find("data-custody-warning")
+        text = " ".join(line.text().split())
+        assert text.startswith("No statement: last holder A ended without a")
+        assert "(expired)" in text
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        link = next(n for n in line.walk() if n.tag == "a")
+        assert link.attrs["href"] == f"#{holder.attrs['id']}"
+        assert tree.by_id("last-release-nonfunctional") is None
+
+    def test_both_lines_and_the_ack(self, env, clock):
+        manager, cfg = env
+        manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi",
+            "mcp-stdio:a",
+            statement=ReleaseStatement(functional="no", functional_state="no boot"),
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B", seconds=60, acknowledge_nonfunctional=True)
+        clock.advance(400)
+        tree = parse(_page(cfg)).root
+        alert = tree.by_id("last-release-nonfunctional")
+        assert alert.attrs["class"] == "alert alert-error custody-alert"
+        text = " ".join(alert.text().split())
+        assert ": no boot. See it in custody" in text
+        assert "No statement: last holder B ended without a statement" in text
+        assert "Claiming: requires an acknowledgement" in text
+
+
+class TestOneMarker:
+    def test_css(self):
+        css = TestNarrowScreenCss()
+        assert "list-style: none" in css._rule(".custody-changes")
+        assert "border-left" in css._rule(".custody-change")
+        assert "list-style: none" in css._rule(".custody-show-all > summary")
+        assert "display: none" in css._rule(
+            ".custody-show-all > summary::-webkit-details-marker"
+        )
