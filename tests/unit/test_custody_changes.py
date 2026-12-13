@@ -147,7 +147,10 @@ class TestChangeDeclaration:
         assert exc.value.field == "description"
         assert exc.value.code == "invalid_change"
         assert why in str(exc.value)
+        assert "None" not in str(exc.value)
         assert not isinstance(exc.value, InvalidCategoryError)
+        if description is None:
+            assert str(exc.value).startswith("description is required")
 
     def test_description_limit_in_utf8_bytes(self):
         at_limit = "é" * (CHANGE_DESCRIPTION_MAX_BYTES // 2)  # 2 bytes each
@@ -755,7 +758,7 @@ def _block(holders, changes, actions=(), fingerprint=None):
 class TestCompactChanges:
     def test_count_never_under_reports(self):
         """More rows than record_change's cap (written around it, e.g. by
-        hand): the count is what is there, not the cap (#86 review 4)."""
+        hand): the count is what is there, not the cap (#86)."""
         holder = _holder(1)
         many = [_change(1, n, "x" * 80) for n in range(CHANGES_MAX_PER_CLAIM + 50)]
         block = _block([holder], {1: many})
@@ -952,17 +955,10 @@ class TestErrorMessages:
         assert "None" not in message
         assert exc.value.valid_categories == CATEGORIES
 
-    def test_missing_description_is_required(self):
-        with pytest.raises(InvalidChangeError) as exc:
-            ChangeDeclaration("other", None)
-        assert exc.value.field == "description"
-        assert str(exc.value).startswith("description is required")
-        assert "None" not in str(exc.value)
-
 
 class TestLoneSurrogates:
     """Text with no UTF-8 form is refused, naming its field, instead of
-    crashing (#86 review 2); release statements share the helper."""
+    crashing (#86); release statements share the helper."""
 
     @pytest.mark.parametrize(
         "args,field",
@@ -1001,3 +997,37 @@ class TestLoneSurrogates:
         assert exc.value.field == field
         claim = _claim(manager)
         assert manager.get_active_claim("pi-1").id == claim.id  # nothing released
+
+    @pytest.mark.parametrize(
+        "fingerprint,message",
+        [
+            (
+                {"a": "1", "kernel": "6.1\ud800"},
+                "fingerprint value of 'kernel' is not valid text: it has"
+                " '\\ud800' at character 3,",
+            ),
+            (
+                {"a": "1", "x\udcffy": "v"},
+                "fingerprint key 'x\\udcffy' is not valid text: it has"
+                " '\\udcff' at character 1,",
+            ),
+        ],
+    )
+    def test_fingerprint_position_within_the_key_or_value(self, fingerprint, message):
+        """The position is within the offending key or value, not within
+        the compact JSON (#86)."""
+        from labctl.core.models import InvalidReleaseStatementError
+
+        with pytest.raises(InvalidReleaseStatementError) as exc:
+            ReleaseStatement(fingerprint=fingerprint)
+        assert str(exc.value).startswith(message), str(exc.value)
+
+    def test_summary_message_unchanged(self):
+        from labctl.core.models import InvalidReleaseStatementError
+
+        with pytest.raises(InvalidReleaseStatementError) as exc:
+            ReleaseStatement(summary="ab\ud800")
+        assert str(exc.value) == (
+            "summary is not valid text: it has '\\ud800' at character 2, which"
+            " has no UTF-8 form (a lone surrogate); remove it"
+        )

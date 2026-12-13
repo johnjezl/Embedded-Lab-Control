@@ -255,7 +255,7 @@ def _normalized_schema(path):
 
 
 class TestUpgradedIsV18:
-    """#86 review 4: an upgraded v17 database is a v18 database."""
+    """An upgraded v17 database is a v18 database (#86)."""
 
     def test_every_table_and_index_matches_a_fresh_database(self, tmp_path):
         upgraded = tmp_path / "upgraded.db"
