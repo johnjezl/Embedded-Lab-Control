@@ -345,6 +345,17 @@ def short_custody_id(text: Optional[str]) -> Optional[str]:
     return truncate(text, COMPACT_CAPS.custody_id, _ID_TAIL_BYTES)
 
 
+#: The most bytes (JSON form) of an agent name the web timeline shows in
+#: a heading; the full name is its title (#87).
+WEB_AGENT_NAME_CAP = 64
+
+
+def short_agent_name(text: Optional[str]) -> Optional[str]:
+    """An agent name shortened for a heading: cut in the middle to
+    WEB_AGENT_NAME_CAP, its tail kept."""
+    return truncate(text, WEB_AGENT_NAME_CAP, _ID_TAIL_BYTES)
+
+
 def floor_ms(dt: datetime) -> datetime:
     """``dt`` cut to the millisecond, the precision activity is logged at."""
     return dt.replace(microsecond=dt.microsecond // 1000 * 1000)

@@ -88,14 +88,23 @@ def _power_labels(*, quiet: bool = True) -> dict[str, dict]:
     return {name: power_label(e, running) for name, e in now["boards"].items()}
 
 
+def _for_this_lab(status):
+    """A board's custody badges as this lab shows them: no "ack needed to
+    claim" when claims are disabled (nothing can be claimed)."""
+    if status is not None and status.ack_pending and not g.config.claims.enabled:
+        return replace(status, ack_pending=False)
+    return status
+
+
 def _custody_status(sbc_name=None) -> dict:
     """Each board's custody badges (ResourceManager.custody_status); {} if
     the lookup fails: the page still renders, without them."""
     try:
-        return g.manager.custody_status(sbc_name)
+        found = g.manager.custody_status(sbc_name)
     except Exception:  # noqa: BLE001 - the page still shows the rest
         current_app.logger.exception("reading the boards' custody status")
         return {}
+    return {name: _for_this_lab(status) for name, status in found.items()}
 
 
 #: How many holders, declared changes per holder and actors per period
@@ -120,9 +129,13 @@ def observed_parts(observed) -> list:
     if not isinstance(observed, dict):
         return []
     parts = []
-    power = observed.get("power")
-    if isinstance(power, dict):
-        parts.append(f"power {power.get('state') or 'unknown'}")
+    # As observed_state records them: power null is "nothing on record"
+    # (unknown), like an SDWire's null position; sdwire null is "no
+    # SDWire" (left out). A part missing from the dict is left out.
+    if "power" in observed:
+        power = observed["power"]
+        state = power.get("state") if isinstance(power, dict) else None
+        parts.append(f"power {state or 'unknown'}")
     sdwire = observed.get("sdwire")
     if isinstance(sdwire, dict):
         parts.append(f"SD card {sdwire.get('position') or 'unknown'}")
@@ -172,21 +185,17 @@ def _period_view(period: dict) -> dict:
     }
 
 
-def _warned_holder(holders: list, kind, flagged) -> "int | None":
-    """The index of the holder the custody warning is about (the board's
-    most recent ended claim), when it is in the timeline: the flagged
-    holder for ``not_functional``; for ``no_statement`` the newest holder
-    that has ended, if it ended without a statement."""
-    if kind == "not_functional":
-        return flagged
-    if kind == "no_statement":
-        for i, holder in enumerate(holders):
-            if holder.get("ended") != "active":
-                return i if holder.get("statement") is None else None
+def _unstated_holder(holders: list) -> "int | None":
+    """The index of the board's most recent ended claim, when it is in
+    the timeline and ended without a statement (the "No statement"
+    badge's holder)."""
+    for i, holder in enumerate(holders):
+        if holder.get("ended") != "active":
+            return i if holder.get("statement") is None else None
     return None
 
 
-def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
+def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dict:
     """The custody timeline's layout, from a full custody block with no
     caller identity (ResourceManager.get_custody(..., board_history=True)).
     It only arranges the block: every holder, change and count shown is
@@ -205,9 +214,10 @@ def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
     ``shown`` and ``earlier`` are the items split before the holder past
     CUSTODY_SHOWN_HOLDERS (``earlier_holders``: how many holders are in
     ``earlier``). ``flagged``: the index of the not-functional release's
-    holder (``flagged_rendered``: it is laid out). ``warned``: the index
-    of the holder the warning (of ``kind``, the badge's) is about
-    (``warned_rendered``: it is laid out). ``released``: a holder
+    holder (``flagged_rendered``: it is laid out). ``unstated``: with
+    ``no_statement`` (the badge), the index of the last ended holder,
+    which ended without a statement (``unstated_rendered``: it is laid
+    out). ``released``: a holder
     in the window released the board with a statement. ``empty``: nothing
     on record.
     """
@@ -238,7 +248,7 @@ def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
                 continue
         unplaced.append(period)  # not expected: shown last rather than lost
     flagged = _flagged_holder(holders, nonfunctional)
-    warned = _warned_holder(holders, kind, flagged)
+    unstated = _unstated_holder(holders) if no_statement else None
 
     def gap(period: dict) -> dict:
         return {"kind": "gap", **_period_view(period)}
@@ -263,7 +273,7 @@ def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
                 ),
                 "during": _period_view(period) if period else None,
                 "flagged": i == flagged,
-                "warned": i == warned,
+                "unstated": i == unstated,
             }
         )
         rendered_periods += period is not None
@@ -303,8 +313,8 @@ def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
         "omitted_periods": len(periods) - rendered_periods,
         "flagged": flagged,
         "flagged_rendered": flagged is not None and flagged < CUSTODY_MAX_HOLDERS,
-        "warned": warned,
-        "warned_rendered": warned is not None and warned < CUSTODY_MAX_HOLDERS,
+        "unstated": unstated,
+        "unstated_rendered": unstated is not None and unstated < CUSTODY_MAX_HOLDERS,
         "released": any(h.get("ended") == "released" for h in holders),
         "empty": not (
             holders or periods or block.get("last_fingerprint") or block.get("warning")
@@ -365,11 +375,7 @@ def _custody_section(sbc) -> dict:
     block = found["block"]
     if status is not None:
         warning = block.get("warning") if block is not None else status.warning
-        found["badge"] = replace(
-            status,
-            warning=warning,
-            kind=status.kind if warning else None,
-        )
+        found["badge"] = _for_this_lab(replace(status, warning=warning))
     if block is None:
         found["error"] = True
         return found
@@ -378,7 +384,7 @@ def _custody_section(sbc) -> dict:
     found["timeline"] = custody_timeline(
         block,
         found["nonfunctional"],
-        found["badge"].kind if found["badge"] is not None else None,
+        found["badge"] is not None and found["badge"].no_statement,
     )
     return found
 

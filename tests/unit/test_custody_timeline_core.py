@@ -347,7 +347,7 @@ class TestCustodyStatus:
         clock.advance(5)
         _release(manager, functional="no", functional_state="dead")
         status = self._status(manager)
-        assert status.kind == "not_functional"
+        assert status.not_functional and not status.no_statement
         assert status.warning == "last holder A released it as not functional: dead"
         assert status.ack_required is False and status.ack_pending is False
         self._same_warning_as_custody(manager)
@@ -368,7 +368,7 @@ class TestCustodyStatus:
         _claim(manager, agent="A", seconds=60)
         clock.advance(120)  # past its deadline; no sweep has run
         status = self._status(manager)
-        assert status.kind == "no_statement"
+        assert status.no_statement and not status.not_functional
         assert status.warning == (
             "last holder A ended without a statement (expired); state unknown"
         )
@@ -378,14 +378,14 @@ class TestCustodyStatus:
         _claim(manager, agent="A", seconds=60)
         clock.advance(120)
         manager.expire_stale_claims(grace_seconds=0)
-        assert self._status(manager).kind == "no_statement"
+        assert self._status(manager).no_statement
         self._same_warning_as_custody(manager)
 
     def test_force_released(self, manager, clock):
         _claim(manager, agent="A")
         manager.force_release_claim("pi-1", "stuck")
         status = self._status(manager)
-        assert status.kind == "no_statement"
+        assert status.no_statement and not status.not_functional
         assert "(force-released)" in status.warning
         self._same_warning_as_custody(manager)
 
@@ -394,7 +394,7 @@ class TestCustodyStatus:
         clock.advance(200)
         assert manager.release_dead_sessions(grace_seconds=60) == 1
         status = self._status(manager)
-        assert status.kind == "no_statement"
+        assert status.no_statement
         assert "(session-lost)" in status.warning
         self._same_warning_as_custody(manager)
 
@@ -404,7 +404,8 @@ class TestCustodyStatus:
         _release(manager, session=MCP_A, functional="no")
         clock.advance(5)
         _claim(manager, session=MCP_B, agent="B")
-        assert self._status(manager).kind == "not_functional"
+        status = self._status(manager)
+        assert status.not_functional and not status.no_statement
         self._same_warning_as_custody(manager)
 
     def test_active_claim_alone_no_badge(self, manager, clock):
@@ -420,16 +421,32 @@ class TestCustodyStatus:
         _release(manager, session=MCP_A, functional="no")
         status = self._status(manager)
         assert status.ack_required and status.ack_pending
-        assert status.kind == "not_functional"
+        assert status.not_functional
         # A later "yes" clears it.
         _acknowledged_claim(manager, MCP_B, "B")
         clock.advance(5)
         _release(manager, session=MCP_B, functional="yes")
         assert self._status(manager) == CustodyStatus(ack_required=True)
 
+    @pytest.mark.parametrize("functional", ["yes", "unknown"])
+    def test_later_statement_clears_not_functional(self, manager, clock, functional):
+        _claim(manager, session=MCP_A)
+        clock.advance(5)
+        _release(manager, session=MCP_A, functional="no")
+        clock.advance(5)
+        _claim(manager, session=MCP_B, agent="B", seconds=60)
+        clock.advance(120)  # B expired: no statement, "no" still the last
+        assert self._status(manager).not_functional
+        clock.advance(5)
+        _claim(manager, session=MCP_A)
+        clock.advance(5)
+        _release(manager, session=MCP_A, functional=functional)
+        assert self._status(manager) == CustodyStatus()
+
     def test_expired_after_a_no_release(self, manager, clock):
         """D018 decision 7: an end without a statement doesn't clear the
-        acknowledgement, while the warning is about that end."""
+        acknowledgement, while the warning is about that end. Both badges:
+        the last statement said no, and the last holder made none."""
         sbc = manager.get_sbc_by_name("pi-1")
         manager.update_sbc(sbc.id, custody_ack_required=True)
         _claim(manager, session=MCP_A, agent="A")
@@ -439,14 +456,15 @@ class TestCustodyStatus:
         _acknowledged_claim(manager, MCP_B, "B", seconds=60)
         clock.advance(120)
         status = self._status(manager)
-        assert status.kind == "no_statement"
+        assert status.no_statement and status.not_functional
         assert "B ended without a statement (expired)" in status.warning
         assert status.ack_pending is True
         self._same_warning_as_custody(manager)
         # Without the setting nothing is pending, the warning stays.
         manager.update_sbc(sbc.id, custody_ack_required=False)
         status = self._status(manager)
-        assert status.ack_pending is False and status.kind == "no_statement"
+        assert status.ack_pending is False
+        assert status.no_statement and status.not_functional
 
     def test_ends_stored_to_the_second(self, manager, clock):
         """Claims ended before v16 (times without a fraction)."""
@@ -464,13 +482,13 @@ class TestCustodyStatus:
         rows = manager.db.execute("SELECT expires_at, released_at FROM claims")
         assert all("." not in str(v) for r in rows for v in r if v)
         status = self._status(manager)
-        assert status.kind == "no_statement"
+        assert status.no_statement and status.not_functional
         assert "B ended without a statement (expired)" in status.warning
         self._same_warning_as_custody(manager)
         # B's end gone: A's release, to the second, is the last ended.
         manager.db.execute("DELETE FROM claims WHERE agent_name = 'B'")
         status = self._status(manager)
-        assert status.kind == "not_functional"
+        assert status.not_functional and not status.no_statement
         self._same_warning_as_custody(manager)
 
     def test_warning_text_is_the_one_definition(self, manager, clock):
@@ -502,7 +520,7 @@ class TestCustodyStatus:
                 found = manager.custody_status()
             finally:
                 conn.set_trace_callback(None)
-        assert sum(1 for s in found.values() if s.kind == "not_functional") == 10
+        assert sum(1 for s in found.values() if s.not_functional) == 10
         selects = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
         assert len(selects) == 3, selects
 
@@ -654,3 +672,14 @@ class TestMaxHolders:
     def test_full_only(self, manager):
         with pytest.raises(ValueError):
             manager.get_custody("pi-1", "me", max_holders=3)
+
+
+def test_short_agent_name():
+    from labctl.core.custody import WEB_AGENT_NAME_CAP, short_agent_name
+
+    assert short_agent_name("agent") == "agent"
+    assert short_agent_name(None) is None
+    long = "a" * 290 + "-tail-1234"
+    short = short_agent_name(long)
+    assert len(short) < WEB_AGENT_NAME_CAP and "\u2026" in short
+    assert short.endswith("1234")

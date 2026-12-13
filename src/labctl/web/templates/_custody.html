@@ -2,21 +2,24 @@
     the pieces of the detail page's custody timeline. Every text here is
     autoescaped: none of it is marked safe. -#}
 
-{#- The custody badges, after the status badge. ``href``: where the
-    warning badge leads (the warned holder, #custody-warned). -#}
-{% macro badges(status, href) -%}
-{%- if status and status.kind == 'not_functional' -%}
-<a href="{{ href }}" class="status-badge status-custody-not-functional" title="{{ status.warning }}" data-custody-badge="not_functional">Not functional</a>
-{%- elif status and status.kind == 'no_statement' -%}
-<a href="{{ href }}" class="status-badge status-custody-no-statement" title="{{ status.warning }}" data-custody-badge="no_statement">No statement</a>
+{#- The custody badges, after the status badge: each independent of the
+    other. ``page``: the detail page's URL, each badge leading to its own
+    holder there (#custody-not-functional, #custody-no-statement). -#}
+{% macro badges(status, page='') -%}
+{%- if status and status.not_functional -%}
+<a href="{{ page }}#custody-not-functional" class="status-badge status-custody-not-functional" title="The last release statement said functional: no" data-custody-badge="not_functional">Not functional</a>
+{%- endif -%}
+{%- if status and status.no_statement -%}
+<a href="{{ page }}#custody-no-statement" class="status-badge status-custody-no-statement" title="{{ status.warning }}" data-custody-badge="no_statement">No statement</a>
 {%- endif -%}
 {%- if status and status.ack_pending -%}
 <span class="status-badge status-custody-ack-needed" data-ack-required="pending" title="The last release said not functional: claiming this board requires an acknowledgement">Ack needed to claim</span>
 {%- endif -%}
 {%- endmacro %}
 
-{% macro window(start, end) -%}
-{%- if start %}{{ start | localtime }}{% else %}the start of the record{% endif %} → {% if end %}{{ end | localtime }}{% else %}now{% endif -%}
+{#- ``origin``: what a null start means (the window start), if known. -#}
+{% macro window(start, end, origin=none) -%}
+{%- if start %}{{ start | localtime }}{% elif origin %}{{ origin | localtime }}{% else %}the start of the record{% endif %} → {% if end %}{{ end | localtime }}{% else %}now{% endif -%}
 {%- endmacro %}
 
 {% macro actor_line(entry) -%}
@@ -61,14 +64,15 @@
 {% macro holder_item(item, shown_changes, sbc_name) -%}
 {%- set h = item.holder -%}
 {%- set st = h.statement -%}
-<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% elif item.warned %} custody-holder-unstated{% endif %}" id="custody-holder-{{ item.index + 1 }}"
+<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% elif item.unstated %} custody-holder-unstated{% endif %}" id="custody-holder-{{ item.index + 1 }}"
     data-holder data-agent="{{ h.agent_name }}" data-custody-id="{{ h.custody_id or '' }}"
     data-acquired="{{ h.acquired_at or '' }}" data-ended-at="{{ h.ended_at or '' }}"
     data-ended="{{ h.ended }}" data-functional="{{ st.functional if st else '' }}"
     {%- if 'observed' in h %} data-observed='{{ h.observed | tojson }}'{% endif %}>
-    {% if item.warned %}<span class="custody-anchor" id="custody-warned"></span>{% endif %}
+    {% if item.flagged %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif %}
+    {% if item.unstated %}<span class="custody-anchor" id="custody-no-statement"></span>{% endif %}
     <div class="custody-holder-head">
-        <span class="custody-agent custody-text">{{ h.agent_name }}</span>
+        <span class="custody-agent custody-text" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</span>
         {% if h.custody_id %}<code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif %}
         <span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span>
         {% if st %}<span class="status-badge status-functional-{{ st.functional }}" title="What the holder said at release">functional: {{ st.functional }}</span>{% endif %}
@@ -111,16 +115,16 @@
 </li>
 {%- endmacro %}
 
-{% macro timeline_items(items, shown_changes, sbc_name) -%}
+{% macro timeline_items(items, shown_changes, sbc_name, origin=none) -%}
 {% for item in items %}
     {% if item.kind == 'holder' %}
     {{ holder_item(item, shown_changes, sbc_name) }}
     {% else %}
     <li class="custody-entry custody-gap">
         {% if item.before_listed %}
-        {{ actions(item, 'Before the holders shown (outside the claims listed here), ' ~ window(item.period['from'], item.period.to) ~ ':', sbc_name) }}
+        {{ actions(item, 'Before the holders shown (outside the claims listed here), ' ~ window(item.period['from'], item.period.to, origin) ~ ':', sbc_name) }}
         {% else %}
-        {{ actions(item, 'Outside any claim, ' ~ window(item.period['from'], item.period.to) ~ ':', sbc_name) }}
+        {{ actions(item, 'Outside any claim, ' ~ window(item.period['from'], item.period.to, origin) ~ ':', sbc_name) }}
         {% endif %}
     </li>
     {% endif %}
