@@ -382,6 +382,20 @@ class Functional(str, Enum):
     UNKNOWN = "unknown"
 
 
+class ChangeCategory(str, Enum):
+    """What kind of change a holder declares with ``record_change`` (#84
+    §4). A fixed set; the custody_changes table's CHECK lists the same
+    values (labctl.core.database.CUSTODY_CHANGES_DDL)."""
+
+    SOFTWARE = "software"  # packages, services, files on the board's OS
+    BOOT = "boot"  # boot entries, boot order, bootloader config
+    STORAGE = "storage"  # images written, partitions, filesystems
+    FIRMWARE = "firmware"
+    CONFIG = "config"  # network or other settings
+    HARDWARE = "hardware"  # cables, attached peripherals
+    OTHER = "other"
+
+
 class InvalidReleaseStatementError(ValueError):
     """A release statement over a limit or of the wrong type. ``field``
     names the offending field. Nothing is released: the caller fixes the

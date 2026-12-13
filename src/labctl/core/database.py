@@ -34,7 +34,7 @@ from typing import Generator, Optional
 logger = logging.getLogger(__name__)
 
 # Current schema version
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 
 
 class SchemaTooNewError(RuntimeError):
@@ -86,6 +86,43 @@ POWER_SAMPLES_DDL = (
 )""",
 )
 
+# Custody, Phase 2 (v18, #86).
+#
+# - custody_changes: what a holder declared it changed on a board during
+#   its claim (#84 §4, ``record_change``), append-only. A row belongs to
+#   its claim and is deleted with it (ON DELETE CASCADE; the connection
+#   enables foreign keys), so changes are kept exactly as long as the
+#   claim they were declared under (D016's retention).
+# - sbcs.custody_ack_required: the per-board opt-in (#84 §7) to refuse a
+#   claim after a release that said ``functional: no`` unless the caller
+#   acknowledges it. 0 (off) by default, so existing boards keep Phase 1's
+#   behaviour.
+#
+# The category CHECK is labctl.core.models.ChangeCategory; a test checks
+# that they agree. One statement per entry: the v18 migration runs them
+# one by one.
+CUSTODY_CHANGES_DDL = (
+    """CREATE TABLE IF NOT EXISTS custody_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id INTEGER NOT NULL,
+    category TEXT NOT NULL
+        CHECK(category IN ('software','boot','storage','firmware','config',
+                           'hardware','other')),
+    description TEXT NOT NULL,
+    revert_hint TEXT,
+    actor TEXT,  -- the activity-log actor that declared it
+    recorded_at TIMESTAMP NOT NULL,  -- UTC, to the microsecond
+    FOREIGN KEY (claim_id) REFERENCES claims(id) ON DELETE CASCADE
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_custody_changes_claim"
+    " ON custody_changes(claim_id, id)",
+)
+#: The column v18 adds to sbcs (name, declaration).
+CUSTODY_ACK_COLUMN = (
+    "custody_ack_required",
+    "INTEGER NOT NULL DEFAULT 0 CHECK(custody_ack_required IN (0, 1))",
+)
+
 # SQL statements for schema creation
 SCHEMA_SQL = """
 -- Schema version tracking
@@ -111,7 +148,11 @@ CREATE TABLE IF NOT EXISTS sbcs (
     -- Per-SBC power-cycle off→on delay. Used as both the default when
     -- --delay is omitted and the floor when --delay is passed (the CLI
     -- raises smaller values to this with a warning).
-    power_cycle_delay_seconds REAL
+    power_cycle_delay_seconds REAL,
+    -- Custody (v18, #84 §7): refuse a claim after a "functional: no"
+    -- release unless the caller acknowledges it. Off by default.
+    custody_ack_required INTEGER NOT NULL DEFAULT 0
+        CHECK(custody_ack_required IN (0, 1))
 );
 
 -- Registered USB-serial adapters
@@ -369,7 +410,9 @@ CREATE INDEX IF NOT EXISTS idx_bindings_sbc ON bindings(sbc_id);
 CREATE INDEX IF NOT EXISTS idx_bindings_actuator_channel
     ON bindings(actuator_channel_id);
 """  # noqa: E501
-SCHEMA_SQL += "".join(f"{statement};\n" for statement in POWER_SAMPLES_DDL)
+SCHEMA_SQL += "".join(
+    f"{statement};\n" for statement in (*POWER_SAMPLES_DDL, *CUSTODY_CHANGES_DDL)
+)
 
 
 class Database:
@@ -889,6 +932,9 @@ class Database:
             for statement in POWER_SAMPLES_DDL:
                 conn.execute(statement)
 
+        if from_version < 18:
+            _migrate_v18_custody(conn)
+
         # OR IGNORE: tolerate a concurrent process that has already
         # bumped schema_version to the current value during a race.
         conn.execute(
@@ -1255,6 +1301,30 @@ def _migrate_v16_custody(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_audit_log_entity_name_time"
             " ON audit_log(entity_type, entity_name, logged_at)"
         )
+
+
+def _migrate_v18_custody(conn: sqlite3.Connection) -> None:
+    """v18 (#86): declared changes (custody_changes) and the per-board
+    acknowledgement setting (sbcs.custody_ack_required, 0 on every existing
+    board, so nothing an existing board does changes).
+
+    Tolerates a column or table already there (another process may have
+    just migrated). A database without an sbcs table gets no column; one
+    without a claims table gets the custody_changes table anyway (its
+    foreign key is only checked on writes).
+    """
+    has_sbcs = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sbcs'"
+    ).fetchone()
+    if has_sbcs:
+        name, decl = CUSTODY_ACK_COLUMN
+        try:
+            conn.execute(f"ALTER TABLE sbcs ADD COLUMN {name} {decl}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
+    for statement in CUSTODY_CHANGES_DDL:
+        conn.execute(statement)
 
 
 def _executescript_atomic(conn: sqlite3.Connection, sql: str) -> None:
