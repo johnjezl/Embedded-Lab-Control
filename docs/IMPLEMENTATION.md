@@ -994,7 +994,8 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     recorded state at release, declared changes, actions during and
     between holders, last fingerprint, "history incomplete before"),
     from `get_custody(..., board_history=True)`; full blocks gain
-    `actions_by_period`; badges on the dashboard and detail page from
+    `actions_by_period`; badges on the dashboard and detail page (plus a
+    quiet "Ack required" indicator on the dashboard) from
     one batched `custody_status` lookup (the last release statement, the
     custody warning's rule and Phase 2's acknowledgement condition)
   - ⏸️ #88 Deferred: post-release health check and serial capture
