@@ -1429,6 +1429,13 @@ def info_cmd(ctx: click.Context, name: str) -> None:
     click.echo(f"Description: {sbc.description or '-'}")
     click.echo(f"SSH User:    {sbc.ssh_user}")
     click.echo(f"Status:      {sbc.status.value}")
+    if sbc.custody_ack_required:
+        click.echo(
+            "Custody:     claims after a 'not functional' release need "
+            "--acknowledge-nonfunctional"
+        )
+    else:
+        click.echo("Custody:     no acknowledgement required to claim")
     click.echo()
 
     # Serial ports
@@ -1517,6 +1524,16 @@ def _edit_claim_check(ctx, kwargs, override, probe):
         f"of {DEFAULT_POWER_CYCLE_DELAY_SECONDS}s."
     ),
 )
+@click.option(
+    "--custody-ack-required/--no-custody-ack-required",
+    default=None,
+    help=(
+        "Require an acknowledgement to claim the board after its last "
+        "release said it is not functional ('labctl claim "
+        "--acknowledge-nonfunctional', MCP/REST acknowledge_nonfunctional), "
+        "or stop requiring it (the default for a new board)."
+    ),
+)
 @click.pass_context
 def edit_cmd(
     ctx: click.Context,
@@ -1527,6 +1544,7 @@ def edit_cmd(
     ssh_user: str | None,
     status: str | None,
     cycle_delay: float | None,
+    custody_ack_required: bool | None,
 ) -> None:
     """Edit an SBC's properties."""
     manager = _get_manager(ctx)
@@ -1539,12 +1557,20 @@ def edit_cmd(
     # Check if any changes requested
     if all(
         v is None
-        for v in [new_name, project, description, ssh_user, status, cycle_delay]
+        for v in [
+            new_name,
+            project,
+            description,
+            ssh_user,
+            status,
+            cycle_delay,
+            custody_ack_required,
+        ]
     ):
         click.echo(
             "No changes specified. "
             "Use --rename, --project, --description, --ssh-user, --status, "
-            "or --cycle-delay."
+            "--cycle-delay, or --custody-ack-required/--no-custody-ack-required."
         )
         return
 
@@ -1559,6 +1585,7 @@ def edit_cmd(
             ssh_user=ssh_user,
             status=status_enum,
             power_cycle_delay_seconds=cycle_delay,
+            custody_ack_required=custody_ack_required,
         )
     except ValueError as e:
         click.echo(f"Error: {e}. Nothing changed.", err=True)
@@ -6443,6 +6470,16 @@ def _refuse_own_claim(
         "cli:<user>). It grants no claim rights."
     ),
 )
+@click.option(
+    "--acknowledge-nonfunctional",
+    is_flag=True,
+    help=(
+        "Claim a board that requires an acknowledgement (labctl edit "
+        "--custody-ack-required) although its last release said it is not "
+        "functional. Recorded in the activity log; ignored where not "
+        "needed."
+    ),
+)
 @click.pass_context
 def claim_cmd(
     ctx: click.Context,
@@ -6451,15 +6488,23 @@ def claim_cmd(
     reason: str,
     agent_name: str | None,
     custody_id: str | None,
+    acknowledge_nonfunctional: bool,
 ) -> None:
     """Reserve an SBC for exclusive access.
 
     Then prints what labctl recorded about the board since your last
     claim on it ended (see 'labctl custody').
+
+    A board can require an acknowledgement (labctl edit
+    --custody-ack-required): after its last release said it is not
+    functional, the claim is refused (exit 1) with who released it, when,
+    what they said, and the custody notice, until you claim again with
+    --acknowledge-nonfunctional.
     """
     from labctl.core.models import (
         ClaimConflict,
         InvalidCustodyIdError,
+        NonfunctionalUnacknowledgedError,
         UnknownSBCError,
         validate_custody_id,
     )
@@ -6515,10 +6560,15 @@ def claim_cmd(
             grace_seconds=config.claims.grace_period_seconds,
             custody_id=custody_id,
             default_custody_id=_cli_custody_id(),
+            acknowledge_nonfunctional=acknowledge_nonfunctional,
         )
     except UnknownSBCError as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
+    except NonfunctionalUnacknowledgedError as exc:
+        _refuse_nonfunctional(
+            ctx, manager, config, exc, custody_id or _cli_custody_id()
+        )
     except ClaimConflict as exc:
         if actor.holds(exc.claim):
             _refuse_own_claim(
@@ -6538,7 +6588,41 @@ def claim_cmd(
         f"Claimed '{sbc_name}' as '{claim.agent_name}' until {expires} "
         f"({_format_remaining(int(claim.time_remaining.total_seconds()))} from now)"
     )
+    if claim.acknowledged_release is not None:
+        click.echo(
+            "Acknowledged: the board's last release said it is not functional "
+            "(recorded in the activity log)."
+        )
     _show_claim_custody(manager, config, sbc_name, claim.custody_id)
+
+
+def _refuse_nonfunctional(
+    ctx: click.Context,
+    manager: ResourceManager,
+    config: Config,
+    exc,
+    custody_id: str,
+) -> None:
+    """Exit 1: the board requires an acknowledgement after its last
+    release said it is not functional (#84 §7). Recorded as a claim
+    refusal (``nonfunctional_unacknowledged``). First the custody notice a
+    successful claim would have printed (for ``custody_id``, the claim's
+    identity: --custody-id, else cli:<user>; a failed lookup is a one-line
+    notice), then the error and the flag to pass."""
+    manager.record_claim_refusal(
+        exc.sbc_name,
+        "nonfunctional_unacknowledged",
+        attempted=_labctl_command(ctx),
+        released_claim=exc.release.claim_id,
+    )
+    _show_claim_custody(manager, config, exc.sbc_name, custody_id)
+    click.echo(f"Error: {exc.message_for('--acknowledge-nonfunctional')}.", err=True)
+    click.echo(
+        f"Hint: once you have read the above, run 'labctl claim {exc.sbc_name} "
+        "--acknowledge-nonfunctional ...' (with your other options).",
+        err=True,
+    )
+    sys.exit(1)
 
 
 # --- Custody (#84) ---
@@ -7158,7 +7242,9 @@ def export_cmd(ctx: click.Context, fmt: str, output: Path | None) -> None:
 
     Includes serial adapters, and each SBC's serial ports, network
     addresses, power plug and SDWire (nothing is written when there are no
-    SBCs). Actuators, bindings and the per-SBC cycle delay are not
+    SBCs), and custody_ack_required: true for a board that requires an
+    acknowledgement to claim it after a 'not functional' release (left
+    out when off). Actuators, bindings and the per-SBC cycle delay are not
     exported.
     """
     import json
@@ -7197,6 +7283,9 @@ def export_cmd(ctx: click.Context, fmt: str, output: Path | None) -> None:
             "ssh_user": sbc.ssh_user,
             "status": sbc.status.value,
         }
+        if sbc.custody_ack_required:
+            # Only when on, so an export of default boards is unchanged.
+            sbc_data["custody_ack_required"] = True
 
         # Add serial ports
         if sbc.serial_ports:
@@ -7315,6 +7404,9 @@ def import_cmd(
     Refuses, before changing anything, when it would update a board
     another user has claimed or give a board hardware (plug, SDWire,
     serial port) of one, unless --override-claim.
+
+    A board's custody_ack_required (true or false) is applied when the
+    file has it; without it, the setting is left as it is.
     """
     import json
 
@@ -7405,6 +7497,19 @@ def import_cmd(
             )
             click.echo(f"  Created: {name}")
             created += 1
+
+        # The acknowledgement setting (#84 §7): applied when the file says
+        # true or false; absent leaves it (off for a new board).
+        if "custody_ack_required" in sbc_data:
+            ack = sbc_data["custody_ack_required"]
+            if not isinstance(ack, bool):
+                click.echo(
+                    f"  Warning: {name}: custody_ack_required must be true or "
+                    f"false, not {ack!r}; left unchanged",
+                    err=True,
+                )
+            elif ack != sbc.custody_ack_required:
+                sbc = manager.update_sbc(sbc.id, custody_ack_required=ack)
 
         # Import serial ports
         for port_data in sbc_data.get("serial_ports", []):

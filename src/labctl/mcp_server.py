@@ -1521,12 +1521,18 @@ _CURRENT_TOOL: ContextVar[Optional[str]] = ContextVar("labctl_mcp_tool", default
 _RECORD_REFUSALS: ContextVar[bool] = ContextVar("labctl_mcp_record", default=True)
 
 
-def _record_refusal(manager, sbc_name: str, reason: str, claim=None) -> None:
+def _record_refusal(
+    manager, sbc_name: str, reason: str, claim=None, released_claim=None
+) -> None:
     """Record a claim refusal of this tool call (#60)."""
     if not _RECORD_REFUSALS.get():
         return
     manager.record_claim_refusal(
-        sbc_name, reason, claim=claim, attempted=_CURRENT_TOOL.get()
+        sbc_name,
+        reason,
+        claim=claim,
+        attempted=_CURRENT_TOOL.get(),
+        released_claim=released_claim,
     )
 
 
@@ -2355,6 +2361,7 @@ def update_sbc(
     description: Optional[str] = None,
     ssh_user: Optional[str] = None,
     status: Optional[str] = None,
+    custody_ack_required: Optional[bool] = None,
 ) -> str:
     """Update an SBC's properties.
 
@@ -2365,9 +2372,23 @@ def update_sbc(
         description: New description (optional)
         ssh_user: New SSH username (optional)
         status: New status: unknown, online, offline, booting, error (optional)
+        custody_ack_required: true: once the board's last release said
+            functional "no", claim_sbc refuses a claim without
+            acknowledge_nonfunctional=true; false: never (the default for
+            a new board). Omit to leave it (optional)
     """
     from labctl.core.models import Status
 
+    if custody_ack_required is not None and not isinstance(custody_ack_required, bool):
+        return json.dumps(
+            {
+                "error": "invalid_custody_ack_required",
+                "message": (
+                    "custody_ack_required must be true or false. Nothing "
+                    "was changed."
+                ),
+            }
+        )
     manager = _get_manager()
     sbc = manager.get_sbc_by_name(name)
     if not sbc:
@@ -2386,6 +2407,7 @@ def update_sbc(
             description=description,
             ssh_user=ssh_user,
             status=status_enum,
+            custody_ack_required=custody_ack_required,
         )
         return json.dumps({"updated": _sbc_to_dict(updated)}, indent=2)
     except Exception as e:
@@ -4676,6 +4698,7 @@ def claim_sbc(
     context: dict | None = None,
     hold: str = "fixed",
     custody_id: str | None = None,
+    acknowledge_nonfunctional: bool = False,
     ctx: Context | None = None,
 ) -> str:
     """Claim exclusive access to an SBC, for a duration or for this session.
@@ -4695,6 +4718,15 @@ def claim_sbc(
     changes over SSH to the board's OS, direct ser2net connections, or at
     the bench: "no activity" means none on record, so compare the last
     fingerprint with the board before relying on what you remember.
+
+    A board can require an acknowledgement (update_sbc
+    custody_ack_required): after its last release said functional "no",
+    a claim without acknowledge_nonfunctional=true is refused with
+    error "nonfunctional_unacknowledged", last_release (who released it,
+    when, what it said) and the custody block, and nothing is claimed.
+    Read them, then claim again with acknowledge_nonfunctional=true; the
+    acknowledgement is recorded in the activity log and the result says
+    acknowledged_nonfunctional: true.
 
     Args:
         sbc_name: Name of the SBC to claim
@@ -4732,17 +4764,32 @@ def claim_sbc(
             you. A later get_custody on this board without a custody_id
             reports for the identity this claim_sbc reported for (a refused
             claim, or a claim on another board, changes nothing).
+        acknowledge_nonfunctional: true: you have read why the board was
+            last released as not functional and claim it anyway (needed
+            only where the board requires it; otherwise ignored). Default
+            false.
     """
     from labctl.core.models import (
         ClaimConflict,
         ClaimError,
         ClaimNotFoundError,
         InvalidCustodyIdError,
+        NonfunctionalUnacknowledgedError,
         NotClaimantError,
         UnknownSBCError,
         validate_custody_id,
     )
 
+    if not isinstance(acknowledge_nonfunctional, bool):
+        return json.dumps(
+            {
+                "error": "invalid_acknowledge_nonfunctional",
+                "message": (
+                    "acknowledge_nonfunctional must be true or false. "
+                    "Nothing was claimed."
+                ),
+            }
+        )
     # Checked first: an invalid custody_id claims (and remembers) nothing.
     try:
         custody_id = validate_custody_id(custody_id)
@@ -4831,7 +4878,35 @@ def claim_sbc(
         # A bare claim_sbc uses the custody_id you last used on this board
         # (as a bare get_custody does), else this session's default.
         default_custody_id=_given_custody_id(ctx, sbc_name) or _default_custody_id(ctx),
+        acknowledge_nonfunctional=acknowledge_nonfunctional,
     )
+
+    def nonfunctional_refusal(exc: NonfunctionalUnacknowledgedError) -> str:
+        """``nonfunctional_unacknowledged`` (#84 §7): the board requires
+        an acknowledgement after its last release said functional "no".
+        Recorded as a claim refusal. The custody block is the one a
+        successful claim would have reported (its identity: the given
+        custody_id, else the one kept for the board, else the default);
+        nothing is remembered, as the caller neither claimed nor found the
+        board held. A failed custody lookup leaves the refusal standing."""
+        _record_refusal(
+            manager,
+            sbc_name,
+            "nonfunctional_unacknowledged",
+            released_claim=exc.release.claim_id,
+        )
+        identity, _ = _custody_identity_and_note(
+            sbc_name, ctx, custody_id=custody_id, claim=None
+        )
+        return json.dumps(
+            {
+                "error": "nonfunctional_unacknowledged",
+                "message": exc.message_for("acknowledge_nonfunctional=true"),
+                "sbc_name": sbc_name,
+                "last_release": exc.release.to_dict(),
+                "custody": _custody_block(sbc_name, identity),
+            }
+        )
 
     def claimed(status: str, claim, **extra) -> str:
         """The success result: the claim, the caller's custody block, and
@@ -4848,6 +4923,9 @@ def claim_sbc(
         it is missing."""
         payload = {"status": status, "sbc_name": sbc_name, "claim": claim.to_dict()}
         payload.update(extra)
+        if claim.acknowledged_release is not None:
+            # Only when the acknowledgement was needed (#84 §7).
+            payload["acknowledged_nonfunctional"] = True
         identity, not_applied = _custody_identity_and_note(
             sbc_name, ctx, custody_id=custody_id, claim=claim
         )
@@ -4901,6 +4979,8 @@ def claim_sbc(
         return json.dumps(
             {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
         )
+    except NonfunctionalUnacknowledgedError as exc:
+        return nonfunctional_refusal(exc)
     except ClaimConflict as exc:
         if not _caller_actor().holds(exc.claim):
             return _claimed_error(sbc_name, exc.claim)
@@ -4921,6 +5001,8 @@ def claim_sbc(
                 claim, shared_err = grant()
             except ClaimConflict as again:
                 return _claimed_error(sbc_name, again.claim)
+            except NonfunctionalUnacknowledgedError as refused:
+                return nonfunctional_refusal(refused)
             except ClaimError as claim_exc:
                 return json.dumps({"error": "claim_failed", "message": str(claim_exc)})
             if shared_err:

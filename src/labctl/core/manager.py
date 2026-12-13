@@ -48,7 +48,10 @@ from labctl.core.models import (
     ClaimRequiredError,
     DesiredState,
     DriverName,
+    Functional,
     NetworkAddress,
+    NonfunctionalRelease,
+    NonfunctionalUnacknowledgedError,
     NotClaimantError,
     NotOperatorError,
     PlugType,
@@ -399,13 +402,29 @@ class ResourceManager:
         ssh_user: Optional[str] = None,
         status: Optional[Status] = None,
         power_cycle_delay_seconds: Optional[float] = None,
+        custody_ack_required: Optional[bool] = None,
     ) -> Optional[SBC]:
         """Update SBC fields.
 
         ``power_cycle_delay_seconds`` accepts 0 to ``MAX_CYCLE_DELAY_SECONDS``
         to set (ValueError otherwise, before anything is written), or a
         negative value as the sentinel for "clear back to default".
+
+        ``custody_ack_required`` (#84 §7): True makes a claim after the
+        board's last release statement said ``functional: no`` need an
+        acknowledgement (:meth:`claim_sbc`); False turns that off. It must
+        be a bool (ValueError otherwise, before anything is written: a
+        truthy string or 1 is refused, not read as on). None leaves it.
+        Like every field, it is written and audited whether or not it
+        differs from the stored value.
         """
+        if custody_ack_required is not None and not isinstance(
+            custody_ack_required, bool
+        ):
+            raise ValueError(
+                "custody_ack_required must be true or false, not "
+                f"{custody_ack_required!r}"
+            )
         sbc = self.get_sbc(sbc_id)
         if not sbc:
             return None
@@ -461,6 +480,13 @@ class ResourceManager:
                 value = float(power_cycle_delay_seconds)
                 params.append(value)
                 changes.append(f"cycle_delay={value}s")
+
+        if custody_ack_required is not None:
+            updates.append("custody_ack_required = ?")
+            params.append(1 if custody_ack_required else 0)
+            changes.append(
+                f"custody_ack_required={'true' if custody_ack_required else 'false'}"
+            )
 
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
@@ -2122,6 +2148,7 @@ class ResourceManager:
         custody_id: Optional[str] = None,
         *,
         default_custody_id: Optional[str] = None,
+        acknowledge_nonfunctional: bool = False,
     ) -> Claim:
         """Acquire an exclusive claim on an SBC.
 
@@ -2156,7 +2183,55 @@ class ResourceManager:
         by this SBC's bindings is currently held by an in-flight verb.
         Snapshot check only; ownership across the claim's lifetime is
         enforced by the DB-backed claim row.
+
+        Acknowledgement (#84 §7, Phase 2). On a board with
+        ``custody_ack_required`` on, whose last release statement
+        (:meth:`_last_statement`) said ``functional: no``, the claim needs
+        ``acknowledge_nonfunctional=True``; without it,
+        :class:`NonfunctionalUnacknowledgedError` carries that release and
+        nothing is claimed. The setting and the statement are read inside
+        the claim's write transaction, after the conflict check and before
+        the INSERT, so a release or a settings edit (both need the write
+        lock) can't land between the check and the claim. A refusal rolls
+        the transaction back, this call's sweep of expired claims
+        included: nothing it swept is released or recorded (the next sweep
+        does it). The caller records the refusal (record_claim_refusal,
+        ``nonfunctional_unacknowledged``): only it knows what was
+        attempted.
+
+        - It applies wherever a claim row would be inserted, so to a
+          holder replacing its own expired claim too, and to the holder
+          that released ``no`` itself. A caller that finds its own active
+          claim gets ClaimConflict as before, never this.
+        - A claim that ended without a statement (expired, session lost,
+          force-released) neither sets nor clears the condition; a later
+          statement other than ``no`` (a plain release stores ``unknown``)
+          clears it.
+        - Acknowledged when needed: the ``claim`` activity row's details
+          carry ``acknowledged_nonfunctional`` and ``released_claim``, and
+          the returned Claim's ``acknowledged_release`` is that claim's id.
+          Passed when not needed (the setting off, or no ``no`` statement):
+          ignored, nothing recorded, so with the setting off a claim is
+          exactly what it was before Phase 2.
+        - If reading the setting or the statement fails, the claim fails
+          with that database error like any failure inside the INSERT's
+          transaction: fail closed, no claim, and no claim refusal.
+
+        Raises:
+            TypeError: ``acknowledge_nonfunctional`` is not a bool
+                (checked first; nothing is claimed).
+            InvalidCustodyIdError: ``custody_id`` is refused (see above).
+            UnknownSBCError: No such board.
+            ClaimConflict: The board is claimed (the caller's own claim
+                included); checked before the acknowledgement.
+            NonfunctionalUnacknowledgedError: The acknowledgement is
+                needed and was not given.
         """
+        if not isinstance(acknowledge_nonfunctional, bool):
+            raise TypeError(
+                "acknowledge_nonfunctional must be a bool, not "
+                f"{type(acknowledge_nonfunctional).__name__}"
+            )
         custody_id = validate_custody_id(custody_id)
         if custody_id is None and default_custody_id is not None:
             custody_id = normalize_custody_key(default_custody_id) or None
@@ -2199,6 +2274,12 @@ class ResourceManager:
             existing = cursor.fetchone()
             if existing is not None:
                 raise ClaimConflict(Claim.from_row(existing))
+
+            # #84 §7: under the same write lock as the INSERT below. Raising
+            # rolls back the whole transaction, the sweeps above included.
+            to_acknowledge = self._release_to_acknowledge(conn, sbc_id)
+            if to_acknowledge is not None and not acknowledge_nonfunctional:
+                raise NonfunctionalUnacknowledgedError(sbc_name, to_acknowledge)
 
             now = timeutil.now()
             expires_at = now + timedelta(seconds=duration_seconds)
@@ -2245,14 +2326,96 @@ class ResourceManager:
         held_for = (
             "for its session" if claim.session_held else f"for {duration_seconds}s"
         )
-        self._audit_log(
-            "claim",
-            "sbc",
-            sbc_id,
-            sbc_name,
-            f"Claimed by {agent_name} ({session_kind}) {held_for}: {reason}",
+        message = f"Claimed by {agent_name} ({session_kind}) {held_for}: {reason}"
+        if to_acknowledge is None:
+            self._audit_log("claim", "sbc", sbc_id, sbc_name, message)
+            return claim
+        claim.acknowledged_release = to_acknowledge.claim_id
+        audit.emit(
+            self.db,
+            action="claim",
+            entity_type="sbc",
+            entity_id=sbc_id,
+            entity_name=sbc_name,
+            details={
+                "message": (
+                    f"{message}; acknowledged the last release as not "
+                    f"functional ({to_acknowledge.text()})"
+                ),
+                "acknowledged_nonfunctional": True,
+                "released_claim": to_acknowledge.claim_id,
+            },
         )
         return claim
+
+    @staticmethod
+    def _last_statement(conn, sbc_id: int) -> Optional[sqlite3.Row]:
+        """The board's last release statement (#84 §2, §7): its most
+        recent claim that ended with one (``release_reason`` ``released``,
+        highest claim id), or None. The claim Phase 1's
+        ``last_fingerprint`` comes from (_board_claims), so a claim that
+        expired, lost its session or was force-released is skipped: it
+        says nothing about the board.
+
+        One query, on idx_claims_sbc_latest, through ``conn`` so the claim
+        gate reads it inside its write transaction. The acknowledgement
+        gate (:meth:`_release_to_acknowledge`) and the web detail page
+        (:meth:`last_nonfunctional_release`) both use it."""
+        return conn.execute(
+            "SELECT id, agent_name, custody_id, released_at,"
+            " release_functional, release_functional_state"
+            " FROM claims WHERE sbc_id = ? AND release_reason = ?"
+            " ORDER BY id DESC LIMIT 1",
+            (sbc_id, ReleaseReason.RELEASED.value),
+        ).fetchone()
+
+    @staticmethod
+    def _nonfunctional(row: Optional[sqlite3.Row]) -> Optional[NonfunctionalRelease]:
+        """``row`` (from _last_statement) when it said ``functional: no``.
+        A row released before v16 has no ``functional``: unknown."""
+        if row is None or row["release_functional"] != Functional.NO.value:
+            return None
+        return NonfunctionalRelease(
+            claim_id=row["id"],
+            agent_name=row["agent_name"],
+            custody_id=row["custody_id"],
+            released_at=timeutil.from_db(row["released_at"]),
+            functional_state=row["release_functional_state"],
+        )
+
+    def _release_to_acknowledge(
+        self, conn, sbc_id: int
+    ) -> Optional[NonfunctionalRelease]:
+        """The release a claim on the board must acknowledge (#84 §7):
+        the last release statement, when the board's
+        ``custody_ack_required`` is on and that statement said
+        ``functional: no``; else None. With the setting off the statement
+        isn't read at all. Errors propagate (claim_sbc fails closed)."""
+        row = conn.execute(
+            "SELECT custody_ack_required FROM sbcs WHERE id = ?", (sbc_id,)
+        ).fetchone()
+        if row is None or not row["custody_ack_required"]:
+            return None
+        return self._nonfunctional(self._last_statement(conn, sbc_id))
+
+    def last_nonfunctional_release(
+        self, sbc_name: str
+    ) -> Optional[NonfunctionalRelease]:
+        """The board's last release statement when it said ``functional:
+        no`` (whatever ``custody_ack_required`` says), else None: what the
+        web detail page shows (#84 §7). The same statement the claim gate
+        reads (:meth:`_last_statement`).
+
+        Raises:
+            UnknownSBCError: No such board.
+        """
+        with self.db.snapshot() as conn:
+            row = conn.execute(
+                "SELECT id FROM sbcs WHERE name = ?", (sbc_name,)
+            ).fetchone()
+            if row is None:
+                raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
+            return self._nonfunctional(self._last_statement(conn, row["id"]))
 
     @staticmethod
     def _default_custody_id(
@@ -2776,16 +2939,24 @@ class ResourceManager:
         *,
         claim: Optional[Claim] = None,
         attempted: Optional[str] = None,
+        released_claim: Optional[int] = None,
     ) -> None:
         """Record that a call on ``sbc_name`` was refused over a claim
         (#60): ``claim_refused``, result ``forbidden``. ``reason`` is
         ``claimed`` (someone else's ``claim``, possibly on a board sharing
         its hardware), ``claim_required``, ``not_operator`` (an agent's
-        force-release) or ``not_claimant`` (releasing or renewing someone
-        else's claim);
+        force-release), ``not_claimant`` (releasing or renewing someone
+        else's claim) or ``nonfunctional_unacknowledged`` (a claim on a
+        board requiring an acknowledgement after its last release said
+        ``functional: no``, #84 §7; ``released_claim`` is that release's
+        claim id);
         ``attempted`` names the tool, command or route. The front ends call
         this where they refuse, never for checks that only look."""
-        details: dict = {"reason": reason, "attempted": attempted}
+        details: dict = {
+            "reason": reason,
+            "attempted": attempted,
+            "released_claim": released_claim,
+        }
         if claim is not None:
             details.update(holder=claim.agent_name, claim=claim.id)
             if claim.sbc_name and claim.sbc_name != sbc_name:
