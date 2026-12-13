@@ -3682,6 +3682,7 @@ class ResourceManager:
         after_id: Optional[int],
         now: datetime,
         holders_of: Optional[tuple[frozenset[str], frozenset[str]]] = None,
+        newest: int = CUSTODY_COMPACT_MAX_HOLDERS,
     ) -> tuple[list[Claim], set[tuple[int, str]]]:
         """The claims on a board that custody for ``custody`` can use,
         oldest first (select_claims picks from them).
@@ -3693,9 +3694,10 @@ class ResourceManager:
         block, and a busy board has tens of thousands.
 
         With ``holders_of`` (session ids, owners) only those holders'
-        claims among them, plus the baseline claim and the newest
-        CUSTODY_COMPACT_MAX_HOLDERS holders: enough for the compact block,
-        whose holder count comes from SQL, when ``holders_of`` are the
+        claims among them, plus the baseline claim and the ``newest``
+        holders (CUSTODY_COMPACT_MAX_HOLDERS; get_custody's ``max_holders``
+        in full mode): enough for a block listing that many, whose holder
+        count comes from SQL, when ``holders_of`` are the
         keys of every counted row's actor (no other claim can attribute a
         row: unattributed).
 
@@ -3745,7 +3747,7 @@ class ResourceManager:
             parts.append(
                 (
                     f"{select} AND {where} ORDER BY c.id DESC LIMIT ?",
-                    (sbc_id, *params, CUSTODY_COMPACT_MAX_HOLDERS),
+                    (sbc_id, *params, newest),
                 )
             )
         found: dict[int, sqlite3.Row] = {}
@@ -3948,6 +3950,7 @@ class ResourceManager:
         *,
         retention_days: int = ACTIVITY_RETENTION_DAYS,
         board_history: bool = False,
+        max_holders: Optional[int] = None,
     ) -> dict:
         """What labctl recorded about ``sbc_name`` since ``custody_id``'s
         last claim on it ended (#84 §3, §5).
@@ -4042,6 +4045,17 @@ class ResourceManager:
                 a holder, no action is dropped as own work, and the
                 warning names the last holder. ``custody_id`` must be
                 None.
+            max_holders: Full mode only: list at most this many holders,
+                the newest (the web timeline's bound, #87). Only they and
+                their declared changes are built, from the claims that can
+                attribute a counted row plus the newest ``max_holders``
+                (as the compact block is built), so the cost doesn't grow
+                with the holders in the window. When some are left out the
+                block also has ``holders_omitted`` (how many, from SQL) and
+                ``actions_before_listed`` (the actions placed before the
+                oldest listed holder, shaped as ``actions_since``, instead
+                of their periods). ``actions_since`` stays complete. None:
+                every holder (the CLI, REST and MCP).
 
         Returns:
             The block.
@@ -4063,7 +4077,16 @@ class ResourceManager:
                 blank (without ``board_history``).
             ValueError: ``since`` is not a timestamp.
             TypeError: both ``custody_id`` and ``board_history`` given.
+            ValueError: ``max_holders`` is not a positive int, or is given
+                without ``full``.
         """
+        if max_holders is not None and (
+            not full
+            or isinstance(max_holders, bool)
+            or not isinstance(max_holders, int)
+            or max_holders < 1
+        ):
+            raise ValueError("max_holders: a positive int, with full only")
         if board_history:
             if custody_id is not None:
                 raise TypeError("get_custody: board_history takes no custody_id")
@@ -4088,7 +4111,8 @@ class ResourceManager:
             )
             board_map = self._custody_board_map(sbc)
             rows = counted_rows(self._custody_activity(start, board_map), board_map)
-            holders_of = None if full else _row_holder_keys(rows)
+            bounded = not full or max_holders is not None
+            holders_of = _row_holder_keys(rows) if bounded else None
             if holders_of is not None and sum(map(len, holders_of)) > _MAX_NAMED_KEYS:
                 holders_of = None  # too many actors to name: build them all
             claims, to_the_second = self._board_claims(
@@ -4098,6 +4122,7 @@ class ResourceManager:
                 after_id=after_id,
                 now=now,
                 holders_of=holders_of,
+                newest=max_holders or CUSTODY_COMPACT_MAX_HOLDERS,
             )
             selection = select_claims(
                 claims,
@@ -4108,7 +4133,7 @@ class ResourceManager:
                 retention_days=retention_days,
             )
             if holders_of is not None:
-                # Compact: only the newest holders were built; count them all.
+                # Only the newest holders were built; count them all.
                 selection = replace(
                     selection,
                     holders_total=self._custody_holder_count(
@@ -4117,13 +4142,12 @@ class ResourceManager:
                 )
             # Declared changes (#86), in the same snapshot: of every holder
             # in full, of the holders a compact block can list otherwise.
-            listed = (
-                selection.holders
-                if full
-                else selection.holders[:CUSTODY_COMPACT_MAX_HOLDERS]
-            )
+            limit = (max_holders if full else CUSTODY_COMPACT_MAX_HOLDERS) or None
+            listed = selection.holders[:limit]
             changes = self._custody_changes([c.id for c in listed])
-        return custody_block(selection, rows, full=full, changes=changes)
+        return custody_block(
+            selection, rows, full=full, changes=changes, max_holders=max_holders
+        )
 
     # --- Actuator Operations ---
 

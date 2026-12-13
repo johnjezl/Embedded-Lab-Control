@@ -172,7 +172,21 @@ def _period_view(period: dict) -> dict:
     }
 
 
-def custody_timeline(block: dict, nonfunctional=None) -> dict:
+def _warned_holder(holders: list, kind, flagged) -> "int | None":
+    """The index of the holder the custody warning is about (the board's
+    most recent ended claim), when it is in the timeline: the flagged
+    holder for ``not_functional``; for ``no_statement`` the newest holder
+    that has ended, if it ended without a statement."""
+    if kind == "not_functional":
+        return flagged
+    if kind == "no_statement":
+        for i, holder in enumerate(holders):
+            if holder.get("ended") != "active":
+                return i if holder.get("statement") is None else None
+    return None
+
+
+def custody_timeline(block: dict, nonfunctional=None, kind=None) -> dict:
     """The custody timeline's layout, from a full custody block with no
     caller identity (ResourceManager.get_custody(..., board_history=True)).
     It only arranges the block: every holder, change and count shown is
@@ -191,7 +205,9 @@ def custody_timeline(block: dict, nonfunctional=None) -> dict:
     ``shown`` and ``earlier`` are the items split before the holder past
     CUSTODY_SHOWN_HOLDERS (``earlier_holders``: how many holders are in
     ``earlier``). ``flagged``: the index of the not-functional release's
-    holder (``flagged_shown``: it is in ``shown``). ``released``: a holder
+    holder (``flagged_rendered``: it is laid out). ``warned``: the index
+    of the holder the warning (of ``kind``, the badge's) is about
+    (``warned_rendered``: it is laid out). ``released``: a holder
     in the window released the board with a statement. ``empty``: nothing
     on record.
     """
@@ -222,6 +238,7 @@ def custody_timeline(block: dict, nonfunctional=None) -> dict:
                 continue
         unplaced.append(period)  # not expected: shown last rather than lost
     flagged = _flagged_holder(holders, nonfunctional)
+    warned = _warned_holder(holders, kind, flagged)
 
     def gap(period: dict) -> dict:
         return {"kind": "gap", **_period_view(period)}
@@ -246,6 +263,7 @@ def custody_timeline(block: dict, nonfunctional=None) -> dict:
                 ),
                 "during": _period_view(period) if period else None,
                 "flagged": i == flagged,
+                "warned": i == warned,
             }
         )
         rendered_periods += period is not None
@@ -255,16 +273,38 @@ def custody_timeline(block: dict, nonfunctional=None) -> dict:
     if len(laid_out) == len(holders):
         items.extend(gap(p) for p in unplaced)
         rendered_periods += len(unplaced)
+    before = block.get("actions_before_listed")
+    if before and laid_out:
+        # The core listed only the newest holders: the actions before the
+        # oldest of them, as one period.
+        items.append(
+            {
+                "kind": "gap",
+                "before_listed": True,
+                **_period_view(
+                    {
+                        "from": block.get("baseline"),
+                        "to": laid_out[-1].get("acquired_at"),
+                        "during": False,
+                        "actions": before,
+                    }
+                ),
+            }
+        )
     if split is None:
         split = len(items)
     return {
         "shown": items[:split],
         "earlier": items[split:],
         "earlier_holders": max(0, len(laid_out) - CUSTODY_SHOWN_HOLDERS),
-        "omitted_holders": len(holders) - len(laid_out),
+        "omitted_holders": len(holders)
+        - len(laid_out)
+        + (block.get("holders_omitted") or 0),
         "omitted_periods": len(periods) - rendered_periods,
         "flagged": flagged,
-        "flagged_shown": flagged is not None and flagged < CUSTODY_SHOWN_HOLDERS,
+        "flagged_rendered": flagged is not None and flagged < CUSTODY_MAX_HOLDERS,
+        "warned": warned,
+        "warned_rendered": warned is not None and warned < CUSTODY_MAX_HOLDERS,
         "released": any(h.get("ended") == "released" for h in holders),
         "empty": not (
             holders or periods or block.get("last_fingerprint") or block.get("warning")
@@ -304,6 +344,7 @@ def _custody_section(sbc) -> dict:
                     full=True,
                     retention_days=retention_days,
                     board_history=True,
+                    max_holders=CUSTODY_MAX_HOLDERS,
                 )
             except Exception:  # noqa: BLE001 - the page still shows the rest
                 current_app.logger.exception("Custody of '%s' unavailable", sbc.name)
@@ -334,7 +375,11 @@ def _custody_section(sbc) -> dict:
         return found
     horizon = custody_rules.custody_horizon(timeutil.now(), retention_days)
     found["horizon"] = timeutil.iso(horizon)
-    found["timeline"] = custody_timeline(block, found["nonfunctional"])
+    found["timeline"] = custody_timeline(
+        block,
+        found["nonfunctional"],
+        found["badge"].kind if found["badge"] is not None else None,
+    )
     return found
 
 

@@ -10,6 +10,7 @@ custody timeline.
 
 from collections import Counter
 from datetime import timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -571,3 +572,85 @@ class TestActionsByPeriodFuzz:
             for period in periods:
                 if period["during"]:
                     assert (period["from"], period["to"]) in windows
+
+
+class TestMaxHolders:
+    """get_custody(max_holders=N): the newest N holders only, built
+    without the rest."""
+
+    def _busy(self, m, clock, n=12):
+        for i in range(n):
+            s = f"mcp-stdio:{i}-1"
+            _claim(m, session=s, custody=f"h{i}", agent=f"h{i}")
+            m.record_change("pi-1", s, "software", f"change {i}")
+            clock.advance(5)
+            _act(m, "pi-1", "cli:eve", "power_on")  # during h{i}
+            _release(m, session=s)
+            clock.advance(5)
+            if i % 3 == 0:
+                _act(m, "pi-1", f"cli:u{i}", "power_off")  # between
+            clock.advance(5)
+
+    def _full(self, m, **kw):
+        return m.get_custody("pi-1", None, full=True, board_history=True, **kw)
+
+    def test_not_more_holders_than_the_bound_is_the_same_block(self, manager, clock):
+        self._busy(manager, clock, n=6)
+        assert self._full(manager, max_holders=6) == self._full(manager)
+        assert self._full(manager, max_holders=50) == self._full(manager)
+
+    def test_more_holders(self, manager, clock):
+        self._busy(manager, clock, n=12)
+        full = self._full(manager)
+        bounded = self._full(manager, max_holders=4)
+        assert bounded["holders_since"] == full["holders_since"][:4]
+        assert bounded["holders_omitted"] == 8
+        assert bounded["actions_since"] == full["actions_since"]
+        oldest = bounded["holders_since"][-1]["acquired_at"]
+        assert bounded["actions_by_period"] == [
+            p
+            for p in full["actions_by_period"]
+            if p["from"] is not None and p["from"] >= oldest
+        ]
+        got = _period_totals(bounded) + _totals(bounded["actions_before_listed"])
+        assert got == _totals(full["actions_since"])
+        assert list(bounded)[:3] == [
+            "activity_since_your_release",
+            "baseline",
+            "history_complete",
+        ]
+        assert list(bounded)[3:] == [
+            "holders_since",
+            "holders_omitted",
+            "actions_since",
+            "actions_by_period",
+            "actions_before_listed",
+            "last_fingerprint",
+        ]
+        for key in ("warning", "last_fingerprint", "history_complete"):
+            assert bounded.get(key) == full.get(key)
+
+    def test_only_the_listed_holders_are_built(self, manager, clock):
+        self._busy(manager, clock, n=12)
+        with patch.object(
+            ResourceManager, "_custody_changes", wraps=manager._custody_changes
+        ) as spy:
+            self._full(manager, max_holders=3)
+        [call] = spy.call_args_list
+        assert len(call.args[0]) == 3
+
+    def test_with_an_identity(self, manager, clock):
+        self._busy(manager, clock, n=8)
+        full = manager.get_custody("pi-1", "stranger", full=True)
+        bounded = manager.get_custody("pi-1", "stranger", full=True, max_holders=2)
+        assert bounded["holders_since"] == full["holders_since"][:2]
+        assert bounded["actions_since"] == full["actions_since"]
+
+    @pytest.mark.parametrize("bad", [0, -1, True, 2.0, "3"])
+    def test_invalid(self, manager, bad):
+        with pytest.raises(ValueError):
+            self._full(manager, max_holders=bad)
+
+    def test_full_only(self, manager):
+        with pytest.raises(ValueError):
+            manager.get_custody("pi-1", "me", max_holders=3)

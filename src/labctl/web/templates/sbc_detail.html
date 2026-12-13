@@ -10,10 +10,10 @@
 {% block content %}
 <div class="page-header">
     <a href="{{ url_for('views.index') }}" class="back-link">&larr; Back to Dashboard</a>
-    <h1 class="board-name" title="{{ sbc.name }}">{{ sbc.name }}</h1>
+    <h1>{{ sbc.name }}</h1>
     <div class="badge-row">
         <span class="status-badge status-{{ sbc.status.value }}">{{ sbc.status.value }}</span>
-        {{ custody_ui.badges(custody_status, '#custody', quiet=true) }}
+        {{ custody_ui.badges(custody_status, '#custody-warned') }}
     </div>
 </div>
 
@@ -60,6 +60,16 @@
         <input type="hidden" name="reason" value="force-released via web dashboard">
         <button type="submit" class="btn btn-sm btn-danger" onclick="return confirm('Force-release this claim?')">Force Release</button>
     </form>
+</div>
+{% endif %}
+
+{% set tl = custody.timeline %}
+{% if nonfunctional %}
+<div class="alert alert-error custody-alert" id="last-release-nonfunctional">
+    <strong>Last released not functional</strong> by {{ nonfunctional.agent_name }}
+    at {{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'an unknown time' }}{% if not (tl and tl.flagged_rendered) %}: <span class="custody-text">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>{% endif %}.
+    Claiming: {% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}.
+    {% if tl and tl.flagged_rendered %}<a href="#custody-holder-{{ tl.flagged + 1 }}">See it in custody</a>{% else %}<a href="#custody">Custody</a>{% endif %}
 </div>
 {% endif %}
 
@@ -320,39 +330,16 @@
 <!-- Custody (#84, #87): the board's history over the window labctl keeps -->
 <div class="detail-card custody-card" id="custody"{% if custody.horizon %} data-window-start="{{ custody.horizon }}"{% endif %}>
     <h3>Custody</h3>
-    {% set tl = custody.timeline %}
-    {% if nonfunctional %}
-    <div class="alert alert-error custody-alert" id="last-release-nonfunctional">
-        <strong>Last released not functional</strong>
-        {% if tl and tl.flagged_shown %}
-        by <a href="#custody-holder-{{ tl.flagged + 1 }}">{{ nonfunctional.agent_name }}</a>
-        at {{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'an unknown time' }} (highlighted below).
-        {% else %}
-        <div class="custody-value">
-            <span class="label">Released by:</span>
-            <span class="custody-text">{{ nonfunctional.agent_name }}{% if nonfunctional.custody_id %} <code class="custody-id" title="{{ nonfunctional.custody_id }}">{{ nonfunctional.custody_id | custody_short_id }}</code>{% endif %}</span>
-        </div>
-        <div class="custody-value">
-            <span class="label">Released at:</span>
-            <span>{{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'unknown' }}</span>
-        </div>
-        <div class="custody-value">
-            <span class="label">State:</span>
-            <span class="custody-text">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>
-        </div>
-        {% endif %}
-        <div class="custody-value">
-            <span class="label">Claiming:</span>
-            <span>{% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}</span>
-        </div>
-    </div>
-    {% endif %}
     {% if custody.error %}
     <p class="text-muted">Custody unavailable (see the server log).</p>
     {% else %}
     {% set block = custody.block %}
-    {% if block.warning and not (nonfunctional and custody_status and custody_status.kind == 'not_functional') %}
-    <div class="alert alert-warning custody-alert" data-custody-warning>Warning: {{ block.warning }}</div>
+    {% set covered = nonfunctional and custody_status and custody_status.kind == 'not_functional' %}
+    {% set anchor_here = custody_status and custody_status.kind and not tl.warned_rendered %}
+    {% if block.warning and not covered %}
+    <div class="alert alert-warning custody-alert" data-custody-warning{% if anchor_here %} id="custody-warned"{% endif %}>Warning: {{ block.warning }}</div>
+    {% elif anchor_here %}
+    <span class="custody-anchor" id="custody-warned"></span>
     {% endif %}
     {% if not custody.claims_enabled %}
     <p class="text-muted custody-notice">Claims are disabled: actions only.{% if block.holders_since %} Holders recorded before are still shown.{% endif %}</p>
