@@ -620,19 +620,35 @@ class InvalidChangeError(ValueError):
         self.field = field
 
 
+#: How much of a refused value an error message quotes (characters of its
+#: repr): a megabyte of category must not come back as a megabyte error.
+_ECHO_MAX_CHARS = 64
+
+
+def _echo(value: Any) -> str:
+    """``repr(value)``, cut to _ECHO_MAX_CHARS with a "…"."""
+    text = repr(value)
+    if len(text) > _ECHO_MAX_CHARS:
+        text = text[: _ECHO_MAX_CHARS - 1] + "…"
+    return text
+
+
 class InvalidCategoryError(InvalidChangeError):
-    """A declared change's category is not one of ChangeCategory's values.
-    ``valid_categories`` lists them, for the caller to pick from."""
+    """A declared change's category is missing or not one of
+    ChangeCategory's values. ``valid_categories`` lists them, for the
+    caller to pick from. The message quotes a bad value cut short
+    (:func:`_echo`)."""
 
     code = "invalid_category"
 
     def __init__(self, value: Any) -> None:
         self.valid_categories = [c.value for c in ChangeCategory]
-        super().__init__(
-            "category",
-            f"category must be one of {', '.join(self.valid_categories)}; "
-            f"got {value!r}",
-        )
+        valid = ", ".join(self.valid_categories)
+        if value is None:
+            message = f"category is required: one of {valid}"
+        else:
+            message = f"category must be one of {valid}; got {_echo(value)}"
+        super().__init__("category", message)
 
 
 class TooManyChangesError(ClaimError):
@@ -656,7 +672,7 @@ def _change_text(name: str, value: Any, limit: int, *, required: bool) -> Option
         return None
     if not isinstance(value, str):
         if value is None:
-            raise InvalidChangeError(name, f"{name} is required")
+            raise InvalidChangeError(name, f"{name} is required: say what you changed")
         raise InvalidChangeError(
             name, f"{name} must be a string, not {type(value).__name__}"
         )

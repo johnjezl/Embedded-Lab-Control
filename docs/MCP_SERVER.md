@@ -665,6 +665,7 @@ it has none. The result names the board it came from.
 |------|------------|-------------|
 | `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)) |
 | `release_sbc` | `sbc_name`, `summary`, `functional_state`, `functional` (`yes`/`no`/`unknown`), `fingerprint` (all optional) | Release your claim (this session, or your user over authenticated HTTP), with a release statement for the next holder ([below](#custody)). The result adds `statement` and `observed` |
+| `record_change` | `sbc_name`, `category` (`software`, `boot`, `storage`, `firmware`, `config`, `hardware`, `other`), `description` (at most 1024 bytes as UTF-8), `revert_hint` (optional, at most 1024 bytes) | Declare a change you made to a board you hold, for its later holders ([below](#custody)). Needs your own active claim on the board: this session, or your user from any session over authenticated HTTP (D013); a `custody_id` grants nothing and there is no operator override. Append-only, at most 100 per claim. The result is `{"status": "recorded", "sbc_name", "change"}`. Refused, with nothing recorded: `invalid_category` (with `valid_categories`), `invalid_change` (with `field`), `unknown_sbc`, `claim_not_found`, `not_claimant`, `too_many_changes` |
 | `renew_sbc_claim` | `sbc_name`, `duration_minutes` | Extend an active claim's deadline. A session claim is only heartbeated: `duration_minutes` is not applied (the result's `note` says so) |
 | `list_claims` | — | List all active claims across the lab |
 | `get_claim` | `sbc_name` | Get the current claim on an SBC. When your own claim on it lapsed, the result's claim notices say how ([below](#claim-status-and-warnings-in-results)) |
@@ -882,6 +883,18 @@ and actions on it (or on hardware it shares) outside their claims.
   bytes with a "…" between; `get_custody` has everything, ids in
   full. If the custody lookup fails after the claim was made, the
   claim still stands and `custody` is `{"error": ..., "message": ...}`.
+- **Declared changes.** Every holder in `holders_since` carries the
+  changes it declared with `record_change`, in the order declared, as
+  `changes`. `get_custody` lists them all, each `{category,
+  description, revert_hint, recorded_at}` (an empty list for a holder
+  that declared none). `claim_sbc`'s compact block has `changes` only
+  on holders that declared some, as `{category, description,
+  revert_hint}` (the hint only when set) with the texts shortened, or
+  as their count (an integer) when the texts don't fit the 1.5 KB; a
+  holder's texts become a count before any holder is left out. The
+  CLI (`labctl record-change`) and REST (`POST
+  /api/claims/<sbc>/changes`) declare them too. Changes are kept, and
+  pruned, with their claim.
 - **Release statement.** `release_sbc` takes `summary` (at most 2048
   bytes), `functional_state` (what the board does at power-on, 1024),
   `functional` (`yes`, `no` or `unknown`, the default) and `fingerprint`
