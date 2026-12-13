@@ -292,9 +292,11 @@ class TestMcp:
             "description",
             "revert_hint",
         }
-        # Only sbc_name: the tool itself refuses a missing category or
-        # description, with labctl's codes (TestThroughTheSdk).
-        assert tool.input_schema["required"] == ["sbc_name"]
+        assert tool.input_schema["required"] == [
+            "sbc_name",
+            "category",
+            "description",
+        ]
         assert _TOOL_ANNOTATION_TABLE["record_change"][1:] == (
             False,  # read-only
             False,  # destructive
@@ -496,6 +498,8 @@ class TestCli:
             manager.record_change("c", session, "other", f"c{i}")
         res = _run_cli(cfg, "record-change", "c", "--category", "other", "x")
         assert res.exit_code == 1 and "100 declared changes" in res.output
+        assert "describe the rest in 'labctl release --summary'" in res.output
+        assert "release_sbc" not in res.output
 
 
 # ---------------------------------------------------------------------------
@@ -689,6 +693,10 @@ class TestRest:
         body = resp.get_json()
         assert body["error"] == "too_many_changes"
         assert body["limit"] == CHANGES_MAX_PER_CLAIM
+        assert body["message"].endswith(
+            "describe the rest in the summary field of POST /api/claims/d/release"
+        )
+        assert "release_sbc" not in body["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -1119,7 +1127,9 @@ class TestReviewRound2:
             description="more",
         )
         assert r["error"] == "too_many_changes"
-        assert r["message"].endswith("Nothing was recorded.")
+        assert r["message"].endswith(
+            "describe the rest in release_sbc's summary. Nothing was recorded."
+        )
 
 
 class TestGuidanceRound2:
@@ -1255,17 +1265,127 @@ class TestThroughTheSdk:
             )
 
     def test_schema(self):
+        """The published schema says what the tool needs (#86 review 4):
+        category and description required, category an enum, no null
+        defaults on them; revert_hint optional. The arguments are typed
+        Any so that bad ones reach the tool (the tests above): the schema
+        is fixed after registration."""
         import anyio
 
         from labctl.mcp_server import mcp
 
         tool = {t.name: t for t in anyio.run(mcp.list_tools)}["record_change"]
-        schema = tool.input_schema
-        assert schema["required"] == ["sbc_name"]
-        props = schema["properties"]
-        for name in ("category", "description", "revert_hint"):
-            assert props[name]["type"] == "string"
-        for category in CATEGORIES:
-            assert category in props["category"]["description"]
-        assert props["category"]["description"].startswith("Required.")
-        assert props["description"]["description"].startswith("Required.")
+        assert tool.input_schema == {
+            "type": "object",
+            "title": "record_changeArguments",
+            "required": ["sbc_name", "category", "description"],
+            "properties": {
+                "sbc_name": {"title": "Sbc Name", "type": "string"},
+                "category": {
+                    "title": "Category",
+                    "type": "string",
+                    "enum": [c.value for c in ChangeCategory],
+                    "description": "One of: software, boot, storage, firmware,"
+                    " config, hardware, other",
+                },
+                "description": {
+                    "title": "Description",
+                    "type": "string",
+                    "description": "What you changed (at most 1024 bytes as UTF-8)",
+                },
+                "revert_hint": {
+                    "title": "Revert Hint",
+                    "type": "string",
+                    "default": None,
+                    "description": "How to undo it (optional; at most 1024 bytes)",
+                },
+            },
+        }
+        assert tool.input_schema["properties"]["category"]["enum"] == CATEGORIES
+
+    def test_schema_and_validation_are_independent(self):
+        """The registered tool still validates with the permissive model:
+        editing the published schema didn't make the SDK strict."""
+        from labctl.mcp_server import mcp
+
+        tool = mcp._tool_manager.get_tool("record_change")
+        model = tool.fn_metadata.arg_model
+        parsed = model.model_validate({"sbc_name": "c", "category": 5})
+        assert (parsed.category, parsed.description) == (5, None)
+
+
+class TestMultiLineText:
+    """A description or revert hint with newlines is stored as given, and
+    the CLI prints its continuation lines indented under their entry
+    (#86 review 4)."""
+
+    @pytest.fixture
+    def released(self, env):
+        manager, cfg = env
+        a = "mcp-stdio:agent-a"
+        _call_mcp(
+            manager, cfg, "claim_sbc", session=a, sbc_name="c", duration_minutes=5
+        )
+        _call_mcp(
+            manager,
+            cfg,
+            "record_change",
+            session=a,
+            sbc_name="c",
+            category="config",
+            description="edited fstab:\n/dev/sda1 /data\r\nnoatime",
+            revert_hint="restore\nfstab.bak",
+        )
+        _call_mcp(
+            manager,
+            cfg,
+            "release_sbc",
+            session=a,
+            sbc_name="c",
+            summary="two\nlines",
+            functional_state="boots\nto login",
+        )
+        return manager, cfg
+
+    def test_stored_as_given(self, released):
+        manager, _ = released
+        (row,) = _changes(manager)
+        assert row["description"] == "edited fstab:\n/dev/sda1 /data\r\nnoatime"
+        assert row["revert_hint"] == "restore\nfstab.bak"
+
+    def test_claim_notice(self, released):
+        _, cfg = released
+        res = _run_cli(cfg, "claim", "c", "-r", "x")
+        assert res.exit_code == 0, res.output
+        assert (
+            "    declared [config] edited fstab:\n"
+            "      /dev/sda1 /data\n"
+            "      noatime (revert: restore\n"
+            "      fstab.bak)\n"
+        ) in res.output
+        assert "\r" not in res.output
+
+    def test_custody_text(self, released):
+        _, cfg = released
+        res = _run_cli(cfg, "custody", "c", "--custody-id", "task-b")
+        assert res.exit_code == 0, res.output
+        lines = res.output.splitlines()
+        i = next(n for n, line in enumerate(lines) if "declared [config]" in line)
+        assert lines[i].startswith("      declared [config] at ")
+        assert lines[i].endswith(": edited fstab:")
+        assert lines[i + 1 : i + 5] == [
+            "        /dev/sda1 /data",
+            "        noatime",
+            "        revert: restore",
+            "          fstab.bak",
+        ]
+        # The release statement's lines (Phase 1 printing, same helper).
+        assert "      summary: two\n        lines\n" in res.output
+        assert "      at power-on: boots\n        to login\n" in res.output
+
+    def test_single_line_unchanged(self, env):
+        from labctl.cli import _hanging
+
+        assert _hanging("one line", "    ") == "one line"
+        assert _hanging("", "    ") == ""
+        assert _hanging("a\nb\n", "  ") == "a\n  b"

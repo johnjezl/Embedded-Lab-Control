@@ -572,7 +572,8 @@ CHANGES_MAX_PER_CLAIM = 100
 
 
 class InvalidChangeError(ValueError):
-    """A declared change with a field over a limit or of the wrong type.
+    """A declared change with a field missing, blank, over a limit or of
+    the wrong type.
     ``field`` names the offending field and ``code`` is the error code the
     surfaces return. Nothing is recorded: the caller fixes the change and
     declares it again."""
@@ -618,16 +619,23 @@ class InvalidCategoryError(InvalidChangeError):
 class TooManyChangesError(ClaimError):
     """The claim already has CHANGES_MAX_PER_CLAIM declared changes. A
     claim's changes are shown to every later holder, so they are capped:
-    summarize the rest in the release statement."""
+    summarize the rest in the release statement. Each surface names its
+    own way to give that summary (:meth:`text`)."""
 
     code = "too_many_changes"
 
     def __init__(self, sbc_name: str, limit: int = CHANGES_MAX_PER_CLAIM) -> None:
+        self.sbc_name = sbc_name
         self.limit = limit
-        super().__init__(
-            f"Your claim on '{sbc_name}' already has {limit} declared changes, "
-            "the most a claim may have; describe the rest in release_sbc's "
-            "summary"
+        super().__init__(self.text("the release statement's summary"))
+
+    def text(self, summary: str) -> str:
+        """The message, naming ``summary``: where the caller gives the
+        release statement's summary on its surface."""
+        return (
+            f"Your claim on '{self.sbc_name}' already has {self.limit} "
+            f"declared changes, the most a claim may have; describe the rest "
+            f"in {summary}"
         )
 
 
@@ -665,7 +673,6 @@ class ChangeDeclaration:
             c.value for c in ChangeCategory
         }:
             raise InvalidCategoryError(category)
-        set_(self, "category", ChangeCategory(category).value)
         set_(
             self,
             "description",
