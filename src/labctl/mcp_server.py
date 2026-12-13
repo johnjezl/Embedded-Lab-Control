@@ -36,6 +36,7 @@ from pydantic import Field
 from labctl import __version__
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
+from labctl.core.models import ChangeCategory
 
 if TYPE_CHECKING:
     from labctl.core.models import Claim
@@ -5096,26 +5097,31 @@ def release_sbc(
     )
 
 
-# record_change's text arguments are typed Any and default to None, so
-# that the SDK's argument validation (a pydantic model built from the
-# signature) lets a missing, null or non-string value through to the tool:
-# otherwise a client would get the SDK's generic validation error instead
-# of labctl's invalid_category (with valid_categories) or invalid_change
-# (with field), which ChangeDeclaration raises. The schema published to
-# clients is fixed after registration (_publish_record_change_schema).
-def _change_field(description: str) -> Any:
-    return Field(description=description, json_schema_extra={"type": "string"})
-
-
+# record_change's text arguments. Each annotation is exactly ``str`` as
+# the SDK sees it (Annotated metadata is kept apart by pydantic): for any
+# other annotation the SDK runs json.loads on a string argument first and
+# keeps a parsed null, list or object, so a description such as
+# '{"BootOrder": "0001"}' or '[]' would be mangled before labctl saw it.
+# The cost (owner's decision, #86 review 5): a missing, null or non-string
+# value gets the SDK's own validation error rather than invalid_category
+# or invalid_change; a wrong category string still gets invalid_category.
 _ChangeCategoryArg = Annotated[
-    Any,
-    _change_field("One of: software, boot, storage, firmware, config, hardware, other"),
+    str,
+    Field(
+        description=(
+            "One of: software, boot, storage, firmware, config, hardware, other"
+        ),
+        json_schema_extra={"enum": [c.value for c in ChangeCategory]},
+    ),
 ]
 _ChangeDescriptionArg = Annotated[
-    Any, _change_field("What you changed (at most 1024 bytes as UTF-8)")
+    str, Field(description="What you changed (at most 1024 bytes as UTF-8)")
 ]
 _RevertHintArg = Annotated[
-    Any, _change_field("How to undo it (optional; at most 1024 bytes)")
+    str,
+    Field(
+        description=("How to undo it (optional; blank means none; at most 1024 bytes)")
+    ),
 ]
 
 
@@ -5123,9 +5129,9 @@ _RevertHintArg = Annotated[
 @_with_mcp_activity
 def record_change(
     sbc_name: str,
-    category: _ChangeCategoryArg = None,
-    description: _ChangeDescriptionArg = None,
-    revert_hint: _RevertHintArg = None,
+    category: _ChangeCategoryArg,
+    description: _ChangeDescriptionArg,
+    revert_hint: _RevertHintArg = "",
 ) -> str:
     """Declare a change you made to an SBC you hold, for its next holders.
 
@@ -5148,10 +5154,14 @@ def record_change(
             (cables, attached peripherals), "other"
         description: What you changed (at most 1024 bytes as UTF-8)
         revert_hint: How to undo it, e.g. "apt remove ollama" (optional;
-            at most 1024 bytes)
+            blank means none; at most 1024 bytes)
 
-    Refused, with nothing recorded: invalid_category (the result lists
-    valid_categories), invalid_change (naming the field), claim_not_found
+    All three are strings, recorded as given. A missing or non-string
+    category or description is refused by the MCP argument validation.
+
+    Refused, with nothing recorded: invalid_category (a category not in
+    the list; the result lists valid_categories), invalid_change (blank
+    or over-long text, naming the field), claim_not_found
     (no active claim: claim the board first), not_claimant (someone else
     holds it), too_many_changes (100 per claim: summarize the rest in
     release_sbc's summary).
@@ -5228,35 +5238,6 @@ def record_change(
     return json.dumps(
         {"status": "recorded", "sbc_name": sbc_name, "change": change.to_dict()}
     )
-
-
-def _publish_record_change_schema() -> None:
-    """Publish record_change's input schema as the tool is (S9, #84 §4):
-    ``category`` and ``description`` required, ``category`` an enum of
-    ChangeCategory's values, neither with the ``null`` default the Any
-    typing above gives them.
-
-    The SDK builds the published schema (the registered Tool's
-    ``parameters``) from the signature, the same model it validates
-    arguments with, so the two can't differ there; but it doesn't
-    validate arguments against ``parameters``. So the published schema is
-    edited here, after registration, and validation stays permissive: a
-    client that ignores the schema still gets labctl's own error codes.
-    tests/integration/test_custody_changes_surfaces.py checks both the
-    published schema and the codes through the SDK, so an SDK change that
-    breaks this fails there."""
-    from labctl.core.models import ChangeCategory
-
-    tool = mcp._tool_manager.get_tool("record_change")
-    schema = tool.parameters
-    properties = schema["properties"]
-    for name in ("category", "description"):
-        properties[name].pop("default", None)
-    properties["category"]["enum"] = [c.value for c in ChangeCategory]
-    schema["required"] = ["sbc_name", "category", "description"]
-
-
-_publish_record_change_schema()
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["renew_sbc_claim"])

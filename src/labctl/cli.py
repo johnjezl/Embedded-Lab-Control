@@ -6637,8 +6637,11 @@ def _print_custody_lists(block: dict, limit: int | None) -> None:
 def _hanging(text: object, indent: str) -> str:
     """``text`` with each line after the first indented by ``indent``, so
     that a multi-line description stays visibly one entry. Single-line
-    text is unchanged."""
-    return f"\n{indent}".join(str(text).splitlines() or [""])
+    text is unchanged. Lines are split on "\\n" (after "\\r\\n" becomes
+    "\\n") only, not on the other separators str.splitlines() knows;
+    trailing line breaks are dropped and a blank line gets no indent."""
+    lines = str(text).replace("\r\n", "\n").rstrip("\n").split("\n")
+    return "\n".join([lines[0]] + [indent + line if line else "" for line in lines[1:]])
 
 
 def _print_compact_changes(holder: dict) -> None:
