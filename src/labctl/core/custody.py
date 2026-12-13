@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_right
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import accumulate
 from typing import Iterable, Mapping, NamedTuple, Optional, Sequence, Union
@@ -793,7 +793,9 @@ def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
     ]
 
 
-def actions_by_period(rows: list[Row], selection: Selection) -> list[dict]:
+def actions_by_period(
+    rows: list[Row], selection: Selection, *, before_listed: bool = False
+) -> Union[list[dict], tuple[list[dict], list[dict]]]:
     """``actions_by_period`` (full mode): ``rows`` (the counted rows of
     ``actions_since``) placed in time, between and during the holders.
 
@@ -816,6 +818,11 @@ def actions_by_period(rows: list[Row], selection: Selection) -> list[dict]:
     Newest first, only the periods with actions, each ``{"from", "to",
     "during", "actions"}``; ``actions`` is shaped as ``actions_since``
     (:func:`group_actions`).
+
+    With ``before_listed`` (``selection.holders`` are only the newest
+    holders): also returns the actions of the first period, before the
+    oldest of them, shaped as ``actions_since``, instead of that period
+    (which would span the holders left out).
     """
     holders = sorted(selection.holders, key=lambda c: c.id)  # oldest first
     windows = [
@@ -853,6 +860,7 @@ def actions_by_period(rows: list[Row], selection: Selection) -> list[dict]:
         after = holders[i].acquired_at if i < len(holders) else None
         return timeutil.iso(before), timeutil.iso(after), False
 
+    before = placed.pop(0, []) if before_listed else []
     periods = []
     for slot in sorted(placed, reverse=True):
         start, end, during = bounds(slot)
@@ -864,6 +872,8 @@ def actions_by_period(rows: list[Row], selection: Selection) -> list[dict]:
                 "actions": group_actions(placed[slot]),
             }
         )
+    if before_listed:
+        return periods, group_actions(before)
     return periods
 
 
@@ -1132,6 +1142,7 @@ def custody_block(
     *,
     full: bool,
     changes: Optional[Mapping[int, Sequence[CustodyChange]]] = None,
+    max_holders: Optional[int] = None,
 ) -> dict:
     """The custody block (:meth:`ResourceManager.get_custody`) from the
     chosen claims and the counted rows. Rows made under an own claim or a
@@ -1140,7 +1151,11 @@ def custody_block(
     holder has ``changes`` (``[]`` without any), in compact mode see
     :func:`compact_block`. Full mode also has ``actions_by_period``
     (:func:`actions_by_period`), the same counted rows as ``actions_since``
-    placed between and during the holders; compact blocks don't."""
+    placed between and during the holders; compact blocks don't. With
+    ``max_holders`` (full mode), only the newest that many holders are
+    listed; when some are left out, ``holders_omitted`` says how many and
+    ``actions_before_listed`` has the actions before the oldest listed
+    one (:meth:`ResourceManager.get_custody`)."""
     changes = changes or {}
     sel = selection
     counted = unattributed(rows, [*sel.own, *sel.holders], sel)
@@ -1172,14 +1187,25 @@ def custody_block(
         warning = warning_text(last_ended, last_end, FULL_CAPS, yours=yours)
         if warning:
             block["warning"] = warning
+        listed = sel.holders[:max_holders] if max_holders else sel.holders
+        omitted = sel.holder_count - len(listed)
         block["holders_since"] = [
             holder_entry(
                 c, ends[c.id], FULL_CAPS, observed=True, changes=changes.get(c.id, [])
             )
-            for c in sel.holders
+            for c in listed
         ]
+        if omitted > 0:
+            block["holders_omitted"] = omitted
         block["actions_since"] = actions
-        block["actions_by_period"] = actions_by_period(counted, sel)
+        if omitted > 0:
+            periods, before = actions_by_period(
+                counted, replace(sel, holders=listed), before_listed=True
+            )
+            block["actions_by_period"] = periods
+            block["actions_before_listed"] = before
+        else:
+            block["actions_by_period"] = actions_by_period(counted, sel)
         block["last_fingerprint"] = fingerprint
         return block
     if not activity:

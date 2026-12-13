@@ -2,10 +2,9 @@
     the pieces of the detail page's custody timeline. Every text here is
     autoescaped: none of it is marked safe. -#}
 
-{#- The custody badges, after the status badge. ``quiet``: also show that
-    the board requires an acknowledgement when none is needed now (the
-    detail page; the dashboard leaves it out). -#}
-{% macro badges(status, href, quiet=false) -%}
+{#- The custody badges, after the status badge. ``href``: where the
+    warning badge leads (the warned holder, #custody-warned). -#}
+{% macro badges(status, href) -%}
 {%- if status and status.kind == 'not_functional' -%}
 <a href="{{ href }}" class="status-badge status-custody-not-functional" title="{{ status.warning }}" data-custody-badge="not_functional">Not functional</a>
 {%- elif status and status.kind == 'no_statement' -%}
@@ -13,8 +12,6 @@
 {%- endif -%}
 {%- if status and status.ack_pending -%}
 <span class="status-badge status-custody-ack-needed" data-ack-required="pending" title="The last release said not functional: claiming this board requires an acknowledgement">Ack needed to claim</span>
-{%- elif status and status.ack_required and quiet -%}
-<span class="status-badge status-custody-ack-set" data-ack-required="set" title="Claiming after a release that says not functional requires an acknowledgement">Ack on not-functional</span>
 {%- endif -%}
 {%- endmacro %}
 
@@ -64,16 +61,17 @@
 {% macro holder_item(item, shown_changes, sbc_name) -%}
 {%- set h = item.holder -%}
 {%- set st = h.statement -%}
-<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% endif %}" id="custody-holder-{{ item.index + 1 }}"
+<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% elif item.warned %} custody-holder-unstated{% endif %}" id="custody-holder-{{ item.index + 1 }}"
     data-holder data-agent="{{ h.agent_name }}" data-custody-id="{{ h.custody_id or '' }}"
     data-acquired="{{ h.acquired_at or '' }}" data-ended-at="{{ h.ended_at or '' }}"
     data-ended="{{ h.ended }}" data-functional="{{ st.functional if st else '' }}"
     {%- if 'observed' in h %} data-observed='{{ h.observed | tojson }}'{% endif %}>
+    {% if item.warned %}<span class="custody-anchor" id="custody-warned"></span>{% endif %}
     <div class="custody-holder-head">
         <span class="custody-agent custody-text">{{ h.agent_name }}</span>
         {% if h.custody_id %}<code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif %}
-        <span class="custody-ended custody-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span>
-        {% if st %}<span class="custody-functional custody-functional-{{ st.functional }}" title="What the holder said at release">functional: {{ st.functional }}</span>{% endif %}
+        <span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span>
+        {% if st %}<span class="status-badge status-functional-{{ st.functional }}" title="What the holder said at release">functional: {{ st.functional }}</span>{% endif %}
     </div>
     <div class="custody-meta">{{ window(h.acquired_at, h.ended_at) }}</div>
     {% if h.reason %}
@@ -119,7 +117,11 @@
     {{ holder_item(item, shown_changes, sbc_name) }}
     {% else %}
     <li class="custody-entry custody-gap">
+        {% if item.before_listed %}
+        {{ actions(item, 'Before the holders shown (outside the claims listed here), ' ~ window(item.period['from'], item.period.to) ~ ':', sbc_name) }}
+        {% else %}
         {{ actions(item, 'Outside any claim, ' ~ window(item.period['from'], item.period.to) ~ ':', sbc_name) }}
+        {% endif %}
     </li>
     {% endif %}
 {% endfor %}

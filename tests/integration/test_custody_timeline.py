@@ -706,85 +706,152 @@ class TestShowMore:
 # ---------------------------------------------- the not-functional release
 
 
-class TestNotFunctionalHeader:
-    def test_folded_into_the_card_and_highlighted(self, env, clock):
-        manager, cfg = env
+class TestNotFunctionalNotice:
+    """Phase 2's notice, one line at the top of the page (where its
+    section was), linking to the highlighted holder."""
+
+    def _break(self, manager, clock, state="dead"):
         _claim(manager, "mcp-stdio:a", "breaker", custody="task-a")
         clock.advance(5)
         manager.release_claim(
             "pi",
             "mcp-stdio:a",
-            statement=ReleaseStatement(functional="no", functional_state="dead"),
+            statement=ReleaseStatement(functional="no", functional_state=state),
         )
+
+    def test_at_the_top_linking_to_the_holder(self, env, clock):
+        manager, cfg = env
+        self._break(manager, clock)
         tree = parse(_page(cfg)).root
         card = tree.by_id("custody")
-        flag = tree.by_id("last-release-nonfunctional")
-        assert flag is not None and card in list(flag.ancestors())
-        text = " ".join(flag.text().split())
-        assert "Last released not functional by breaker" in text
-        assert "no acknowledgement required" in text
+        notice = tree.by_id("last-release-nonfunctional")
+        assert notice is not None and card not in list(notice.ancestors())
+        assert notice.attrs["class"] == "alert alert-error custody-alert"
+        text = " ".join(notice.text().split())
+        assert text.startswith("Last released not functional by breaker at ")
+        assert "Claiming: no acknowledgement required" in text
+        # Before the detail grid, as Phase 2's section was.
+        order = [
+            n
+            for n in tree.walk()
+            if n.attrs.get("id") or "detail-grid" in n.attrs.get("class", "")
+        ]
+        ids = [n.attrs.get("id") or "grid" for n in order]
+        assert ids.index("last-release-nonfunctional") < ids.index("grid")
         # Highlighted in the timeline, linked; its state is there, not in
-        # the header.
+        # the notice; the card doesn't repeat it.
         [holder] = card.find_all("data-holder")
         assert "custody-holder-flagged" in holder.attrs["class"]
-        link = next(n for n in flag.walk() if n.tag == "a")
+        link = next(n for n in notice.walk() if n.tag == "a")
         assert link.attrs["href"] == f"#{holder.attrs['id']}"
-        assert "dead" not in flag.text() and "dead" in holder.text()
-        # The warning line isn't repeated: the header says it.
+        assert "dead" not in notice.text() and "dead" in holder.text()
         assert card.find("data-custody-warning") is None
+        assert "Last released not functional" not in card.text()
 
     def test_ack_required_line(self, env, clock):
         manager, cfg = env
         manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
-        _claim(manager, "mcp-stdio:a", "breaker")
-        clock.advance(5)
-        manager.release_claim(
-            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        self._break(manager, clock)
+        notice = parse(_page(cfg)).root.by_id("last-release-nonfunctional")
+        assert "Claiming: requires an acknowledgement" in " ".join(
+            notice.text().split()
         )
-        flag = parse(_page(cfg)).root.by_id("last-release-nonfunctional")
-        assert "requires an acknowledgement" in flag.text()
 
-    def test_older_than_the_window_still_stated(self, env, clock):
+    def test_older_than_the_window_carries_the_state(self, env, clock):
         manager, cfg = env
-        _claim(manager, "mcp-stdio:a", "breaker", custody="task-a")
-        clock.advance(5)
-        manager.release_claim(
-            "pi",
-            "mcp-stdio:a",
-            statement=ReleaseStatement(functional="no", functional_state="dead"),
-        )
+        self._break(manager, clock)
         clock.advance(timedelta(days=31).total_seconds())
         tree = parse(_page(cfg)).root
-        card = tree.by_id("custody")
-        assert card.find_all("data-holder") == []
-        flag = tree.by_id("last-release-nonfunctional")
-        text = " ".join(flag.text().split())
-        assert "breaker" in text and "task-a" in text and "dead" in text
+        assert tree.by_id("custody").find_all("data-holder") == []
+        notice = tree.by_id("last-release-nonfunctional")
+        text = " ".join(notice.text().split())
+        assert "breaker" in text and ": dead." in text
+        link = next(n for n in notice.walk() if n.tag == "a")
+        assert link.attrs["href"] == "#custody"
 
-    def test_flagged_holder_in_the_earlier_holders(self, env, clock):
-        """When the release is among the collapsed holders, the header
-        states it in full."""
+    def test_among_the_earlier_holders_still_linked(self, env, clock):
         manager, cfg = env
-        _claim(manager, "mcp-stdio:a", "breaker")
-        clock.advance(5)
-        manager.release_claim(
-            "pi",
-            "mcp-stdio:a",
-            statement=ReleaseStatement(functional="no", functional_state="dead"),
-        )
+        self._break(manager, clock)
         for i in range(5):
             clock.advance(5)
             _claim(manager, f"mcp-stdio:{i}", f"lost{i}")
             manager.force_release_claim("pi", "stuck")
         tree = parse(_page(cfg)).root
-        flag = tree.by_id("last-release-nonfunctional")
-        assert "dead" in flag.text()
-        flagged = [
+        notice = tree.by_id("last-release-nonfunctional")
+        [flagged] = [
             h
             for h in tree.by_id("custody").find_all("data-holder")
             if "custody-holder-flagged" in h.attrs["class"]
         ]
-        assert [h.attrs["data-agent"] for h in flagged] == ["breaker"]
+        assert flagged.attrs["data-agent"] == "breaker"
+        assert any(n.tag == "details" for n in flagged.ancestors())
+        link = next(n for n in notice.walk() if n.tag == "a")
+        assert link.attrs["href"] == f"#{flagged.attrs['id']}"
+
+    def test_beyond_the_rendered_holders_carries_the_state(self, env, clock):
+        manager, cfg = env
+        self._break(manager, clock)
+        for i in range(CUSTODY_MAX_HOLDERS):
+            clock.advance(5)
+            _claim(manager, f"mcp-stdio:{i}", f"lost{i}")
+            manager.force_release_claim("pi", "stuck")
+        tree = parse(_page(cfg)).root
+        notice = tree.by_id("last-release-nonfunctional")
+        assert ": dead." in " ".join(notice.text().split())
+        link = next(n for n in notice.walk() if n.tag == "a")
+        assert link.attrs["href"] == "#custody"
+
+
+class TestWarnedHolder:
+    def test_no_statement_holder_highlighted_and_badge_lands_on_it(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="yes")
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B")
+        manager.force_release_claim("pi", "stuck")
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:c", "C")  # holds it now
+        tree = parse(_page(cfg)).root
+        holders = {
+            h.attrs["data-agent"]: h
+            for h in tree.by_id("custody").find_all("data-holder")
+        }
+        assert "custody-holder-unstated" in holders["B"].attrs["class"]
+        assert "custody-holder-unstated" not in holders["C"].attrs["class"]
+        assert "custody-holder-unstated" not in holders["A"].attrs["class"]
+        anchor = tree.by_id("custody-warned")
+        assert holders["B"] in list(anchor.ancestors())
+        [badge] = _badges(tree).values()
+        assert badge.attrs["href"] == "#custody-warned"
+        dash = parse(_client(cfg).get("/").get_data(as_text=True)).root
+        [badge] = _badges(_card_of(dash, "pi")).values()
+        assert badge.attrs["href"] == "/sbc/pi#custody-warned"
+
+    def test_not_functional_holder_is_the_warned_one(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        tree = parse(_page(cfg)).root
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert holder.attrs["class"].split()[-1] == "custody-holder-flagged"
+        assert holder in list(tree.by_id("custody-warned").ancestors())
+
+    def test_anchor_falls_back_to_the_warning_line(self, env, clock):
+        """The warned claim older than the window: the anchor is the
+        card's warning line."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        clock.advance(timedelta(days=31).total_seconds())
+        tree = parse(_page(cfg)).root
+        anchor = tree.by_id("custody-warned")
+        assert anchor is not None and "data-custody-warning" in anchor.attrs
 
 
 # ------------------------------------------------------------------ badges
@@ -824,7 +891,7 @@ class TestBadges:
         assert pi["not_functional"].attrs["title"] == (
             "last holder A released it as not functional: dead"
         )
-        assert pi["not_functional"].attrs["href"] == "/sbc/pi#custody"
+        assert pi["not_functional"].attrs["href"] == "/sbc/pi#custody-warned"
         assert _badges(_card_of(tree, "pi2")) == {}
 
         detail = parse(_page(cfg)).root
@@ -832,7 +899,7 @@ class TestBadges:
             n for n in detail.walk() if "page-header" in n.attrs.get("class", "")
         )
         [badge] = _badges(header).values()
-        assert badge.attrs["href"] == "#custody"
+        assert badge.attrs["href"] == "#custody-warned"
         assert badge.attrs["title"] == pi["not_functional"].attrs["title"]
 
     def test_no_statement(self, env, clock):
@@ -862,9 +929,8 @@ class TestBadges:
         assert _badges(parse(_page(cfg)).root) == {}
 
     def test_ack_indicator(self, env, clock):
-        """Configured only: nothing on the dashboard, a quiet "Ack on
-        not-functional" on the detail page. A claim needing it now: "Ack
-        needed to claim" on both."""
+        """Configured only: no badge (the Basic Information row says
+        it). A claim needing it now: "Ack needed to claim" on both."""
         manager, cfg = env
         manager.update_sbc(manager.get_sbc_by_name("pi").id, custody_ack_required=True)
 
@@ -877,9 +943,7 @@ class TestBadges:
             ]
 
         assert indicator("/") == []
-        assert indicator("/sbc/pi") == [
-            ("set", "Ack on not-functional", "status-badge status-custody-ack-set")
-        ]
+        assert indicator("/sbc/pi") == []
         _claim(manager, "mcp-stdio:a", "A")
         clock.advance(5)
         manager.release_claim(
@@ -1056,11 +1120,13 @@ class TestBadgeOrderAndShape:
             n for n in detail.walk() if "page-header" in n.attrs.get("class", "")
         )
         for scope in (_card_of(dash, "pi"), header):
-            row = next(n for n in scope.walk() if n.attrs.get("class") == "badge-row")
-            classes = [c.attrs.get("class", "") for c in row.children]
-            assert classes[0].startswith("status-badge status-unknown")
-            assert all(c.split()[0] == "status-badge" for c in classes)
-            assert "status-custody-not-functional" in classes[1]
+            badges = [
+                n.attrs["class"]
+                for n in scope.walk()
+                if n.attrs.get("class", "").startswith("status-badge")
+            ]
+            assert badges[0].startswith("status-badge status-unknown")
+            assert "status-custody-not-functional" in badges[1]
 
     def test_newest_active_previous_expired(self, env, clock):
         """The newest claim holds the board; the one before expired: the
@@ -1143,7 +1209,7 @@ class TestBounds:
         [line] = card.find_all("data-custody-omitted")
         assert line.attrs["data-custody-omitted"] == "4"
         text = " ".join(line.text().split())
-        assert text.startswith("+4 more holders and 7 periods of actions: see ")
+        assert text.startswith("+4 more holders: see ")
         assert "labctl custody pi --json" in text
         assert "GET /api/claims/pi/custody" in text
         # 5 shown, 45 in the details.
@@ -1153,6 +1219,19 @@ class TestBounds:
         assert len(earlier.find_all("data-holder")) == CUSTODY_MAX_HOLDERS - 5
         summary = next(n for n in earlier.children if n.tag == "summary")
         assert summary.text() == f"Show {CUSTODY_MAX_HOLDERS - 5} earlier holders"
+        # The actions before the holders shown are one period; every
+        # action is counted once.
+        since = card.attrs["data-window-start"]
+        block = _cli_block(cfg, since)
+        totals = {}
+        for period in _periods(card):
+            for key, n in _totals(period["actions"]).items():
+                totals[key] = totals.get(key, 0) + n
+        assert totals == _totals(block["actions_since"])
+        last = _periods(card)[-1]
+        assert last["to"] == holders[-1].attrs["data-acquired"]
+        # The rendered holders are the CLI's newest 50, exactly.
+        assert _holders(card) == _block_holders(block)[:CUSTODY_MAX_HOLDERS]
 
     def test_actors_per_period_capped(self, env, clock):
         manager, cfg = env
@@ -1214,8 +1293,16 @@ class TestNarrowScreenCss:
     def test_badge_row_wraps_and_names_dont_break(self):
         assert "flex-wrap: wrap" in self._rule(".badge-row")
         assert "flex-wrap: wrap" in self._rule(".sbc-header")
-        name = self._rule(".board-name")
+        name = self._rule(".sbc-name")
         assert "white-space: nowrap" in name and "min-width: 0" in name
+        row = self._rule(".sbc-custody-badges")
+        assert "contain: inline-size" in row and "justify-content: flex-end" in row
+
+    def test_custody_card_padding_is_the_cards(self):
+        assert ".custody-card" not in "\n".join(
+            re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+        )
+        assert "padding" not in self._rule(".custody-card")
 
     def test_narrow_rules(self):
         blocks = re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
