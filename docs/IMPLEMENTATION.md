@@ -995,8 +995,8 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     between holders, last fingerprint, "history incomplete before"),
     from `get_custody(..., board_history=True)`; full blocks gain
     `actions_by_period`; badges on the dashboard and detail page from
-    one batched `custody_status` lookup (the custody warning's rule and
-    Phase 2's acknowledgement condition)
+    one batched `custody_status` lookup (the last release statement, the
+    custody warning's rule and Phase 2's acknowledgement condition)
   - ⏸️ #88 Deferred: post-release health check and serial capture
 - Power readings (#94, D017):
   - ✅ Part 1: `PowerMeter` interface and `PowerReading`; Kasa meters

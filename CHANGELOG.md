@@ -59,12 +59,14 @@ agents.
     activity. With claims disabled it notes that it shows actions only.
   - Badges on the dashboard cards and the detail page header: "Not
     functional" (the board's last release statement said `no`), "No
-    statement" (its most recent claim ended without one: expired, session
+    statement" (its most recent ended claim ended without one: expired, session
     lost or force-released; both can show) and "Ack needed to claim"
     (Phase 2's acknowledgement condition, claims enabled), from one
     batched lookup,
     `ResourceManager.custody_status`. Phase 2's "Last released not
     functional" section is now a one-line alert linking to that holder.
+    Each badge links to its own highlighted holder; long agent names are
+    shortened (full name on hover).
   - `ResourceManager.get_custody(..., board_history=True)`: the board's
     history with no caller identity (every claim a holder), and
     `max_holders` (full mode) to build only the newest holders, with
