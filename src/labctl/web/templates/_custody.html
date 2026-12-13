@@ -92,14 +92,14 @@
     data-acquired="{{ h.acquired_at or '' }}" data-ended-at="{{ h.ended_at or '' }}"
     data-ended="{{ h.ended }}" data-functional="{{ st.functional if st else '' }}"
     {%- if 'observed' in h %} data-observed='{{ h.observed | tojson }}'{% endif %}>
-    <tr>
+    <tr class="custody-row">
         <td>
             {%- if item.flagged %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif -%}
             {%- if item.unstated %}<span class="custody-anchor" id="custody-no-statement"></span>{% endif -%}
-            <strong class="custody-text" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</strong>
+            <strong class="custody-name" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</strong>
             {%- if h.custody_id %}<br><code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif -%}
         </td>
-        <td class="custody-meta">{{ window(h.acquired_at, h.ended_at) }}</td>
+        <td class="custody-meta"><span class="custody-time">{{ h.acquired_at | localtime if h.acquired_at else 'the start of the record' }}</span> → <span class="custody-time">{{ h.ended_at | localtime if h.ended_at else 'now' }}</span></td>
         <td><span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span></td>
         <td>{% if st %}<span class="status-badge status-functional-{{ st.functional }}" title="What the holder said at release: functional {{ st.functional }}">{{ st.functional }}</span>{% else %}<span class="text-muted">–</span>{% endif %}</td>
         <td data-changes-count="{{ h.changes | length }}">{{ h.changes | length }}</td>

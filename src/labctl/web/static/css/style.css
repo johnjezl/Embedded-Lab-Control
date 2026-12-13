@@ -632,6 +632,35 @@ a.status-badge:hover {
     contain: inline-size;
 }
 
+.custody-table {
+    min-width: 36rem;
+}
+
+/* A holder's row stays readable: nothing in it breaks inside a word.
+   Badges and timestamps keep one line (the window may break at its
+   arrow); a long agent name or custody id is cut with "…" (the full
+   text is its title). The details row under it wraps as text does. */
+.custody-row .status-badge,
+.custody-time,
+.custody-row .custody-id {
+    white-space: nowrap;
+}
+
+.custody-row .custody-meta,
+.custody-row .custody-id {
+    overflow-wrap: normal;
+}
+
+.custody-name,
+.custody-row .custody-id {
+    display: inline-block;
+    max-width: 24rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+}
+
 .custody-table .details {
     color: inherit;
 }
@@ -749,6 +778,11 @@ a.status-badge:hover {
     .custody-table .status-badge {
         padding: 0.15rem 0.4rem;
         font-size: 0.7rem;
+    }
+
+    .custody-name,
+    .custody-row .custody-id {
+        max-width: 12rem;
     }
 
     .custody-kv th,

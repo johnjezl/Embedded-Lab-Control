@@ -1828,3 +1828,61 @@ class TestMoreEndsAndEscapes:
         # The attribute is single-quoted: tojson escapes every quote in it.
         raw = html[html.index("data-observed='") + len("data-observed='") :]
         assert raw.index("'") == raw.index("'>")
+
+
+class TestNarrowTableScrolls:
+    """At 390 px the table keeps its columns readable and scrolls inside
+    its wrapper (D019 decision 6) instead of squeezing them."""
+
+    CSS = TestNarrowScreenCss.CSS
+
+    def _rule(self, selector):
+        return TestNarrowScreenCss()._rule(selector)
+
+    def test_css(self):
+        assert "min-width" in self._rule(".custody-table")
+        wrap = self._rule(".custody-table-wrap")
+        assert "overflow-x: auto" in wrap and "contain: inline-size" in wrap
+        nowrap = re.search(
+            r"\.custody-row \.status-badge,\s*\.custody-time,\s*"
+            r"\.custody-row \.custody-id \{([^}]*)\}",
+            self.CSS,
+        )
+        assert nowrap and "white-space: nowrap" in nowrap.group(1)
+        name = re.search(
+            r"\.custody-name,\s*\.custody-row \.custody-id \{([^}]*)\}", self.CSS
+        ).group(1)
+        for decl in ("max-width", "overflow: hidden", "text-overflow: ellipsis"):
+            assert decl in name
+
+    def test_main_row_cells_never_break_words(self, env, clock):
+        manager, cfg = env
+        hostile = "X" * 400
+        _claim(manager, "mcp-stdio:a", hostile)
+        manager.force_release_claim("pi", "stuck")
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B", seconds=60)
+        clock.advance(400)
+        [b, a] = _custody_card(_page(cfg)).find_all("data-holder")
+        row = next(n for n in a.children if n.tag == "tr")
+        assert row.attrs["class"] == "custody-row"
+        # Nothing in the holder's row uses custody-text (overflow-wrap:
+        # anywhere); the name is cut with "…", the full text its title.
+        assert not any(
+            "custody-text" in n.attrs.get("class", "").split() for n in row.walk()
+        )
+        name = next(n for n in row.walk() if n.tag == "strong")
+        assert name.attrs["class"] == "custody-name"
+        assert name.attrs["title"] == hostile
+        assert len(name.text()) <= 64 and name.text() != hostile
+        # The window's two times, each kept whole.
+        times = [n for n in row.walk() if n.attrs.get("class") == "custody-time"]
+        assert [t.text() for t in times][1] != "now"
+        assert len(times) == 2
+        ended = [
+            n.text()
+            for h in (a, b)
+            for n in h.walk()
+            if "status-ended-" in n.attrs.get("class", "")
+        ]
+        assert ended == ["force-released", "expired"]
