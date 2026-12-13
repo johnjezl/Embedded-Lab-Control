@@ -4,7 +4,7 @@
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
 - **Sub-task**: custody Phase 3 (#87, D019): dashboard custody timeline
-  on branch `feat/custody-timeline-87`, in review (no PR yet). Phase 2
+  on branch `feat/custody-timeline-87`, draft PR #120 (one open bug: badges at 769-1100 px). Phase 2
   (#86, PR #111) merged and deployed (schema v18)
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
@@ -18,7 +18,7 @@
 ## Last Session
 
 - **Date**: 2026-12-13
-- **Branch**: `feat/custody-timeline-87` (#87), in review (no PR yet)
+- **Branch**: `feat/custody-timeline-87` (#87), draft PR #120
 - **Completed**:
   - Custody timeline on the SBC detail page, as a history table (a row
     per holder, details in an expandable row under it), from
