@@ -140,6 +140,8 @@ code {
     padding: 1rem;
     background: var(--color-primary);
     display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
     justify-content: space-between;
     align-items: center;
 }
@@ -488,7 +490,8 @@ code {
     color: var(--color-success);
 }
 
-/* Custody (#84, #87): badges on the board list and detail page */
+/* Custody (#84, #87): badges on the board list and detail page, after
+   the status badge, as .status-badge variants */
 .badge-row {
     display: flex;
     flex-wrap: wrap;
@@ -496,42 +499,53 @@ code {
     gap: 0.4rem;
 }
 
-.sbc-header .badge-row {
-    justify-content: flex-end;
+/* A board name never breaks inside a word: it keeps one line (cut with
+   "…" only when longer than the card; the full name is its title) and
+   the badges wrap under it. */
+.board-name {
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
-.custody-badge,
-.custody-badge:hover {
+.sbc-header .board-name a {
+    display: inline;
+}
+
+a.status-badge,
+a.status-badge:hover {
     text-decoration: none;
 }
 
-.custody-badge-danger { background: var(--color-danger); color: #fff; }
-.custody-badge-warning { background: var(--color-warning); color: #000; }
+.status-custody-not-functional { background: var(--color-danger); color: #fff; }
+.status-custody-no-statement { background: var(--color-warning); color: #000; }
+.status-custody-ack-needed { background: var(--color-accent); color: #fff; }
+.status-custody-ack-set {
+    background: transparent;
+    color: var(--color-text-muted);
+    box-shadow: inset 0 0 0 1px var(--color-text-muted);
+}
 
-.ack-indicator {
-    padding: 0.1rem 0.5rem;
+.alert-warning {
+    background: rgba(251, 191, 36, 0.2);
     border: 1px solid var(--color-warning);
-    border-radius: 12px;
-    color: var(--color-warning);
-    font-size: 0.7rem;
-    text-transform: uppercase;
-    font-weight: 500;
 }
 
-.ack-indicator.ack-pending {
-    background: rgba(251, 191, 36, 0.15);
-}
-
-/* Custody timeline on the SBC detail page */
+/* Custody timeline on the SBC detail page. Sizes follow the detail
+   page: the holder's name is the entry's heading, its values (reason,
+   summary, state at power-on) one size, everything else muted meta. */
 .custody-card {
     margin-top: 1.5rem;
 }
 
-.custody-card .info-row {
-    margin-top: 0.15rem;
+.custody-alert {
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
 }
 
-.custody-card .info-row .label {
+.custody-card .label {
     color: var(--color-text-muted);
     margin-right: 0.25rem;
 }
@@ -541,26 +555,8 @@ code {
     overflow-wrap: anywhere;
 }
 
-.custody-flag {
-    margin-bottom: 1rem;
-    padding: 0.6rem 0.8rem;
-    background: rgba(248, 113, 113, 0.1);
-    border-left: 3px solid var(--color-danger);
-    border-radius: 4px;
-}
-
-.custody-warning {
-    margin-bottom: 0.75rem;
-    padding: 0.4rem 0.6rem;
-    background: rgba(251, 191, 36, 0.1);
-    border-left: 3px solid var(--color-warning);
-    border-radius: 4px;
-    font-size: 0.9em;
-    overflow-wrap: anywhere;
-}
-
 .custody-notice {
-    font-size: 0.9em;
+    font-size: 0.9rem;
     margin-bottom: 0.5rem;
 }
 
@@ -598,34 +594,35 @@ code {
 }
 
 .custody-gap {
-    padding-top: 0.2rem;
-    padding-bottom: 0.2rem;
+    padding-top: 0.25rem;
+    padding-bottom: 0.25rem;
 }
 
 .custody-holder-head {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
+    align-items: center;
     gap: 0.4rem;
 }
 
 .custody-agent {
+    font-size: 1.05rem;
     font-weight: 600;
 }
 
 .custody-id {
-    font-size: 0.8em;
+    font-size: 0.8rem;
     overflow-wrap: anywhere;
 }
 
 .custody-ended,
 .custody-functional,
 .custody-category {
-    padding: 0.05rem 0.45rem;
-    border-radius: 10px;
+    padding: 0.1rem 0.5rem;
+    border-radius: 12px;
     background: var(--color-primary);
-    color: var(--color-text-muted);
-    font-size: 0.75rem;
+    color: var(--color-text);
+    font-size: 0.8rem;
     white-space: nowrap;
 }
 
@@ -638,21 +635,21 @@ code {
 .custody-functional-no { background: rgba(248, 113, 113, 0.2); color: var(--color-danger); }
 .custody-functional-unknown { color: var(--color-text-muted); }
 
-.custody-window {
-    font-size: 0.85em;
+.custody-value {
+    margin-top: 0.15rem;
+    font-size: 0.9rem;
+}
+
+.custody-meta {
+    margin-top: 0.15rem;
+    color: var(--color-text-muted);
+    font-size: 0.85rem;
     font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
 }
 
 .custody-note {
-    margin-top: 0.15rem;
     color: var(--color-warning);
-    font-size: 0.9em;
-}
-
-.custody-changes-caption,
-.custody-period-caption {
-    margin-top: 0.35rem;
-    font-size: 0.85em;
 }
 
 .custody-changes {
@@ -665,6 +662,7 @@ code {
     margin-top: 0.25rem;
     padding: 0.1rem 0 0.1rem 0.6rem;
     border-left: 2px solid var(--color-primary);
+    font-size: 0.9rem;
 }
 
 .custody-category {
@@ -672,20 +670,14 @@ code {
     margin-right: 0.3rem;
 }
 
-.custody-change-meta {
-    font-size: 0.8em;
-}
-
-.custody-period {
-    font-size: 0.9em;
-}
-
-.custody-gap .custody-period-caption {
-    margin-top: 0;
+.custody-period,
+.custody-actor {
+    font-size: 0.9rem;
 }
 
 .custody-actor {
     padding-left: 0.6rem;
+    overflow-wrap: anywhere;
 }
 
 .custody-count {
@@ -693,8 +685,7 @@ code {
     white-space: nowrap;
 }
 
-.custody-more,
-.custody-fingerprint {
+.custody-more {
     margin-top: 0.35rem;
 }
 
@@ -702,7 +693,7 @@ code {
 .custody-fingerprint > summary {
     cursor: pointer;
     color: var(--color-info);
-    font-size: 0.85em;
+    font-size: 0.85rem;
 }
 
 .custody-earlier,
@@ -713,6 +704,7 @@ code {
 .custody-kv {
     table-layout: fixed;
     margin-top: 0.5rem;
+    font-size: 0.9rem;
 }
 
 .custody-kv th {
@@ -721,10 +713,14 @@ code {
 
 .custody-recorded-only {
     margin-top: 1rem;
-    font-size: 0.8em;
+    font-size: 0.85rem;
 }
 
 @media (max-width: 768px) {
+    .page-header h1.board-name {
+        font-size: 1.5rem;
+    }
+
     .custody-card {
         padding: 1rem;
     }

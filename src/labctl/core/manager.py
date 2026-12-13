@@ -3947,6 +3947,7 @@ class ResourceManager:
         full: bool = False,
         *,
         retention_days: int = ACTIVITY_RETENTION_DAYS,
+        board_history: bool = False,
     ) -> dict:
         """What labctl recorded about ``sbc_name`` since ``custody_id``'s
         last claim on it ended (#84 §3, §5).
@@ -4028,17 +4029,19 @@ class ResourceManager:
                 (:func:`normalize_custody_key`): stripped, refused
                 characters escaped. So a stored id is found as stored, and a
                 derived id is found from its raw source too. No length
-                limit. None is no identity: the board's history, nobody's
-                custody (the web dashboard's timeline). No claim is own, so
-                there is no baseline (the window starts at ``since``, else
-                the horizon), every claim in the window is a holder, no
-                action is dropped as own work, and the warning names the
-                last holder.
+                limit. Must be None with ``board_history``.
             since: An ISO-8601 timestamp (with an offset, or UTC) or a
                 datetime, used as the baseline instead.
             full: Everything, untruncated. False gives the compact block.
             retention_days: ``claims.auto_prune_released_after_days``.
                 Released claims older than this are gone.
+            board_history: No identity: the board's history, nobody's
+                custody (the web dashboard's timeline, #87). No claim is
+                own, so there is no baseline (the window starts at
+                ``since``, else the horizon), every claim in the window is
+                a holder, no action is dropped as own work, and the
+                warning names the last holder. ``custody_id`` must be
+                None.
 
         Returns:
             The block.
@@ -4057,10 +4060,16 @@ class ResourceManager:
         Raises:
             UnknownSBCError: No such board.
             InvalidCustodyIdError: ``custody_id`` is not a string, or is
-                blank.
+                blank (without ``board_history``).
             ValueError: ``since`` is not a timestamp.
+            TypeError: both ``custody_id`` and ``board_history`` given.
         """
-        custody = None if custody_id is None else custody_key(custody_id)
+        if board_history:
+            if custody_id is not None:
+                raise TypeError("get_custody: board_history takes no custody_id")
+            custody = None
+        else:
+            custody = custody_key(custody_id)
         since_at = parse_since(since)
         # One read transaction: the claims, the board's hardware and the
         # activity rows come from one view of the database. A claim or
