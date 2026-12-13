@@ -999,3 +999,153 @@ class TestErrorMessagesOnSurfaces:
         )
         assert (r["error"], r["field"]) == ("invalid_change", "description")
         assert r["message"].startswith("description is required")
+
+
+class TestReviewRound2:
+    """A huge --category on the CLI, lone surrogates on every surface, and
+    the too_many_changes message (#86 review 2)."""
+
+    def test_cli_huge_category_quoted_short(self, env):
+        manager, cfg = env
+        _run_cli(cfg, "claim", "c", "-r", "x")
+        res = _run_cli(cfg, "record-change", "c", "--category", "k" * 100_000, "x")
+        assert res.exit_code == 2
+        assert len(res.output) < 5000
+        assert "--category" in res.output and "…" in res.output
+        for category in CATEGORIES:
+            assert category in res.output
+        assert _changes(manager) == []
+
+    def test_cli_help_lists_the_categories(self, env):
+        _, cfg = env
+        res = _run_cli(cfg, "record-change", "--help")
+        assert res.exit_code == 0
+        for category in CATEGORIES:
+            assert category in res.output
+
+    @pytest.mark.parametrize(
+        "kw,field",
+        [
+            ({"description": "x\ud800"}, "description"),
+            ({"description": "x", "revert_hint": "\udcff undo"}, "revert_hint"),
+        ],
+    )
+    def test_mcp_lone_surrogate(self, env, kw, field):
+        manager, cfg = env
+        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
+        r = _call_mcp(
+            manager, cfg, "record_change", sbc_name="c", category="other", **kw
+        )
+        assert (r["error"], r["field"]) == ("invalid_change", field)
+        assert "surrogate" in r["message"]
+        assert _changes(manager) == []
+
+    @pytest.mark.parametrize(
+        "body,field",
+        [
+            ('{"category": "other", "description": "x\\ud800"}', "description"),
+            (
+                '{"category": "other", "description": "x", "revert_hint": "\\udfff"}',
+                "revert_hint",
+            ),
+        ],
+    )
+    def test_rest_lone_surrogate(self, tmp_path, body, field):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
+        resp = client.post(
+            "/api/claims/d/changes",
+            data=body,
+            content_type="application/json",
+            headers=OP,
+        )
+        assert resp.status_code == 400
+        body = resp.get_json()
+        assert (body["error"], body["field"]) == ("invalid_change", field)
+        assert _changes(manager) == []
+
+    @pytest.mark.parametrize(
+        "args,hint",
+        [
+            (["x\udc80"], "DESCRIPTION"),
+            (["x", "--revert-hint", "\udc80"], "--revert-hint"),
+        ],
+    )
+    def test_cli_lone_surrogate(self, env, args, hint):
+        """argv decoded with surrogateescape carries lone surrogates."""
+        manager, cfg = env
+        _run_cli(cfg, "claim", "c", "-r", "x")
+        res = _run_cli(cfg, "record-change", "c", "--category", "other", *args)
+        assert res.exit_code == 2, res.output
+        assert hint in res.output and "surrogate" in res.output
+        assert res.exception is None or isinstance(res.exception, SystemExit)
+        assert _changes(manager) == []
+
+    def test_rest_release_statement_lone_surrogate(self, tmp_path):
+        _, client, manager = _make(tmp_path)
+        manager.create_sbc(name="d")
+        client.post("/api/claims/d", json={"reason": "r"}, headers=OP)
+        for body, field in (
+            ('{"summary": "ok \\ud800"}', "summary"),
+            ('{"functional_state": "\\udc00"}', "functional_state"),
+            ('{"fingerprint": {"k": "v\\ud800"}}', "fingerprint"),
+            ('{"fingerprint": {"\\ud800": "v"}}', "fingerprint"),
+        ):
+            resp = client.post(
+                "/api/claims/d/release",
+                data=body,
+                content_type="application/json",
+                headers=OP,
+            )
+            assert resp.status_code == 400, body
+            out = resp.get_json()
+            assert (out["error"], out["field"]) == ("invalid_release_statement", field)
+            assert manager.get_active_claim("d") is not None  # nothing released
+
+    def test_mcp_too_many_message(self, env):
+        manager, cfg = env
+        _call_mcp(manager, cfg, "claim_sbc", sbc_name="c", duration_minutes=5)
+        claim = manager.get_active_claim("c")
+        for i in range(CHANGES_MAX_PER_CLAIM):
+            manager.record_change("c", claim.session_id, "other", f"c{i}")
+        r = _call_mcp(
+            manager,
+            cfg,
+            "record_change",
+            sbc_name="c",
+            category="other",
+            description="more",
+        )
+        assert r["error"] == "too_many_changes"
+        assert r["message"].endswith("Nothing was recorded.")
+
+
+class TestGuidanceRound2:
+    def test_skill_error_handling(self):
+        from labctl import claude_skills
+
+        text = claude_skills.text("deploy-and-test").decode()
+        errors = text.split("## Error Handling", 1)[1]
+        assert "with the release statement Step 1b describes" in errors
+        assert "nonfunctional_unacknowledged" in errors
+        assert "acknowledge_nonfunctional=true" in errors
+
+    def test_agents_doc_snippet(self):
+        from pathlib import Path
+
+        doc = Path(__file__).resolve().parents[2] / "docs" / "CLAUDE_CODE_AGENTS.md"
+        section = doc.read_text().split("## Agent instructions", 1)[1]
+        snippet = section.split("```markdown", 1)[1].split("```", 1)[0]
+        for phrase in (
+            "custody_id",
+            "same `custody_id`",
+            "record_change",
+            "`summary`",
+            "`functional_state`",
+            "`functional`",
+            "`fingerprint`",
+            "compare its\n  last fingerprint",
+            "nonfunctional_unacknowledged",
+        ):
+            assert phrase in snippet, phrase
