@@ -978,8 +978,17 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     identity rule on every surface; shared-hardware actions recorded on
     every sharing board; server exit ends MCP claims as `session-lost`.
     Informative only, never blocks
-  - ☐ #86 Phase 2: `record_change`, agent guidance, per-SBC
-    acknowledgement
+  - ✅ #86 Phase 2 (schema v18, D018): `record_change` / `labctl
+    record-change` / `POST /api/claims/<sbc>/changes` (append-only,
+    fixed categories, on the caller's own claim), declared changes under
+    each holder in the custody block and `get_custody`; the agent
+    guidance in the MCP instructions, the deploy-and-test skill and the
+    agents guide; per-SBC `custody_ack_required` (MCP `update_sbc`,
+    `labctl edit`, REST, web edit form) refusing a claim after a
+    `functional: no` release without `acknowledge_nonfunctional`
+    (`nonfunctional_unacknowledged`, audited), and the board page's
+    "last released not functional" state. No web acknowledgement step:
+    the web UI has no claim flow
   - ☐ #87 Phase 3: dashboard custody timeline
   - ⏸️ #88 Deferred: post-release health check and serial capture
 - Power readings (#94, D017):

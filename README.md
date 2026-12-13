@@ -16,6 +16,7 @@ Centralized management system for embedded development lab resources. Provides d
 - **Health Monitoring** - Automated ping, serial, and power checks
 - **Activity Stream** - Unified audit trail with CLI tailing, live web feed, and API queries
 - **Hardware Claims** - Exclusive-access coordination for long-running SBC workflows
+- **Device Custody** - On claiming a board, what labctl recorded about it since your last claim: who held it, the changes they declared, the state they say they left it in and its fingerprint; boards can opt in to requiring an acknowledgement before a board left broken is claimed (recorded activity only: changes over SSH or at the bench aren't seen)
 - **Session Logging** - Capture serial output with rotation and compression
 - **Authentication** - Session-based web login and API key auth (optional, disabled by default)
 - **MCP Server** - AI assistants manage the lab over stdio or HTTP, with optional API-key auth and TLS, and two-step confirmation for destructive tools
@@ -206,6 +207,7 @@ Every command has `--help`. This section lists the commands; see
 | `labctl list` | List all SBCs |
 | `labctl info <name>` | Show SBC details |
 | `labctl edit <name>` | Edit SBC properties (--rename, --project, etc.) |
+| `labctl edit <name> --custody-ack-required` / `--no-custody-ack-required` | Require (or stop requiring) an acknowledgement to claim the board after a release that said it was left not functional (default off) |
 | `labctl edit <name> --cycle-delay N` | Per-SBC off→on delay in seconds (0–86400); the default and minimum for every power cycle of the board: `power cycle`, the reboot after `sdwire flash`/`update`, `boot-test`, recovery, and MCP/REST/web cycles. Without one, 3 s is the default and minimum. Boards sharing a plug outlet are cycled together, so the largest of their minimums applies, a board without a stored delay counting as 3 s (negative clears it) |
 | `labctl network set <sbc> ethernet\|wifi <ip>` | Set an SBC's IP address (`-m` MAC, `-h` hostname); `network remove` deletes it |
 | `labctl ssh <sbc>` | SSH to the SBC's configured IP (`-u` user) |
@@ -261,9 +263,10 @@ rechecks record nothing.
 
 | Command | Description |
 |---------|-------------|
-| `labctl claim <sbc> -r "<reason>" [-d 2h] [--custody-id ID]` | Claim exclusive access to an SBC (`--reason` is required); then prints what labctl recorded about it since your last claim on it ended |
+| `labctl claim <sbc> -r "<reason>" [-d 2h] [--custody-id ID] [--acknowledge-nonfunctional]` | Claim exclusive access to an SBC (`--reason` is required); then prints what labctl recorded about it since your last claim on it ended. On a board with `--custody-ack-required`, a claim after a release that said `functional: no` is refused unless you pass `--acknowledge-nonfunctional` |
 | `labctl release <sbc> [--summary T] [--functional-state T] [--functional yes\|no\|unknown] [--fingerprint KEY=VALUE ...]` | Release your active claim, with an optional statement for the next holder |
-| `labctl custody <sbc> [--since TS] [--custody-id ID] [--json]` | What labctl recorded about a board since your last claim on it ended (recorded activity only) |
+| `labctl record-change <sbc> --category CAT "description" [--revert-hint T] [--json]` | Declare a change you made to a board you hold (categories: software, boot, storage, firmware, config, hardware, other); the next holder sees it in its custody report |
+| `labctl custody <sbc> [--since TS] [--custody-id ID] [--json]` | What labctl recorded about a board since your last claim on it ended, with each holder's declared changes (recorded activity only) |
 | `labctl renew <sbc>` | Extend your active claim |
 | `labctl force-release <sbc> -r "<reason>"` | Override: release the active claim, whoever holds it (yours too) |
 | `labctl request-release <sbc> -r "<reason>"` | Politely ask the claimant to release |
@@ -677,7 +680,8 @@ Key activity and claims endpoints:
 | `GET /api/claims/<sbc>` | Show the current claim on one SBC |
 | `GET /api/claims/<sbc>/history` | Show released claim history for one SBC |
 | `GET /api/claims/<sbc>/custody` | Custody record since a holder's last release (`custody_id`, default the caller; `since`) |
-| `POST /api/claims/<sbc>` | Create a claim (`duration_minutes`, `reason`, `agent_name`; with `claims.require_agent_name` and auth off, `agent_name` is required; optional `custody_id`). The response includes `custody` |
+| `POST /api/claims/<sbc>` | Create a claim (`duration_minutes`, `reason`, `agent_name`; with `claims.require_agent_name` and auth off, `agent_name` is required; optional `custody_id`; `acknowledge_nonfunctional`, a boolean, needed on a board with `custody_ack_required` after a `functional: no` release, else 409 `nonfunctional_unacknowledged`). The response includes `custody` |
+| `POST /api/claims/<sbc>/changes` | Declare a change on a board you hold (`category`, `description`, optional `revert_hint`); 201 with the stored change |
 | `POST /api/claims/<sbc>/renew` | Renew a claim held by the current caller |
 | `POST /api/claims/<sbc>/release` | Release a claim held by the current caller (optional `summary`, `functional_state`, `functional`, `fingerprint`) |
 | `POST /api/claims/<sbc>/force-release` | Operator override for an active claim |

@@ -6,18 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-**Upgrading**: the database migrates itself to schema v17 (v15 adds
+**Upgrading**: the database migrates itself to schema v18 (v15 adds
 `claims.hold`; v16 adds the custody columns `claims.custody_id`,
 `release_summary`, `release_functional_state`, `release_functional`,
 `release_fingerprint` and `release_observed`, three indexes, and a
 backfill of `custody_id` for existing claims; v17 adds the
-`power_samples`, `power_watches` and `power_poller` tables) on first use. After that an
+`power_samples`, `power_watches` and `power_poller` tables; v18 adds the
+`custody_changes` table and `sbcs.custody_ack_required`, off on every
+existing board) on first use. After that an
 older labctl refuses the database, so rolling back means restoring a
 backup taken before the upgrade. Upgrade and restart every labctl that
 shares it together (CLI, web, MCP services), and reconnect stdio MCP
 agents.
 
 ### Added
+
+- Device custody, Phase 2 (#86, D018; schema v18):
+  - Declared changes: MCP `record_change(sbc_name, category, description,
+    revert_hint)`, `labctl record-change <sbc> --category CAT
+    "description" [--revert-hint T]` and `POST /api/claims/<sbc>/changes`
+    record a change on a board you hold (your own claim, found as
+    `release_sbc` finds it; categories software, boot, storage, firmware,
+    config, hardware, other; 1 KiB texts; at most 100 per claim;
+    append-only, kept as long as their claim). Each holder in the custody
+    block carries its `changes`: all of them in `get_custody`, `labctl
+    custody` and the REST custody route; in `claim_sbc`'s block, within
+    its 1.5 KB, texts shortened or counted.
+  - Agent guidance (#84 §6) in the MCP server instructions, the
+    deploy-and-test skill and the agents guide: change a board as the
+    task needs, leave it functional, record each change, release with a
+    statement and fingerprint, reuse one `custody_id` across a task's
+    sessions, compare the fingerprint.
+  - Opt-in acknowledgement per board: `custody_ack_required` (MCP
+    `update_sbc`, `labctl edit --custody-ack-required`, REST `PUT
+    /api/sbcs/<name>`, the web edit form; `labctl export`/`import`). On
+    such a board, a claim after a release that said `functional: no` is
+    refused (`nonfunctional_unacknowledged`, with the release and the
+    custody block; recorded as `claim_refused`) unless it passes
+    `acknowledge_nonfunctional` (`labctl claim
+    --acknowledge-nonfunctional`), which the claim's activity row
+    records. Off by default: other boards behave as before. The board
+    page shows "last released not functional". There is no web
+    acknowledgement step, as the web UI has no claim flow.
 
 - Power over a window, part 3 (#94): `labctl power samples <sbc> --since
   10m` (ISO times or a time ago), `labctl power watch <sbc> [--minutes N]
@@ -187,6 +217,10 @@ agents.
 
 ### Fixed
 
+- A release statement whose text can't be encoded as UTF-8 (a lone
+  surrogate in `summary`, `functional_state` or a fingerprint key or
+  value) is refused naming the field (`invalid_release_statement`,
+  nothing released) instead of failing with an internal error (#86).
 - The test suite runs in about 2 minutes instead of 40-50 (test-only;
   labctl is unchanged). Every web test left the app's activity-stream
   thread polling its database for the rest of the run; hundreds of them

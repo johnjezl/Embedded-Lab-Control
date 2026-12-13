@@ -21,13 +21,13 @@ Centralized management system for embedded development lab resources. Provides d
 7. Update `STATUS.md` at session start/end
 
 ## Current State
-All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWire sudoers rule stays manual; the install/update scripts check for it, #47): 0.2.x is published as `embedded-lab-control` (0.3.0 in preparation) (releases: `docs/RELEASING.md`). Additional features: authentication (session-based web + API key), MCP server (stdio or HTTP with API-key auth and TLS, two-step confirmation for destructive tools, host path allowlist, image uploads), hardware claims enforced on every surface (fixed or held for the MCP session, #73), device custody (what happened to a board since your last claim, release statements; informative only, #85), activity stream, serial device management, Kasa power strip support, power readings from metering plug outlets (the monitor daemon samples them; energy over a window, watches at ~3 Hz, `labctl power measure`, dashboard watts; #94, D017), SDWire, USB relay actuators with per-board bindings (`pre_power` straps applied on every power-on path), HTTPS.
+All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWire sudoers rule stays manual; the install/update scripts check for it, #47): 0.2.x is published as `embedded-lab-control` (0.3.0 in preparation) (releases: `docs/RELEASING.md`). Additional features: authentication (session-based web + API key), MCP server (stdio or HTTP with API-key auth and TLS, two-step confirmation for destructive tools, host path allowlist, image uploads), hardware claims enforced on every surface (fixed or held for the MCP session, #73), device custody (what happened to a board since your last claim, release statements, declared changes via `record_change`; informative unless a board opts in to an acknowledgement after a `functional: no` release; #85, #86, D016, D018), activity stream, serial device management, Kasa power strip support, power readings from metering plug outlets (the monitor daemon samples them; energy over a window, watches at ~3 Hz, `labctl power measure`, dashboard watts; #94, D017), SDWire, USB relay actuators with per-board bindings (`pre_power` straps applied on every power-on path), HTTPS.
 
 ## Tech Stack
 - Python 3.10+
 - Click (CLI)
 - Flask (web/API)
-- SQLite (database, schema v17)
+- SQLite (database, schema v18)
 - ser2net (serial over TCP)
 - MCP SDK (AI integration via Model Context Protocol)
 - python-kasa (TP-Link Kasa smart plug/strip control)
