@@ -324,3 +324,28 @@ def test_cdpath_does_not_redirect_a_relative_dir(tmp_path):
     assert (work / "scratch" / "config.yaml").is_file()
     assert list(decoy.iterdir()) == []
     assert f"LABCTL_SCRATCH_DIR={work.resolve() / 'scratch'}" in result.stdout
+
+
+@pytest.mark.parametrize("via", ["home", "xdg"])
+def test_refuses_the_user_labctl_config_dir(tmp_path, via):
+    # ~/.config/labctl/config.yaml comes before /etc/labctl in labctl's
+    # search order: a scratch config there would capture plain labctl calls.
+    env = dict(os.environ)
+    if via == "home":
+        env.pop("XDG_CONFIG_HOME", None)
+        env["HOME"] = str(tmp_path / "home")
+        target = tmp_path / "home" / ".config" / "labctl"
+    else:
+        env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
+        target = tmp_path / "xdg" / "labctl"
+    for path in (target, target / "sub"):
+        result = run_script(path, env=env)
+        assert result.returncode != 0
+        assert result.stdout == "false\n"
+        assert "config directory" in result.stderr
+    assert not target.exists()
+    # Also as TMPDIR, for the default directory.
+    target.mkdir(parents=True)
+    result = run_script(env=dict(env, TMPDIR=str(target)))
+    assert result.returncode != 0
+    assert list(target.iterdir()) == []

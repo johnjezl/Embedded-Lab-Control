@@ -2,8 +2,11 @@
 # dev-scratch.sh - a scratch labctl environment, away from production (#113)
 #
 # Usage:
-#   eval "$(scripts/dev-scratch.sh)"         # new temporary directory
-#   eval "$(scripts/dev-scratch.sh DIR)"     # DIR, created if missing
+#   eval "$(scripts/dev-scratch.sh)" && labctl list      # new temp directory
+#   eval "$(scripts/dev-scratch.sh DIR)" && labctl list  # DIR, made if missing
+#
+# Always chain labctl with && (never `;` or a new line): if the script
+# refuses, the eval fails and labctl must not run on the default config.
 #
 # Writes DIR/config.yaml (database, logs and listening ports all scratch:
 # database_path inside DIR, ports a free block in 20000-32767, never 5000
@@ -30,7 +33,8 @@
 # exports. On failure it prints a message on stderr and `false` on stdout,
 # so the eval fails too. It writes nothing outside DIR, never overwrites a
 # file it did not write (nor reuses a config whose database_path is not in
-# DIR), and refuses the production directories (and a TMPDIR inside them).
+# DIR), and refuses the production directories and your ~/.config/labctl
+# (also as TMPDIR).
 # It does not run labctl: the database is created on first use.
 
 set -euo pipefail
@@ -61,12 +65,29 @@ if [ $# -gt 1 ]; then
 fi
 command -v python3 >/dev/null || die "python3 is required"
 
+# The user's own labctl config directory comes before /etc/labctl in the
+# search order: a scratch config.yaml there would be every plain labctl
+# call's config from then on. Same rule as labctl's _default_config_dir().
+user_config_dir=""
+if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    user_config_dir="$(realpath -m -- "$XDG_CONFIG_HOME/labctl")"
+elif [ -n "${HOME:-}" ]; then
+    user_config_dir="$(realpath -m -- "$HOME/.config/labctl")"
+fi
+
 refuse_production() {
     case "$1/" in
         /etc/labctl/* | /var/lib/labctl/* | /etc/ | /var/lib/ | //)
             die "refusing $1: that is (or holds) the production configuration"
             ;;
     esac
+    if [ -n "$user_config_dir" ]; then
+        case "$1/" in
+            "$user_config_dir"/*)
+                die "refusing $1: that is (or is in) your labctl config directory, which plain labctl calls read"
+                ;;
+        esac
+    fi
 }
 
 if [ $# -eq 1 ]; then
