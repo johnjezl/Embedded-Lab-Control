@@ -5,10 +5,11 @@
 {#- The custody badges, after the status badge: each independent of the
     other. ``page``: the detail page's URL, each badge leading to its own
     holder there (#custody-not-functional, #custody-no-statement). -#}
-{#- ``configured``: also say, quietly, that the board requires an
-    acknowledgement when none is needed now (the dashboard; the detail
-    page's Basic Information row says it). -#}
-{% macro badges(status, page='', configured=false) -%}
+{#- ``dashboard``: the board list's compact form: "Ack needed" for "Ack
+    needed to claim" (the title has the sentence), and a quiet "Ack
+    required" when the board requires an acknowledgement and none is
+    needed now (the detail page's Basic Information row says it). -#}
+{% macro badges(status, page='', dashboard=false) -%}
 {%- if status and status.not_functional -%}
 <a href="{{ page }}#custody-not-functional" class="status-badge status-custody-not-functional" title="The last release statement said functional: no" data-custody-badge="not_functional">Not functional</a>
 {%- endif -%}
@@ -16,26 +17,28 @@
 <a href="{{ page }}#custody-no-statement" class="status-badge status-custody-no-statement" title="{{ status.warning }}" data-custody-badge="no_statement">No statement</a>
 {%- endif -%}
 {%- if status and status.ack_pending -%}
-<span class="status-badge status-custody-ack-needed" data-ack-required="pending" title="The last release said not functional: claiming this board requires an acknowledgement">Ack needed to claim</span>
-{%- elif status and status.ack_required and configured -%}
+<span class="status-badge status-custody-ack-needed" data-ack-required="pending" title="The last release said not functional: claiming this board requires an acknowledgement">{{ 'Ack needed' if dashboard else 'Ack needed to claim' }}</span>
+{%- elif status and status.ack_required and dashboard -%}
 <span class="status-badge status-custody-ack-set" data-ack-required="set" title="Claiming this board after a release that says not functional requires an acknowledgement">Ack required</span>
 {%- endif -%}
 {%- endmacro %}
 
-{#- ``origin``: what a null start means (the window start), if known. -#}
-{#- Free text: in full up to LONG_TEXT characters; past that its start
-    and the full text in a "Show all". ``attr``: the data attribute of the
-    element holding exactly the full text. -#}
+{#- Free text, with its ``label`` (class ``label_class``) before it: in
+    full up to LONG_TEXT characters; past that a <details> whose summary
+    is the label and the text's start (custody_preview), which the open
+    details replaces with the full text, so the text shows once.
+    ``attr``: the data attribute of the element holding exactly the full
+    text. -#}
 {% set LONG_TEXT = 300 %}
-{% macro text(value, attr='') -%}
+{% macro text(value, attr='', label='', label_class='label') -%}
 {%- if value | length > LONG_TEXT -%}
-<span class="custody-text custody-long" data-long-text><span class="custody-preview">{{ value | truncate(LONG_TEXT, false, '…', 0) }}</span>
-<details class="custody-more custody-show-all"><summary>Show all</summary><span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span></details></span>
+<details class="custody-show-all" data-long-text><summary>{% if label %}<span class="{{ label_class }}">{{ label }}</span> {% endif %}<span class="custody-preview custody-text">{{ value | custody_preview(LONG_TEXT) }}</span> <span class="custody-show-label"><span class="custody-show-more">Show all</span><span class="custody-show-less">Show less</span></span></summary><span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span></details>
 {%- else -%}
-<span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span>
+{% if label %}<span class="{{ label_class }}">{{ label }}</span> {% endif %}<span class="custody-text"{% if attr %} {{ attr }}{% endif %}>{{ value }}</span>
 {%- endif -%}
 {%- endmacro %}
 
+{#- ``origin``: what a null start means (the window start), if known. -#}
 {% macro window(start, end, origin=none) -%}
 {%- if start %}{{ start | localtime }}{% elif origin %}{{ origin | localtime }}{% else %}the start of the record{% endif %} → {% if end %}{{ end | localtime }}{% else %}now{% endif -%}
 {%- endmacro %}
@@ -70,81 +73,121 @@
 
 {% macro change_item(change) -%}
 <li class="custody-change" data-change data-category="{{ change.category }}" data-recorded-at="{{ change.recorded_at or '' }}">
-    <span class="custody-category">{{ change.category }}</span>
-    {{ text(change.description, 'data-change-description') }}
-    <div class="custody-meta">
-        {%- if change.revert_hint %}<span class="custody-text">revert: {{ text(change.revert_hint, 'data-change-revert') }}</span> · {% endif -%}
-        {{ change.recorded_at | localtime if change.recorded_at else 'time unknown' }}
-    </div>
+    <div>{{ text(change.description, 'data-change-description', change.category, 'custody-category') }}</div>
+    {% if change.revert_hint %}<div class="custody-meta">{{ text(change.revert_hint, 'data-change-revert', 'revert:') }}</div>{% endif %}
+    <div class="custody-meta">{{ change.recorded_at | localtime if change.recorded_at else 'time unknown' }}</div>
 </li>
 {%- endmacro %}
 
-{% macro holder_item(item, shown_changes, sbc_name) -%}
+{#- A holder: its row (holder, window, how it ended, what it said, how
+    many changes it declared) and under it a row with the details, in one
+    <tbody> (the anchors' target). The highlighted holders' details start
+    open. ``fingerprint``: the block's last fingerprint, shown in the
+    details of the holder it came from. -#}
+{% macro holder_item(item, shown_changes, sbc_name, fingerprint=none) -%}
 {%- set h = item.holder -%}
 {%- set st = h.statement -%}
-<li class="custody-entry custody-holder{% if item.flagged %} custody-holder-flagged{% elif item.unstated %} custody-holder-unstated{% endif %}" id="custody-holder-{{ item.index + 1 }}"
+<tbody class="custody-holder{% if item.flagged %} custody-holder-flagged{% elif item.unstated %} custody-holder-unstated{% endif %}" id="custody-holder-{{ item.index + 1 }}"
     data-holder data-agent="{{ h.agent_name }}" data-custody-id="{{ h.custody_id or '' }}"
     data-acquired="{{ h.acquired_at or '' }}" data-ended-at="{{ h.ended_at or '' }}"
     data-ended="{{ h.ended }}" data-functional="{{ st.functional if st else '' }}"
     {%- if 'observed' in h %} data-observed='{{ h.observed | tojson }}'{% endif %}>
-    {% if item.flagged %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif %}
-    {% if item.unstated %}<span class="custody-anchor" id="custody-no-statement"></span>{% endif %}
-    <div class="custody-holder-head">
-        <span class="custody-agent custody-text" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</span>
-        {% if h.custody_id %}<code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif %}
-        <span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span>
-        {% if st %}<span class="status-badge status-functional-{{ st.functional }}" title="What the holder said at release">functional: {{ st.functional }}</span>{% endif %}
-    </div>
-    <div class="custody-meta">{{ window(h.acquired_at, h.ended_at) }}</div>
-    {% if h.reason %}
-    <div class="custody-value"><span class="label">Reason:</span> {{ text(h.reason) }}</div>
-    {% endif %}
-    {% if st %}
-        {% if st.summary %}
-        <div class="custody-value"><span class="label">Summary:</span> {{ text(st.summary) }}</div>
-        {% endif %}
-        {% if st.functional_state %}
-        <div class="custody-value"><span class="label">At power-on:</span> {{ text(st.functional_state) }}</div>
-        {% endif %}
-        {% if not st.summary and not st.functional_state %}
-        <div class="custody-value text-muted">Released with no summary or state given.</div>
-        {% endif %}
-    {% elif h.note %}
-    <div class="custody-value custody-note">{{ h.note }}</div>
-    {% endif %}
-    {% if item.observed is not none %}
-    <div class="custody-meta" data-observed-line>At release: {% if item.observed %}{{ item.observed | join(' · ') }}{% else %}nothing recorded{% endif %}</div>
-    {% endif %}
-    {% if h.changes %}
-    <div class="custody-meta">Declared {{ h.changes | length }} change{{ 's' if h.changes | length != 1 }}:</div>
-    <ul class="custody-changes">
-        {% for change in h.changes[:shown_changes] %}{{ change_item(change) }}{% endfor %}
-    </ul>
-    {% if h.changes | length > shown_changes %}
-    <details class="custody-more">
-        <summary>{{ h.changes | length - shown_changes }} more declared change{{ 's' if h.changes | length - shown_changes != 1 }}</summary>
-        <ul class="custody-changes">
-            {% for change in h.changes[shown_changes:] %}{{ change_item(change) }}{% endfor %}
-        </ul>
-    </details>
-    {% endif %}
-    {% endif %}
-    {% if item.during %}{{ actions(item.during, 'While held, by others outside this claim:', sbc_name) }}{% endif %}
-</li>
+    <tr>
+        <td>
+            {%- if item.flagged %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif -%}
+            {%- if item.unstated %}<span class="custody-anchor" id="custody-no-statement"></span>{% endif -%}
+            <strong class="custody-text" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</strong>
+            {%- if h.custody_id %}<br><code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif -%}
+        </td>
+        <td class="custody-meta">{{ window(h.acquired_at, h.ended_at) }}</td>
+        <td><span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span></td>
+        <td>{% if st %}<span class="status-badge status-functional-{{ st.functional }}" title="What the holder said at release: functional {{ st.functional }}">{{ st.functional }}</span>{% else %}<span class="text-muted">–</span>{% endif %}</td>
+        <td data-changes-count="{{ h.changes | length }}">{{ h.changes | length }}</td>
+    </tr>
+    <tr>
+        <td colspan="5" class="details">
+            <details class="custody-more"{% if item.flagged or item.unstated %} open{% endif %}>
+                <summary>Details</summary>
+                {% if h.reason %}
+                <div class="custody-value">{{ text(h.reason, '', 'Reason:') }}</div>
+                {% endif %}
+                {% if st %}
+                    {% if st.summary %}
+                    <div class="custody-value">{{ text(st.summary, '', 'Summary:') }}</div>
+                    {% endif %}
+                    {% if st.functional_state %}
+                    <div class="custody-value">{{ text(st.functional_state, '', 'At power-on:') }}</div>
+                    {% endif %}
+                    {% if not st.summary and not st.functional_state %}
+                    <div class="custody-value text-muted">Released with no summary or state given.</div>
+                    {% endif %}
+                {% elif h.note %}
+                <div class="custody-value custody-note">{{ h.note }}</div>
+                {% endif %}
+                {% if item.observed is not none %}
+                <div class="custody-meta" data-observed-line>At release: {% if item.observed %}{{ item.observed | join(' · ') }}{% else %}nothing recorded{% endif %}</div>
+                {% endif %}
+                {% if h.changes %}
+                <div class="custody-meta">Declared {{ h.changes | length }} change{{ 's' if h.changes | length != 1 }}:</div>
+                <ul class="custody-changes">
+                    {% for change in h.changes[:shown_changes] %}{{ change_item(change) }}{% endfor %}
+                </ul>
+                {% if h.changes | length > shown_changes %}
+                <details class="custody-more">
+                    <summary>{{ h.changes | length - shown_changes }} more declared change{{ 's' if h.changes | length - shown_changes != 1 }}</summary>
+                    <ul class="custody-changes">
+                        {% for change in h.changes[shown_changes:] %}{{ change_item(change) }}{% endfor %}
+                    </ul>
+                </details>
+                {% endif %}
+                {% endif %}
+                {% if item.fingerprint and fingerprint %}
+                <div class="custody-meta" data-fingerprint>Fingerprint at release ({{ fingerprint | length }} key{{ 's' if fingerprint | length != 1 }}):</div>
+                {{ fingerprint_table(fingerprint) }}
+                {% endif %}
+                {% if item.during %}{{ actions(item.during, 'While held, by others outside this claim:', sbc_name) }}{% endif %}
+            </details>
+        </td>
+    </tr>
+</tbody>
 {%- endmacro %}
 
-{% macro timeline_items(items, shown_changes, sbc_name, origin=none) -%}
+{% macro fingerprint_table(fp) -%}
+<table class="detail-table custody-kv">
+    {% for key, value in fp.items() %}
+    <tr data-fingerprint-key="{{ key }}"><th class="custody-text">{{ key }}</th><td class="custody-text">{{ value }}</td></tr>
+    {% endfor %}
+</table>
+{%- endmacro %}
+
+{#- The items as <tbody> groups of the custody table: holders, and the
+    actions outside any claim as a thin row between them. -#}
+{% macro timeline_items(items, shown_changes, sbc_name, origin=none, fingerprint=none) -%}
 {% for item in items %}
     {% if item.kind == 'holder' %}
-    {{ holder_item(item, shown_changes, sbc_name) }}
+    {{ holder_item(item, shown_changes, sbc_name, fingerprint) }}
     {% else %}
-    <li class="custody-entry custody-gap">
+    <tbody class="custody-gap">
+        <tr><td colspan="5" class="details">
         {% if item.before_listed %}
         {{ actions(item, 'Before the holders shown (outside the claims listed here), ' ~ window(item.period['from'], item.period.to, origin) ~ ':', sbc_name) }}
         {% else %}
         {{ actions(item, 'Outside any claim, ' ~ window(item.period['from'], item.period.to, origin) ~ ':', sbc_name) }}
         {% endif %}
-    </li>
+        </td></tr>
+    </tbody>
     {% endif %}
 {% endfor %}
+{%- endmacro %}
+
+{#- The custody table around ``items``. -#}
+{% macro table(items, shown_changes, sbc_name, origin=none, fingerprint=none) -%}
+<div class="custody-table-wrap">
+<table class="detail-table history-table custody-table">
+    <thead>
+        <tr><th>Holder</th><th>Window</th><th>Ended</th><th>Functional</th><th>Changes</th></tr>
+    </thead>
+    {{ timeline_items(items, shown_changes, sbc_name, origin, fingerprint) }}
+</table>
+</div>
 {%- endmacro %}

@@ -139,7 +139,7 @@ def observed_parts(observed) -> list:
         parts.append(f"power {state or 'unknown'}")
     sdwire = observed.get("sdwire")
     if isinstance(sdwire, dict):
-        parts.append(f"SD card {sdwire.get('position') or 'unknown'}")
+        parts.append(f"SD card on {sdwire.get('position') or 'unknown'}")
     image = observed.get("image_flashed")
     if isinstance(image, dict) and image.get("image"):
         parts.append(f"image {image['image']}")
@@ -253,6 +253,18 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
         unplaced.append(period)  # not expected: shown last rather than lost
     flagged = _flagged_holder(holders, nonfunctional)
     unstated = _unstated_holder(holders) if no_statement else None
+    # The holder last_fingerprint comes from: custody_block's last release
+    # is the newest claim with a statement, which is the newest holder with
+    # one whenever any holder has one (every claim newer than a holder in
+    # the window is a holder).
+    fingerprint_index = next(
+        (
+            i
+            for i, h in enumerate(holders[:CUSTODY_MAX_HOLDERS])
+            if h.get("statement") is not None
+        ),
+        None,
+    )
 
     def gap(period: dict) -> dict:
         return {"kind": "gap", **_period_view(period)}
@@ -278,6 +290,7 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
                 "during": _period_view(period) if period else None,
                 "flagged": i == flagged,
                 "unstated": i == unstated,
+                "fingerprint": i == fingerprint_index,
             }
         )
         rendered_periods += period is not None
@@ -319,8 +332,9 @@ def custody_timeline(block: dict, nonfunctional=None, no_statement=False) -> dic
         "flagged_rendered": flagged is not None and flagged < CUSTODY_MAX_HOLDERS,
         "unstated": unstated,
         "unstated_rendered": unstated is not None and unstated < CUSTODY_MAX_HOLDERS,
-        "fingerprint_from": next(
-            (h for h in laid_out if h.get("statement") is not None), None
+        "fingerprint_index": fingerprint_index,
+        "fingerprint_from": (
+            holders[fingerprint_index] if fingerprint_index is not None else None
         ),
         "released": any(h.get("ended") == "released" for h in holders),
         "empty": not (
