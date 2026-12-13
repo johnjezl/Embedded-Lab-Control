@@ -615,7 +615,8 @@ Features:
   declared, and under it an expandable row with the release statement,
   the declared changes, the fingerprint and the state recorded at
   release; the actions labctl recorded outside claims are thin rows
-  between holders. It is the same data as `labctl custody <sbc> --json`
+  between holders. On a phone each holder is a stacked block with a
+  label per field. It is the same data as `labctl custody <sbc> --json`
   (and the REST custody route). Like every custody
   view, it shows only activity recorded through labctl
 - Settings and configuration view
