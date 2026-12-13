@@ -59,6 +59,28 @@
 </div>
 {% endif %}
 
+{% if nonfunctional %}
+<div class="claim-section" id="last-release-nonfunctional">
+    <h3>Last released not functional</h3>
+    <div class="info-row">
+        <span class="label">Released by:</span>
+        <span class="value">{{ nonfunctional.agent_name }}{% if nonfunctional.custody_id %} [{{ nonfunctional.custody_id }}]{% endif %}</span>
+    </div>
+    <div class="info-row">
+        <span class="label">Released at:</span>
+        <span class="value">{{ nonfunctional.released_at | localtime if nonfunctional.released_at else 'unknown' }}</span>
+    </div>
+    <div class="info-row">
+        <span class="label">State:</span>
+        <span class="value">{{ nonfunctional.functional_state or '(no functional_state given)' }}</span>
+    </div>
+    <div class="info-row">
+        <span class="label">Claiming:</span>
+        <span class="value">{% if sbc.custody_ack_required %}requires an acknowledgement (acknowledge_nonfunctional, labctl claim --acknowledge-nonfunctional){% else %}no acknowledgement required (this board does not require one){% endif %}</span>
+    </div>
+</div>
+{% endif %}
+
 <div class="detail-grid">
     <!-- Basic Info with Edit Form -->
     <div class="detail-card">
@@ -74,6 +96,7 @@
                 <tr><th>Description</th><td>{{ sbc.description or '-' }}</td></tr>
                 <tr><th>SSH User</th><td>{{ sbc.ssh_user }}</td></tr>
                 <tr><th>Status</th><td>{{ sbc.status.value }}</td></tr>
+                <tr><th>Claim acknowledgement</th><td>{% if sbc.custody_ack_required %}Required after a "not functional" release{% else %}Not required{% endif %}</td></tr>
             </table>
             <p class="mt-2">
                 <a href="{{ url_for('views.sbc_history', name=sbc.name) }}" class="btn btn-secondary btn-sm">View Status History</a>
@@ -106,6 +129,13 @@
                     <option value="{{ s.value }}" {% if s == sbc.status %}selected{% endif %}>{{ s.value }}</option>
                     {% endfor %}
                 </select>
+            </div>
+            <div class="form-group">
+                <input type="hidden" name="custody_ack_required_present" value="1">
+                <label>
+                    <input type="checkbox" name="custody_ack_required" value="1" {% if sbc.custody_ack_required %}checked{% endif %}>
+                    Require an acknowledgement to claim this board after a release that says it is not functional
+                </label>
             </div>
             <button type="submit" class="btn btn-primary">Save</button>
             <button type="button" class="btn btn-secondary" onclick="toggleEdit('basic')">Cancel</button>

@@ -114,6 +114,68 @@ class NotOperatorError(ClaimError):
 
 
 @dataclass(frozen=True)
+class NonfunctionalRelease:
+    """A board's last release statement, when it said ``functional: no``
+    (#84 §7, Phase 2): the claim that ended with it (``release_reason``
+    ``released``, the board's highest such claim id; the claim Phase 1's
+    ``last_fingerprint`` comes from).
+
+    It is what a board with ``custody_ack_required`` on makes the next
+    claimant acknowledge (:class:`NonfunctionalUnacknowledgedError`), and
+    what the web detail page shows. ``functional_state`` is the holder's
+    free text (None when it gave none)."""
+
+    claim_id: int
+    agent_name: str
+    custody_id: Optional[str]
+    released_at: Optional[datetime]
+    functional_state: Optional[str]
+
+    def to_dict(self) -> dict:
+        """The ``last_release`` object of a refusal, the same on every
+        surface."""
+        return {
+            "claim_id": self.claim_id,
+            "agent_name": self.agent_name,
+            "custody_id": self.custody_id,
+            "released_at": timeutil.iso(self.released_at),
+            "functional_state": self.functional_state,
+        }
+
+    def text(self) -> str:
+        """Who released it, when, and what it said, for messages."""
+        state = self.functional_state or "no functional_state given"
+        return (
+            f"by '{self.agent_name}' at "
+            f"{timeutil.iso(self.released_at) or 'an unknown time'}: {state}"
+        )
+
+
+class NonfunctionalUnacknowledgedError(ClaimError):
+    """A claim refused because the board requires an acknowledgement
+    (``custody_ack_required``) and its last release statement said
+    ``functional: no`` (#84 §7). Nothing was claimed, and nothing the
+    claim's transaction swept was kept (the next sweep does it).
+
+    ``release`` is that statement's claim. The message names the flag of
+    the surface that raised it: :meth:`message_for`."""
+
+    def __init__(self, sbc_name: str, release: NonfunctionalRelease):
+        self.sbc_name = sbc_name
+        self.release = release
+        super().__init__(self.message_for("acknowledge_nonfunctional=true"))
+
+    def message_for(self, flag: str) -> str:
+        """The refusal's message, telling the caller to retry with
+        ``flag`` (each surface names its own)."""
+        return (
+            f"SBC '{self.sbc_name}' was last released as not functional "
+            f"{self.release.text()}. This board requires an acknowledgement "
+            f"to claim it after that: claim again with {flag}"
+        )
+
+
+@dataclass(frozen=True)
 class ClaimActor:
     """Who is acting on a board, for claim checks (D013).
 
@@ -693,6 +755,10 @@ class SBC:
     # Per-SBC power-cycle off→on delay. None means "use the global default".
     power_cycle_delay_seconds: Optional[float] = None
 
+    # Custody (#84 §7, schema v18): claims after a ``functional: no``
+    # release statement need an acknowledgement. Off by default.
+    custody_ack_required: bool = False
+
     # Related objects (populated by manager)
     serial_ports: list[SerialPort] = field(default_factory=list)
     network_addresses: list[NetworkAddress] = field(default_factory=list)
@@ -716,6 +782,11 @@ class SBC:
             power_cycle_delay_seconds = row["power_cycle_delay_seconds"]
         except (IndexError, KeyError):
             power_cycle_delay_seconds = None
+        # Pre-v18 rows lack the acknowledgement setting: off.
+        try:
+            custody_ack_required = bool(row["custody_ack_required"])
+        except (IndexError, KeyError):
+            custody_ack_required = False
         return cls(
             id=row["id"],
             name=row["name"],
@@ -728,6 +799,7 @@ class SBC:
             last_power_state=last_power_state,
             last_power_at=last_power_at,
             power_cycle_delay_seconds=power_cycle_delay_seconds,
+            custody_ack_required=custody_ack_required,
         )
 
     @property
@@ -761,6 +833,7 @@ class SBC:
             "ssh_user": self.ssh_user,
             "status": self.status.value,
             "primary_ip": self.primary_ip,
+            "custody_ack_required": self.custody_ack_required,
         }
         if include_ids:
             data["id"] = self.id
@@ -899,6 +972,12 @@ class Claim:
 
     # Populated by manager when loading relations
     sbc_name: Optional[str] = None
+
+    # Set only on the Claim ResourceManager.claim_sbc returns, when the
+    # claim acknowledged the board's last release as not functional
+    # (#84 §7): that release's claim id. Not stored (the activity log
+    # records the acknowledgement) and not in to_dict.
+    acknowledged_release: Optional[int] = field(default=None, compare=False)
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Claim":

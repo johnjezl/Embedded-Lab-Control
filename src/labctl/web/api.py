@@ -161,6 +161,24 @@ def update_sbc(name: str):
         except ValueError:
             return jsonify({"error": f"Invalid status: {data['status']}"}), 400
 
+    # #84 §7: a JSON boolean only (a string or a number is refused, not
+    # read as on); null or absent leaves it.
+    custody_ack_required = data.get("custody_ack_required")
+    if custody_ack_required is not None and not isinstance(custody_ack_required, bool):
+        return (
+            jsonify(
+                {
+                    "error": "invalid_custody_ack_required",
+                    "field": "custody_ack_required",
+                    "message": (
+                        "custody_ack_required must be a JSON boolean (true or "
+                        "false). Nothing was changed."
+                    ),
+                }
+            ),
+            400,
+        )
+
     refusal = claims.check(sbc.name, shared=False)
     if refusal:
         return _refused(refusal)
@@ -172,6 +190,7 @@ def update_sbc(name: str):
         description=data.get("description"),
         ssh_user=data.get("ssh_user"),
         status=status,
+        custody_ack_required=custody_ack_required,
     )
 
     return jsonify(sbc_to_dict(updated))
@@ -1004,6 +1023,18 @@ def _claim_request_body(form_fields: tuple) -> tuple[dict | None, str]:
     return None, "not_object"
 
 
+def _form_fields_sent(form_fields: tuple) -> list[str]:
+    """Which of ``form_fields`` a form body carries, in their order, for
+    the message of a form _claim_request_body refused (so it names only
+    what the caller sent)."""
+    if request.mimetype == _MULTIPART:
+        keys = set(request.form) | set(request.files)
+    else:
+        raw = request.get_data(cache=True).decode("utf-8", "replace")
+        keys = set(parse_qs(raw.strip(), keep_blank_values=True))
+    return [f for f in form_fields if f in keys] or list(form_fields)
+
+
 def _refused_body(
     error: str, why: str, fields: str, nothing_done: str
 ) -> tuple[Response, int]:
@@ -1032,24 +1063,54 @@ def create_claim(sbc_name: str):
     rights. The response's ``custody`` says what labctl recorded about
     the board since that identity's last claim on it ended.
 
+    ``acknowledge_nonfunctional`` (optional, a JSON boolean; anything
+    else is ``400 invalid_acknowledge_nonfunctional``): on a board that
+    requires an acknowledgement (``custody_ack_required``) after its last
+    release said ``functional: no``, a claim without it is ``409
+    nonfunctional_unacknowledged`` with ``last_release`` and the custody
+    block, recorded as a claim refusal; with it the claim is made, the
+    acknowledgement recorded in the activity log, and the response says
+    ``acknowledged_nonfunctional: true``. Elsewhere it is ignored (#84 §7).
+
     The body is read as JSON whatever its content type; empty, ``null``
     or ``{}`` means the defaults. A form body is not read (as before
-    #85: the defaults), but one carrying ``custody_id`` is refused. Those
-    and any other body that isn't a JSON object are ``400
-    invalid_request`` (``field`` ``body``), and nothing is claimed.
+    #85: the defaults), but one carrying ``custody_id`` or
+    ``acknowledge_nonfunctional`` is refused. Those and any other body
+    that isn't a JSON object are ``400 invalid_request`` (``field``
+    ``body``), and nothing is claimed.
     """
     from labctl.actuators.runtime import ChannelBusyError
     from labctl.core.models import (
         ClaimConflict,
         InvalidCustodyIdError,
+        NonfunctionalUnacknowledgedError,
         UnknownSBCError,
         validate_custody_id,
     )
 
-    data, why = _claim_request_body(("custody_id",))
+    form_fields = ("custody_id", "acknowledge_nonfunctional")
+    data, why = _claim_request_body(form_fields)
     if data is None:
         return _refused_body(
-            "invalid_request", why, "custody_id", "Nothing was claimed."
+            "invalid_request",
+            why,
+            " and ".join(_form_fields_sent(form_fields)),
+            "Nothing was claimed.",
+        )
+    acknowledge = data.get("acknowledge_nonfunctional", False)
+    if not isinstance(acknowledge, bool):
+        return (
+            jsonify(
+                {
+                    "error": "invalid_acknowledge_nonfunctional",
+                    "field": "acknowledge_nonfunctional",
+                    "message": (
+                        "acknowledge_nonfunctional must be a JSON boolean "
+                        "(true or false). Nothing was claimed."
+                    ),
+                }
+            ),
+            400,
         )
     # Checked first: an invalid custody_id claims nothing.
     try:
@@ -1150,9 +1211,12 @@ def create_claim(sbc_name: str):
             owner=actor.owner,
             custody_id=custody_id,
             default_custody_id=audit.current_actor(),
+            acknowledge_nonfunctional=acknowledge,
         )
     except UnknownSBCError:
         return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
+    except NonfunctionalUnacknowledgedError as exc:
+        return _nonfunctional_refusal(exc, custody_id)
     except ClaimConflict as exc:
         if actor.holds(exc.claim):
             return already_claimed(exc.claim)
@@ -1163,15 +1227,40 @@ def create_claim(sbc_name: str):
     except ChannelBusyError as exc:
         return jsonify({"error": "channel_busy", "message": str(exc)}), 409
 
+    body = {
+        "status": "claimed",
+        "claim": claim.to_dict(),
+        "custody": _claim_custody(sbc_name, custody_id),
+    }
+    if claim.acknowledged_release is not None:
+        # Only when the acknowledgement was needed (#84 §7).
+        body["acknowledged_nonfunctional"] = True
+    return jsonify(body), 201
+
+
+def _nonfunctional_refusal(exc, custody_id: str | None) -> tuple[Response, int]:
+    """``409 nonfunctional_unacknowledged`` (#84 §7): the board requires
+    an acknowledgement after its last release said ``functional: no``.
+    Recorded as a claim refusal. The custody block is the one the claim
+    would have carried (for ``custody_id``, else ``api:<user>``); a failed
+    lookup says why in it, and the refusal stands."""
+    g.manager.record_claim_refusal(
+        exc.sbc_name,
+        "nonfunctional_unacknowledged",
+        attempted=f"{request.method} {request.path}",
+        released_claim=exc.release.claim_id,
+    )
     return (
         jsonify(
             {
-                "status": "claimed",
-                "claim": claim.to_dict(),
-                "custody": _claim_custody(sbc_name, custody_id),
+                "error": "nonfunctional_unacknowledged",
+                "message": exc.message_for('"acknowledge_nonfunctional": true'),
+                "sbc_name": exc.sbc_name,
+                "last_release": exc.release.to_dict(),
+                "custody": _claim_custody(exc.sbc_name, custody_id),
             }
         ),
-        201,
+        409,
     )
 
 

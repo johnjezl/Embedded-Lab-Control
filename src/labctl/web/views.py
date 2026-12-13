@@ -143,6 +143,15 @@ def sbc_detail(name: str):
 
     # Load active claim for this SBC
     active_claim = g.manager.get_active_claim(sbc.name)
+    # #84 §7: the board's last release statement, when it said "not
+    # functional" (the one a claim must acknowledge where required).
+    try:
+        nonfunctional = g.manager.last_nonfunctional_release(sbc.name)
+    except Exception:  # noqa: BLE001 - the page still shows the rest
+        current_app.logger.warning(
+            "Last release of '%s' unavailable", sbc.name, exc_info=True
+        )
+        nonfunctional = None
 
     return render_template(
         "sbc_detail.html",
@@ -151,6 +160,7 @@ def sbc_detail(name: str):
         power_labels=_power_labels() if sbc.power_plug else {},
         power_refresh_seconds=POWER_REFRESH_SECONDS,
         active_claim=active_claim,
+        nonfunctional=nonfunctional,
         PowerState=PowerState,
         Status=Status,
         PortType=PortType,
@@ -255,6 +265,24 @@ def sbc_history(name: str):
     )
 
 
+#: The edit form's marker that it carries the custody_ack_required
+#: checkbox: an unchecked checkbox sends nothing, so without the marker
+#: "unchecked" and "not in this form" would look the same.
+CUSTODY_ACK_FIELD = "custody_ack_required"
+CUSTODY_ACK_MARKER = "custody_ack_required_present"
+
+
+def _custody_ack_from_form(form, sbc) -> "bool | None":
+    """The edit form's custody_ack_required (#84 §7): None (leave it)
+    when the form has no checkbox (no marker: an older page, another
+    client) or when it matches the stored value (so a save that changes
+    other fields doesn't audit it); else whether the box was checked."""
+    if CUSTODY_ACK_MARKER not in form:
+        return None
+    wanted = CUSTODY_ACK_FIELD in form
+    return None if wanted == sbc.custody_ack_required else wanted
+
+
 @views_bp.route("/sbc/<name>/edit", methods=["POST"])
 def sbc_edit(name: str):
     """Handle SBC edit form."""
@@ -270,6 +298,7 @@ def sbc_edit(name: str):
     description = request.form.get("description", "").strip() or None
     ssh_user = request.form.get("ssh_user", "").strip() or "root"
     status = request.form.get("status", "").strip()
+    custody_ack_required = _custody_ack_from_form(request.form, sbc)
 
     status_enum = Status(status) if status else None
 
@@ -287,6 +316,7 @@ def sbc_edit(name: str):
         description=description,
         ssh_user=ssh_user,
         status=status_enum,
+        custody_ack_required=custody_ack_required,
     )
 
     display_name = rename or name
