@@ -7012,12 +7012,14 @@ def release_cmd(
 @click.argument("description")
 @click.option(
     "--category",
-    required=True,
-    # Not click.Choice: it echoes a bad value whole. ChangeDeclaration
-    # refuses it, quoting it shortened, with the valid list.
+    default=None,
+    # Required, but neither required=True nor click.Choice: click would
+    # say "Missing option" without the list, and echo a bad value whole.
+    # ChangeDeclaration refuses both, with the valid list (a bad value
+    # quoted shortened).
     metavar="[" + "|".join(_CHANGE_CATEGORIES) + "]",
     help=(
-        "One of: software (packages, services, files on the board's OS), "
+        "Required. One of: software (packages, services, files on the board's OS), "
         "boot (boot entries, boot order, bootloader config), storage "
         "(images written, partitions, filesystems), firmware, config "
         "(network or other settings), hardware (cables, attached "
@@ -7031,7 +7033,7 @@ def record_change_cmd(
     ctx: click.Context,
     sbc_name: str,
     description: str,
-    category: str,
+    category: str | None,
     revert_hint: str | None,
     json_out: bool,
 ) -> None:
