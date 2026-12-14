@@ -340,7 +340,10 @@ agents.
     nothing was written. SIGTERM and SIGHUP (a closed terminal) during
     the card writes of `sdwire flash`/`update` stop them as Ctrl-C does.
     After a write cut short (also a stopped `umount`/`sync`), flashing
-    leaves the card on the host instead of switching it back. The image
+    and the `ls`/`cat`/`hash` reads leave the card on the host instead of
+    switching it back (MCP reads: error `card_left_on_host`). `boot-test`
+    reports what became of the writer on Ctrl-C, SIGTERM or SIGHUP during
+    its deploy. An image labctl can't open is an error, not a traceback. The image
     must be a regular file the labctl user can read (an image readable
     only by root no longer flashes).
 - A release statement whose text can't be encoded as UTF-8 (a lone
