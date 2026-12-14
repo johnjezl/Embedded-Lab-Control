@@ -332,10 +332,13 @@ agents.
   - Raw images are now read by labctl, not by root `dd` (dd gets no
     `if=`), with `iflag=fullblock`, so piped images are written in full
     4 MiB blocks instead of a pipe's worth at a time. **Behaviour
-    change**: `dd` and `sync` run as `sudo -n` without a terminal, so
-    a CLI user who typed a sudo password during `sdwire flash` now
-    needs the documented NOPASSWD rule (already required for MCP and the
-    services); without it the error says nothing was written. The image
+    change**: `dd`, `sync`, `mount` and `umount` run as `sudo -n` (no
+    password prompt; dd, sync and umount also without a terminal), so
+    a CLI user who typed a sudo password during `sdwire flash` or
+    `sdwire update` now needs the documented NOPASSWD rule (already
+    required for MCP and the services); without it the error says
+    nothing was written. SIGTERM and SIGHUP (a closed terminal) during
+    `sdwire flash`/`update` stop the write as Ctrl-C does. The image
     must be a regular file the labctl user can read (an image readable
     only by root no longer flashes).
 - A release statement whose text can't be encoded as UTF-8 (a lone

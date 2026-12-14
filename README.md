@@ -321,8 +321,9 @@ another process at that same moment can be misjudged; claim the board
 while you work on it.
 
 SDWire operations shell out (via `sudo`) to `mount`, `umount`, `dd`, `sync`,
-`partprobe`, `parted` and `blkid`. `dd` and `sync` run as `sudo -n` with no
-terminal, so they need the rule below even from an interactive shell; a
+`partprobe`, `parted` and `blkid`. `dd`, `sync`, `mount` and `umount` run as
+`sudo -n` with no terminal, so they need the rule below even from an
+interactive shell; a
 write labctl stops is stopped through `sudo` itself (no `kill` or `timeout`
 rule needed, D022). They do not use `sd-mux-ctrl`, and they do
 not require a fixed privileged mountpoint such as `/mnt/sdwire`.

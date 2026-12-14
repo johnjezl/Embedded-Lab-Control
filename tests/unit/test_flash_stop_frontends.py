@@ -275,3 +275,50 @@ def test_cli_update_waits_for_an_unconfirmed_flush(cli_lab):
     assert "your claim on 'pi-1' is renewed until then" in result.output
     assert "The write has ended" in result.output
     device.switch_dut.assert_not_called()
+
+
+def test_cli_refused_by_another_write_says_nothing_was_written(cli_lab):
+    """A dd from another process is writing the card: the flash is refused
+    before anything starts, and the CLI says that, not "incomplete"."""
+    config, (fk, device, image) = cli_lab
+    busy = writer.CardBusyError(
+        f"dd is still writing /dev/sdz (pid 1): {writer.BUSY_ADVICE}"
+    )
+    with patch(
+        "labctl.sdwire.controller.SDWireController.switch_to_host", side_effect=busy
+    ):
+        result = _cli(config, "sdwire", "flash", "pi-1", str(image))
+    assert result.exit_code == 1
+    assert "dd is still writing /dev/sdz" in result.output
+    assert "Nothing of yours was written: run the command again" in result.output
+    assert "incomplete" not in result.output
+
+
+def test_mcp_refused_by_another_write_says_nothing_was_written(
+    keepalive_env, card  # noqa: F811
+):
+    from labctl.mcp_server import flash_image
+
+    fk, device, image = card
+    busy = writer.CardBusyError(f"dd is still writing /dev/sdz: {writer.BUSY_ADVICE}")
+    with patch(
+        "labctl.sdwire.controller.SDWireController.switch_to_host", side_effect=busy
+    ):
+        result = flash_image(sbc_name="test-sbc-1", image_path=str(image))
+    assert "Nothing was written by this call" in result
+    assert "left on host for inspection" not in result
+
+
+def test_hangup_and_term_stop_like_ctrl_c():
+    """SIGTERM/SIGHUP during a CLI card write raise KeyboardInterrupt (the
+    writer is then stopped as for Ctrl-C); the handlers are restored."""
+    import signal as sig
+
+    from labctl.cli import _hangup_as_interrupt
+
+    before = {s: sig.getsignal(s) for s in (sig.SIGTERM, sig.SIGHUP)}
+    for s in (sig.SIGTERM, sig.SIGHUP):
+        with pytest.raises(KeyboardInterrupt):
+            with _hangup_as_interrupt():
+                sig.raise_signal(s)
+    assert {s: sig.getsignal(s) for s in before} == before

@@ -933,6 +933,13 @@ def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     the writer has exited, so the board doesn't look free mid-write."""
     import threading
 
+    from labctl.sdwire.writer import BUSY
+
+    if getattr(err, "kind", None) == BUSY:
+        # Refused: another write is running; nothing of this call started.
+        lead = "Nothing was written by this call; the SD card stays on the host"
+    else:
+        lead = "The SD card stays on the host"
     if keepalive is not None and keepalive.held:
 
         def hold() -> None:
@@ -945,13 +952,13 @@ def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
             target=hold, daemon=True, name=f"claim-hold-{sbc_name}"
         ).start()
         return (
-            f"The SD card stays on the host; your claim on '{sbc_name}' is "
-            "renewed until the write has ended",
+            f"{lead}; your claim on '{sbc_name}' is renewed until the write "
+            "has ended",
             True,
         )
     return (
-        f"The SD card stays on the host; no claim of yours keeps '{sbc_name}' "
-        "reserved meanwhile: claim it so nobody switches the card",
+        f"{lead}; no claim of yours keeps '{sbc_name}' reserved meanwhile: "
+        "claim it so nobody switches the card",
         False,
     )
 
