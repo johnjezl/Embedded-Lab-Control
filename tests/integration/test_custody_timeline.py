@@ -4,8 +4,8 @@ badges.
 The SBC detail page's "Custody" card shows the board's history over the
 window labctl keeps: ResourceManager.get_custody with no identity, in
 full. Its holders, declared changes and action counts must equal
-``labctl custody <sbc> --since <window start> --custody-id <an id with no
-claim> --json`` for the same window. The page is parsed (its data-*
+``labctl custody <sbc> --json`` and ``GET /api/claims/<sbc>/custody``,
+both with no arguments (D019 decision 2). The page is parsed (its data-*
 attributes), not substring-matched.
 """
 
@@ -1850,7 +1850,53 @@ class TestMoreEndsAndEscapes:
         assert raw.index("'") == raw.index("'>")
 
 
-class TestNarrowTableScrolls:
+class TestBadgesKeepOneLine:
+    """A badge in the custody table never breaks inside its text and
+    never leaves its cell, from 769 px up (D019 decision 6): the badges
+    don't wrap, and the badge columns have fixed widths sized for the
+    longest badge, not a share of the table."""
+
+    CSS = TestNarrowScreenCss.CSS
+
+    def _rule(self, selector):
+        found = re.search(re.escape(selector) + r" \{([^}]*)\}", self.CSS)
+        assert found, selector
+        return found.group(1)
+
+    def test_table_badges_do_not_wrap(self):
+        assert "white-space: nowrap" in self._rule(".custody-table .status-badge")
+
+    def test_badge_columns_fit_the_longest_badge(self):
+        # FORCE-RELEASED and UNKNOWN measured in headless Chrome: 10.5rem
+        # and 7rem hold them with the cell padding; a percentage shrank
+        # with the table and let them spill at 769-1100 px.
+        for col, least in (("ended", 10.5), ("functional", 7.0), ("changes", 5.0)):
+            width = re.search(r"width: ([\d.]+)rem", self._rule(f".custody-col-{col}"))
+            assert width and float(width.group(1)) >= least, col
+
+    def test_cut_ids_and_names_break_after_the_cut(self, env, clock):
+        manager, cfg = env
+        long_id = "slm-os-475:session-" + "7f3c9a1e2b4d4e0f8a6c5d3b2a190817"
+        long_name = "agent " + "y" * 120
+        clock.advance(1)
+        manager.claim_sbc(
+            sbc_name="pi",
+            agent_name=long_name,
+            session_id="s-cut",
+            session_kind="mcp-stdio",
+            duration_seconds=600,
+            reason="cut",
+            custody_id=long_id,
+        )
+        html = _page(cfg)
+        short_id = short_custody_id(long_id)
+        head, tail = short_id.split("\u2026")
+        assert f">{head}\u2026<wbr>{tail}</code>" in html
+        name_head, name_tail = short_agent_name(long_name).split("\u2026")
+        assert f">{name_head}\u2026<wbr>{name_tail}</strong>" in html
+
+
+class TestStackedNarrowLayout:
     """Under 768 px each holder is a stacked block, a label per field,
     from the same markup (D019 decision 6); nothing scrolls sideways."""
 

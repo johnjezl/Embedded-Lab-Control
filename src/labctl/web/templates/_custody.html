@@ -2,6 +2,13 @@
     the pieces of the detail page's custody timeline. Every text here is
     autoescaped: none of it is marked safe. -#}
 
+{#- A name or id the server cut in the middle ("head…tail"): a line may
+    break after the "…" before it breaks inside either part. Each part is
+    autoescaped. -#}
+{% macro cut(text) -%}
+{%- for part in (text or '').split('…') -%}{%- if not loop.first %}…<wbr>{% endif %}{{ part }}{%- endfor -%}
+{%- endmacro %}
+
 {#- The custody badges, after the status badge: each independent of the
     other. ``page``: the detail page's URL, each badge leading to its own
     holder there (#custody-not-functional, #custody-no-statement). -#}
@@ -96,8 +103,8 @@
         <td data-label="Holder">
             {%- if item.flagged %}<span class="custody-anchor" id="custody-not-functional"></span>{% endif -%}
             {%- if item.unstated %}<span class="custody-anchor" id="custody-no-statement"></span>{% endif -%}
-            <strong class="custody-name" title="{{ h.agent_name }}">{{ h.agent_name | custody_short_name }}</strong>
-            {%- if h.custody_id %}<br><code class="custody-id" title="{{ h.custody_id }}">{{ h.custody_id | custody_short_id }}</code>{% endif -%}
+            <strong class="custody-name" title="{{ h.agent_name }}">{{ cut(h.agent_name | custody_short_name) }}</strong>
+            {%- if h.custody_id %}<br><code class="custody-id" title="{{ h.custody_id }}">{{ cut(h.custody_id | custody_short_id) }}</code>{% endif -%}
         </td>
         <td class="custody-meta" data-label="Window"><span class="custody-time">{{ h.acquired_at | localtime if h.acquired_at else 'the start of the record' }}</span> → <span class="custody-time">{{ h.ended_at | localtime if h.ended_at else 'now' }}</span></td>
         <td data-label="Ended"><span class="status-badge status-ended-{{ h.ended }}">{{ 'holds it now' if h.ended == 'active' else h.ended }}</span></td>
