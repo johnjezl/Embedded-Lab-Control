@@ -33,7 +33,7 @@
   - Tests with fake sudo/dd/xz/gzip/sync on PATH (never the real ones)
 - **Next**: review and merge (the user merges); run the manual check on
   a bad card from the PR description; deploy (no schema change).
-  Follow-up idea: `umount` after file updates has no timeout either
+  Follow-up idea: `mount` has no timeout yet
 
 ## Previous Session (#87)
 
