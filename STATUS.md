@@ -28,10 +28,9 @@
   - Built by a builder agent and looped past a blind critic that seeded
     a scratch database, rendered the pages through pytest and compared
     screenshots at 1440 and 390 px with the established pages
-- **Next**: finish review, open the PR and merge it; deploy (no schema change). Seen on
-  main and left alone: at 390 px the navbar and a detail page with a
-  serial port are wider than the screen; the dashboard grid shows one
-  column at 1440 (the body is a flex container)
+- **Next**: review and merge PR #120 (the user merges); deploy (no
+  schema change). Layout problems also on main are #119 (navbar and
+  serial-ports table at 390 px, single-column dashboard at 1440 px)
 
 ## Previous Session (#86)
 
