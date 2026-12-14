@@ -15,6 +15,18 @@ from labctl.sdwire.controller import SDWireController
 pytestmark = pytest.mark.usefixtures("sdwire_stub")
 
 
+@pytest.fixture(autouse=True)
+def _sync_succeeds(request):
+    """`sudo sync` after file updates runs through writer.run_root_bounded
+    (Popen): succeed without running it. Its own behaviour is tested in
+    test_sdwire_writer.py."""
+    import subprocess
+
+    done = subprocess.CompletedProcess(["sudo", "-n", "sync"], 0, "", "")
+    with patch("labctl.sdwire.writer.run_root_bounded", return_value=done):
+        yield
+
+
 class TestSDWireController:
     """Tests for SDWireController."""
 
@@ -183,38 +195,47 @@ class TestSDWireController:
             with pytest.raises(RuntimeError, match="Cannot determine block device"):
                 ctrl.flash_image("/path/to/image.img")
 
-    def test_flash_image_success(self):
-        """Test flash_image runs dd and sync, returns result dict."""
+    def test_flash_image_success(self, tmp_path):
+        """flash_image hands the open image to the writer (raw: no
+        decompressor, a bound scaled to its size) and returns the result."""
+        from labctl.sdwire import writer
+
+        image = tmp_path / "image.img"
+        image.write_bytes(b"x" * 1024)
         ctrl = SDWireController("test_serial")
 
-        with patch.object(ctrl, "get_block_device", return_value="/dev/sdb"):
-            with patch("labctl.sdwire.controller.subprocess.run") as mock_run:
-                mock_run.return_value = MagicMock(returncode=0)
-                with patch("labctl.sdwire.controller._validate_block_device"):
-                    with patch("labctl.sdwire.controller._validate_image_file"):
-                        with patch("os.path.getsize", return_value=1024000):
-                            result = ctrl.flash_image("/path/to/image.img")
+        with (
+            patch.object(ctrl, "get_block_device", return_value="/dev/sdb"),
+            patch("labctl.sdwire.controller._validate_block_device"),
+            patch("labctl.sdwire.writer.write_image", return_value=1024) as write,
+        ):
+            result = ctrl.flash_image(str(image))
 
-        assert isinstance(result, dict)
-        assert result["bytes_written"] == 1024000
+        kwargs = write.call_args.kwargs
+        assert kwargs["block_dev"] == "/dev/sdb"
+        assert kwargs["decompressor"] is None
+        assert kwargs["timeout"] == writer.default_flash_timeout(1024, False)
+        assert kwargs["stall_timeout"] == writer.DEFAULT_STALL_SECONDS
+        assert result["bytes_written"] == 1024
         assert result["elapsed_seconds"] >= 0
         assert result["block_device"] == "/dev/sdb"
 
-    def test_flash_image_dd_fails(self):
-        """Test flash_image raises on dd failure."""
-        import subprocess
+    def test_flash_image_dd_fails(self, tmp_path):
+        """The writer's error reaches the caller unchanged."""
+        from labctl.sdwire.writer import FAILED, CardWriteError
 
+        image = tmp_path / "image.img"
+        image.write_bytes(b"x")
         ctrl = SDWireController("test_serial")
+        err = CardWriteError("Flash failed: dd failed: boom", kind=FAILED)
 
-        with patch.object(ctrl, "get_block_device", return_value="/dev/sdb"):
-            with patch("labctl.sdwire.controller._validate_block_device"):
-                with patch("labctl.sdwire.controller._validate_image_file"):
-                    with patch(
-                        "labctl.sdwire.controller.subprocess.run",
-                        side_effect=subprocess.CalledProcessError(1, "dd"),
-                    ):
-                        with pytest.raises(RuntimeError, match="Flash failed"):
-                            ctrl.flash_image("/path/to/image.img")
+        with (
+            patch.object(ctrl, "get_block_device", return_value="/dev/sdb"),
+            patch("labctl.sdwire.controller._validate_block_device"),
+            patch("labctl.sdwire.writer.write_image", side_effect=err),
+        ):
+            with pytest.raises(CardWriteError, match="dd failed: boom"):
+                ctrl.flash_image(str(image), timeout=5, stall_timeout=3)
 
 
 class TestUpdateFiles:
@@ -582,17 +603,12 @@ class TestNamesFollowTheCallersPath:
         with (
             patch.object(ctrl, "get_block_device", return_value="/dev/sdx"),
             patch("labctl.sdwire.controller._validate_block_device"),
-            patch("labctl.sdwire.controller.subprocess.Popen") as popen,
-            patch("labctl.sdwire.controller.subprocess.run"),
-            patch("os.path.getsize", return_value=1),
+            patch("labctl.sdwire.writer.write_image", return_value=1) as write,
         ):
-            popen.return_value.communicate.return_value = (b"", b"")
-            popen.return_value.wait.return_value = 0
-            popen.return_value.returncode = 0
             ctrl.flash_image(str(blob), format_name="latest.img.xz")
 
-        first = popen.call_args_list[0].args[0]
-        assert first == ["xz", "-dc", str(blob)]  # decompress, read the blob
+        # decompress with xz, from the blob (opened by labctl)
+        assert write.call_args.kwargs["decompressor"] == ["xz", "-dc"]
 
 
 class TestCardOnHost:
@@ -1837,7 +1853,7 @@ class TestSharedSDWireEchoes:
         assert self._rows(manager, "sdwire_to_dut")[1][2]["error"] == "usb reset"
 
     def test_flash_recorded_on_the_sharer_without_the_summary(self, manager):
-        def fake(*args):  # (image, bs, timeout, name, fd, touching)
+        def fake(*args, **kwargs):  # (image, bs, timeout, name, fd, touching)
             args[-1]()
             return {"bytes_written": 42}
 
@@ -1857,7 +1873,7 @@ class TestSharedSDWireEchoes:
         image = tmp_path / "os.img"
         image.write_bytes(b"x" * 16)
 
-        def fake(*args):
+        def fake(*args, **kwargs):
             args[-1]()
             return {"bytes_written": 16}
 
@@ -1882,7 +1898,7 @@ class TestSharedSDWireEchoes:
         ]
 
     def test_flash_interrupted_after_touching_is_interrupted_on_sharers(self, manager):
-        def fake(*args):
+        def fake(*args, **kwargs):
             args[-1]()
             raise KeyboardInterrupt
 

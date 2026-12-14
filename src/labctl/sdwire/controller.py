@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
+from labctl.sdwire import writer as card_writer
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +231,7 @@ class SDWireController:
         def run(touching: Callable[[], None]) -> None:
             logger.debug("Switching SDWire %s to DUT", self.serial_number)
             device = self._get_device()
+            self._refuse_if_busy(getattr(device, "block_dev", None))
             touching()
             device.switch_dut()
             logger.debug("SDWire %s switched to DUT", self.serial_number)
@@ -242,11 +244,20 @@ class SDWireController:
         def run(touching: Callable[[], None]) -> None:
             logger.debug("Switching SDWire %s to host", self.serial_number)
             device = self._get_device()
+            self._refuse_if_busy(getattr(device, "block_dev", None))
             touching()
             device.switch_ts()
             logger.debug("SDWire %s switched to host", self.serial_number)
 
         self._run("sdwire_to_host", run)
+
+    def _refuse_if_busy(self, block_dev: Optional[str]) -> None:
+        """Raise CardBusyError while a write labctl couldn't stop may still
+        be running on this card (#71): switching or rewriting it then
+        would corrupt it, or cut power to a card mid-write."""
+        busy = card_writer.busy_reason(self.serial_number, block_dev)
+        if busy is not None:
+            raise busy
 
     def get_block_device(self, settle_time: float = 0) -> Optional[str]:
         """Get the block device path when SD card is connected to host.
@@ -369,16 +380,23 @@ class SDWireController:
         self,
         image_path: str,
         block_size: str = "4M",
-        timeout: int = 1800,
+        timeout: Optional[float] = None,
         format_name: Optional[str] = None,
         image_fd: Optional[int] = None,
+        stall_timeout: float = card_writer.DEFAULT_STALL_SECONDS,
     ) -> dict:
         """Write an image to the SD card (see :meth:`_flash_image`),
         recorded as ``flash_image``."""
         return self._run(
             "flash_image",
             lambda touching: self._flash_image(
-                image_path, block_size, timeout, format_name, image_fd, touching
+                image_path,
+                block_size,
+                timeout,
+                format_name,
+                image_fd,
+                touching,
+                stall_timeout=stall_timeout,
             ),
             summary=lambda r: {"bytes_written": r.get("bytes_written")},
             image=os.path.basename(format_name or image_path),
@@ -389,10 +407,12 @@ class SDWireController:
         self,
         image_path: str,
         block_size: str = "4M",
-        timeout: int = 1800,
+        timeout: Optional[float] = None,
         format_name: Optional[str] = None,
         image_fd: Optional[int] = None,
         touching=None,
+        *,
+        stall_timeout: float = card_writer.DEFAULT_STALL_SECONDS,
     ) -> dict:
         """Write an image to the SD card.
 
@@ -402,7 +422,8 @@ class SDWireController:
         Args:
             image_path: Path to the image file (what is actually read)
             block_size: Block size for dd (default: 4M)
-            timeout: Max seconds for the write (default: 1800 / 30 min)
+            timeout: Max seconds for the whole write (default: scales with
+                the image, :func:`labctl.sdwire.writer.default_flash_timeout`)
             format_name: Name whose extension selects the format, if it
                 differs from ``image_path``. Callers that resolved a symlink
                 (e.g. ``latest.img.xz`` -> ``build-4711``) pass the name the
@@ -414,12 +435,22 @@ class SDWireController:
                 never opens a host path at all.
             touching: Called once the checks passed, just before the card
                 is written (:meth:`_run`).
+            stall_timeout: Stop when the card has taken no data for this
+                many seconds (default 90).
+
+        labctl reads the image (and runs xz/gzip) itself and feeds
+        ``sudo dd`` through a pipe, so a timeout, a stall or any exception
+        stops dd (end of input, and SIGTERM relayed by sudo) and the
+        decompressor, and reaps them (:mod:`labctl.sdwire.writer`, #71).
 
         Returns:
             Dict with bytes_written and elapsed_seconds.
 
         Raises:
-            RuntimeError: On validation failure or write error.
+            RuntimeError: On validation failure.
+            CardWriteError: The write failed, timed out, stalled or was
+                interrupted; ``writer_stopped`` False means dd could not be
+                confirmed stopped and the card may still be being written.
         """
         import time as time_mod
 
@@ -431,116 +462,65 @@ class SDWireController:
             )
 
         # Safety checks
+        self._refuse_if_busy(block_dev)
         _validate_block_device(block_dev)
         _validate_image_file(image_path, format_name, image_fd=image_fd)
         fmt = format_name or image_path
-        if image_fd is not None:
-            os.lseek(image_fd, 0, os.SEEK_SET)
-        # Read from the checked descriptor when given, else from the path.
-        source = ["-"] if image_fd is not None else [image_path]
-
-        logger.info(
-            "Flashing %s to %s via SDWire %s",
-            image_path,
-            block_dev,
-            self.serial_number,
-        )
-
-        if touching is not None:
-            touching()
-        start = time_mod.monotonic()
-
+        if fmt.endswith(".xz"):
+            decompressor = ["xz", "-dc"]
+        elif fmt.endswith(".gz"):
+            decompressor = ["gzip", "-dc"]
+        else:
+            decompressor = None
+        # Read from the checked descriptor when given, else open the path
+        # here: labctl reads the image, so root (dd) never opens a host
+        # path, and labctl controls dd's input (closing it stops dd).
+        own_fd = None
+        if image_fd is None:
+            own_fd = image_fd_used = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
+        else:
+            image_fd_used = image_fd
         try:
-            if fmt.endswith(".xz"):
-                # Pipe: xz -dc image | sudo dd of=dev bs=4M oflag=sync
-                decompress = subprocess.Popen(
-                    ["xz", "-dc", *source],
-                    stdin=image_fd,
-                    stdout=subprocess.PIPE,
-                )
-                dd = subprocess.Popen(
-                    [
-                        "sudo",
-                        "dd",
-                        f"of={block_dev}",
-                        f"bs={block_size}",
-                        "oflag=sync",
-                        "status=progress",
-                    ],
-                    stdin=decompress.stdout,
-                    stderr=subprocess.PIPE,
-                )
-                decompress.stdout.close()
-                _, dd_stderr = dd.communicate(timeout=timeout)
-                if decompress.wait() != 0:
-                    raise RuntimeError("xz decompression failed")
-                if dd.returncode != 0:
-                    raise RuntimeError(
-                        f"dd failed: {dd_stderr.decode('utf-8', errors='replace')}"
-                    )
-            elif fmt.endswith(".gz"):
-                decompress = subprocess.Popen(
-                    ["gzip", "-dc", *source],
-                    stdin=image_fd,
-                    stdout=subprocess.PIPE,
-                )
-                dd = subprocess.Popen(
-                    [
-                        "sudo",
-                        "dd",
-                        f"of={block_dev}",
-                        f"bs={block_size}",
-                        "oflag=sync",
-                        "status=progress",
-                    ],
-                    stdin=decompress.stdout,
-                    stderr=subprocess.PIPE,
-                )
-                decompress.stdout.close()
-                _, dd_stderr = dd.communicate(timeout=timeout)
-                if decompress.wait() != 0:
-                    raise RuntimeError("gzip decompression failed")
-                if dd.returncode != 0:
-                    raise RuntimeError(
-                        f"dd failed: {dd_stderr.decode('utf-8', errors='replace')}"
-                    )
-            else:
-                # With a descriptor, dd reads stdin: root never opens the
-                # host path, so a swapped symlink can't redirect the read.
-                dd_input = [] if image_fd is not None else [f"if={image_path}"]
-                subprocess.run(
-                    [
-                        "sudo",
-                        "dd",
-                        *dd_input,
-                        f"of={block_dev}",
-                        f"bs={block_size}",
-                        "status=progress",
-                        "conv=fsync",
-                    ],
-                    stdin=image_fd,
-                    check=True,
-                    timeout=timeout,
+            os.lseek(image_fd_used, 0, os.SEEK_SET)
+            image_size = os.fstat(image_fd_used).st_size
+            if timeout is None:
+                timeout = card_writer.default_flash_timeout(
+                    image_size, decompressor is not None
                 )
 
-            subprocess.run(["sudo", "sync"], check=True)
-
-            elapsed = time_mod.monotonic() - start
-            image_size = (
-                os.fstat(image_fd).st_size
-                if image_fd is not None
-                else os.path.getsize(image_path)
+            logger.info(
+                "Flashing %s to %s via SDWire %s (bound %ss, stall %ss)",
+                image_path,
+                block_dev,
+                self.serial_number,
+                timeout,
+                stall_timeout,
             )
 
-            return {
-                "bytes_written": image_size,
-                "elapsed_seconds": round(elapsed, 1),
-                "block_device": block_dev,
-            }
-        except subprocess.TimeoutExpired:
-            raise RuntimeError(f"Flash timed out after {timeout}s")
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"Flash failed: {e}") from e
+            if touching is not None:
+                touching()
+            start = time_mod.monotonic()
+            # No `sync` afterwards: dd writes with oflag=sync and ends with
+            # conv=fsync, so the card has every block when dd exits.
+            card_writer.write_image(
+                block_dev=block_dev,
+                block_size=block_size,
+                source_fd=image_fd_used,
+                decompressor=decompressor,
+                timeout=timeout,
+                stall_timeout=stall_timeout,
+                busy_keys=(self.serial_number,),
+            )
+            elapsed = time_mod.monotonic() - start
+        finally:
+            if own_fd is not None:
+                os.close(own_fd)
+
+        return {
+            "bytes_written": image_size,
+            "elapsed_seconds": round(elapsed, 1),
+            "block_device": block_dev,
+        }
 
     def update_files(
         self,
@@ -665,7 +645,17 @@ class SDWireController:
                 os.remove(file_path)
                 result["deleted"].append(filename)
 
-        subprocess.run(["sudo", "sync"], check=True)
+        # umount has flushed the partition when it succeeded, but its
+        # failure is ignored (host_mount), so sync is the flush that counts.
+        # Bounded: on a wedged card it would block forever (#71).
+        flushed = card_writer.run_root_bounded(
+            ["sudo", "-n", "sync"],
+            timeout=card_writer.SYNC_TIMEOUT_SECONDS,
+            what="sync after updating files",
+            busy_keys=(self.serial_number, block_dev),
+        )
+        if flushed.returncode != 0:
+            raise RuntimeError(f"sync failed: {(flushed.stderr or '').strip()}")
         return result
 
     @contextmanager
