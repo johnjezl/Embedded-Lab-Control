@@ -272,7 +272,7 @@ exactly like the commands they stand for.
 | `sdwire cat` | hardware |  | Switches the SD card to the host, then to the board; only when the plug reports the board off (see note below) |
 | `sdwire discover` | read |  |  |
 | `sdwire dut` | hardware |  |  |
-| `sdwire flash` | destructive | yes | Overwrites the whole SD card; `--dry-run`; powers the board off first, refusing a board with no plug unless `--no-plug-ok` |
+| `sdwire flash` | destructive | yes | Overwrites the whole SD card; `--dry-run`; powers the board off first, refusing a board with no plug unless `--no-plug-ok`; `--timeout`/`--stall-timeout` stop the write (default: scaled to the image / 90 s without progress), and a writer that can't be confirmed stopped is waited for with the claim kept (#71) |
 | `sdwire hash` | hardware |  | As `sdwire cat` |
 | `sdwire host` | destructive | yes | Pulls the card from the board; only when the plug reports it off (no plug or an unreadable plug refuses too); `--force` skips the power check |
 | `sdwire info` | hardware |  | As `sdwire cat` |

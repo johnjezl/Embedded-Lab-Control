@@ -292,6 +292,45 @@ agents.
 
 ### Fixed
 
+- A timed-out, stalled or failed `flash_image` / `labctl sdwire flash`
+  now stops the card writer (#71, D022). Before, the root `dd` kept
+  writing after labctl reported the failure: in #71 it ran until the card
+  was pulled, while the result said "SD card left on host for inspection"
+  and the claim had stopped being renewed. labctl now feeds `sudo dd`
+  through a pipe it owns, for raw images too, and runs `xz`/`gzip`
+  itself. On a timeout, a stall, an error or Ctrl-C it kills the
+  decompressor, closes dd's input, sends SIGTERM to `sudo` (which
+  relays it to dd), and reaps them. No new sudo commands: the #47 rule
+  is unchanged.
+  - **Stall detection**: the write stops when the card has taken no
+    data for 90 s (`--stall-timeout` on the CLI, `stall_timeout` on
+    MCP). The overall bound now scales with the image (600 s plus 1 s
+    per MiB; 8 per MiB for `.xz`/`.gz`) instead of a fixed 30 minutes
+    (`--timeout`, `timeout`).
+  - **The messages say what happened to the writer**: `Flash timed out
+    after Ns, and was stopped: dd has exited after N bytes ...`, `Flash
+    stalled (no progress for Ns), and was stopped: ...`, or, when dd is
+    stuck in a write and can't be confirmed to have exited within 60 s,
+    `... could not be confirmed stopped after 60s: the card may still be
+    being written; don't switch or pull it`. Only in the first two cases
+    is the card reported as left on the host for inspection.
+  - **A writer that can't be confirmed stopped** keeps the caller's
+    claim renewed until it exits (MCP: in the background, after the
+    call returns; CLI: `sdwire flash` waits for it, and Ctrl-C stops
+    waiting). The card is refused for switching, flashing and updates
+    until then, as is any card with a `dd of=<card>` still running.
+    `labctl sdwire flash` now keeps the claim alive while it writes, as
+    `sdwire cat`/`hash` do.
+  - **`sync`**: none after `dd`, which writes with `oflag=sync` and ends
+    with `conv=fsync`. The `sync` after file updates (`sdwire update`,
+    post-flash copies) gives up after 120 s and is stopped the same way.
+  - Raw images are now read by labctl, not by root `dd` (dd gets no
+    `if=`), with `iflag=fullblock`, so piped images are written in full
+    4 MiB blocks instead of a pipe's worth at a time. **Behaviour
+    change**: `dd` and `sync` run as `sudo -n` without a terminal, so
+    a CLI user who typed a sudo password during `sdwire flash` now
+    needs the documented NOPASSWD rule (already required for MCP and the
+    services).
 - A release statement whose text can't be encoded as UTF-8 (a lone
   surrogate in `summary`, `functional_state` or a fingerprint key or
   value) is refused naming the field (`invalid_release_statement`,

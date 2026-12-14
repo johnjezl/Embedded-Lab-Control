@@ -968,6 +968,17 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   host), and `mcp.max_read_mb` (default 4 MiB of encoded content)
   capping one `sdwire_cat` result (a larger `max_bytes` is lowered to
   it; a larger `length` is refused before the card is switched)
+- ✅ #71 A card write can always be stopped (D022): `flash_image` /
+  `sdwire flash` feed `sudo -n dd` through labctl's own pipe (xz/gzip
+  as labctl's children), stop on a timeout (scaled to the image;
+  `--timeout`/`timeout`), a stall (90 s with no progress;
+  `--stall-timeout`/`stall_timeout`), an error or Ctrl-C by closing dd's
+  input and having sudo relay SIGTERM (no new sudo commands), and report
+  "timed out ... and was stopped", "stalled ... and was stopped" or
+  "could not be confirmed stopped: the card may still be being written".
+  Unconfirmed writers are reaped in the background, with the card
+  refused for switching and the caller's claim renewed until they exit;
+  no `sync` after dd; the update-files `sync` bounded (120 s)
 - Device custody (spec #84):
   - ✅ #85 Phase 1 (schema v16, D016): `claim_sbc` / `labctl claim` /
     `POST /api/claims/<sbc>` report `custody` (activity since your last
