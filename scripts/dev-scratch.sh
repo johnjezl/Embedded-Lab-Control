@@ -36,7 +36,9 @@
 # so the eval fails too. It writes nothing outside DIR, never overwrites a
 # file it did not write (nor reuses a config whose database_path is not in
 # DIR), and refuses the production directories and your ~/.config/labctl
-# (also as TMPDIR).
+# (also as TMPDIR), a DIR with a `$` in it (labctl expands variables in
+# paths), symlinks among the files the config names, and a database that
+# is already there in a new scratch DIR or has other hard links.
 # It does not run labctl: the database is created on first use.
 
 set -euo pipefail
@@ -105,6 +107,12 @@ else
 fi
 refuse_production "$dir"
 
+# labctl expands $VAR (and a leading ~) in database_path and the other
+# paths, so a DIR with a `$` in it could resolve somewhere else entirely.
+case "$dir" in
+    *'$'*) die "refusing $dir: a \$ in the path would be expanded by labctl" ;;
+esac
+
 config="$dir/config.yaml"
 envfile="$dir/scratch.env"
 system_config="$dir/no-system-config.yaml"
@@ -122,6 +130,28 @@ done
 if [ -e "$system_config" ] || [ -L "$system_config" ]; then
     die "$system_config exists; it must not, so that no system config can load"
 fi
+
+# Everything the config points labctl at must be really in DIR: none may
+# be a symlink (labctl.db -> /var/lib/labctl/labctl.db would open, and
+# migrate, production), and the database files must be plain files with no
+# other hard link.
+db="$dir/labctl.db"
+for f in "$db" "$db-wal" "$db-shm" "$db-journal" "$dir/logs" "$dir/dev" \
+    "$dir/ser2net.yaml" "$dir/alerts.log"; do
+    if [ -L "$f" ]; then
+        die "refusing $f: it is a symlink"
+    fi
+done
+for f in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+    if [ -e "$f" ]; then
+        if [ ! -f "$f" ]; then
+            die "refusing $f: not a regular file"
+        fi
+        if [ "$(stat -c %h -- "$f")" -ne 1 ]; then
+            die "refusing $f: it has other hard links"
+        fi
+    fi
+done
 
 # JSON strings are valid YAML: quote every path that way.
 q() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1]))' "$1"; }
@@ -153,6 +183,14 @@ if [ -e "$config" ] || [ -e "$envfile" ]; then
         die "$envfile holds no valid scratch ports"
     fi
 else
+    # A fresh scratch dir starts without a database: one already here was
+    # not made through this config (a copy of production, say).
+    for f in "$db" "$db-wal" "$db-shm" "$db-journal"; do
+        if [ -e "$f" ]; then
+            die "refusing $dir: it already holds $(basename -- "$f") but no scratch config"
+        fi
+    done
+
     # One block of BLOCK consecutive free ports in 20000-32767 (above
     # 5000 and 8080, below the kernel's ephemeral range), laid out so that
     # nothing overlaps: web, MCP, then the proxy's port_range (10) and the

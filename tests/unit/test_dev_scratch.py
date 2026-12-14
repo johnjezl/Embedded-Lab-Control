@@ -369,3 +369,55 @@ def test_the_documented_form_stops_when_the_script_fails(tmp_path, script):
     )
     assert result.returncode != 0
     assert "RAN-ANYWAY" not in result.stdout
+
+
+@pytest.mark.parametrize("name", ["labctl.db", "labctl.db-wal", "logs", "dev"])
+def test_refuses_symlinks_among_the_files_the_config_names(tmp_path, name):
+    # labctl.db -> /var/lib/labctl/labctl.db would open (and migrate) the
+    # production database; a stand-in target outside DIR shows it.
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"not scratch")
+    for reuse in (False, True):
+        scratch = tmp_path / f"scratch-{reuse}"
+        if reuse:
+            assert run_script(scratch).returncode == 0
+        else:
+            scratch.mkdir()
+        (scratch / name).symlink_to(outside)
+        result = run_script(scratch)
+        assert result.returncode != 0
+        assert result.stdout == "false\n"
+        assert "symlink" in result.stderr
+    assert outside.read_bytes() == b"not scratch"
+
+
+def test_refuses_a_database_already_in_a_new_dir(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "labctl.db").write_bytes(b"a copy of something")
+    result = run_script(scratch)
+    assert result.returncode != 0
+    assert result.stdout == "false\n"
+    assert not (scratch / "config.yaml").exists()
+
+
+def test_refuses_a_hard_linked_database(tmp_path):
+    scratch = _make_scratch(tmp_path)
+    other = tmp_path / "other.db"
+    other.write_bytes(b"")
+    os.link(other, scratch / "labctl.db")
+    result = run_script(scratch)
+    assert result.returncode != 0
+    assert result.stdout == "false\n"
+    assert "hard links" in result.stderr
+
+
+def test_refuses_a_dir_with_a_dollar_sign(tmp_path):
+    # labctl expands $VAR in database_path: the database could land
+    # anywhere the variable says.
+    scratch = tmp_path / "x$LABCTL_DB"
+    result = run_script(scratch, env=dict(os.environ, LABCTL_DB="/../elsewhere"))
+    assert result.returncode != 0
+    assert result.stdout == "false\n"
+    assert "would be expanded" in result.stderr
+    assert not (scratch / "config.yaml").exists()
