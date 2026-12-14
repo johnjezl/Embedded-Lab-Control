@@ -322,3 +322,30 @@ def test_hangup_and_term_stop_like_ctrl_c():
             with _hangup_as_interrupt():
                 sig.raise_signal(s)
     assert {s: sig.getsignal(s) for s in before} == before
+
+
+def test_mcp_post_flash_cut_short_leaves_the_card_on_the_host(
+    keepalive_env, card, tmp_path  # noqa: F811
+):
+    """A post-flash copy whose umount was stopped (the partition may still
+    be mounted): the card isn't switched back and the board isn't powered."""
+    from labctl.mcp_server import flash_image
+
+    fk, device, image = card
+    stopped = writer.CardWriteError(
+        "umount of /dev/x1 didn't finish in 120s; it was stopped",
+        kind=writer.TIMED_OUT,
+    )
+    (tmp_path / "cfg.txt").write_text("x")
+    with patch(
+        "labctl.sdwire.controller.SDWireController.update_files", side_effect=stopped
+    ):
+        result = flash_image(
+            sbc_name="test-sbc-1",
+            image_path=str(image),
+            post_flash_copies=[f"{tmp_path}/cfg.txt:cfg.txt"],
+            reboot=True,
+        )
+    assert "umount of /dev/x1" in result
+    assert "SD card left on host" in result
+    device.switch_dut.assert_not_called()

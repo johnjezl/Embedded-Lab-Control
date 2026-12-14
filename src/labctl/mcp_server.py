@@ -3871,8 +3871,12 @@ def flash_image(
                     for f in copied["copied"]:
                         parts.append(f"Post-flash copied: {f}")
             except RuntimeError as e:
-                if not getattr(e, "writer_stopped", True):
-                    raise  # the card may still be written: don't switch it
+                from labctl.sdwire.writer import CardWriteError
+
+                if isinstance(e, CardWriteError):
+                    # umount/sync cut short: the card may still be written
+                    # or mounted on the host; don't switch it or power on.
+                    raise
                 parts.append(f"Post-flash copy error: {e}")
 
         # Switch back to DUT
@@ -3912,7 +3916,9 @@ def flash_image(
             if handed_over:
                 keepalive = None
             return f"Error: {e}. {note}."
-        if not flash_ok:
+        from labctl.sdwire.writer import CardWriteError
+
+        if not flash_ok or isinstance(e, CardWriteError):
             return f"Error: {e}. SD card left on host for inspection."
         try:
             ctrl.switch_to_dut()

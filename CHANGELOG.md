@@ -311,7 +311,7 @@ agents.
     after Ns, and was stopped: dd has exited after N bytes ...`, `Flash
     stalled (no progress for Ns), and was stopped: ...`, or, when dd is
     stuck in a write and can't be confirmed to have exited within 60 s,
-    `... could not be confirmed stopped after 60s: the card may still be
+    `... could not be confirmed stopped (after 60s): the card may still be
     being written; don't switch or pull it`. When sudo refuses dd: `...;
     nothing was written to the card`. Only in the first two cases
     is the card reported as left on the host for inspection.
@@ -338,7 +338,9 @@ agents.
     `sdwire update` now needs the documented NOPASSWD rule (already
     required for MCP and the services); without it the error says
     nothing was written. SIGTERM and SIGHUP (a closed terminal) during
-    `sdwire flash`/`update` stop the write as Ctrl-C does. The image
+    the card writes of `sdwire flash`/`update` stop them as Ctrl-C does.
+    After a write cut short (also a stopped `umount`/`sync`), flashing
+    leaves the card on the host instead of switching it back. The image
     must be a regular file the labctl user can read (an image readable
     only by root no longer flashes).
 - A release statement whose text can't be encoded as UTF-8 (a lone
