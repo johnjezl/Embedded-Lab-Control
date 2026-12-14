@@ -383,3 +383,14 @@ _Template for new decisions:_
   6. **Editable installs kept for real use** (README's install from source) count as development code too. Their users upgrade by listing the database's directory in the variable, or install without `-e`; the README and the refusal message say so. A source tree can't tell a kept database from production, and the incident's code was exactly such a checkout.
   7. **Not covered**: a non-editable install of a branch (a throwaway venv built with `pip install .`) is installed code and migrates whatever it is pointed at. AGENT_RULES 1.2's rule still applies to it.
 - **Rejected**: a boolean `LABCTL_ALLOW_DEV_MIGRATION=1` (one inherited export would re-open production); skipping the guard for temporary directories (a probe's config can point anywhere); detecting editable installs from `direct_url.json` (the path test covers them and `PYTHONPATH` alike); refusing every write from development code (developers use scratch databases all the time); a hostname check (fragile).
+
+## D021: The web UI and REST API are frozen; new features ship on the CLI and MCP only
+
+- **Date**: 2026-12-14
+- **Context**: labctl is used through the MCP server (agents) and the CLI; the maintainer doesn't use the web interface. It costs the most to keep up: sessions, CSRF, templates, the REST API, screenshot-driven review loops, and its own bug list (#119). Custody Phase 3 (#87, PR #120) spent most of its extra iterations on layout. Every feature shipped three times: CLI, MCP and web.
+- **Decisions**:
+  1. `src/labctl/web/` (pages and REST API) takes fixes only: bugs, security, keeping existing pages and endpoints working when the core changes, dependency and test upkeep. No new pages, endpoints, columns, badges or layout work unless the user asks in the issue. Rules in AGENT_RULES 1.5.
+  2. New features ship on the CLI and MCP. A spec's web deliverables are skipped, and the PR says so.
+  3. Nothing is removed: the interface keeps running, and the published package keeps it for anyone who uses it.
+- **Next**: likely a read-only status page (who holds which board, custody, power, activity) in place of the full interface, under its own issue, after checking whether anything uses the REST API.
+- **Rejected for now**: removing the interface (the PyPI package may have users of it or of the REST API); continuing feature parity on the web (cost without a user).

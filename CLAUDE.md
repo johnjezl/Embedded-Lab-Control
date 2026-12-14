@@ -20,6 +20,7 @@ Centralized management system for embedded development lab resources. Provides d
 5. Work on a feature branch: commit and push freely, open a PR, and leave merging to the user
 6. Update `CHANGELOG.md` after each sub-milestone
 7. Update `STATUS.md` at session start/end
+8. The web UI and REST API are frozen (D021, AGENT_RULES 1.5): new features ship on the CLI and MCP only; web changes are limited to fixes
 
 ## Current State
 All milestones (M1-M7) complete; the PyPI release (P2 publish) is done (the SDWire sudoers rule stays manual; the install/update scripts check for it, #47): 0.2.x is published as `embedded-lab-control` (0.3.0 in preparation) (releases: `docs/RELEASING.md`). Additional features: authentication (session-based web + API key), MCP server (stdio or HTTP with API-key auth and TLS, two-step confirmation for destructive tools, host path allowlist, image uploads), hardware claims enforced on every surface (fixed or held for the MCP session, #73), device custody (what happened to a board since your last claim, release statements, declared changes via `record_change`; informative unless a board opts in to an acknowledgement after a `functional: no` release; #85, #86, D016, D018), activity stream, serial device management, Kasa power strip support, power readings from metering plug outlets (the monitor daemon samples them; energy over a window, watches at ~3 Hz, `labctl power measure`, dashboard watts; #94, D017), SDWire, USB relay actuators with per-board bindings (`pre_power` straps applied on every power-on path), HTTPS.
