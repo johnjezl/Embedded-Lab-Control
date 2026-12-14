@@ -34,8 +34,8 @@
 # Run again on the same DIR, it changes nothing and prints the same
 # exports. On failure it prints a message on stderr and `false` on stdout,
 # so the eval fails too. It writes nothing outside DIR, never overwrites a
-# file it did not write (nor reuses a config whose database_path is not in
-# DIR), and refuses the production directories and your ~/.config/labctl
+# file it did not write (nor reuses a config or scratch.env edited since
+# it wrote them), and refuses the production directories and your ~/.config/labctl
 # (also as TMPDIR), a DIR with a `$` in it (labctl expands variables in
 # paths), symlinks among the files the config names, and a database that
 # is already there in a new scratch DIR or has other hard links.
@@ -168,20 +168,74 @@ valid_port() {
     esac
 }
 
+# The block of ports: web, MCP, then the proxy's port_range (10) and the
+# ser2net assignments (100; base_tcp_port upwards). All of it lies in
+# 20000-32767: above 5000 and 8080, below the kernel's ephemeral range.
+BLOCK=112
+BLOCK_MIN=20000
+BLOCK_MAX=$((32768 - BLOCK))
+
+valid_block() {
+    valid_port "$1" && [ "$1" -ge "$BLOCK_MIN" ] && [ "$1" -lt "$BLOCK_MAX" ]
+}
+
+# What this script writes for DIR and a block, exactly: a reused DIR must
+# match it byte for byte, so an edited config (a path out of DIR, ser2net
+# enabled on /etc/ser2net.yaml, a production port) is never reused.
+write_config() { # write_config FILE BLOCK
+    cat >"$1" <<EOF
+$MARKER
+# Everything this config writes stays in this directory. The web and MCP
+# servers take their port as an option: use the ports in scratch.env.
+# Don't edit it: dev-scratch.sh refuses to reuse an edited config.
+database_path: $(q "$dir/labctl.db")
+log_level: WARNING
+serial:
+  dev_dir: $(q "$dir/dev")
+  base_tcp_port: $(($2 + 12))
+ser2net:
+  config_file: $(q "$dir/ser2net.yaml")
+  enabled: false
+proxy:
+  port_base: $(($2 + 2))
+  port_range: 10
+  log_dir: $(q "$dir/logs")
+health:
+  alert_log_path: $(q "$dir/alerts.log")
+power_sampling:
+  enabled: false
+EOF
+}
+
+write_envfile() { # write_envfile FILE BLOCK
+    printf 'LABCTL_SCRATCH_PORT_BLOCK=%s\nLABCTL_SCRATCH_WEB_PORT=%s\nLABCTL_SCRATCH_MCP_PORT=%s\n' \
+        "$2" "$2" $(($2 + 1)) >"$1"
+}
+
 if [ -e "$config" ] || [ -e "$envfile" ]; then
-    # Existing DIR: reuse it as it is, after checking it is one of ours.
+    # Existing DIR: reuse it only if both files are exactly what this
+    # script writes for it.
     if [ ! -f "$config" ] || [ ! -f "$envfile" ]; then
         die "$dir has only one of config.yaml and scratch.env; not a scratch dir from this script"
     fi
     [ "$(head -n 1 -- "$config")" = "$MARKER" ] ||
         die "refusing $config: not written by this script"
-    [ "$(sed -n 's/^database_path: //p' "$config")" = "$(q "$dir/labctl.db")" ] ||
-        die "refusing $config: its database_path is not $dir/labctl.db"
-    web_port="$(sed -n 's/^LABCTL_SCRATCH_WEB_PORT=//p' "$envfile")"
-    mcp_port="$(sed -n 's/^LABCTL_SCRATCH_MCP_PORT=//p' "$envfile")"
-    if ! valid_port "$web_port" || ! valid_port "$mcp_port"; then
+    block="$(sed -n 's/^LABCTL_SCRATCH_PORT_BLOCK=//p' "$envfile")"
+    if ! valid_block "$block"; then
         die "$envfile holds no valid scratch ports"
     fi
+    tmp="$(mktemp -- "$dir/.check.XXXXXX")"
+    write_config "$tmp" "$block"
+    if ! cmp -s -- "$tmp" "$config"; then
+        rm -f -- "$tmp"
+        die "refusing $config: it has been edited since this script wrote it (use a new DIR)"
+    fi
+    write_envfile "$tmp" "$block"
+    if ! cmp -s -- "$tmp" "$envfile"; then
+        rm -f -- "$tmp"
+        die "$envfile holds no valid scratch ports (edited since this script wrote it)"
+    fi
+    rm -f -- "$tmp"
 else
     # A fresh scratch dir starts without a database: one already here was
     # not made through this config (a copy of production, say).
@@ -191,18 +245,14 @@ else
         fi
     done
 
-    # One block of BLOCK consecutive free ports in 20000-32767 (above
-    # 5000 and 8080, below the kernel's ephemeral range), laid out so that
-    # nothing overlaps: web, MCP, then the proxy's port_range (10) and the
-    # ser2net assignments (the rest; base_tcp_port upwards).
     block="$(python3 -c '
 import random, socket, sys
-BLOCK = 112
+lo, hi, size = (int(a) for a in sys.argv[1:])
 for _ in range(200):
-    base = random.randrange(20000, 32768 - BLOCK)
+    base = random.randrange(lo, hi)
     socks = []
     try:
-        for port in range(base, base + BLOCK):
+        for port in range(base, base + size):
             s = socket.socket()
             socks.append(s)
             s.bind(("127.0.0.1", port))
@@ -214,42 +264,19 @@ for _ in range(200):
     print(base)
     sys.exit(0)
 sys.exit(1)
-')" || die "could not find a block of free ports in 20000-32767"
-    valid_port "$block" || die "could not pick a free high port (got $block)"
-    web_port=$((block))
-    mcp_port=$((block + 1))
-    proxy_port=$((block + 2))   # proxy: proxy_port .. +9
-    serial_port=$((block + 12)) # ser2net: serial_port upwards (100 ports)
+' "$BLOCK_MIN" "$BLOCK_MAX" "$BLOCK")" || die "could not find a block of free ports in 20000-32767"
+    valid_block "$block" || die "could not pick a free port block (got $block)"
 
     tmp="$(mktemp -- "$dir/.config.yaml.XXXXXX")"
-    cat >"$tmp" <<EOF
-$MARKER
-# Everything this config writes stays in this directory. The web and MCP
-# servers take their port as an option: use the ports in scratch.env.
-database_path: $(q "$dir/labctl.db")
-log_level: WARNING
-serial:
-  dev_dir: $(q "$dir/dev")
-  base_tcp_port: $serial_port
-ser2net:
-  config_file: $(q "$dir/ser2net.yaml")
-  enabled: false
-proxy:
-  port_base: $proxy_port
-  port_range: 10
-  log_dir: $(q "$dir/logs")
-health:
-  alert_log_path: $(q "$dir/alerts.log")
-power_sampling:
-  enabled: false
-EOF
+    write_config "$tmp" "$block"
     mv -f -- "$tmp" "$config"
 
     tmp="$(mktemp -- "$dir/.scratch.env.XXXXXX")"
-    printf 'LABCTL_SCRATCH_WEB_PORT=%s\nLABCTL_SCRATCH_MCP_PORT=%s\n' \
-        "$web_port" "$mcp_port" >"$tmp"
+    write_envfile "$tmp" "$block"
     mv -f -- "$tmp" "$envfile"
 fi
+web_port=$block
+mcp_port=$((block + 1))
 
 # Environment overrides beat the config file: drop any inherited from the
 # caller, so the config above is what applies.

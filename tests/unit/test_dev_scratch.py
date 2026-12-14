@@ -279,7 +279,7 @@ def test_refuses_a_config_whose_database_left_dir(tmp_path):
     result = run_script(scratch)
     assert result.returncode != 0
     assert result.stdout == "false\n"
-    assert "database_path" in result.stderr
+    assert "edited" in result.stderr
 
 
 def test_refuses_a_tmpdir_in_the_production_directories():
@@ -421,3 +421,26 @@ def test_refuses_a_dir_with_a_dollar_sign(tmp_path):
     assert result.stdout == "false\n"
     assert "would be expanded" in result.stderr
     assert not (scratch / "config.yaml").exists()
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("  enabled: false\nproxy:", "  enabled: true\nproxy:"),  # ser2net on
+        ("  port_range: 10", "  port_range: 10\n  port_base: 5500"),
+        ("log_level: WARNING", "log_level: WARNING\ndatabase_path : /x.db"),
+        ("health:\n  alert_log_path:", "health:\n  alert_log_path: /tmp/a\n  x:"),
+    ],
+)
+def test_refuses_any_edit_to_a_reused_config(tmp_path, old, new):
+    # Only the exact config the script writes is reused: an edit could
+    # point any path or port back at production, not only database_path.
+    scratch = _make_scratch(tmp_path)
+    config = scratch / "config.yaml"
+    text = config.read_text()
+    assert old in text
+    config.write_text(text.replace(old, new, 1))
+    result = run_script(scratch)
+    assert result.returncode != 0
+    assert result.stdout == "false\n"
+    assert "edited" in result.stderr
