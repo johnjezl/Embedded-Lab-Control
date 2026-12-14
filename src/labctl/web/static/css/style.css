@@ -591,7 +591,7 @@ a.status-badge:hover {
 
 /* Custody on the SBC detail page (#87): a history table, a row per
    holder with its details under it (one <tbody> each), the actions
-   outside claims as a row between them. Under 768px each holder is a
+   outside claims as a row between them. Under 900px each holder is a
    stacked block, a label per field (same markup). */
 .custody-card {
     margin-top: 1.5rem;
@@ -770,7 +770,7 @@ a.status-badge:hover {
 }
 
 .custody-kv th {
-    width: 35%;
+    width: 25%;
 }
 
 .custody-recorded-only {
@@ -778,7 +778,10 @@ a.status-badge:hover {
     font-size: 0.85rem;
 }
 
-@media (max-width: 768px) {
+/* The custody table stacks below 900px, not the site's 768px: under
+   about 850px its five columns can't hold a cut custody id's 16-character
+   tail whole beside the window's times and the badge columns. */
+@media (max-width: 900px) {
     /* Each holder a stacked block: its fields one per line, labelled;
        the details and the actions between holders full width. */
     .custody-table,

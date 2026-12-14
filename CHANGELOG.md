@@ -62,7 +62,7 @@ agents.
     or "history incomplete before <date>", in that precedence); and the note that custody shows only recorded
     activity. Free text past 300 characters collapses behind "Show all".
     With claims disabled it notes that only actions are recorded now.
-    Under 768 px each holder is a stacked block with a label per field,
+    Under 900 px each holder is a stacked block with a label per field,
     so nothing scrolls sideways on a phone; long names are cut in the
     middle and wrap.
   - Badges on the dashboard cards and the detail page header: "Not

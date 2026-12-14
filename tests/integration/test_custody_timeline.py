@@ -1477,12 +1477,16 @@ class TestNarrowScreenCss:
 
     def test_custody_card_padding_is_the_cards(self):
         assert ".custody-card" not in "\n".join(
-            re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+            re.findall(
+                r"@media \(max-width: (?:768|900)px\) \{(.*?)\n\}", self.CSS, re.S
+            )
         )
         assert "padding" not in self._rule(".custody-card")
 
     def test_narrow_rules(self):
-        blocks = re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+        blocks = re.findall(
+            r"@media \(max-width: (?:768|900)px\) \{(.*?)\n\}", self.CSS, re.S
+        )
         narrow = "\n".join(blocks)
         assert ".custody-entry" not in self.CSS and ".custody-timeline" not in self.CSS
         assert "display: block" in self._rule(".custody-kv td", narrow)
@@ -1852,7 +1856,7 @@ class TestMoreEndsAndEscapes:
 
 class TestBadgesKeepOneLine:
     """A badge in the custody table never breaks inside its text and
-    never leaves its cell, from 769 px up (D019 decision 6): the badges
+    never leaves its cell, from 901 px up (D019 decision 6): the badges
     don't wrap, and the badge columns have fixed widths sized for the
     longest badge, not a share of the table."""
 
@@ -1897,14 +1901,16 @@ class TestBadgesKeepOneLine:
 
 
 class TestStackedNarrowLayout:
-    """Under 768 px each holder is a stacked block, a label per field,
+    """Under 900 px each holder is a stacked block, a label per field,
     from the same markup (D019 decision 6); nothing scrolls sideways."""
 
     CSS = TestNarrowScreenCss.CSS
 
     def _narrow(self):
+        # The custody table stacks below 900 px (a cut id's tail doesn't
+        # fit the holder column under about 850 px).
         return "\n".join(
-            re.findall(r"@media \(max-width: 768px\) \{(.*?)\n\}", self.CSS, re.S)
+            re.findall(r"@media \(max-width: 900px\) \{(.*?)\n\}", self.CSS, re.S)
         )
 
     def test_css(self):
