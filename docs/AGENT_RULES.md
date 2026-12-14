@@ -69,6 +69,21 @@ as written here:
 > 4. Sub-agent briefs (builders, critics, reviewers) repeat this rule word
 >    for word; a summary doesn't count.
 
+**The code guard (#112, D020).** labctl run from a source tree
+(`PYTHONPATH=src`, an editable install) refuses to upgrade the schema of
+an existing database, or create its schema in an existing file, unless
+the database's resolved path is inside a directory listed in
+`LABCTL_ALLOW_DEV_MIGRATION` (`:`-separated; symlinks and hard links from
+elsewhere don't count, and `/` or a relative entry allows nothing). It
+fails with `refusing to upgrade database ...` and changes nothing. Opening
+a current database and creating a new one are unaffected, and installed
+code (the production venv) migrates as always. `scripts/dev-scratch.sh`
+sets the variable to its DIR and pytest allows its own temp directory, so
+the only time to set it by hand is for a scratch database made some other
+way: `LABCTL_ALLOW_DEV_MIGRATION="$DIR"`, never a directory that holds the
+production database. The guard is a backstop, not a substitute for the
+rule above.
+
 **The scratch environment in one command.** `scripts/dev-scratch.sh [DIR]`
 creates DIR (default: a new temporary directory) with a `config.yaml` whose
 database, logs, generated files and serial device directory are inside DIR
@@ -91,6 +106,7 @@ s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl mcp --http "$LABCTL_
 | `LABCTL_CONFIG_EXCLUSIVE=1` | Load only that file, as `-c` does: no fallback to `~/.config/labctl` or `/etc/labctl` |
 | `LABCTL_SYSTEM_CONFIG=DIR/no-system-config.yaml` | A file that doesn't exist, in place of `/etc/labctl/config.yaml`, for code that skips `LABCTL_CONFIG` (as `tests/conftest.py` does) |
 | `LABCTL_DATABASE_PATH=DIR/labctl.db` | Overrides a database path inherited from your environment |
+| `LABCTL_ALLOW_DEV_MIGRATION=DIR` | Lets this checkout's labctl upgrade the schema of a database in DIR, and only there (replaces an inherited value; #112) |
 | `LABCTL_SCRATCH_DIR`, `LABCTL_SCRATCH_WEB_PORT`, `LABCTL_SCRATCH_MCP_PORT` | The directory, and ports for `labctl web --port` and `labctl mcp --http` (they take ports as options, not from the config) |
 
 - `labctl web` without `--port` binds 5000, the production port: always

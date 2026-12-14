@@ -21,6 +21,17 @@ agents.
 
 ### Added
 
+- Development code doesn't migrate a database unless allowed (#112, D020):
+  labctl run from a source tree (`PYTHONPATH=src`, an editable install)
+  refuses to upgrade an existing database's schema (or create it in an
+  existing file) unless the database's resolved path is inside a
+  directory listed in `LABCTL_ALLOW_DEV_MIGRATION`; the database is left
+  untouched. Installed labctl, new databases and current databases are
+  unaffected. The refusal is a plain error on the CLI, `labctl web` and
+  the MCP server (whose clients now also see `SchemaTooNewError`'s
+  message instead of "Error executing tool"). `scripts/dev-scratch.sh`
+  exports the variable as its scratch directory, and the test suite
+  allows pytest's temp directory.
 - Production safety for agents (#113): docs/AGENT_RULES.md section 1.2
   (never run labctl code outside pytest without a scratch config, never
   use the production database or ports 5000/8080, no labctl MCP tools
