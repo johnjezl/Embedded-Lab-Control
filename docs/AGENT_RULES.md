@@ -98,7 +98,8 @@ s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl mcp --http "$LABCTL_
   "$LABCTL_SCRATCH_MCP_PORT"`).
 - Run on an existing DIR, it changes nothing and prints the same lines.
   It writes only inside DIR, refuses a `config.yaml` it did not write or
-  whose `database_path` has left DIR, and refuses `/etc/labctl` and
+  that has been edited since (it reuses only the exact config it wrote, so
+  no path or port can be moved back to production; don't edit it), and refuses `/etc/labctl` and
   `/var/lib/labctl` and your own `~/.config/labctl` (also as `TMPDIR`),
   a DIR with a `$` in it (labctl expands variables in paths), symlinks
   among the files the config names (`labctl.db`, `logs`, ...), and a
