@@ -631,16 +631,24 @@ a.status-badge:hover {
     color: inherit;
 }
 
-/* Fixed column widths, the same in the earlier holders' table */
+/* Fixed column widths, the same in the earlier holders' table. The
+   badge columns are sized for their longest badge (FORCE-RELEASED,
+   UNKNOWN) and the header, so a badge never wraps or leaves its cell;
+   holder and window share the rest. */
 .custody-table {
     table-layout: fixed;
 }
 
-.custody-col-holder { width: 27%; }
-.custody-col-window { width: 31%; }
-.custody-col-ended { width: 17%; }
-.custody-col-functional { width: 13%; }
-.custody-col-changes { width: 12%; }
+.custody-col-holder { width: 42%; }
+.custody-col-window { width: 58%; }
+.custody-col-ended { width: 10.5rem; }
+.custody-col-functional { width: 7rem; }
+.custody-col-changes { width: 5.5rem; }
+
+/* A badge in the table never breaks inside its text */
+.custody-table .status-badge {
+    white-space: nowrap;
+}
 
 /* A time keeps one line (the window breaks at its arrow); the server
    already cut long names and ids in the middle, and they wrap. */
