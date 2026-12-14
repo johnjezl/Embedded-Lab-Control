@@ -29,7 +29,7 @@ def _isolated_home(tmp_path):
 
 
 @pytest.fixture(autouse=True)
-def _no_real_config(_isolated_home, monkeypatch):
+def _no_real_config(_isolated_home, monkeypatch, tmp_path_factory):
     """Keep every test, and the processes it starts, away from the
     machine's real labctl files and from other tests' state.
 
@@ -46,6 +46,10 @@ def _no_real_config(_isolated_home, monkeypatch):
     os.environ, and run_server() snapshots its config in
     labctl.core.config: both are registered with monkeypatch (set, then
     deleted) so they are undone after the test, as is the snapshot.
+
+    Development code refuses to migrate a database outside the directories
+    in LABCTL_ALLOW_DEV_MIGRATION (#112, D020): allow pytest's base temp
+    (this worker's, under -n), where every test's tmp_path is.
     """
     from labctl.core import config as config_mod
 
@@ -55,6 +59,9 @@ def _no_real_config(_isolated_home, monkeypatch):
     for name in ("LABCTL_CONFIG", "LABCTL_CONFIG_EXCLUSIVE"):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+    monkeypatch.setenv(
+        "LABCTL_ALLOW_DEV_MIGRATION", str(tmp_path_factory.getbasetemp())
+    )
     system = _isolated_home / "etc-labctl-config.yaml"
     monkeypatch.setenv("LABCTL_SYSTEM_CONFIG", str(system))
     monkeypatch.setattr(config_mod, "SYSTEM_CONFIG_FILE", system)

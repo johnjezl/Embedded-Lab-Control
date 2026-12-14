@@ -161,6 +161,43 @@ def test_inherited_overrides_do_not_escape_dir(tmp_path):
     assert not elsewhere.exists()
 
 
+def test_allows_dev_migration_of_its_own_dir_only(tmp_path):
+    """LABCTL_ALLOW_DEV_MIGRATION is exactly DIR (#112), replacing an
+    inherited value, so this checkout's labctl may upgrade the scratch
+    database and nothing else."""
+    scratch = tmp_path / "scratch"
+    elsewhere = tmp_path / "elsewhere"
+    _, result = probe(scratch, inherited={"LABCTL_ALLOW_DEV_MIGRATION": str(elsewhere)})
+    assert result["env"]["LABCTL_ALLOW_DEV_MIGRATION"] == str(scratch.resolve())
+
+
+def test_an_old_scratch_database_is_migrated(tmp_path):
+    """A scratch database left at an older schema (an earlier branch made
+    it) is upgraded by this checkout's labctl in the script's environment,
+    even when the caller's environment allows only somewhere else."""
+    import sqlite3
+
+    from labctl.core.database import SCHEMA_VERSION
+
+    scratch = tmp_path / "scratch"
+    assert run_script(scratch).returncode == 0
+    v17 = Path(__file__).resolve().parents[1] / "fixtures" / "schema_v17.sql"
+    conn = sqlite3.connect(scratch / "labctl.db")
+    conn.executescript(v17.read_text())
+    conn.close()
+
+    _, result = probe(
+        scratch, inherited={"LABCTL_ALLOW_DEV_MIGRATION": str(tmp_path / "other")}
+    )
+    assert result["databases"]
+    conn = sqlite3.connect(scratch / "labctl.db")
+    try:
+        version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    finally:
+        conn.close()
+    assert version[0] == SCHEMA_VERSION
+
+
 def test_every_path_in_the_config_is_inside_dir(tmp_path):
     import yaml
 

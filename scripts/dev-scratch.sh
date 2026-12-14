@@ -27,6 +27,11 @@
 #   LABCTL_DATABASE_PATH=DIR/labctl.db
 #                                   overrides any database path inherited
 #                                   from the caller's environment
+#   LABCTL_ALLOW_DEV_MIGRATION=DIR
+#                                   lets labctl run from this checkout
+#                                   upgrade the schema of a database in DIR
+#                                   (only there: it replaces any inherited
+#                                   value; #112)
 #   LABCTL_SCRATCH_DIR, LABCTL_SCRATCH_WEB_PORT, LABCTL_SCRATCH_MCP_PORT
 #                                   for `labctl web --port` / `labctl mcp
 #                                   --http`, which take ports as options
@@ -288,6 +293,9 @@ emit LABCTL_CONFIG "$config"
 emit LABCTL_CONFIG_EXCLUSIVE 1
 emit LABCTL_SYSTEM_CONFIG "$system_config"
 emit LABCTL_DATABASE_PATH "$dir/labctl.db"
+# Development code upgrades a database's schema only inside the listed
+# directories (#112): this DIR, and nothing inherited from the caller.
+emit LABCTL_ALLOW_DEV_MIGRATION "$dir"
 emit LABCTL_SCRATCH_DIR "$dir"
 emit LABCTL_SCRATCH_WEB_PORT "$web_port"
 emit LABCTL_SCRATCH_MCP_PORT "$mcp_port"

@@ -181,7 +181,7 @@ def destructive_command(action: str, *, strict: bool = False):
 def _get_manager(ctx: click.Context) -> ResourceManager:
     """Get or create resource manager from context."""
     if "manager" not in ctx.obj:
-        from labctl.core.database import SchemaTooNewError
+        from labctl.core.database import DatabaseRefusedError
 
         config: Config = ctx.obj["config"]
         try:
@@ -190,7 +190,7 @@ def _get_manager(ctx: click.Context) -> ResourceManager:
                 timeout_seconds=config.database.timeout_seconds,
                 base_tcp_port=config.serial.base_tcp_port,
             )
-        except SchemaTooNewError as e:
+        except DatabaseRefusedError as e:
             raise click.ClickException(str(e)) from e
     return ctx.obj["manager"]
 
@@ -8162,7 +8162,12 @@ def web_cmd(
                 else ""
             )
         )
-    app = create_app(config)
+    from labctl.core.database import DatabaseRefusedError
+
+    try:
+        app = create_app(config)
+    except DatabaseRefusedError as e:
+        raise click.ClickException(str(e)) from e
 
     # Resolve SSL: CLI flags take precedence, then config file
     ssl_cert = cert or config.web.cert_file or None

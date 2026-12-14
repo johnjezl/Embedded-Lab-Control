@@ -214,16 +214,28 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
 
 
 def _get_manager():
-    """Get a ResourceManager instance."""
+    """Get a ResourceManager instance.
+
+    A database labctl refuses (a newer schema, or a migration development
+    code may not do, #112) is a ResourceError: the SDK hands an anticipated
+    error's message to the client, from a tool or a resource, and logs it
+    without a traceback; any other exception reaches the client only as
+    "Error executing tool <name>"."""
+    from mcp.server.mcpserver.exceptions import ResourceError
+
     from labctl.core.config import load_config
+    from labctl.core.database import DatabaseRefusedError
     from labctl.core.manager import get_manager
 
     config = load_config()
-    return get_manager(
-        config.database_path,
-        timeout_seconds=config.database.timeout_seconds,
-        base_tcp_port=config.serial.base_tcp_port,
-    )
+    try:
+        return get_manager(
+            config.database_path,
+            timeout_seconds=config.database.timeout_seconds,
+            base_tcp_port=config.serial.base_tcp_port,
+        )
+    except DatabaseRefusedError as e:
+        raise ResourceError(str(e)) from e
 
 
 def _fresh_config():
