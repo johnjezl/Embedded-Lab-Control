@@ -963,6 +963,24 @@ def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     )
 
 
+def _card_held_read_error(err, keepalive, sbc_name: str) -> tuple[str, bool]:
+    """A read whose bounded umount was cut short (#71): the card stays on
+    the host, since its partition may still be mounted (or the umount
+    still running). The error result, and whether ``keepalive`` was
+    handed over (then the caller must not stop it)."""
+    if err.writer_stopped:
+        return (
+            _sdwire_read_error(
+                "card_left_on_host",
+                f"{err}. The SD card stays on the host (its partition may "
+                f"still be mounted there); check it, then sdwire_to_dut",
+            ),
+            False,
+        )
+    note, handed_over = _hold_while_writing(err, keepalive, sbc_name)
+    return _sdwire_read_error("card_left_on_host", f"{err}. {note}"), handed_over
+
+
 def _left_off_text(sbc_name: str, reason, action: str) -> str:
     """Why a card write didn't reboot the board (``reason`` from
     ClaimKeepalive.checkpoint): the caller's claim was lost, or someone
@@ -3243,6 +3261,10 @@ def sdwire_ls(
     if refusal:
         return refusal
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    keepalive_handed = False
+    from labctl.sdwire.writer import BUSY, CardWriteError
+
     cleanup_error: RuntimeError | None = None
     response: str
 
@@ -3271,6 +3293,12 @@ def sdwire_ls(
         response = _sdwire_read_error("permission_denied", f"Permission denied: {path}")
     except NotADirectoryError:
         response = _sdwire_read_error("not_a_directory", f"Not a directory: {path}")
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        if e.kind == BUSY:
+            response = _sdwire_read_error("read_failed", str(e))
+        else:
+            card_held = True
+            response, keepalive_handed = _card_held_read_error(e, None, sbc_name)
     except RuntimeError as e:
         msg = str(e)
         if "Failed to mount" in msg:
@@ -3278,7 +3306,7 @@ def sdwire_ls(
         else:
             response = _sdwire_read_error("read_failed", msg)
     finally:
-        if host_switched:
+        if host_switched and not card_held:
             try:
                 ctrl.switch_to_dut()
             except RuntimeError as e:
@@ -3389,6 +3417,10 @@ def sdwire_cat(
     if refusal:
         return refusal
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    keepalive_handed = False
+    from labctl.sdwire.writer import BUSY, CardWriteError
+
     cleanup_error: Exception | None = None
     response: str
     # Waiting for the card can take long: keep the caller's claim alive
@@ -3465,6 +3497,12 @@ def sdwire_cat(
             f"Refusing to follow symlink: {path}",
             symlink_target=e.target,
         )
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        if e.kind == BUSY:
+            response = _sdwire_read_error("read_failed", str(e))
+        else:
+            card_held = True
+            response, keepalive_handed = _card_held_read_error(e, keepalive, sbc_name)
     except RuntimeError as e:
         msg = str(e)
         if "Failed to mount" in msg:
@@ -3480,13 +3518,14 @@ def sdwire_cat(
         # failed restore like a RuntimeError, so the caller hears that the
         # card is still on the host (#79 review 8).
         try:
-            if host_switched:
+            if host_switched and not card_held:
                 try:
                     ctrl.switch_to_dut()
                 except (RuntimeError, OSError) as e:
                     cleanup_error = e
         finally:
-            keepalive.stop()
+            if not keepalive_handed:
+                keepalive.stop()
 
     if cleanup_error:
         return _sdwire_read_error(
@@ -3566,6 +3605,10 @@ def sdwire_hash(
     if refusal:
         return refusal
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    keepalive_handed = False
+    from labctl.sdwire.writer import BUSY, CardWriteError
+
     cleanup_error: Exception | None = None
     response: str
     # A large file can take minutes, and the wait for the card more: keep
@@ -3609,6 +3652,12 @@ def sdwire_hash(
             f"Refusing to follow symlink: {path}",
             symlink_target=e.target,
         )
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        if e.kind == BUSY:
+            response = _sdwire_read_error("read_failed", str(e))
+        else:
+            card_held = True
+            response, keepalive_handed = _card_held_read_error(e, keepalive, sbc_name)
     except RuntimeError as e:
         msg = str(e)
         if "Failed to mount" in msg:
@@ -3624,13 +3673,14 @@ def sdwire_hash(
         # failed restore like a RuntimeError, so the caller hears that the
         # card is still on the host (#79 review 8).
         try:
-            if host_switched:
+            if host_switched and not card_held:
                 try:
                     ctrl.switch_to_dut()
                 except (RuntimeError, OSError) as e:
                     cleanup_error = e
         finally:
-            keepalive.stop()
+            if not keepalive_handed:
+                keepalive.stop()
 
     if cleanup_error:
         return _sdwire_read_error(

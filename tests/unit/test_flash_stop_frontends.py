@@ -349,3 +349,122 @@ def test_mcp_post_flash_cut_short_leaves_the_card_on_the_host(
     assert "umount of /dev/x1" in result
     assert "SD card left on host" in result
     device.switch_dut.assert_not_called()
+
+
+# -- /code-review findings ----------------------------------------------------
+
+
+def _umount_cut_short(stopped=True):
+    return writer.CardWriteError(
+        "umount of /dev/x1 didn't finish in 120s; it was stopped",
+        kind=writer.TIMED_OUT,
+        writer_stopped=stopped,
+    )
+
+
+def test_cli_read_with_cut_short_umount_leaves_the_card_on_the_host(cli_lab):
+    """A stopped umount may leave the partition mounted: ls (cat, hash
+    alike) must not switch the card back to the board under it."""
+    config, (fk, device, image) = cli_lab
+    from labctl.power.base import PowerState
+
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.list_files",
+            side_effect=_umount_cut_short(),
+        ),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = _cli(config, "sdwire", "ls", "pi-1", "-p", "1")
+    assert result.exit_code == 1
+    assert "umount of /dev/x1" in result.output
+    assert "SD card left on host (its partition may still be mounted" in result.output
+    device.switch_dut.assert_not_called()
+
+
+def test_mcp_read_with_cut_short_umount_leaves_the_card_on_the_host(
+    keepalive_env, card  # noqa: F811
+):
+    from labctl.mcp_server import sdwire_cat
+
+    fk, device, image = card
+    from labctl.power.base import PowerState
+
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.read_file",
+            side_effect=_umount_cut_short(),
+        ),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = sdwire_cat(sbc_name="test-sbc-1", partition=1, path="cfg.txt")
+    assert "card_left_on_host" in result
+    assert "The SD card stays on the host" in result
+    device.switch_dut.assert_not_called()
+
+
+def test_cli_flash_unreadable_image_fails_before_powering_off(cli_lab, tmp_path):
+    """labctl, not root, reads the image now (#71): one it can't read is
+    refused before the board is powered off (click checks it's readable)."""
+    config, (fk, device, image) = cli_lab
+    locked = tmp_path / "root-only.img"
+    locked.write_bytes(b"x" * 1024)
+    locked.chmod(0)
+    if os.access(locked, os.R_OK):
+        pytest.skip("running as root: the file stays readable")
+    with patch("labctl.power.base.PowerController.from_plug") as from_plug:
+        result = _cli(config, "sdwire", "flash", "pi-1", str(locked), "--yes")
+    assert result.exit_code == 2
+    assert "is not readable" in result.output
+    from_plug.return_value.power_off.assert_not_called()
+    device.switch_host.assert_not_called()
+
+
+def test_controller_unopenable_image_is_a_runtimeerror(card, monkeypatch):
+    """An image that can't be opened when the write starts (e.g. its mode
+    changed after the CLI's check) is a RuntimeError the callers report."""
+    from labctl.sdwire.controller import SDWireController
+
+    fk, device, image = card
+
+    def refuse(path, flags, *a):
+        raise PermissionError(13, "Permission denied", path)
+
+    monkeypatch.setattr("labctl.sdwire.controller.os.open", refuse)
+    with pytest.raises(RuntimeError, match="Cannot read image .*Permission denied"):
+        SDWireController("sdw-1").flash_image(str(image))
+
+
+def test_cli_boot_test_interrupt_during_deploy_reports_the_card(cli_lab):
+    """Ctrl-C (or SIGTERM/SIGHUP) while boot-test's deploy writes the card:
+    the CLI says what became of the writer, not a traceback."""
+    from labctl.core.manager import get_manager
+    from labctl.core.models import PortType
+
+    config, (fk, device, image) = cli_lab
+    lab = get_manager(config.parent / "labctl.db")
+    lab.assign_serial_port(
+        lab.get_sbc_by_name("pi-1").id, PortType.CONSOLE, "/dev/lab/c", tcp_port=4100
+    )
+    interrupt = KeyboardInterrupt()
+    interrupt.card_write_error = writer.CardWriteError(
+        "sync was interrupted (KeyboardInterrupt); it was stopped",
+        kind=writer.INTERRUPTED,
+    )
+    with patch("labctl.serial.boot_test.run_boot_test", side_effect=interrupt):
+        result = _cli(
+            config,
+            "boot-test",
+            "pi-1",
+            "--image",
+            str(image),
+            "--dest",
+            "k.img",
+            "--expect",
+            "login:",
+        )
+    assert result.exit_code == 1, result.output
+    assert "sync was interrupted (KeyboardInterrupt); it was stopped" in result.output
+    assert not isinstance(result.exception, KeyboardInterrupt)

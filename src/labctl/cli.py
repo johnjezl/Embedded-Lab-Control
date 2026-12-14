@@ -2185,7 +2185,28 @@ def _hangup_as_interrupt():
             signal.signal(sig, handler)
 
 
-def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
+def _report_card_held(err, keepalive, sbc_name: str) -> bool:
+    """A read whose bounded umount was cut short (#71): say so and keep
+    the card on the host (its partition may still be mounted, or the
+    umount still running: then wait for it with the claim renewed).
+    False for a refusal (another write running), where nothing changed."""
+    from labctl.sdwire.writer import BUSY
+
+    click.echo(f"Error: {err}", err=True)
+    if err.kind == BUSY:
+        return False
+    if err.writer_stopped:
+        click.echo(
+            "SD card left on host (its partition may still be mounted there); "
+            f"check it, then `labctl sdwire dut {sbc_name}`.",
+            err=True,
+        )
+    else:
+        _wait_for_card_writer(err, keepalive, sbc_name, wrote=False)
+    return True
+
+
+def _wait_for_card_writer(err, keepalive, sbc_name: str, wrote: bool = True) -> None:
     """A card write that couldn't be confirmed stopped (#71): keep the
     card on the host and the user's claim renewed (``keepalive``), and
     wait in the foreground until the writer has exited or Ctrl-C."""
@@ -2220,6 +2241,9 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
             "command again.",
             err=True,
         )
+        return
+    if not wrote:
+        click.echo("It has ended; the card can be switched again.", err=True)
         return
     click.echo(
         "The write has ended; the card can be switched again. Its contents "
@@ -2542,6 +2566,9 @@ def sdwire_ls_cmd(
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
     needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    from labctl.sdwire.writer import CardWriteError
+
     cleanup_error: RuntimeError | None = None
     output: str
 
@@ -2574,11 +2601,14 @@ def sdwire_ls_cmd(
     except NotADirectoryError:
         click.echo(f"Error: Not a directory: {target_path}", err=True)
         sys.exit(1)
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        card_held = _report_card_held(e, None, sbc_name)
+        sys.exit(1)
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     finally:
-        if host_switched:
+        if host_switched and not card_held:
             try:
                 ctrl.switch_to_dut()
             except RuntimeError as e:
@@ -2682,6 +2712,9 @@ def sdwire_cat_cmd(
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
     needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    from labctl.sdwire.writer import CardWriteError
+
     cleanup_error: Exception | None = None
     output: str
     # A large file can take long enough to outlast the user's claim: keep
@@ -2745,6 +2778,9 @@ def sdwire_cat_cmd(
             err=True,
         )
         sys.exit(1)
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        card_held = _report_card_held(e, keepalive, sbc_name)
+        sys.exit(1)
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -2753,7 +2789,7 @@ def sdwire_cat_cmd(
         sys.exit(1)
     finally:
         try:
-            if host_switched:
+            if host_switched and not card_held:
                 try:
                     ctrl.switch_to_dut()
                 except (RuntimeError, OSError) as e:  # OSError: a USBError
@@ -2878,6 +2914,9 @@ def sdwire_hash_cmd(
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
     needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
     host_switched = False
+    card_held = False  # a cut-short umount: never switch the card back
+    from labctl.sdwire.writer import CardWriteError
+
     cleanup_error: Exception | None = None
     output: str
     # A large file can take long enough to outlast the user's claim: keep
@@ -2923,6 +2962,9 @@ def sdwire_hash_cmd(
             err=True,
         )
         sys.exit(1)
+    except CardWriteError as e:  # a bounded umount cut short (#71)
+        card_held = _report_card_held(e, keepalive, sbc_name)
+        sys.exit(1)
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -2931,7 +2973,7 @@ def sdwire_hash_cmd(
         sys.exit(1)
     finally:
         try:
-            if host_switched:
+            if host_switched and not card_held:
                 try:
                     ctrl.switch_to_dut()
                 except (RuntimeError, OSError) as e:  # OSError: a USBError
@@ -8537,23 +8579,31 @@ def boot_test_cmd(
 
     try:
         keepalive.start()
-        result = run_boot_test(
-            sbc_name=sbc_name,
-            expect_pattern=expect_pattern,
-            tcp_host="localhost",
-            tcp_port=sbc.console_port.tcp_port,
-            power_cycle_fn=power_cycle_fn,
-            runs=runs,
-            timeout=timeout,
-            deploy_fn=deploy_fn,
-            image=image,
-            dest=dest,
-            partition=partition,
-            output_dir=output_dir,
-            progress_fn=progress,
-            before_run_fn=keepalive.checkpoint,
-            target=Target(manager.db, sbc),
-        )
+        try:
+            with _hangup_as_interrupt():
+                result = run_boot_test(
+                    sbc_name=sbc_name,
+                    expect_pattern=expect_pattern,
+                    tcp_host="localhost",
+                    tcp_port=sbc.console_port.tcp_port,
+                    power_cycle_fn=power_cycle_fn,
+                    runs=runs,
+                    timeout=timeout,
+                    deploy_fn=deploy_fn,
+                    image=image,
+                    dest=dest,
+                    partition=partition,
+                    output_dir=output_dir,
+                    progress_fn=progress,
+                    before_run_fn=keepalive.checkpoint,
+                    target=Target(manager.db, sbc),
+                )
+        except KeyboardInterrupt as e:
+            # Ctrl-C, SIGTERM or SIGHUP while the deploy wrote the card:
+            # report what became of the writer (#71).
+            if getattr(e, "card_write_error", None) is None:
+                raise
+            raise e.card_write_error from e
 
         click.echo("")
         click.echo(result.format_summary())

@@ -477,7 +477,13 @@ class SDWireController:
         # path, and labctl controls dd's input (closing it stops dd).
         own_fd = None
         if image_fd is None:
-            own_fd = image_fd_used = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                own_fd = image_fd_used = os.open(image_path, os.O_RDONLY | os.O_CLOEXEC)
+            except OSError as e:
+                # labctl reads the image itself (not root): say why it can't
+                raise RuntimeError(
+                    f"Cannot read image {image_path}: {e.strerror or e}"
+                ) from e
         else:
             image_fd_used = image_fd
         try:

@@ -592,6 +592,12 @@ escaped twice on the way (in its own JSON, then again inside the
 JSON-RPC message), so a newline or tab costs 3 bytes, a quote 4 and a
 non-ASCII or control character up to 7; text dense in those can be
 refused below `max_bytes`. An I/O error from the card reader is `read_failed`.
+If unmounting the partition after a read (`sdwire_ls`, `sdwire_cat`,
+`sdwire_hash`) doesn't finish in 120 s and is stopped, the result is
+`card_left_on_host`: the card stays on the host, since the partition may
+still be mounted there (#71). Check it, then `sdwire_to_dut`. If the
+umount couldn't even be confirmed stopped, your claim is renewed until it
+ends, as for a flash.
 
 `sdwire_cat` is registered without structured output, so its result
 goes out once, as text, and the limit is what goes on the wire (other
