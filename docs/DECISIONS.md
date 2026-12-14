@@ -384,13 +384,14 @@ _Template for new decisions:_
   7. **Not covered**: a non-editable install of a branch (a throwaway venv built with `pip install .`) is installed code and migrates whatever it is pointed at. AGENT_RULES 1.2's rule still applies to it.
 - **Rejected**: a boolean `LABCTL_ALLOW_DEV_MIGRATION=1` (one inherited export would re-open production); skipping the guard for temporary directories (a probe's config can point anywhere); detecting editable installs from `direct_url.json` (the path test covers them and `PYTHONPATH` alike); refusing every write from development code (developers use scratch databases all the time); a hostname check (fragile).
 
-## D021: The web UI and REST API are frozen; new features ship on the CLI and MCP only
+## D021: The web UI pages are frozen; new features ship on the CLI and MCP; the REST API stays open
 
 - **Date**: 2026-12-14
 - **Context**: labctl is used through the MCP server (agents) and the CLI; the maintainer doesn't use the web interface. It costs the most to keep up: sessions, CSRF, templates, the REST API, screenshot-driven review loops, and its own bug list (#119). Custody Phase 3 (#87, PR #120) spent most of its extra iterations on layout. Every feature shipped three times: CLI, MCP and web.
 - **Decisions**:
-  1. `src/labctl/web/` (pages and REST API) takes fixes only: bugs, security, keeping existing pages and endpoints working when the core changes, dependency and test upkeep. No new pages, endpoints, columns, badges or layout work unless the user asks in the issue. Rules in AGENT_RULES 1.5.
-  2. New features ship on the CLI and MCP. A spec's web deliverables are skipped, and the PR says so.
-  3. Nothing is removed: the interface keeps running, and the published package keeps it for anyone who uses it.
-- **Next**: likely a read-only status page (who holds which board, custody, power, activity) in place of the full interface, under its own issue, after checking whether anything uses the REST API.
-- **Rejected for now**: removing the interface (the PyPI package may have users of it or of the REST API); continuing feature parity on the web (cost without a user).
+  1. The UI pages (`views.py`, templates, static assets) take fixes only: bugs, security, keeping existing pages working when the core changes, dependency and test upkeep. No new pages, columns, badges or layout work unless the user asks in the issue. Rules in AGENT_RULES 1.5.
+  2. New features ship on the CLI and MCP. A spec's page and dashboard deliverables are skipped, and the PR says so.
+  3. The REST API (`api.py`) is not frozen: it is kept for automation and integration, and a feature may add or extend an endpoint where a script or another system would use it. Parity with the CLI is not required. Sessions, CSRF and API-key auth stay, since the API and pages share them.
+  4. Nothing is removed: the interface keeps running, and the published package keeps it for anyone who uses it.
+- **Next**: likely a read-only status page (who holds which board, custody, power, activity) in place of the full interface, under its own issue; the REST API stays either way.
+- **Rejected for now**: removing the interface (the PyPI package may have users of it or of the REST API); continuing feature parity on the pages (cost without a user); freezing the REST API too (it is the integration surface for scripts and other systems, and costs far less than the pages).
