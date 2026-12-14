@@ -544,7 +544,7 @@ which of three things happened:
 |---|---|
 | `Error: Flash timed out after Ns, and was stopped: dd has exited after N bytes; the card is incomplete. SD card left on host for inspection.` | The overall bound (`timeout`) passed; the writer has exited |
 | `Error: Flash stalled (no progress for Ns), and was stopped: ...` (`; no data from xz` when the decompressor produced nothing) | The card took no data for `stall_timeout` seconds (a failing card); the writer has exited |
-| `Error: Flash ...; dd was told to stop but could not be confirmed stopped after 60s: the card may still be being written; don't switch or pull it. The SD card stays on the host; your claim on '<sbc>' is renewed until the write has ended.` | `dd` is stuck in a write (it can only die when the write returns). Don't switch or pull the card. Your claim keeps being renewed after the call returns, until `dd` exits; with no claim, the text says nothing reserves the board |
+| `Error: Flash ...; dd was told to stop but could not be confirmed stopped (after 60s): the card may still be being written; don't switch or pull it. The SD card stays on the host; your claim on '<sbc>' is renewed until the write has ended.` | `dd` is stuck in a write (it can only die when the write returns). Don't switch or pull the card. Your claim keeps being renewed after the call returns, until `dd` exits; with no claim, the text says nothing reserves the board |
 
 While a writer may still be running, `flash_image`, `sdwire_update`,
 `boot_test`'s deploy, the reads (`sdwire_ls`/`cat`/`hash`/`info`) and SD

@@ -174,9 +174,9 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
     except Exception as e:
         from labctl.sdwire.writer import CardWriteError
 
-        still_writing = isinstance(e, CardWriteError) and not e.writer_stopped
-        if still_writing:
-            # Never switch a card that may still be written (#71).
+        if isinstance(e, CardWriteError):
+            # Never switch a card that may still be written, or still be
+            # mounted after a stopped umount (#71).
             card = " (its SD card stays on the host)"
         else:
             try:

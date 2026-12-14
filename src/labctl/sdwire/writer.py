@@ -6,8 +6,9 @@ it can't signal a root ``dd`` itself. So the writer is built to be stopped
 from outside, without root:
 
 - labctl feeds ``sudo -n dd`` through a pipe it owns, for raw images too.
-  Closing that pipe ends dd at its next read (it sees end of input),
-  with no signal at all. A decompressor (``xz``/``gzip``) is labctl's own
+  Closing that pipe ends dd once it has read what is left in it (up to
+  the pipe's 64 KiB, written as one more short block), with no signal at
+  all. A decompressor (``xz``/``gzip``) is labctl's own
   unprivileged child, which it can always kill.
 - labctl also sends SIGTERM to the ``sudo`` process, which the invoking
   user may signal (sudo keeps the caller's real uid; kill(2)). sudo
@@ -184,6 +185,22 @@ def _mark_busy(keys, what: str, event: threading.Event) -> None:
                 _busy[key] = (what, event)
 
 
+def _reserve(keys, what: str, event: threading.Event) -> None:
+    """Mark the card busy, or raise CardBusyError if a write of this
+    process still holds it: checked and marked in one step, so two calls
+    can't both start on the same card."""
+    with _busy_lock:
+        for key in keys:
+            if key and key in _busy and not _busy[key][1].is_set():
+                other, other_event = _busy[key]
+                raise CardBusyError(
+                    f"{other} is still running: {BUSY_ADVICE}", other_event
+                )
+        for key in keys:
+            if key:
+                _busy[key] = (what, event)
+
+
 def _clear_busy(keys, event: threading.Event) -> None:
     with _busy_lock:
         for key in keys:
@@ -338,7 +355,7 @@ class _Writer:
         self.what = f"dd writing {block_dev}"
         self.exited = threading.Event()
         self.reaping = False
-        _mark_busy(keys, self.what, self.exited)
+        _reserve(keys, self.what, self.exited)
 
     def done(self) -> None:
         """Confirmed gone: the card is free."""
@@ -652,9 +669,11 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
     report: the background reaper then takes over."""
     kind, text = reason
     stopped = False
+    cut_short = False
     try:
         stopped = w.stop(KILL_GRACE_SECONDS)
     except BaseException:
+        cut_short = True
         logger.warning("Stopping dd on %s was interrupted", w.block_dev)
     finally:
         # Decided first, whatever interrupts what follows: free the card
@@ -663,17 +682,22 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
             w.done()
         else:
             w.reap_in_background()
-    written = w.progress.bytes or fed
+    # Only dd's own count: what labctl fed it runs ahead of the card by
+    # up to a block plus the pipe, and dd killed in its first write (the
+    # #71 case) printed none.
+    written = w.progress.bytes
+    amount = (
+        f"after {written} bytes"
+        if w.progress.seen
+        else "before reporting any count (it may have written part of a block)"
+    )
     event = None
     if stopped and w.dd_never_ran():
         message = f"Flash {text}; nothing was written to the card"
         written = 0
     elif stopped:
         joint = "; " if kind == FAILED else ", and was stopped: "
-        message = (
-            f"Flash {text}{joint}dd has exited after {written} bytes; "
-            "the card is incomplete"
-        )
+        message = f"Flash {text}{joint}dd has exited {amount}; the card is incomplete"
         if kind == FAILED and w.decomp_err:
             message += f" ({w.decomp_err.decode('utf-8', 'replace').strip()})"
     else:
@@ -682,9 +706,14 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
             if w.signal_refused
             else ""
         )
+        waited = (
+            "stopping it was interrupted"
+            if cut_short
+            else f"after {_secs(KILL_GRACE_SECONDS)}"
+        )
         message = (
             f"Flash {text}; dd was told to stop but could not be confirmed "
-            f"stopped after {_secs(KILL_GRACE_SECONDS)}{how}: {BUSY_ADVICE}"
+            f"stopped ({waited}){how}: {BUSY_ADVICE}"
         )
         event = w.exited
     return CardWriteError(
@@ -712,7 +741,7 @@ def run_root_bounded(
     # The card is busy (in this process) from the spawn until it has
     # exited: the /proc check sees only dd, not sync or umount.
     event = threading.Event()
-    _mark_busy(busy_keys, what, event)
+    _reserve(busy_keys, what, event)
     try:
         proc = subprocess.Popen(
             argv,
@@ -773,17 +802,29 @@ def run_root_bounded(
                     event.set()
 
                 threading.Thread(target=reap, daemon=True).start()
-        raise CardWriteError(
+        if isinstance(exc, subprocess.TimeoutExpired):
+            kind = TIMED_OUT
+        elif isinstance(exc, Exception):
+            kind = FAILED
+        else:
+            kind = INTERRUPTED
+        err = CardWriteError(
             text,
-            kind=(
-                TIMED_OUT if isinstance(exc, subprocess.TimeoutExpired) else INTERRUPTED
-            ),
+            kind=kind,
             writer_stopped=stopped,
             writer_exited=None if stopped else event,
-        ) from exc
+        )
+        if kind == INTERRUPTED:
+            # Ctrl-C, SystemExit: stopped as above, then let it go on, as
+            # write_image does, carrying what became of the card.
+            exc.card_write_error = err
+            raise
+        raise err from exc
 
 
 def _why(exc: BaseException, timeout: float) -> str:
     if isinstance(exc, subprocess.TimeoutExpired):
         return f"didn't finish in {_secs(timeout)}"
+    if isinstance(exc, Exception):
+        return _failed(exc)  # "failed (OSError: ...)"
     return f"was interrupted ({type(exc).__name__})"

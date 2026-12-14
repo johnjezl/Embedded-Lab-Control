@@ -2099,7 +2099,13 @@ def sdwire_flash_cmd(
 
             if file_pairs:
                 click.echo("Copying files to boot partition...")
-                copied = ctrl.update_files(1, file_pairs)
+                try:
+                    with _hangup_as_interrupt():
+                        copied = ctrl.update_files(1, file_pairs)
+                except KeyboardInterrupt as e:
+                    if getattr(e, "card_write_error", None) is None:
+                        raise
+                    raise e.card_write_error from e  # umount/sync stopped
                 for f in copied["copied"]:
                     click.echo(f"  Copied: {f}")
 
@@ -2136,7 +2142,11 @@ def sdwire_flash_cmd(
             click.echo(f"Error: {e}", err=True)
             _wait_for_card_writer(e, keepalive, sbc_name)
             sys.exit(1)
-        if not flash_ok:
+        from labctl.sdwire.writer import CardWriteError
+
+        if not flash_ok or isinstance(e, CardWriteError):
+            # A card write cut short (umount or sync stopped): the card may
+            # still be mounted on the host; don't hand it to the board.
             click.echo(f"Error: {e}", err=True)
             click.echo("SD card left on host for inspection.", err=True)
         else:
@@ -2410,13 +2420,18 @@ def sdwire_update_cmd(
 
         # Step 2: Mount and perform operations
         click.echo(f"Mounting partition {partition}...")
-        with _hangup_as_interrupt():
-            result = ctrl.update_files(
-                partition,
-                file_pairs,
-                renames=rename_pairs or None,
-                deletes=delete_list or None,
-            )
+        try:
+            with _hangup_as_interrupt():
+                result = ctrl.update_files(
+                    partition,
+                    file_pairs,
+                    renames=rename_pairs or None,
+                    deletes=delete_list or None,
+                )
+        except KeyboardInterrupt as e:
+            if getattr(e, "card_write_error", None) is None:
+                raise
+            raise e.card_write_error from e  # umount/sync stopped
         for f in result["copied"]:
             click.echo(f"  Copied: {f}")
         for f in result["renamed"]:

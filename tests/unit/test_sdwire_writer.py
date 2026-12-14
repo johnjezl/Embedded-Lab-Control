@@ -697,3 +697,54 @@ def test_card_busy_while_sync_runs(fakes):
     assert writer.busy_reason("sdw-s") is not None
     t.join(30)
     assert writer.busy_reason("sdw-s") is None
+
+
+# -- review round 3 ----------------------------------------------------------
+
+
+def test_ctrl_c_during_bounded_sync_is_reraised_with_the_card_state(fakes, monkeypatch):
+    """Ctrl-C while `sync`/`umount` runs: stopped, then KeyboardInterrupt
+    goes on (not turned into a RuntimeError a caller might act on)."""
+    fakes.configure(sync={"hang": True})
+    real = subprocess.Popen.communicate
+    calls = []
+
+    def communicate(self, *a, **kw):
+        if not calls:
+            calls.append(1)
+            raise KeyboardInterrupt
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    with pytest.raises(KeyboardInterrupt) as info:
+        writer.run_root_bounded(
+            ["sudo", "-n", "sync"], timeout=5, what="sync", busy_keys=("sdw-c",)
+        )
+    err = info.value.card_write_error
+    assert err.kind == writer.INTERRUPTED and err.writer_stopped
+    assert "sync was interrupted (KeyboardInterrupt); it was stopped" in str(err)
+    assert writer.busy_reason("sdw-c") is None
+
+
+def test_no_count_from_dd_is_not_reported_as_bytes_written(fakes):
+    """dd killed in its first write prints nothing: the message doesn't
+    pass off what labctl fed the pipe as written to the card."""
+    fakes.configure(dd={"hang": True, "ignore_term": 0.3})
+    err, _ = _fail(fakes, "img", stall=0.5)
+    assert err.writer_stopped
+    assert "before reporting any count" in str(err)
+    assert err.bytes_written == 0
+
+
+def test_second_writer_on_a_busy_card_is_refused_before_spawning(fakes):
+    event = threading.Event()
+    writer._mark_busy(("sdw-1",), "dd writing /dev/other", event)
+    with pytest.raises(writer.CardBusyError, match="still running"):
+        _write(fakes, "img")
+    assert not fakes.started("sudo")
+    with pytest.raises(writer.CardBusyError):
+        writer.run_root_bounded(
+            ["sudo", "-n", "sync"], timeout=5, what="sync", busy_keys=("sdw-1",)
+        )
+    assert not fakes.started("sudo")
+    event.set()
