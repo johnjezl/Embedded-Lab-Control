@@ -544,8 +544,9 @@ class Database:
 
             # Ensure directory exists
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
-            # A file with content before we open it is an existing database
-            # (connect() creates an empty file for a new one).
+            # Only a file with content can hold a schema to protect, so only
+            # then is the read-only check worth a connection (connect()
+            # creates an empty file for a new database).
             try:
                 existed = self.db_path.stat().st_size > 0
             except OSError:
@@ -561,7 +562,7 @@ class Database:
                     uri = self.db_path.absolute().as_uri() + "?mode=ro"
                     ro = sqlite3.connect(uri, uri=True, timeout=self.timeout_seconds)
                     try:
-                        self._check_schema(ro, existed)
+                        self._check_schema(ro)
                     finally:
                         ro.close()
                 except sqlite3.OperationalError:
@@ -570,7 +571,7 @@ class Database:
             with self.connect() as conn:
                 # Probe the schema before anything writes to the file (the
                 # WAL pragma rewrites a rollback-mode header).
-                has_version_table, current_version = self._check_schema(conn, existed)
+                has_version_table, current_version = self._check_schema(conn)
                 self._apply_persistent_pragmas(conn)
                 if not has_version_table:
                     # Fresh database - apply full schema.
@@ -591,9 +592,7 @@ class Database:
 
             self._initialized = True
 
-    def _check_schema(
-        self, conn: sqlite3.Connection, existed: bool
-    ) -> tuple[bool, Optional[int]]:
+    def _check_schema(self, conn: sqlite3.Connection) -> tuple[bool, Optional[int]]:
         """Read the schema version and refuse what this code must not do:
         use a newer schema, or (as development code) change the schema of
         an existing database (#112). Returns (has schema_version table,
@@ -603,12 +602,12 @@ class Database:
             "WHERE type='table' AND name='schema_version'"
         )
         if conn.execute(query).fetchone() is None:
-            if (
-                existed
-                or conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            ):
-                # Not new, but no labctl schema: creating it changes an
-                # existing file.
+            # No labctl schema. Creating it changes an existing database
+            # only if the file already holds SQLite objects: one with an
+            # empty sqlite_master (just a header: another process's first
+            # run between its WAL pragma and its schema, or one interrupted
+            # there) is a new database.
+            if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                 self._check_dev_migration("no labctl schema")
             return False, None
         current_version = (

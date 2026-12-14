@@ -372,6 +372,19 @@ class TestUnchanged:
         Database(db).initialize()
         assert _version(db) == SCHEMA_VERSION
 
+    def test_header_only_file_counts_as_new(self, dev_code, monkeypatch, tmp_path):
+        """A file holding only a header (another process's first run after
+        its WAL pragma, before its schema, or one interrupted there) has no
+        objects: it is a new database, not one to protect."""
+        monkeypatch.delenv(ALLOW_DEV_MIGRATION_ENV, raising=False)
+        db = tmp_path / "labctl.db"
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.close()
+        assert db.stat().st_size > 0
+        Database(db).initialize()
+        assert _version(db) == SCHEMA_VERSION
+
     def test_too_new_still_schema_too_new(self, dev_code, monkeypatch, tmp_path):
         monkeypatch.delenv(ALLOW_DEV_MIGRATION_ENV, raising=False)
         db = tmp_path / "labctl.db"
