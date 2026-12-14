@@ -1905,6 +1905,21 @@ def sdwire_host_cmd(ctx: click.Context, sbc_name: str, force: bool) -> None:
     "switched off first, and a failed power-off still refuses.",
 )
 @click.option(
+    "--timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    help="Stop the write after this many seconds (default: 600 plus 1 s per "
+    "MiB of image; 8 per MiB for .xz/.gz).",
+)
+@click.option(
+    "--stall-timeout",
+    type=click.FloatRange(min=0, min_open=True),
+    default=90,
+    show_default=True,
+    help="Stop the write when the card has taken no data for this many "
+    "seconds (a failing card).",
+)
+@click.option(
     "--dry-run",
     is_flag=True,
     help="Show what would happen and change nothing.",
@@ -1917,6 +1932,8 @@ def sdwire_flash_cmd(
     no_reboot: bool,
     post_copies: tuple[str, ...],
     no_plug_ok: bool,
+    timeout: float | None,
+    stall_timeout: float,
     dry_run: bool,
 ) -> None:
     """Flash an SD card image to an SBC's SDWire.
@@ -1928,11 +1945,18 @@ def sdwire_flash_cmd(
     to DUT, and power-cycles (setting pre_power relays first). With
     --no-reboot the SBC is left powered off.
 
+    The write is stopped after --timeout, or when the card takes no data
+    for --stall-timeout seconds; dd is then stopped and the card left on
+    the host. If dd can't be confirmed stopped (stuck in a write), it
+    says so, keeps your claim renewed, and waits for dd to exit (Ctrl-C
+    stops waiting): don't switch or pull the card meanwhile.
+
     \b
     Examples:
       labctl sdwire flash pi-5 raspios.img
       labctl sdwire flash pi-5 raspios.img.xz -c config.txt:config.txt
       labctl sdwire flash pi-5 raspios.img --no-reboot
+      labctl sdwire flash pi-5 raspios.img --stall-timeout 60 --timeout 900
     """
     import time
 
@@ -1998,6 +2022,7 @@ def sdwire_flash_cmd(
     )
     flash_ok = False
     on_dut = False
+    keepalive = None
 
     try:
         # The relays the reboot will need are checked before the board is
@@ -2010,6 +2035,10 @@ def sdwire_flash_cmd(
             except ActuationError as e:
                 click.echo(f"Error: {e}. Nothing changed.", err=True)
                 sys.exit(1)
+
+        # A slow write can outlast the claim: keep the user's claim alive
+        # until the writer has exited (#71).
+        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
         # The card must not leave a running board (bus contention).
         from labctl.sdwire.power_guard import power_off_before_host_switch
@@ -2036,7 +2065,15 @@ def sdwire_flash_cmd(
 
         # Flash image (includes safety validation)
         click.echo(f"Flashing {image} to {block_dev}...")
-        result = ctrl.flash_image(str(image))
+        try:
+            result = ctrl.flash_image(
+                str(image), timeout=timeout, stall_timeout=stall_timeout
+            )
+        except KeyboardInterrupt as e:
+            # Ctrl-C: the writer was stopped first; say what became of it.
+            if getattr(e, "card_write_error", None) is None:
+                raise
+            raise e.card_write_error from e
         flash_ok = True
         click.echo(
             f"Flash complete: {result['bytes_written']} bytes "
@@ -2092,6 +2129,10 @@ def sdwire_flash_cmd(
         click.echo(f"Done! {sbc_name} should boot from the new image.")
 
     except RuntimeError as e:
+        if not getattr(e, "writer_stopped", True):
+            click.echo(f"Error: {e}", err=True)
+            _wait_for_card_writer(e, keepalive, sbc_name)
+            sys.exit(1)
         if not flash_ok:
             click.echo(f"Error: {e}", err=True)
             click.echo("SD card left on host for inspection.", err=True)
@@ -2103,6 +2144,41 @@ def sdwire_flash_cmd(
                 except Exception:
                     pass
         sys.exit(1)
+    finally:
+        if keepalive is not None:
+            keepalive.stop()
+
+
+def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
+    """A card write that couldn't be confirmed stopped (#71): keep the
+    card on the host and the user's claim renewed (``keepalive``), and
+    wait in the foreground until the writer has exited or Ctrl-C."""
+    held = keepalive is not None and keepalive.held
+    claim = (
+        f"your claim on '{sbc_name}' is renewed until then"
+        if held
+        else f"no claim of yours keeps '{sbc_name}' reserved"
+    )
+    click.echo(
+        f"The SD card stays on the host. Waiting for the write to end ({claim}; "
+        "Ctrl-C stops waiting)...",
+        err=True,
+    )
+    try:
+        while not err.wait_for_writer(timeout=60):
+            click.echo("  still writing...", err=True)
+    except KeyboardInterrupt:
+        click.echo(
+            "Stopped waiting: the card may still be being written; don't "
+            "switch or pull it.",
+            err=True,
+        )
+        return
+    click.echo(
+        "The write has ended (dd exited); the card is incomplete. Flash it "
+        "again, or check the card.",
+        err=True,
+    )
 
 
 @sdwire_group.command("update")
@@ -2646,7 +2722,8 @@ def _sdwire_cli_wait_for_host(ctrl) -> None:
 
 def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
     """A started ClaimKeepalive for the user's claim on ``sbc_name``, for
-    an SD card read (sdwire cat/hash) that holds the card on the host."""
+    an SD card read (sdwire cat/hash) that holds the card on the host, or
+    a flash (kept until the writer has exited, #71)."""
     from labctl.core.claim_keepalive import ClaimKeepalive
 
     return ClaimKeepalive(

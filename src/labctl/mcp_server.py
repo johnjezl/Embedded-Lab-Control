@@ -926,6 +926,36 @@ def _claim_keepalive(manager, sbc_name: str):
     )
 
 
+def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
+    """For a card write that couldn't be confirmed stopped (#71): what to
+    tell the caller, and whether ``keepalive`` was handed over (then the
+    caller must not stop it). A claim the caller holds is renewed until
+    the writer has exited, so the board doesn't look free mid-write."""
+    import threading
+
+    if keepalive is not None and keepalive.held:
+
+        def hold() -> None:
+            try:
+                err.wait_for_writer()
+            finally:
+                keepalive.stop()
+
+        threading.Thread(
+            target=hold, daemon=True, name=f"claim-hold-{sbc_name}"
+        ).start()
+        return (
+            f"The SD card stays on the host; your claim on '{sbc_name}' is "
+            "renewed until the write has ended",
+            True,
+        )
+    return (
+        f"The SD card stays on the host; no claim of yours keeps '{sbc_name}' "
+        "reserved meanwhile: claim it so nobody switches the card",
+        False,
+    )
+
+
 def _left_off_text(sbc_name: str, reason, action: str) -> str:
     """Why a card write didn't reboot the board (``reason`` from
     ClaimKeepalive.checkpoint): the caller's claim was lost, or someone
@@ -3148,6 +3178,12 @@ def sdwire_update(
         advisory = _claim_advisory(manager, sbc_name)
         return f"{summary}\n\n{advisory}" if advisory else summary
     except RuntimeError as e:
+        if not getattr(e, "writer_stopped", True):
+            # `sync` may still be flushing the card (#71): keep the claim.
+            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
+            if handed_over:
+                keepalive = None
+            return f"Error: {e}. {note}."
         return f"Error: {e}"
     finally:
         if keepalive is not None:
@@ -3673,6 +3709,8 @@ def flash_image(
     reboot: bool = False,
     post_flash_copies: list[str] = [],
     no_plug_ok: bool = False,
+    timeout: int | None = None,
+    stall_timeout: int = 90,
 ) -> str:
     """Flash a raw disk image to an SBC's SD card via SDWire.
 
@@ -3687,6 +3725,15 @@ def flash_image(
     someone else has claimed the board or a board sharing its hardware,
     the board is left off even with reboot=true, and the result says why.
 
+    The write is stopped when it takes longer than timeout, or when the
+    card takes no data for stall_timeout seconds (a failing card): the
+    error then says "timed out after Ns, and was stopped" or "stalled (no
+    progress for Ns), and was stopped". If dd can't be confirmed stopped
+    (it is stuck in a write), the error says "could not be confirmed
+    stopped: the card may still be being written; don't switch or pull
+    it": the card stays on the host, and a claim you hold is renewed
+    until the write has ended.
+
     Args:
         sbc_name: Name of the SBC with an assigned SDWire device
         image_path: The image (.img, .img.xz, .img.gz): an uploaded image's
@@ -3700,10 +3747,19 @@ def flash_image(
             off: write the card anyway (refused otherwise). A board with a
             plug is always switched off first; a failed power-off still
             refuses.
+        timeout: Most seconds the write may take (default: 600 plus 1 s
+            per MiB of image, 8 MiB per MiB for .xz/.gz)
+        stall_timeout: Stop the write when the card has taken no data for
+            this many seconds (default 90)
     """  # noqa: E501
     import time as time_mod
 
     from labctl.sdwire import SDWireController
+
+    if timeout is not None and timeout <= 0:
+        return "Error: timeout must be a positive number of seconds"
+    if stall_timeout <= 0:
+        return "Error: stall_timeout must be a positive number of seconds"
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -3772,7 +3828,12 @@ def flash_image(
         # Flash image (includes safety validation)
         # Read the checked, already-open file; the format follows the name
         # the caller gave (latest.img.xz -> build-4711 is still xz).
-        result = ctrl.flash_image(image_path, image_fd=image_fd)
+        result = ctrl.flash_image(
+            image_path,
+            image_fd=image_fd,
+            timeout=timeout,
+            stall_timeout=stall_timeout,
+        )
         flash_ok = True
 
         parts = [
@@ -3803,6 +3864,8 @@ def flash_image(
                     for f in copied["copied"]:
                         parts.append(f"Post-flash copied: {f}")
             except RuntimeError as e:
+                if not getattr(e, "writer_stopped", True):
+                    raise  # the card may still be written: don't switch it
                 parts.append(f"Post-flash copy error: {e}")
 
         # Switch back to DUT
@@ -3835,6 +3898,13 @@ def flash_image(
         return f"{result}\n\n{advisory}" if advisory else result
 
     except RuntimeError as e:
+        if not getattr(e, "writer_stopped", True):
+            # dd may still be writing (#71): never switch the card, and
+            # keep the claim renewed until dd has exited.
+            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
+            if handed_over:
+                keepalive = None
+            return f"Error: {e}. {note}."
         if not flash_ok:
             return f"Error: {e}. SD card left on host for inspection."
         try:

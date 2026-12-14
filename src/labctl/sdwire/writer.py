@@ -1,0 +1,693 @@
+"""Write an SD card so that the write can always be stopped (#71, D022).
+
+labctl runs unprivileged and may run only ``sudo mount umount dd sync
+partprobe parted blkid`` (#47): no ``sudo kill``, no ``sudo timeout``, and
+it can't signal a root ``dd`` itself. So the writer is built to be stopped
+from outside, without root:
+
+- labctl feeds ``sudo -n dd`` through a pipe it owns, for raw images too.
+  Closing that pipe ends dd at its next read (it sees end of input),
+  with no signal at all. A decompressor (``xz``/``gzip``) is labctl's own
+  unprivileged child, which it can always kill.
+- labctl also sends SIGTERM to the ``sudo`` process, which the invoking
+  user may signal (sudo keeps the caller's real uid; kill(2)). sudo
+  relays it to dd (sudo(8), "Signal handling"). dd doesn't catch SIGTERM,
+  so it dies as soon as its current write returns. labctl never sends
+  SIGKILL to sudo: sudo can't relay that, so dd would be orphaned, and
+  labctl would lose the only process that tells it when dd has exited.
+- dd counts as stopped only when sudo has been reaped (sudo exits only
+  after its command has, sudo(8) "Process model"), and no ``dd
+  of=<card>`` is left in /proc, which anyone may read.
+
+When the writer can't be confirmed stopped within the grace period, the
+caller hears so plainly (:class:`CardWriteError` with ``writer_stopped``
+False). A background reaper keeps signalling and waiting. The card stays
+marked busy in this process, so it isn't switched, until the writer
+exits. Callers keep the claim renewed until then
+(:meth:`CardWriteError.wait_for_writer`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import select
+import signal
+import subprocess
+import threading
+import time
+from typing import Optional
+
+logger = logging.getLogger(__name__)
+
+#: Abort when the card has taken no data for this long. On the failing
+#: card in #71 each write command took about 31 s.
+DEFAULT_STALL_SECONDS = 90
+
+#: After being told to stop, dd can only die when its current write
+#: returns (uninterruptible I/O): one slow write plus margin.
+KILL_GRACE_SECONDS = 60
+
+#: SIGTERM is sent again this often while waiting, in case the first one
+#: arrived before sudo started the command.
+RESIGNAL_SECONDS = 5
+
+#: The default overall bound: this much time plus the image at this rate.
+#: A healthy card writes 10-40 MB/s; the stall check catches a dead one
+#: long before this. Compressed images are assumed to expand this much.
+TIMEOUT_BASE_SECONDS = 600
+TIMEOUT_MIN_RATE = 1024 * 1024  # bytes per second
+COMPRESSION_ESTIMATE = 8
+
+#: How long `sudo sync` (after file updates) may take.
+SYNC_TIMEOUT_SECONDS = 120
+
+_CHUNK = 1024 * 1024
+_TICK = 0.25
+
+# CardWriteError.kind
+TIMED_OUT = "timed_out"
+STALLED = "stalled"
+FAILED = "failed"
+INTERRUPTED = "interrupted"
+BUSY = "busy"
+
+BUSY_ADVICE = "the card may still be being written; don't switch or pull it"
+
+
+class CardWriteError(RuntimeError):
+    """A card write failed or was stopped.
+
+    ``kind`` is one of ``timed_out``, ``stalled``, ``failed``,
+    ``interrupted`` or ``busy``. ``writer_stopped`` is False when the
+    writing process could not be confirmed to have exited: the card may
+    still be being written, and :meth:`wait_for_writer` returns once it has.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: str,
+        writer_stopped: bool = True,
+        bytes_written: int = 0,
+        writer_exited: Optional[threading.Event] = None,
+        watch_dev: Optional[str] = None,
+    ):
+        super().__init__(message)
+        self.kind = kind
+        self.writer_stopped = writer_stopped
+        self.bytes_written = bytes_written
+        self._writer_exited = writer_exited
+        self._watch_dev = watch_dev
+
+    def wait_for_writer(self, timeout: Optional[float] = None) -> bool:
+        """Block until the writer has exited (True), or ``timeout`` passed
+        (False). True at once when it was confirmed stopped."""
+        if self.writer_stopped:
+            return True
+        if self._writer_exited is not None:
+            return self._writer_exited.wait(timeout)
+        if self._watch_dev is None:
+            return True
+        # A dd found in /proc (not labctl's child here): poll until it's gone.
+        end = None if timeout is None else time.monotonic() + timeout
+        while dd_writers_on(self._watch_dev):
+            if end is not None and time.monotonic() >= end:
+                return False
+            time.sleep(1.0)
+        return True
+
+
+class CardBusyError(CardWriteError):
+    """Refused: a write labctl started on this card may still be running."""
+
+    def __init__(
+        self,
+        message: str,
+        writer_exited: Optional[threading.Event] = None,
+        watch_dev: Optional[str] = None,
+    ):
+        super().__init__(
+            message,
+            kind=BUSY,
+            writer_stopped=False,
+            writer_exited=writer_exited,
+            watch_dev=watch_dev,
+        )
+
+
+def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
+    """The overall bound for writing an image of ``source_bytes`` (the
+    file's size; compressed images are assumed to expand
+    COMPRESSION_ESTIMATE times)."""
+    expected = source_bytes * (COMPRESSION_ESTIMATE if compressed else 1)
+    return TIMEOUT_BASE_SECONDS + int(expected // TIMEOUT_MIN_RATE)
+
+
+# -- busy cards (this process) -----------------------------------------------
+
+_busy_lock = threading.Lock()
+# key (SDWire serial or block device) -> (what is running, exit event)
+_busy: dict[str, tuple[str, threading.Event]] = {}
+
+
+def _mark_busy(keys, what: str, event: threading.Event) -> None:
+    with _busy_lock:
+        for key in keys:
+            if key:
+                _busy[key] = (what, event)
+
+
+def _clear_busy(keys, event: threading.Event) -> None:
+    with _busy_lock:
+        for key in keys:
+            if key and key in _busy and _busy[key][1] is event:
+                del _busy[key]
+
+
+def busy_reason(*keys: Optional[str]) -> Optional[CardBusyError]:
+    """A CardBusyError if a writer labctl couldn't stop is still running
+    on one of these cards (by SDWire serial or block device): in this
+    process, or any ``dd of=<block device>`` on the host."""
+    with _busy_lock:
+        for key in keys:
+            if key and key in _busy:
+                what, event = _busy[key]
+                if not event.is_set():
+                    return CardBusyError(
+                        f"{what} is still running: {BUSY_ADVICE}", event
+                    )
+    for key in keys:
+        if key and key.startswith("/dev/"):
+            pids = dd_writers_on(key)
+            if pids:
+                return CardBusyError(
+                    f"dd is still writing {key} (pid {', '.join(map(str, pids))}): "
+                    f"{BUSY_ADVICE}",
+                    watch_dev=key,
+                )
+    return None
+
+
+def dd_writers_on(block_dev: str) -> list[int]:
+    """Pids of running ``dd`` processes with ``of=<block_dev>``.
+
+    Reads /proc/<pid>/comm and cmdline, which any user may read for any
+    process (unless /proc is mounted with hidepid, when root's processes
+    don't show and this finds nothing). Only reads: never signals a pid it
+    found here, so pid reuse can't make it hit another process.
+    """
+    want = f"of={block_dev}".encode()
+    found = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return found
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/comm", "rb") as f:
+                if f.read().strip() != b"dd":
+                    continue
+            with open(f"/proc/{name}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if want in args:  # a zombie has an empty cmdline: not writing
+            found.append(int(name))
+    return found
+
+
+# -- processes ---------------------------------------------------------------
+
+
+def _signal(proc: subprocess.Popen, sig: int) -> bool:
+    """Send ``sig`` to our child ``proc`` unless it has been reaped (an
+    unreaped child's pid can't be reused). False if not permitted (sudo
+    ran the command directly, as root)."""
+    try:
+        proc.send_signal(sig)  # polls first: no signal to a reaped pid
+        return True
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+
+
+def _close(fileobj) -> None:
+    if fileobj is not None:
+        try:
+            fileobj.close()
+        except OSError:
+            pass
+
+
+def _read_ready(fd: int) -> Optional[bytes]:
+    """What a non-blocking fd has now: b"" at end of file, None if
+    nothing yet."""
+    try:
+        return os.read(fd, 65536)
+    except BlockingIOError:
+        return None
+    except OSError:
+        return b""
+
+
+_PROGRESS = re.compile(rb"^\s*(\d+) ")
+
+
+class _ProgressParser:
+    """dd's ``status=progress`` lines on stderr, ``N bytes (...) copied, ...``,
+    separated by ``\\r``; also the final summary. Keeps the last count and
+    the last few lines of other text (dd's error message)."""
+
+    def __init__(self) -> None:
+        self.bytes = 0
+        self._partial = b""
+        self.tail: list[str] = []
+
+    def feed(self, data: bytes) -> bool:
+        """Parse ``data``; True if the count went up."""
+        before = self.bytes
+        parts = re.split(rb"[\r\n]", self._partial + data)
+        self._partial = parts.pop()
+        for line in parts:
+            self._line(line)
+        return self.bytes > before
+
+    def finish(self) -> None:
+        if self._partial:
+            self._line(self._partial)
+            self._partial = b""
+
+    def _line(self, line: bytes) -> None:
+        m = _PROGRESS.match(line)
+        if m:
+            self.bytes = max(self.bytes, int(m.group(1)))
+        elif line.strip() and b"records in" not in line and b"records out" not in line:
+            self.tail = (self.tail + [line.decode("utf-8", "replace").strip()])[-5:]
+
+    def error_text(self) -> str:
+        return "; ".join(self.tail)
+
+
+class _Writer:
+    """The processes of one write: ``sudo dd`` and an optional decompressor."""
+
+    def __init__(self, block_dev: str, keys: tuple):
+        self.block_dev = block_dev
+        self.keys = keys
+        self.dd: Optional[subprocess.Popen] = None
+        self.decomp: Optional[subprocess.Popen] = None
+        self.progress = _ProgressParser()
+        self.decomp_err = b""
+        self.signal_refused = False
+
+    # Both are spawned in their own session: no controlling terminal, so
+    # sudo allocates no pty (one process fewer between labctl and dd), and
+    # a Ctrl-C at the terminal reaches only labctl, which stops them.
+
+    def start_decompressor(self, argv: list[str], source_fd: int) -> int:
+        self.decomp = subprocess.Popen(
+            argv,
+            stdin=source_fd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        for f in (self.decomp.stdout, self.decomp.stderr):
+            os.set_blocking(f.fileno(), False)
+        return self.decomp.stdout.fileno()
+
+    def start_dd(self, block_size: str) -> None:
+        # oflag=sync: each block is on the card when its write returns, so
+        # status=progress reports what the card has taken, and the write
+        # ends flushed (no `sync` needed). iflag=fullblock: a pipe returns
+        # short reads; without it every write would be one pipe's worth.
+        self.dd = subprocess.Popen(
+            [
+                "sudo",
+                "-n",
+                "dd",
+                f"of={self.block_dev}",
+                f"bs={block_size}",
+                "iflag=fullblock",
+                "oflag=sync",
+                "conv=fsync",
+                "status=progress",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+        for f in (self.dd.stdin, self.dd.stderr):
+            os.set_blocking(f.fileno(), False)
+
+    def drain(self) -> bool:
+        """Read what dd and the decompressor wrote to stderr (so neither
+        blocks on a full pipe). True if dd's count went up."""
+        moved = False
+        if self.dd is not None and self.dd.stderr and not self.dd.stderr.closed:
+            while True:
+                data = _read_ready(self.dd.stderr.fileno())
+                if not data:
+                    if data == b"":
+                        _close(self.dd.stderr)
+                    break
+                moved |= self.progress.feed(data)
+        if self.decomp is not None and not self.decomp.stderr.closed:
+            data = _read_ready(self.decomp.stderr.fileno())
+            if data:
+                self.decomp_err = (self.decomp_err + data)[-2000:]
+            elif data == b"":
+                _close(self.decomp.stderr)
+        return moved
+
+    def drain_to_eof(self, limit: float = 2.0) -> None:
+        """After dd has exited: read the rest of its stderr (its error
+        message, the final count), for at most ``limit`` seconds."""
+        end = time.monotonic() + limit
+        while self.dd.stderr and not self.dd.stderr.closed:
+            self.drain()
+            if time.monotonic() >= end:
+                break
+            time.sleep(0.02)
+
+    def dd_exited(self) -> bool:
+        return self.dd is None or self.dd.poll() is not None
+
+    def stop(self, grace: float) -> bool:
+        """Stop and reap everything; True if dd is confirmed to have exited
+        (sudo reaped and no dd left writing the card)."""
+        if self.decomp is not None:
+            # Our own unprivileged child: nothing to save, kill it outright.
+            _signal(self.decomp, signal.SIGKILL)
+            _close(self.decomp.stdout)
+        if self.dd is not None:
+            _close(self.dd.stdin)  # end of input: dd stops at its next read
+            if not _signal(self.dd, signal.SIGTERM):
+                self.signal_refused = True
+        deadline = time.monotonic() + grace
+        next_signal = time.monotonic() + RESIGNAL_SECONDS
+        while True:
+            self.drain()
+            done = self.dd_exited() and (
+                self.decomp is None or self.decomp.poll() is not None
+            )
+            now = time.monotonic()
+            if done or now >= deadline:
+                break
+            if now >= next_signal and self.dd is not None:
+                _signal(self.dd, signal.SIGTERM)
+                next_signal = now + RESIGNAL_SECONDS
+            time.sleep(min(_TICK, max(0.0, deadline - now)))
+        self.drain()
+        return self.confirmed_stopped()
+
+    def confirmed_stopped(self) -> bool:
+        if not self.dd_exited():
+            return False
+        self.progress.finish()
+        return not dd_writers_on(self.block_dev)
+
+    def reap_in_background(self, what: str) -> threading.Event:
+        """Keep stopping and waiting for the writer after the caller has
+        given up waiting, with the card marked busy until it exits."""
+        event = threading.Event()
+        _mark_busy(self.keys, what, event)
+
+        def run() -> None:
+            try:
+                last = time.monotonic()
+                while not self.confirmed_stopped():
+                    self.drain()
+                    if self.decomp is not None and self.decomp.poll() is None:
+                        _signal(self.decomp, signal.SIGKILL)
+                    if time.monotonic() - last >= 30 and self.dd is not None:
+                        _signal(self.dd, signal.SIGTERM)
+                        last = time.monotonic()
+                    time.sleep(1.0)
+                if self.decomp is not None:
+                    self.decomp.wait()
+                logger.warning(
+                    "%s on %s has exited; the card is no longer being written",
+                    what,
+                    self.block_dev,
+                )
+            except Exception:  # pragma: no cover - logged, card stays busy
+                logger.exception("Reaper for %s on %s failed", what, self.block_dev)
+                return
+            finally:
+                for f in (
+                    getattr(self.dd, "stderr", None),
+                    getattr(self.decomp, "stdout", None),
+                    getattr(self.decomp, "stderr", None),
+                ):
+                    _close(f)
+            _clear_busy(self.keys, event)
+            event.set()
+
+        threading.Thread(target=run, daemon=True, name=f"card-reaper-{what}").start()
+        return event
+
+
+def write_image(
+    *,
+    block_dev: str,
+    block_size: str,
+    source_fd: int,
+    decompressor: Optional[list[str]],
+    timeout: float,
+    stall_timeout: float,
+    busy_keys: tuple = (),
+) -> int:
+    """Write ``source_fd`` (decompressed by ``decompressor`` if given, e.g.
+    ``["xz", "-dc"]``) to ``block_dev`` with ``sudo dd``.
+
+    Returns the bytes dd reports written. Raises :class:`CardWriteError`
+    when it fails, takes longer than ``timeout`` seconds overall, or
+    takes no data for ``stall_timeout`` seconds; dd and the decompressor
+    are stopped and reaped first (``writer_stopped`` says whether that
+    could be confirmed). Any other exception, KeyboardInterrupt included,
+    stops them the same way and is reported as ``interrupted``.
+    """
+    w = _Writer(block_dev, (block_dev, *busy_keys))
+    tool = os.path.basename(decompressor[0]) if decompressor else None
+    fed = 0
+    start = time.monotonic()
+    deadline = start + timeout
+    last_progress = start
+    reason = None  # (kind, text) when we stop it
+    try:
+        src = w.start_decompressor(decompressor, source_fd) if decompressor else None
+        w.start_dd(block_size)
+        dd_in = w.dd.stdin.fileno()
+        buf = b""
+        src_eof = False
+        while not w.dd_exited():
+            now = time.monotonic()
+            if now >= deadline:
+                reason = (TIMED_OUT, f"timed out after {timeout:.0f}s")
+                break
+            if now - last_progress >= stall_timeout:
+                waiting = "from " + tool if (tool and not buf and not src_eof) else ""
+                reason = (
+                    STALLED,
+                    f"stalled (no progress for {stall_timeout:.0f}s"
+                    + (f"; no data {waiting})" if waiting else ")"),
+                )
+                break
+            if not buf and not src_eof and src is None:
+                buf = os.read(source_fd, _CHUNK)  # a regular file: never waits
+                src_eof = not buf
+            if src_eof and not buf and not w.dd.stdin.closed:
+                if w.decomp is not None and _decomp_failed(w):
+                    reason = (FAILED, f"{tool} decompression failed")
+                    break
+                _close(w.dd.stdin)  # the whole image: dd finishes and exits
+            poller = select.poll()
+            if w.dd.stderr and not w.dd.stderr.closed:
+                poller.register(w.dd.stderr.fileno(), select.POLLIN)
+            if w.decomp is not None and not w.decomp.stderr.closed:
+                poller.register(w.decomp.stderr.fileno(), select.POLLIN)
+            if buf and not w.dd.stdin.closed:
+                poller.register(dd_in, select.POLLOUT)
+            elif src is not None and not src_eof:
+                poller.register(src, select.POLLIN)
+            wait = min(_TICK, deadline - now, last_progress + stall_timeout - now)
+            poller.poll(max(0, int(wait * 1000)))
+            if w.drain():
+                last_progress = time.monotonic()
+            if src is not None and not buf and not src_eof:
+                data = _read_ready(src)
+                if data is not None:
+                    buf, src_eof = data, not data
+            if buf and not w.dd.stdin.closed:
+                try:
+                    n = os.write(dd_in, buf)
+                except BlockingIOError:
+                    n = 0
+                except BrokenPipeError:
+                    _close(w.dd.stdin)  # dd is gone; its exit status says why
+                    n = 0
+                if n:
+                    buf = buf[n:]
+                    fed += n
+                    last_progress = time.monotonic()
+        if reason is None:
+            # dd exited on its own: finished, or failed.
+            w.dd.wait()
+            w.drain_to_eof()
+            w.progress.finish()
+            if w.dd.returncode != 0:
+                detail = w.progress.error_text() or f"exit status {w.dd.returncode}"
+                reason = (FAILED, f"dd failed: {detail}")
+            elif buf or not src_eof:
+                reason = (FAILED, "dd exited before the whole image was written")
+            elif w.decomp is not None and _decomp_failed(w):
+                reason = (FAILED, f"{tool} decompression failed")
+    except Exception as exc:
+        raise _finish(w, (FAILED, _failed(exc)), fed) from exc
+    except BaseException as exc:
+        # KeyboardInterrupt, SystemExit: stop the writer, then let it go on
+        # (callers record "interrupted"), carrying what became of the card.
+        exc.card_write_error = _finish(w, (INTERRUPTED, _failed(exc)), fed)
+        logger.warning("%s", exc.card_write_error)
+        raise
+    if reason is not None:
+        raise _finish(w, reason, fed)
+    if w.decomp is not None:
+        w.decomp.wait()
+        _close(w.decomp.stdout)
+        _close(w.decomp.stderr)
+    return w.progress.bytes or fed
+
+
+def _failed(exc: BaseException) -> str:
+    detail = f": {exc}" if str(exc) else ""
+    verb = "failed" if isinstance(exc, Exception) else "interrupted"
+    return f"{verb} ({type(exc).__name__}{detail})"
+
+
+def _decomp_failed(w: _Writer) -> bool:
+    """The decompressor has ended its output: did it fail? It exits right
+    after; one that doesn't within a few seconds counts as failed."""
+    try:
+        return w.decomp.wait(timeout=5) != 0
+    except subprocess.TimeoutExpired:
+        return True
+
+
+def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
+    """Stop the writer for ``reason``; the CardWriteError that says what
+    happened to it. A second interrupt while it waits doesn't skip the
+    report: the background reaper then takes over."""
+    kind, text = reason
+    stopped = False
+    try:
+        stopped = w.stop(KILL_GRACE_SECONDS)
+    except BaseException:
+        logger.warning("Stopping dd on %s was interrupted", w.block_dev)
+    written = w.progress.bytes or fed
+    event = None
+    if stopped:
+        joint = "; " if kind == FAILED else ", and was stopped: "
+        message = (
+            f"Flash {text}{joint}dd has exited after {written} bytes; "
+            "the card is incomplete"
+        )
+        if kind == FAILED and w.decomp_err:
+            message += f" ({w.decomp_err.decode('utf-8', 'replace').strip()})"
+    else:
+        how = (
+            " (sudo ran dd directly, so labctl can't signal it)"
+            if w.signal_refused
+            else ""
+        )
+        message = (
+            f"Flash {text}; dd was told to stop but could not be confirmed "
+            f"stopped after {KILL_GRACE_SECONDS}s{how}: {BUSY_ADVICE}"
+        )
+        event = w.reap_in_background(f"dd writing {w.block_dev}")
+    return CardWriteError(
+        message,
+        kind=kind,
+        writer_stopped=stopped,
+        bytes_written=written,
+        writer_exited=event,
+    )
+
+
+def run_root_bounded(
+    argv: list[str], *, timeout: float, what: str, busy_keys: tuple = ()
+) -> subprocess.CompletedProcess:
+    """Run ``argv`` (``["sudo", "-n", ...]``) for at most ``timeout`` seconds.
+
+    On a timeout it is stopped as dd is (SIGTERM to sudo, relayed; never
+    SIGKILL) and :class:`CardWriteError` is raised: ``timed_out`` if it
+    exited within the grace period, else with ``writer_stopped`` False and
+    the card marked busy until it exits. Output is captured; the exit
+    status is the caller's to check.
+    """
+    if argv[:2] != ["sudo", "-n"]:
+        raise ValueError("run_root_bounded runs `sudo -n ...`")
+    proc = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        text=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+    except BaseException as exc:
+        stopped = False
+        try:
+            _signal(proc, signal.SIGTERM)
+            deadline = time.monotonic() + KILL_GRACE_SECONDS
+            while proc.poll() is None and time.monotonic() < deadline:
+                try:
+                    proc.communicate(timeout=RESIGNAL_SECONDS)
+                except subprocess.TimeoutExpired:
+                    _signal(proc, signal.SIGTERM)
+            stopped = proc.poll() is not None
+        finally:
+            event = None
+            if stopped:
+                text = f"{what} {_why(exc, timeout)}; it was stopped"
+            else:
+                text = (
+                    f"{what} {_why(exc, timeout)}, and could not be confirmed "
+                    f"stopped {KILL_GRACE_SECONDS}s after it was told to stop: "
+                    f"{BUSY_ADVICE}"
+                )
+                event = threading.Event()
+                _mark_busy(busy_keys, what, event)
+
+                def reap() -> None:
+                    proc.communicate()
+                    _clear_busy(busy_keys, event)
+                    event.set()
+
+                threading.Thread(target=reap, daemon=True).start()
+        raise CardWriteError(
+            text,
+            kind=(
+                TIMED_OUT if isinstance(exc, subprocess.TimeoutExpired) else INTERRUPTED
+            ),
+            writer_stopped=stopped,
+            writer_exited=event,
+        ) from exc
+
+
+def _why(exc: BaseException, timeout: float) -> str:
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return f"didn't finish in {timeout:.0f}s"
+    return f"was interrupted ({type(exc).__name__})"
