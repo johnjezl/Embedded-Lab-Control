@@ -94,6 +94,13 @@ mkdir -p ~/.config/labctl
 cp config/labctl.yaml.example ~/.config/labctl/config.yaml
 ```
 
+An editable install (`pip install -e`, or running with `PYTHONPATH=src`) is
+development code: it won't upgrade an existing database's schema unless the
+database's directory is listed in `LABCTL_ALLOW_DEV_MIGRATION`
+(`:`-separated). For a database you keep, install with `pip install
+".[...]"` (no `-e`), or set `LABCTL_ALLOW_DEV_MIGRATION=~/.config/labctl`
+when you mean to upgrade it (#112). New databases are created either way.
+
 ### Serial device names
 
 Deterministic `/dev/lab/<name>` serial names come from udev rules generated

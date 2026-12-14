@@ -87,6 +87,7 @@ class TestIsDevelopmentCode:
             "get_paths",
             lambda: {"purelib": str(purelib), "platlib": str(platlib)},
         )
+        monkeypatch.setattr(database_mod.site, "getsitepackages", lambda: [])
         monkeypatch.setattr(database_mod.site, "ENABLE_USER_SITE", user_site)
         monkeypatch.setattr(database_mod.site, "getusersitepackages", lambda: str(user))
         return purelib, platlib, user
@@ -110,6 +111,15 @@ class TestIsDevelopmentCode:
         monkeypatch.setattr(database_mod.site, "ENABLE_USER_SITE", False)
         assert is_development_code(user / "labctl")
 
+    def test_system_site_packages(self, monkeypatch, tmp_path):
+        """A venv with system site packages, or a distribution's
+        dist-packages: an installed labctl there is installed code."""
+        self._sites(monkeypatch, tmp_path)
+        system = tmp_path / "usr" / "lib" / "python3" / "dist-packages"
+        system.mkdir(parents=True)
+        monkeypatch.setattr(database_mod.site, "getsitepackages", lambda: [str(system)])
+        assert not is_development_code(system / "labctl")
+
     def test_symlink_into_site_packages_from_a_tree(self, monkeypatch, tmp_path):
         """A symlink in site-packages to a source tree (a link-tree editable
         install) resolves to the tree: development code."""
@@ -130,6 +140,7 @@ class TestIsDevelopmentCode:
             "get_paths",
             lambda: {"purelib": str(link / "venv" / "site-packages"), "platlib": ""},
         )
+        monkeypatch.setattr(database_mod.site, "getsitepackages", lambda: [])
         monkeypatch.setattr(database_mod.site, "ENABLE_USER_SITE", False)
         assert not is_development_code(real / "labctl")
 
@@ -166,6 +177,38 @@ class TestRefused:
         assert ALLOW_DEV_MIGRATION_ENV in message
         assert _snapshot(prod.parent) == before
         assert _version(prod) == 17
+
+    def test_wal_database_with_uncheckpointed_frames_untouched(
+        self, dev_code, allow, tmp_path
+    ):
+        """A WAL database a crashed process left frames in: the probe is
+        read-only, so it doesn't checkpoint them into the file on close.
+        The database and its WAL keep their bytes (the -shm index is a
+        cache SQLite may rebuild)."""
+        import subprocess
+        import sys
+
+        allow(tmp_path / "scratch")
+        db = tmp_path / "prod" / "labctl.db"
+        db.parent.mkdir()
+        script = (
+            "import os, sqlite3, sys\n"
+            "c = sqlite3.connect(sys.argv[1])\n"
+            "c.execute('PRAGMA journal_mode=WAL')\n"
+            "c.execute('PRAGMA wal_autocheckpoint=0')\n"
+            "c.executescript(open(sys.argv[2]).read())\n"
+            "c.commit()\n"
+            "os._exit(0)\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script, str(db), str(SCHEMA_V17)], check=True
+        )
+        wal = db.with_name(db.name + "-wal")
+        assert wal.stat().st_size > 0
+        before = (db.read_bytes(), wal.read_bytes())
+        with pytest.raises(DevMigrationRefusedError):
+            Database(db).initialize()
+        assert (db.read_bytes(), wal.read_bytes()) == before
 
     def test_subclass_of_the_handled_error(self):
         assert issubclass(DevMigrationRefusedError, DatabaseRefusedError)
