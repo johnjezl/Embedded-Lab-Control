@@ -1,0 +1,13 @@
+# The new-issue page: the bug report form, plus these links. Questions and
+# ideas go to Discussions so Issues stays a list of confirmed work.
+blank_issues_enabled: true
+contact_links:
+  - name: Question or setup help
+    url: https://github.com/johnjezl/Embedded-Lab-Control/discussions/categories/q-a
+    about: Ask in Discussions (Q&A) if you're not sure it's a bug.
+  - name: Feature idea or hardware request
+    url: https://github.com/johnjezl/Embedded-Lab-Control/discussions/categories/ideas
+    about: Propose features, or plugs, relays and boards you'd like supported.
+  - name: Security vulnerability
+    url: https://github.com/johnjezl/Embedded-Lab-Control/security/advisories/new
+    about: Report privately. Please don't open a public issue (see SECURITY.md).

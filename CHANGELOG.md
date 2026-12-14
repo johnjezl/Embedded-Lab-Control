@@ -227,6 +227,11 @@ agents.
     board is bound to.
   - Only activity recorded through labctl is reported, not SSH to the
     board, direct ser2net connections or work at the bench.
+- Community support: GitHub Discussions is the place for questions, ideas
+  and lab setups. The README has a "Getting Help" section, the PyPI page
+  links to Discussions (`[project.urls]`), and the new-issue page offers a
+  bug report form plus links to Discussions and the security policy
+  (`.github/ISSUE_TEMPLATE/`).
 
 ### Changed
 
