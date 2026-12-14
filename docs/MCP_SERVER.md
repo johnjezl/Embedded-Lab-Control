@@ -518,7 +518,7 @@ the board.
 | `sdwire_assign` | `sbc_name`, `device_name` | Assign SDWire device to SBC |
 | `sdwire_unassign` | `sbc_name` | Remove SDWire assignment from SBC |
 | `sdwire_discover` | | Scan for connected SDWire devices |
-| `flash_image` | `sbc_name`, `image_path`, `reboot`, `post_flash_copies`, `no_plug_ok` | Flash raw disk image (.img/.img.xz/.img.gz) to SD card with safety checks. Host paths must be allowlisted (see [Host file access](#host-file-access-allowlist)) |
+| `flash_image` | `sbc_name`, `image_path`, `reboot`, `post_flash_copies`, `no_plug_ok`, `timeout`, `stall_timeout` | Flash raw disk image (.img/.img.xz/.img.gz) to SD card with safety checks. Host paths must be allowlisted (see [Host file access](#host-file-access-allowlist)). Stops after `timeout` seconds (default: 600 plus 1 s per MiB of image, 8 per MiB for .xz/.gz) or when the card takes no data for `stall_timeout` seconds (default 90); see [Stopped writes](#stopped-card-writes) |
 
 `sdwire_update` and `flash_image` power the SBC off first (if it can't
 be switched off they refuse and write nothing; a board with no power plug
@@ -532,6 +532,26 @@ is switched. Both keep the caller's claim alive while they write, and
 with `reboot=true` leave the board off if the claim was lost meanwhile
 or someone else has claimed the board or a board sharing its hardware
 (see [Claims](#claims-exclusive-access-coordination)).
+
+### Stopped card writes
+
+A `flash_image` that times out, stalls, or fails is **stopped** (#71,
+D022): labctl kills the decompressor, closes `dd`'s input and has `sudo`
+relay SIGTERM to `dd`, then waits for them to exit. The error says
+which of three things happened:
+
+| Error starts with | Meaning |
+|---|---|
+| `Error: Flash timed out after Ns, and was stopped: dd has exited after N bytes; the card is incomplete. SD card left on host for inspection.` | The overall bound (`timeout`) passed; the writer has exited |
+| `Error: Flash stalled (no progress for Ns), and was stopped: ...` (`; no data from xz` when the decompressor produced nothing) | The card took no data for `stall_timeout` seconds (a failing card); the writer has exited |
+| `Error: Flash ... ; dd was told to stop but could not be confirmed stopped after 60s: the card may still be being written; don't switch or pull it. The SD card stays on the host; your claim on '<sbc>' is renewed until the write has ended.` | `dd` is stuck in a write (it can only die when the write returns). Don't switch or pull the card. Your claim keeps being renewed after the call returns, until `dd` exits; with no claim, the text says nothing reserves the board |
+
+While a writer may still be running, `flash_image`, `sdwire_update` and
+SD card switches on that card are refused with `... is still running:
+the card may still be being written; don't switch or pull it` (also
+`dd is still writing /dev/sdX (pid N)` for a `dd` left by another
+process). `sdwire_update`'s `sync` gives up after 120 s and reports in
+the same way.
 
 `sdwire_ls`, `sdwire_cat`, `sdwire_hash` and `sdwire_info` don't change the card or the
 board's power. A card already on the host is read in place and left there.

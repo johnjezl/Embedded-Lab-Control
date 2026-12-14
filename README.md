@@ -303,7 +303,7 @@ rate; claim it for the whole test.
 | `labctl sdwire unassign <sbc>` | Remove SDWire assignment |
 | `labctl sdwire dut <sbc>` | Switch SD card to SBC (boot from SD) |
 | `labctl sdwire host <sbc>` | Switch SD card to host (for flashing). Only when the plug reports the board off: refuses when it's on, has no plug, or its state can't be read (`--force` skips the check) |
-| `labctl sdwire flash <sbc> <image>` | Power off, flash full image to SD card, power-cycle (`--no-reboot` leaves the SBC off). A board with no power plug is refused unless `--no-plug-ok` (you've made sure it is off) |
+| `labctl sdwire flash <sbc> <image>` | Power off, flash full image to SD card, power-cycle (`--no-reboot` leaves the SBC off). A board with no power plug is refused unless `--no-plug-ok` (you've made sure it is off). The write is stopped after `--timeout` seconds (default: 600 plus 1 s per MiB, 8 per MiB for .xz/.gz) or when the card takes no data for `--stall-timeout` seconds (default 90); if `dd` can't be confirmed stopped it says so ("the card may still be being written; don't switch or pull it") and waits, keeping your claim, until `dd` exits |
 | `labctl sdwire update <sbc> -p N -c src:dest -r old:new -d file` | Power off, then copy, rename, or delete files on a partition (`--reboot` to power-cycle; without it the SBC is left off). No plug: as `flash` (`--no-plug-ok`) |
 | `labctl sdwire ls <sbc> -p N [--path /] [--recursive] [--force]` | List directory contents on a partition. A card already on the host is read in place; otherwise the board must be confirmed off, as for `sdwire host` (`--force` skips the check) |
 | `labctl sdwire cat <sbc> -p N --path /file [--encoding text|base64|hex] [--max-bytes N] [--offset N] [--length N] [--force]` | Read a file, or `--length` bytes from `--offset`, from a partition (as `ls`); refuses more than `--max-bytes` (default 1 MiB) |
@@ -321,7 +321,10 @@ another process at that same moment can be misjudged; claim the board
 while you work on it.
 
 SDWire operations shell out (via `sudo`) to `mount`, `umount`, `dd`, `sync`,
-`partprobe`, `parted` and `blkid`. They do not use `sd-mux-ctrl`, and they do
+`partprobe`, `parted` and `blkid`. `dd` and `sync` run as `sudo -n` with no
+terminal, so they need the rule below even from an interactive shell; a
+write labctl stops is stopped through `sudo` itself (no `kill` or `timeout`
+rule needed, D022). They do not use `sd-mux-ctrl`, and they do
 not require a fixed privileged mountpoint such as `/mnt/sdwire`.
 
 To reduce friction for interactive use and MCP/service flows, add a narrowly

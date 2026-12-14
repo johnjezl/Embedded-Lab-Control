@@ -3,9 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: custody Phase 3 (#87, D019): dashboard custody timeline
-  on branch `feat/custody-timeline-87`, PR #120, ready for review. Phase 2
-  (#86, PR #111) merged and deployed (schema v18)
+- **Sub-task**: #71 (D022): a timed-out or stalled `flash_image` stops
+  and reaps its `dd`, on branch `fix/71-flash-stop` (PR for review).
+  Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -16,6 +16,26 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-14
+- **Branch**: `fix/71-flash-stop` (#71), PR for review
+- **Completed**:
+  - `labctl.sdwire.writer`: labctl feeds `sudo -n dd` through its own
+    pipe and runs xz/gzip itself; a timeout (scaled to the image), a
+    stall (90 s), an error or Ctrl-C closes dd's input and has sudo relay
+    SIGTERM (never SIGKILL to sudo), within the #47 sudoers rule
+  - "Confirmed stopped" = sudo reaped and no `dd of=<card>` in /proc;
+    otherwise the error says the card may still be being written, a
+    reaper takes over, the card is refused for switching, and the MCP/CLI
+    keep the claim renewed until dd exits
+  - No `sync` after dd; the update-files `sync` bounded; CLI
+    `--timeout`/`--stall-timeout`, MCP `timeout`/`stall_timeout`
+  - Tests with fake sudo/dd/xz/gzip/sync on PATH (never the real ones)
+- **Next**: review and merge (the user merges); run the manual check on
+  a bad card from the PR description; deploy (no schema change).
+  Follow-up idea: `umount` after file updates has no timeout either
+
+## Previous Session (#87)
 
 - **Date**: 2026-12-13
 - **Branch**: `feat/custody-timeline-87` (#87), PR #120 (ready for review)
