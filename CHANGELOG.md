@@ -230,6 +230,8 @@ agents.
 
 ### Changed
 
+- The web UI and REST API are frozen (D021): they take fixes only, and new
+  features ship on the CLI and MCP. Nothing is removed.
 - REST claim responses gain `custody`, release responses `statement` and
   `observed`; `Claim.to_dict` (claims in every surface's JSON) gains
   `custody_id`, `statement` and `observed` (#85).

@@ -180,6 +180,28 @@ A task is NOT complete until:
 - ☐ CHANGELOG.md updated with change summary
 - ☐ PR open with CI passing (the user approves by merging)
 
+### 1.5 Web UI Freeze
+
+The web interface (`src/labctl/web/`: pages and the REST API) is frozen
+(D021). New features ship on the CLI and the MCP server only.
+
+Allowed in `src/labctl/web/`:
+- bug fixes and security fixes;
+- keeping existing pages and endpoints working when the core changes
+  under them (a renamed field, a changed manager signature);
+- dependency and test upkeep.
+
+Not allowed unless the user asks for it in the issue:
+- new pages, views, forms, endpoints, columns or badges;
+- extending an existing page to show a new feature's data;
+- layout or styling work that isn't fixing something broken.
+
+An issue or spec that lists a web or dashboard deliverable is out of date
+on that point: build the CLI and MCP parts, and say in the PR that the web
+part was skipped because of the freeze. Layout bugs already on main (#119)
+are low priority. The likely next step is to replace the interface with a
+read-only status page, which will need its own issue.
+
 ---
 
 ## 2. Testing Requirements
