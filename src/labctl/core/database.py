@@ -25,7 +25,10 @@ writers from blocking each other:
 
 import contextvars
 import logging
+import os
+import site
 import sqlite3
+import sysconfig
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -37,8 +40,76 @@ logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 18
 
 
-class SchemaTooNewError(RuntimeError):
+class DatabaseRefusedError(RuntimeError):
+    """labctl won't use this database as it is (the front ends report the
+    message, without a traceback)."""
+
+
+class SchemaTooNewError(DatabaseRefusedError):
     """The database was migrated by a newer labctl than this one."""
+
+
+class DevMigrationRefusedError(DatabaseRefusedError):
+    """Development code won't change this database's schema (#112, D020)."""
+
+
+# Directories (os.pathsep-separated) whose databases development code may
+# migrate (#112, D020). tests/conftest.py and scripts/dev-scratch.sh set it.
+ALLOW_DEV_MIGRATION_ENV = "LABCTL_ALLOW_DEV_MIGRATION"
+
+
+def _site_package_dirs() -> list[Path]:
+    """Where the running interpreter installs packages: its purelib and
+    platlib, and the user site-packages when that is enabled."""
+    paths = sysconfig.get_paths()
+    dirs = [paths.get("purelib"), paths.get("platlib")]
+    if site.ENABLE_USER_SITE:
+        dirs.append(site.getusersitepackages())
+    return [Path(d).resolve() for d in dirs if d]
+
+
+def is_development_code(package_dir: Optional[Path] = None) -> bool:
+    """True when labctl runs from a source tree, not an installed package.
+
+    "Installed" means labctl's package directory (resolved) is inside one
+    of the interpreter's site-packages directories: a normal ``pip
+    install``, including the production venv update.sh builds from a
+    checkout. ``PYTHONPATH=src`` and editable installs import the package
+    from the source tree, which is development code (#112, D020).
+    """
+    if package_dir is None:
+        import labctl
+
+        package_dir = Path(labctl.__file__).parent
+    package_dir = package_dir.resolve()
+    return not any(package_dir.is_relative_to(d) for d in _site_package_dirs())
+
+
+def _dev_migration_allowed(db_path: Path) -> bool:
+    """Whether development code may change the schema of ``db_path``.
+
+    Only if the database file (symlinks resolved) is inside one of the
+    absolute directories listed in LABCTL_ALLOW_DEV_MIGRATION and has no
+    other hard link (a link inside an allowed directory to a database
+    outside it is refused, as a symlink is). Relative entries and the
+    filesystem root are ignored: there is no "allow everything" value.
+    """
+    value = os.environ.get(ALLOW_DEV_MIGRATION_ENV, "")
+    try:
+        target = db_path.resolve(strict=True)
+        if target.stat().st_nlink != 1:
+            return False
+    except OSError:
+        return False
+    for entry in value.split(os.pathsep):
+        if not entry or not os.path.isabs(entry):
+            continue
+        allowed = Path(entry).resolve()
+        if allowed == Path(allowed.anchor):
+            continue
+        if target.is_relative_to(allowed):
+            return True
+    return False
 
 
 # Default SQLite busy-timeout when the Database is constructed without an
@@ -469,16 +540,47 @@ class Database:
 
             # Ensure directory exists
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            # A file with content before we open it is an existing database
+            # (connect() creates an empty file for a new one).
+            try:
+                existed = self.db_path.stat().st_size > 0
+            except OSError:
+                existed = False
 
             with self.connect() as conn:
-                self._apply_persistent_pragmas(conn)
-                # Check current schema version
+                # Probe the schema before anything writes to the file (the
+                # WAL pragma rewrites a rollback-mode header), so a refused
+                # database is left exactly as it was.
                 query = (
                     "SELECT name FROM sqlite_master "
                     "WHERE type='table' AND name='schema_version'"
                 )
-                cursor = conn.execute(query)
-                if cursor.fetchone() is None:
+                has_version_table = conn.execute(query).fetchone() is not None
+                current_version = None
+                if has_version_table:
+                    cursor = conn.execute("SELECT MAX(version) FROM schema_version")
+                    current_version = cursor.fetchone()[0] or 0
+                    if current_version > SCHEMA_VERSION:
+                        # A newer labctl migrated it (e.g. v14 rewrote times
+                        # as UTC): this older code would misread and
+                        # mis-write it, so it must not use it.
+                        raise SchemaTooNewError(
+                            f"database {self.db_path} is schema "
+                            f"v{current_version}, newer than this labctl "
+                            f"(v{SCHEMA_VERSION}); upgrade labctl"
+                        )
+                    if current_version < SCHEMA_VERSION:
+                        self._check_dev_migration(f"v{current_version}")
+                elif (
+                    existed
+                    or conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                ):
+                    # Not new, but no labctl schema: creating it changes
+                    # an existing file.
+                    self._check_dev_migration("no labctl schema")
+
+                self._apply_persistent_pragmas(conn)
+                if not has_version_table:
                     # Fresh database - apply full schema.
                     # OR IGNORE on the version insert defends against the
                     # rare cross-process race where two fresh-DB
@@ -492,23 +594,25 @@ class Database:
                         "INSERT OR IGNORE INTO schema_version (version) " "VALUES (?)",
                         (SCHEMA_VERSION,),
                     )
-                else:
-                    # Check for migrations
-                    cursor = conn.execute("SELECT MAX(version) FROM schema_version")
-                    current_version = cursor.fetchone()[0] or 0
-                    if current_version < SCHEMA_VERSION:
-                        self._apply_migrations(conn, current_version)
-                    elif current_version > SCHEMA_VERSION:
-                        # A newer labctl migrated it (e.g. v14 rewrote times
-                        # as UTC): this older code would misread and
-                        # mis-write it, so it must not use it.
-                        raise SchemaTooNewError(
-                            f"database {self.db_path} is schema "
-                            f"v{current_version}, newer than this labctl "
-                            f"(v{SCHEMA_VERSION}); upgrade labctl"
-                        )
+                elif current_version < SCHEMA_VERSION:
+                    self._apply_migrations(conn, current_version)
 
             self._initialized = True
+
+    def _check_dev_migration(self, found: str) -> None:
+        """Refuse a schema change on this existing database from development
+        code, unless LABCTL_ALLOW_DEV_MIGRATION lists its directory (#112,
+        D020): a source checkout run without a scratch config once migrated
+        the production database and took labctl down."""
+        if not is_development_code() or _dev_migration_allowed(self.db_path):
+            return
+        raise DevMigrationRefusedError(
+            f"refusing to upgrade database {self.db_path} ({found}) to schema "
+            f"v{SCHEMA_VERSION}: this labctl runs from a source tree, not an "
+            f"installed package. If this is a scratch database, set "
+            f"{ALLOW_DEV_MIGRATION_ENV} to its directory (scripts/dev-scratch.sh "
+            f"does); never for the production database"
+        )
 
     def _apply_persistent_pragmas(self, conn: sqlite3.Connection) -> None:
         """Switch the database to WAL journal mode.

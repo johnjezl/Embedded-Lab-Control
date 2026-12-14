@@ -564,3 +564,43 @@ class TestSer2netConfigGroupWritable:
     def test_update_before_restart(self):
         text = UPDATE_SH.read_text()
         assert text.index(self.BLOCK) < text.index("systemctl restart")
+
+
+class TestNoDevelopmentCodeOnTheDatabase:
+    """update.sh never runs this checkout's labctl against a database, so
+    the development-code migration guard (#112, D020) can't stop a deploy:
+    the services, running the installed package, upgrade the schema."""
+
+    def test_installs_the_checkout_as_a_normal_package(self):
+        """Not editable: the venv's labctl lives in its site-packages, which
+        is installed code (labctl.core.database.is_development_code)."""
+        lines = [
+            line
+            for line in UPDATE_SH.read_text().splitlines()
+            if re.search(r"bin/pip\"? install", line)
+        ]
+        assert lines
+        for line in lines:
+            assert not re.search(r"(^|\s)(-e|--editable)(\s|$)", line), line
+
+    def test_every_venv_python_is_isolated(self):
+        """-I ignores PYTHONPATH and the current directory, so a caller's
+        PYTHONPATH=src can't put the checkout ahead of the installed
+        package."""
+        text = UPDATE_SH.read_text()
+        calls = re.findall(r'"\$LABCTL_VENV/bin/python"(\s+\S+)?', text)
+        assert calls
+        assert all(flag.strip() == "-I" for flag in calls), calls
+        assert "PYTHONPATH" not in text
+
+    def test_only_config_py_is_loaded_from_the_checkout(self):
+        """The pre-install config check execs config.py alone (by file
+        path, not as the labctl package), which opens no database."""
+        text = UPDATE_SH.read_text()
+        sources = re.findall(r"\$PROJECT_DIR/src/\S*", text)
+        assert sources == ['$PROJECT_DIR/src/labctl/core/config.py"']
+        config_py = (
+            UPDATE_SH.parents[1] / "src" / "labctl" / "core" / "config.py"
+        ).read_text()
+        assert "sqlite3" not in config_py
+        assert "labctl.core.database" not in config_py
