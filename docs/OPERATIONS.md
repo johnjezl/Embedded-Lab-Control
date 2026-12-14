@@ -25,7 +25,7 @@ Installed labctl (a normal `pip install`, such as the production venv
 update.sh builds) migrates an older database on first use. labctl run from
 a source tree (`PYTHONPATH=src` or an editable install) refuses to change
 the schema of an existing database, failing with `refusing to upgrade
-database ...` and leaving it untouched, unless the database is inside a
+database ...` and leaving its schema as it was, unless the database is inside a
 directory listed in `LABCTL_ALLOW_DEV_MIGRATION` (`:`-separated, resolved;
 `/` and relative entries allow nothing). `scripts/dev-scratch.sh` sets it
 to its scratch directory. Never list the production database's directory

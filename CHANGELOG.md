@@ -25,11 +25,14 @@ agents.
   labctl run from a source tree (`PYTHONPATH=src`, an editable install)
   refuses to upgrade an existing database's schema (or create it in an
   existing file) unless the database's resolved path is inside a
-  directory listed in `LABCTL_ALLOW_DEV_MIGRATION`; the database is left
-  untouched. Installed labctl, new databases and current databases are
+  directory listed in `LABCTL_ALLOW_DEV_MIGRATION`; its schema is left as
+  it was. Installed labctl, new databases and current databases are
   unaffected. The refusal is a plain error on the CLI, `labctl web` and
   the MCP server (whose clients now also see `SchemaTooNewError`'s
-  message instead of "Error executing tool"). `scripts/dev-scratch.sh`
+  message after "Error executing tool X:", where before they saw only
+  that prefix). **Behaviour change for editable installs** (README's
+  install from source): to upgrade a database you keep, list its
+  directory in the variable or reinstall without `-e`. `scripts/dev-scratch.sh`
   exports the variable as its scratch directory, and the test suite
   allows pytest's temp directory.
 - Production safety for agents (#113): docs/AGENT_RULES.md section 1.2

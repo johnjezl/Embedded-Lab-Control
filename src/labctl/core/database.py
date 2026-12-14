@@ -60,9 +60,13 @@ ALLOW_DEV_MIGRATION_ENV = "LABCTL_ALLOW_DEV_MIGRATION"
 
 def _site_package_dirs() -> list[Path]:
     """Where the running interpreter installs packages: its purelib and
-    platlib, and the user site-packages when that is enabled."""
+    platlib, the system site-packages, and the user site-packages when
+    that is enabled."""
     paths = sysconfig.get_paths()
     dirs = [paths.get("purelib"), paths.get("platlib")]
+    # The system site-packages too (a venv with system site packages, a
+    # distribution's dist-packages); not every Python's site has this.
+    dirs += getattr(site, "getsitepackages", lambda: [])()
     if site.ENABLE_USER_SITE:
         dirs.append(site.getusersitepackages())
     return [Path(d).resolve() for d in dirs if d]
@@ -547,38 +551,26 @@ class Database:
             except OSError:
                 existed = False
 
+            if existed:
+                # Check first on a read-only connection, which can't write
+                # anything to the database or its WAL (not even the
+                # checkpoint a last read-write connection does on close),
+                # so a refused database stays as it was (#112). If it can't
+                # be opened read-only, the read-write probe below decides.
+                try:
+                    uri = self.db_path.absolute().as_uri() + "?mode=ro"
+                    ro = sqlite3.connect(uri, uri=True, timeout=self.timeout_seconds)
+                    try:
+                        self._check_schema(ro, existed)
+                    finally:
+                        ro.close()
+                except sqlite3.OperationalError:
+                    pass
+
             with self.connect() as conn:
                 # Probe the schema before anything writes to the file (the
-                # WAL pragma rewrites a rollback-mode header), so a refused
-                # database is left exactly as it was.
-                query = (
-                    "SELECT name FROM sqlite_master "
-                    "WHERE type='table' AND name='schema_version'"
-                )
-                has_version_table = conn.execute(query).fetchone() is not None
-                current_version = None
-                if has_version_table:
-                    cursor = conn.execute("SELECT MAX(version) FROM schema_version")
-                    current_version = cursor.fetchone()[0] or 0
-                    if current_version > SCHEMA_VERSION:
-                        # A newer labctl migrated it (e.g. v14 rewrote times
-                        # as UTC): this older code would misread and
-                        # mis-write it, so it must not use it.
-                        raise SchemaTooNewError(
-                            f"database {self.db_path} is schema "
-                            f"v{current_version}, newer than this labctl "
-                            f"(v{SCHEMA_VERSION}); upgrade labctl"
-                        )
-                    if current_version < SCHEMA_VERSION:
-                        self._check_dev_migration(f"v{current_version}")
-                elif (
-                    existed
-                    or conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-                ):
-                    # Not new, but no labctl schema: creating it changes
-                    # an existing file.
-                    self._check_dev_migration("no labctl schema")
-
+                # WAL pragma rewrites a rollback-mode header).
+                has_version_table, current_version = self._check_schema(conn, existed)
                 self._apply_persistent_pragmas(conn)
                 if not has_version_table:
                     # Fresh database - apply full schema.
@@ -599,6 +591,42 @@ class Database:
 
             self._initialized = True
 
+    def _check_schema(
+        self, conn: sqlite3.Connection, existed: bool
+    ) -> tuple[bool, Optional[int]]:
+        """Read the schema version and refuse what this code must not do:
+        use a newer schema, or (as development code) change the schema of
+        an existing database (#112). Returns (has schema_version table,
+        stored version or None)."""
+        query = (
+            "SELECT name FROM sqlite_master "
+            "WHERE type='table' AND name='schema_version'"
+        )
+        if conn.execute(query).fetchone() is None:
+            if (
+                existed
+                or conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            ):
+                # Not new, but no labctl schema: creating it changes an
+                # existing file.
+                self._check_dev_migration("no labctl schema")
+            return False, None
+        current_version = (
+            conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] or 0
+        )
+        if current_version > SCHEMA_VERSION:
+            # A newer labctl migrated it (e.g. v14 rewrote times as UTC):
+            # this older code would misread and mis-write it, so it must
+            # not use it.
+            raise SchemaTooNewError(
+                f"database {self.db_path} is schema "
+                f"v{current_version}, newer than this labctl "
+                f"(v{SCHEMA_VERSION}); upgrade labctl"
+            )
+        if current_version < SCHEMA_VERSION:
+            self._check_dev_migration(f"v{current_version}")
+        return True, current_version
+
     def _check_dev_migration(self, found: str) -> None:
         """Refuse a schema change on this existing database from development
         code, unless LABCTL_ALLOW_DEV_MIGRATION lists its directory (#112,
@@ -609,9 +637,12 @@ class Database:
         raise DevMigrationRefusedError(
             f"refusing to upgrade database {self.db_path} ({found}) to schema "
             f"v{SCHEMA_VERSION}: this labctl runs from a source tree, not an "
-            f"installed package. If this is a scratch database, set "
-            f"{ALLOW_DEV_MIGRATION_ENV} to its directory (scripts/dev-scratch.sh "
-            f"does); never for the production database"
+            f"installed package (PYTHONPATH or pip install -e). If this is a "
+            f"scratch database, set {ALLOW_DEV_MIGRATION_ENV} to its directory "
+            f"(scripts/dev-scratch.sh does). For a database you keep, install "
+            f"labctl normally (pip install ., not -e) or list its directory "
+            f"deliberately; never do that for a lab's production database from "
+            f"a development checkout"
         )
 
     def _apply_persistent_pragmas(self, conn: sqlite3.Connection) -> None:

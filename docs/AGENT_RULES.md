@@ -75,14 +75,16 @@ an existing database, or create its schema in an existing file, unless
 the database's resolved path is inside a directory listed in
 `LABCTL_ALLOW_DEV_MIGRATION` (`:`-separated; symlinks and hard links from
 elsewhere don't count, and `/` or a relative entry allows nothing). It
-fails with `refusing to upgrade database ...` and changes nothing. Opening
+fails with `refusing to upgrade database ...`, leaving the schema as it
+was. Opening
 a current database and creating a new one are unaffected, and installed
 code (the production venv) migrates as always. `scripts/dev-scratch.sh`
 sets the variable to its DIR and pytest allows its own temp directory, so
 the only time to set it by hand is for a scratch database made some other
 way: `LABCTL_ALLOW_DEV_MIGRATION="$DIR"`, never a directory that holds the
 production database. The guard is a backstop, not a substitute for the
-rule above.
+rule above: a non-editable install of a branch (`pip install .` into a
+throwaway venv) is installed code, and the guard doesn't stop it.
 
 **The scratch environment in one command.** `scripts/dev-scratch.sh [DIR]`
 creates DIR (default: a new temporary directory) with a `config.yaml` whose
