@@ -2425,7 +2425,7 @@ class ResourceManager:
             return self._nonfunctional(self._last_statement(conn, row["id"]))
 
     def custody_status(
-        self, sbc_name: Optional[str] = None
+        self, sbc_name: Optional[str] = None, *, now: Optional[datetime] = None
     ) -> dict[str, CustodyStatus]:
         """Each board's custody badges (#87), by board name: ``sbc_name``'s
         only when given (an unknown name gives {}), else every board's.
@@ -2446,10 +2446,16 @@ class ResourceManager:
         - ``ack_required`` and ``ack_pending``: the board's
           ``custody_ack_required``, and whether ``not_functional`` holds
           with it on: the claim gate's condition (D018 decision 7).
+
+        ``now`` (default: the current time) decides which claims have run
+        out; a caller that also reads :meth:`get_custody` passes both the
+        same ``now``, so a claim reaching its deadline in between is ended
+        in both or neither.
         """
         where, params = ("WHERE s.name = ?", (sbc_name,)) if sbc_name else ("", ())
         with self.db.snapshot() as conn:
-            now = timeutil.now()
+            if now is None:
+                now = timeutil.now()
             boards = conn.execute(
                 f"SELECT s.id, s.name, s.custody_ack_required FROM sbcs s {where}",
                 params,
@@ -3952,6 +3958,7 @@ class ResourceManager:
         retention_days: int = ACTIVITY_RETENTION_DAYS,
         board_history: bool = False,
         max_holders: Optional[int] = None,
+        now: Optional[datetime] = None,
     ) -> dict:
         """What labctl recorded about ``sbc_name`` since ``custody_id``'s
         last claim on it ended (#84 §3, §5).
@@ -4057,6 +4064,8 @@ class ResourceManager:
                 oldest listed holder, shaped as ``actions_since``, instead
                 of their periods). ``actions_since`` stays complete. None:
                 every holder (the CLI, REST and MCP).
+            now: The current time (default: read here); the web detail
+                page passes the one it also gives :meth:`custody_status`.
 
         Returns:
             The block.
@@ -4102,7 +4111,8 @@ class ResourceManager:
             sbc = self.get_sbc_by_name(sbc_name)
             if sbc is None:
                 raise UnknownSBCError(f"SBC '{sbc_name}' does not exist")
-            now = timeutil.now()
+            if now is None:
+                now = timeutil.now()
             start, after_id = self._custody_start(
                 sbc.id,
                 custody,

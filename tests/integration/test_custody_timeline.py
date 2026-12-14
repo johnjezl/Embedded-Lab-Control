@@ -1446,6 +1446,91 @@ class TestSecondPrecision:
         assert link.attrs["href"] == f"#{holder.attrs['id']}"
 
 
+class TestOneTimeForTheWholeCard:
+    """The card and its badges are read at one ``now`` (and one snapshot),
+    so a claim reaching its deadline while the page renders, or a release
+    recorded just past its deadline, can't split them."""
+
+    @staticmethod
+    def _deadline_after_the_block(clock):
+        """get_custody, then the clock moves 5 s: past a claim's deadline
+        before custody_status reads."""
+        original = ResourceManager.get_custody
+
+        def late(self, *args, **kwargs):
+            block = original(self, *args, **kwargs)
+            clock.advance(5)
+            return block
+
+        return patch.object(ResourceManager, "get_custody", late)
+
+    def _header_badges(self, tree):
+        header = next(
+            n for n in tree.walk() if "page-header" in n.attrs.get("class", "")
+        )
+        return {k: b.attrs["href"] for k, b in _badges(header).items()}
+
+    def test_claim_running_out_meanwhile_is_not_a_no_statement(self, env, clock):
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A", seconds=60)
+        clock.advance(58)
+        with self._deadline_after_the_block(clock):
+            tree = parse(_page(cfg)).root
+        # Held at the page's time in both: no badge, no dangling link.
+        assert self._header_badges(tree) == {}
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert holder.attrs["data-ended"] == "active"
+        assert tree.by_id("custody-no-statement") is None
+
+    def test_not_functional_badge_not_relabelled(self, env, clock):
+        """The last release said not functional; the next claim runs out
+        meanwhile. The header keeps the not-functional badge alone, whose
+        text is that release's."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        clock.advance(5)
+        _claim(manager, "mcp-stdio:b", "B", seconds=60)
+        clock.advance(58)
+        with self._deadline_after_the_block(clock):
+            tree = parse(_page(cfg)).root
+        assert self._header_badges(tree) == {
+            "not_functional": "#custody-not-functional"
+        }
+        for anchor in self._header_badges(tree).values():
+            assert tree.by_id(anchor[1:]) is not None
+
+    def test_flagged_holder_released_past_its_deadline(self, env, clock):
+        """Released a millisecond after the deadline (the release's check
+        and its UPDATE are apart): the holder ended at the deadline, and is
+        still the flagged one."""
+        manager, cfg = env
+        _claim(manager, "mcp-stdio:a", "A")
+        clock.advance(5)
+        manager.release_claim(
+            "pi", "mcp-stdio:a", statement=ReleaseStatement(functional="no")
+        )
+        released = timeutil.from_db(
+            manager.db.execute_one("SELECT released_at FROM claims")[0]
+        )
+        deadline = released - timedelta(milliseconds=1)
+        manager.db.execute(
+            "UPDATE claims SET expires_at = ?", (ResourceManager._fmt_ts(deadline),)
+        )
+        tree = parse(_page(cfg)).root
+        [holder] = tree.by_id("custody").find_all("data-holder")
+        assert holder.attrs["data-ended-at"] == timeutil.iso(deadline)
+        assert holder.attrs["data-ended-at"] != timeutil.iso(released)
+        assert "custody-holder-flagged" in holder.attrs["class"]
+        assert holder in list(tree.by_id("custody-not-functional").ancestors())
+        flag = tree.by_id("last-release-nonfunctional")
+        link = next(n for n in flag.walk() if n.tag == "a")
+        assert link.attrs["href"] == f"#{holder.attrs['id']}"
+
+
 class TestNarrowScreenCss:
     CSS = (
         Path(__file__).resolve().parents[2] / "src/labctl/web/static/css/style.css"
