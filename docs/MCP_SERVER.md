@@ -552,8 +552,8 @@ card switches on that card are refused with `... is still running: the
 card may still be being written; don't switch or pull it` (also `dd is
 still writing /dev/sdX (pid N)` for a `dd` left by another process).
 The `umount` and `sync` after file updates (`sdwire_update`,
-`post_flash_copies`, `boot_test`'s deploy) each give up after 120 s and
-report in the same way, with the claim kept until they end. A refused
+`post_flash_copies`, `boot_test`'s deploy) each give up after 120 s plus
+1 s per MiB copied, and report in the same way, with the claim kept until they end. A refused
 `sudo` (no NOPASSWD rule) says `nothing was written to the card`.
 
 `sdwire_ls`, `sdwire_cat`, `sdwire_hash` and `sdwire_info` don't change the card or the
