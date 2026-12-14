@@ -312,9 +312,10 @@ agents.
     stalled (no progress for Ns), and was stopped: ...`, or, when dd is
     stuck in a write and can't be confirmed to have exited within 60 s,
     `... could not be confirmed stopped (after 60s): the card may still be
-    being written; don't switch or pull it`. When sudo refuses dd: `...;
-    nothing was written to the card`. Only in the first two cases
-    is the card reported as left on the host for inspection.
+    being written; don't switch or pull it`. When sudo refuses dd: `Flash failed (dd: sudo: ...);
+    nothing was written to the card`. Whenever the writer is confirmed
+    gone, the card is reported as left on the host for inspection; when
+    it isn't, the message says not to switch or pull it.
   - **A writer that can't be confirmed stopped** keeps the caller's
     claim renewed until it exits (MCP: in the background, after the
     call returns; CLI: `sdwire flash` waits for it, and Ctrl-C stops
@@ -325,7 +326,8 @@ agents.
   - **`sync`**: none after `dd`, which writes with `oflag=sync` and ends
     with `conv=fsync`. The `umount` and `sync` after file updates
     (`sdwire update`, post-flash copies, `boot_test`'s deploy) each give
-    up after 120 s and are stopped the same way; `sdwire update` and
+    up after 120 s plus 1 s per MiB copied and are stopped the same way
+    (if a file operation failed too, both are reported); `sdwire update` and
     `boot-test` then also keep the claim until they have ended. (`mount`
     has no timeout yet.) Reads (`sdwire ls/cat/hash/info`) refuse a
     card that may still be written.
@@ -343,7 +345,9 @@ agents.
     and the `ls`/`cat`/`hash` reads leave the card on the host instead of
     switching it back (MCP reads: error `card_left_on_host`). `boot-test`
     reports what became of the writer on Ctrl-C, SIGTERM or SIGHUP during
-    its deploy. An image labctl can't open is an error, not a traceback. The image
+    its deploy. An image labctl can't open is an error, not a traceback.
+    `bytes_written` after a `.xz`/`.gz` flash is what dd wrote (the
+    expanded image), no longer the compressed file's size. The image
     must be a regular file the labctl user can read (an image readable
     only by root no longer flashes).
 - A release statement whose text can't be encoded as UTF-8 (a lone

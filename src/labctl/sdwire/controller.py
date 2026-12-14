@@ -513,7 +513,7 @@ class SDWireController:
             start = time_mod.monotonic()
             # No `sync` afterwards: dd writes with oflag=sync and ends with
             # conv=fsync, so the card has every block when dd exits.
-            card_writer.write_image(
+            written = card_writer.write_image(
                 block_dev=block_dev,
                 block_size=block_size,
                 source_fd=image_fd_used,
@@ -528,7 +528,8 @@ class SDWireController:
                 os.close(own_fd)
 
         return {
-            "bytes_written": image_size,
+            # dd's own count: for .xz/.gz the expanded image, not the file
+            "bytes_written": written,
             "elapsed_seconds": round(elapsed, 1),
             "block_device": block_dev,
         }
@@ -595,6 +596,7 @@ class SDWireController:
             )
 
         result = {"copied": [], "renamed": [], "deleted": []}
+        copied_bytes = 0  # what umount/sync flush: their bound (#71)
         with self.host_mount(partition, mode="rw", owner_mount=True) as mount:
             if touching is not None:
                 touching()
@@ -615,6 +617,11 @@ class SDWireController:
                     _copy_from_fd(src, dest)
                 else:
                     shutil.copy2(src, dest)
+                try:
+                    copied_bytes += os.path.getsize(dest)
+                except OSError:
+                    pass  # gone already: nothing of it left to flush
+                mount.copied_bytes = copied_bytes
                 result["copied"].append(dest_relative)
 
             # 2. Renames
@@ -661,7 +668,7 @@ class SDWireController:
         # Bounded: on a wedged card it would block forever (#71).
         flushed = card_writer.run_root_bounded(
             ["sudo", "-n", "sync"],
-            timeout=card_writer.SYNC_TIMEOUT_SECONDS,
+            timeout=card_writer.flush_timeout(copied_bytes),
             what="sync after updating files",
             busy_keys=(self.serial_number, block_dev),
         )
@@ -725,22 +732,36 @@ class SDWireController:
             raise RuntimeError(f"Failed to mount {part_dev}: {stderr}") from last_err
 
         mount = _MountedPartition(mount_point, owner_mount=owner_mount)
+        body_error = None
         try:
             yield mount
+        except BaseException as e:
+            body_error = e
+            raise
         finally:
             logger.info("Unmounting %s", mount_point)
             # Bounded (#71): umount flushes the partition first, which on a
-            # wedged card can block forever. Its exit status is still not
-            # checked here (an rw caller runs a bounded `sync` after it).
-            # A timeout raises CardWriteError, which says whether umount
-            # could be confirmed stopped.
+            # wedged card can block forever; the bound grows with what an
+            # rw caller copied (mount.copied_bytes). Its exit status is
+            # still not checked here (an rw caller runs a bounded `sync`
+            # after it). A timeout raises CardWriteError, which says
+            # whether umount could be confirmed stopped.
             try:
                 card_writer.run_root_bounded(
                     ["sudo", "-n", "umount", mount_point],
-                    timeout=card_writer.SYNC_TIMEOUT_SECONDS,
+                    timeout=card_writer.flush_timeout(mount.copied_bytes),
                     what=f"umount of {part_dev}",
                     busy_keys=(self.serial_number, block_dev),
                 )
+            except card_writer.CardWriteError as e:
+                if body_error is None:
+                    raise
+                # Don't hide why the body failed; keep the umount outcome
+                # (callers leave the card on the host for it).
+                if not isinstance(body_error, Exception):
+                    body_error.card_write_error = e  # Ctrl-C: let it go on
+                    raise body_error
+                raise e.with_message(f"{body_error}; then {e}") from body_error
             finally:
                 try:
                     os.rmdir(mount_point)
@@ -1004,6 +1025,8 @@ class _MountedPartition:
     def __init__(self, mount_point: str, owner_mount: bool = False):
         self.mount_point = mount_point
         self.owner_mount = owner_mount
+        # Bytes written through this mount: its umount/sync bound (#71).
+        self.copied_bytes = 0
         self._real_mount = os.path.realpath(mount_point)
 
     def resolve_path(self, path: str) -> str:

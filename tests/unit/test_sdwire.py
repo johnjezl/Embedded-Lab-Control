@@ -1925,3 +1925,70 @@ class TestSharedSDWireEchoes:
             ("pi-2", "ok"),
             ("pi-1", "ok"),
         ]
+
+
+# -- /code-review round 2 (#71) ------------------------------------------------
+
+
+class TestHostMountUmountOutcome:
+    """host_mount's bounded umount: its bound grows with what was copied,
+    and a cut-short umount doesn't hide why the body failed."""
+
+    def _ctrl(self):
+        ctrl = SDWireController("sdw-x")
+        ctrl.get_block_device = MagicMock(return_value="/dev/sdz")
+        return ctrl
+
+    def _patches(self, umount_effect=None):
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        stack.enter_context(
+            patch("labctl.sdwire.controller._block_device_has_media", return_value=True)
+        )
+        stack.enter_context(patch("labctl.sdwire.controller._validate_block_device"))
+        stack.enter_context(patch("labctl.sdwire.controller.subprocess.run"))
+        stack.enter_context(
+            patch("labctl.sdwire.controller.os.path.exists", return_value=True)
+        )
+        run = stack.enter_context(
+            patch(
+                "labctl.sdwire.writer.run_root_bounded",
+                side_effect=umount_effect,
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            )
+        )
+        return stack, run
+
+    def test_body_error_kept_with_the_umount_outcome(self):
+        from labctl.sdwire.writer import TIMED_OUT, CardWriteError
+
+        cut = CardWriteError(
+            "umount of /dev/sdz1 didn't finish in 120s; it was stopped", kind=TIMED_OUT
+        )
+        stack, _ = self._patches(cut)
+        with stack, pytest.raises(CardWriteError) as info:
+            with self._ctrl().host_mount(1):
+                raise RuntimeError("Rename failed: 'b' already exists on partition")
+        assert "Rename failed: 'b' already exists" in str(info.value)
+        assert "then umount of /dev/sdz1 didn't finish" in str(info.value)
+        assert info.value.writer_stopped
+
+    def test_ctrl_c_in_the_body_carries_the_umount_outcome(self):
+        from labctl.sdwire.writer import TIMED_OUT, CardWriteError
+
+        cut = CardWriteError("umount stopped", kind=TIMED_OUT)
+        stack, _ = self._patches(cut)
+        with stack, pytest.raises(KeyboardInterrupt) as info:
+            with self._ctrl().host_mount(1):
+                raise KeyboardInterrupt
+        assert info.value.card_write_error is cut
+
+    def test_umount_bound_grows_with_the_bytes_copied(self):
+        from labctl.sdwire import writer
+
+        stack, run = self._patches()
+        with stack:
+            with self._ctrl().host_mount(1, mode="rw") as mount:
+                mount.copied_bytes = 2000 * 1024 * 1024
+        assert run.call_args.kwargs["timeout"] == writer.SYNC_TIMEOUT_SECONDS + 2000

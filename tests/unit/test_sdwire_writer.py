@@ -142,6 +142,7 @@ if cfg.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 while cfg.get("hang"):
     time.sleep(0.05)
+time.sleep(cfg.get("delay", 0))
 """
 
 
@@ -344,7 +345,7 @@ def test_decompressor_failing_first_fails_the_flash(fakes, fmt):
     fakes.configure(**{tool: {"fail": True}})
     err, _ = _fail(fakes, fmt)
     assert err.kind == writer.FAILED and err.writer_stopped
-    assert f"{tool} decompression failed" in str(err)
+    assert f"Flash failed ({tool} couldn't decompress the image)" in str(err)
     assert "Compressed data is corrupt" in str(err)
 
 
@@ -525,8 +526,9 @@ def test_sudo_refusal_says_nothing_was_written(fakes):
     fakes.configure(sudo={"refuse": True})
     err, _ = _fail(fakes, "xz")
     assert err.kind == writer.FAILED and err.writer_stopped
-    assert "a password is required" in str(err)
-    assert "nothing was written to the card" in str(err)
+    assert str(err).startswith(
+        "Flash failed (dd: sudo: a password is required); nothing was written"
+    )
     assert "incomplete" not in str(err)
 
 
@@ -742,9 +744,35 @@ def test_second_writer_on_a_busy_card_is_refused_before_spawning(fakes):
     with pytest.raises(writer.CardBusyError, match="still running"):
         _write(fakes, "img")
     assert not fakes.started("sudo")
-    with pytest.raises(writer.CardBusyError):
-        writer.run_root_bounded(
-            ["sudo", "-n", "sync"], timeout=5, what="sync", busy_keys=("sdw-1",)
-        )
-    assert not fakes.started("sudo")
     event.set()
+
+
+def test_overlapping_umounts_of_one_card_both_run(fakes):
+    """Two reads of one card unmount at once: the second umount isn't
+    refused (that would leave its partition mounted), and each clears
+    only its own mark."""
+    fakes.configure(sync={"delay": 0.5})
+    results = []
+
+    def unmount():
+        results.append(
+            writer.run_root_bounded(
+                ["sudo", "-n", "sync"], timeout=10, what="umount", busy_keys=("sdw-o",)
+            ).returncode
+        )
+
+    threads = [threading.Thread(target=unmount) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert results == [0, 0]
+    assert writer.busy_reason("sdw-o") is None
+    assert "sdw-o" not in writer._busy
+
+
+def test_flush_timeout_grows_with_the_bytes_copied():
+    assert writer.flush_timeout(0) == writer.SYNC_TIMEOUT_SECONDS
+    assert (
+        writer.flush_timeout(1500 * 1024 * 1024) == writer.SYNC_TIMEOUT_SECONDS + 1500
+    )

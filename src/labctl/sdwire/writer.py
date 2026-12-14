@@ -163,6 +163,13 @@ def _secs(seconds: float) -> str:
     return f"{seconds:g}s"
 
 
+def flush_timeout(copied_bytes: int = 0) -> float:
+    """The bound for a `sync`/`umount` that flushes ``copied_bytes``:
+    SYNC_TIMEOUT_SECONDS, plus one second per MiB at the slowest rate a
+    working card writes (the flash bound's rate)."""
+    return SYNC_TIMEOUT_SECONDS + max(0, copied_bytes) / TIMEOUT_MIN_RATE
+
+
 def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
     """The overall bound for writing an image of ``source_bytes`` (the
     file's size; compressed images are assumed to expand
@@ -175,36 +182,52 @@ def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
 
 _busy_lock = threading.Lock()
 # key (SDWire serial or block device) -> (what is running, exit event)
-_busy: dict[str, tuple[str, threading.Event]] = {}
+#: key (SDWire serial or block device) -> the operations holding it. A dd
+#: writer reserves a card exclusively; bounded sync/umount only add
+#: themselves (two reads of one card may unmount at once).
+_busy: dict[str, list[tuple[str, threading.Event]]] = {}
 
 
 def _mark_busy(keys, what: str, event: threading.Event) -> None:
     with _busy_lock:
         for key in keys:
             if key:
-                _busy[key] = (what, event)
+                _busy.setdefault(key, []).append((what, event))
 
 
-def _reserve(keys, what: str, event: threading.Event) -> None:
-    """Mark the card busy, or raise CardBusyError if a write of this
-    process still holds it: checked and marked in one step, so two calls
-    can't both start on the same card."""
+def _live(key: str) -> Optional[tuple[str, threading.Event]]:
+    """The first operation still holding ``key`` (under _busy_lock)."""
+    for what, event in _busy.get(key, ()):
+        if not event.is_set():
+            return what, event
+    return None
+
+
+def _reserve(keys, what: str, event: threading.Event, exclusive: bool = True) -> None:
+    """Mark the card busy. ``exclusive`` (a writer): raise CardBusyError
+    instead if anything of this process still holds it, checked and
+    marked in one step, so two writes can't both start on one card."""
     with _busy_lock:
-        for key in keys:
-            if key and key in _busy and not _busy[key][1].is_set():
-                other, other_event = _busy[key]
-                raise CardBusyError(
-                    f"{other} is still running: {BUSY_ADVICE}", other_event
-                )
+        if exclusive:
+            for key in keys:
+                held = _live(key) if key else None
+                if held:
+                    raise CardBusyError(
+                        f"{held[0]} is still running: {BUSY_ADVICE}", held[1]
+                    )
         for key in keys:
             if key:
-                _busy[key] = (what, event)
+                _busy.setdefault(key, []).append((what, event))
 
 
 def _clear_busy(keys, event: threading.Event) -> None:
     with _busy_lock:
         for key in keys:
-            if key and key in _busy and _busy[key][1] is event:
+            entries = _busy.get(key) if key else None
+            if entries is None:
+                continue
+            entries[:] = [e for e in entries if e[1] is not event]
+            if not entries:
                 del _busy[key]
 
 
@@ -214,12 +237,11 @@ def busy_reason(*keys: Optional[str]) -> Optional[CardBusyError]:
     process, or any ``dd of=<block device>`` on the host."""
     with _busy_lock:
         for key in keys:
-            if key and key in _busy:
-                what, event = _busy[key]
-                if not event.is_set():
-                    return CardBusyError(
-                        f"{what} is still running: {BUSY_ADVICE}", event
-                    )
+            held = _live(key) if key else None
+            if held:
+                return CardBusyError(
+                    f"{held[0]} is still running: {BUSY_ADVICE}", held[1]
+                )
     for key in keys:
         if key and key.startswith("/dev/"):
             pids = dd_writers_on(key)
@@ -583,7 +605,7 @@ def write_image(
                 src_eof = not buf
             if src_eof and not buf and not w.dd.stdin.closed:
                 if w.decomp is not None and _decomp_failed(w):
-                    reason = (FAILED, f"{tool} decompression failed")
+                    reason = (FAILED, f"failed ({tool} couldn't decompress the image)")
                     break
                 _close(w.dd.stdin)  # the whole image: dd finishes and exits
             poller = select.poll()
@@ -622,12 +644,15 @@ def write_image(
             w.progress.finish()
             if w.dd.returncode != 0:
                 detail = w.progress.error_text() or f"exit status {w.dd.returncode}"
-                reason = (FAILED, f"dd failed: {detail}")
+                reason = (FAILED, f"failed (dd: {detail})")
             elif buf or not src_eof or (w.progress.bytes and w.progress.bytes != fed):
                 # dd ended without error before taking (or writing) all of it
-                reason = (FAILED, "dd exited before the whole image was written")
+                reason = (
+                    FAILED,
+                    "failed (dd exited before the whole image was written)",
+                )
             elif w.decomp is not None and _decomp_failed(w):
-                reason = (FAILED, f"{tool} decompression failed")
+                reason = (FAILED, f"failed ({tool} couldn't decompress the image)")
     except Exception as exc:
         raise _finish(w, (FAILED, _failed(exc)), fed) from exc
     except BaseException as exc:
@@ -676,23 +701,25 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
         cut_short = True
         logger.warning("Stopping dd on %s was interrupted", w.block_dev)
     finally:
+        # What dd reported, read before a reaper thread can touch it.
+        # Only dd's own count: what labctl fed it runs ahead of the card
+        # by up to a block plus the pipe, and dd killed in its first write
+        # (the #71 case) printed none.
+        written, seen = w.progress.bytes, w.progress.seen
+        never_ran = stopped and w.dd_never_ran()
         # Decided first, whatever interrupts what follows: free the card
         # only if the writer is confirmed gone, else hand it to the reaper.
         if stopped:
             w.done()
         else:
             w.reap_in_background()
-    # Only dd's own count: what labctl fed it runs ahead of the card by
-    # up to a block plus the pipe, and dd killed in its first write (the
-    # #71 case) printed none.
-    written = w.progress.bytes
     amount = (
         f"after {written} bytes"
-        if w.progress.seen
+        if seen
         else "before reporting any count (it may have written part of a block)"
     )
     event = None
-    if stopped and w.dd_never_ran():
+    if never_ran:
         message = f"Flash {text}; nothing was written to the card"
         written = 0
     elif stopped:
@@ -741,7 +768,7 @@ def run_root_bounded(
     # The card is busy (in this process) from the spawn until it has
     # exited: the /proc check sees only dd, not sync or umount.
     event = threading.Event()
-    _reserve(busy_keys, what, event)
+    _reserve(busy_keys, what, event, exclusive=False)
     try:
         proc = subprocess.Popen(
             argv,

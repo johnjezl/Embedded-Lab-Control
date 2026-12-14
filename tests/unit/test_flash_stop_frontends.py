@@ -468,3 +468,41 @@ def test_cli_boot_test_interrupt_during_deploy_reports_the_card(cli_lab):
     assert result.exit_code == 1, result.output
     assert "sync was interrupted (KeyboardInterrupt); it was stopped" in result.output
     assert not isinstance(result.exception, KeyboardInterrupt)
+
+
+def test_cli_read_ctrl_c_during_umount_leaves_the_card_on_the_host(cli_lab):
+    """Ctrl-C while the read's umount runs (stopped, partition maybe still
+    mounted): the card isn't switched back either."""
+    from labctl.power.base import PowerState
+
+    config, (fk, device, image) = cli_lab
+    interrupt = KeyboardInterrupt()
+    interrupt.card_write_error = writer.CardWriteError(
+        "umount of /dev/x1 was interrupted (KeyboardInterrupt); it was stopped",
+        kind=writer.INTERRUPTED,
+    )
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.read_file", side_effect=interrupt
+        ),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = _cli(config, "sdwire", "cat", "pi-1", "-p", "1", "--path", "/cfg.txt")
+    assert result.exit_code == 1, result.output
+    assert "SD card left on host (its partition may still be mounted" in result.output
+    device.switch_dut.assert_not_called()
+
+
+def test_flash_reports_dd_count_for_a_compressed_image(card, tmp_path):
+    """bytes_written is what dd wrote (the expanded image), not the size
+    of the .xz file."""
+    from labctl.sdwire.controller import SDWireController
+
+    fk, device, image = card
+    packed = tmp_path / "img.img.xz"
+    packed.write_bytes(b"\xfd7zXZ\x00" + b"x" * 100)
+    with patch("labctl.sdwire.writer.write_image", return_value=5 * 2**30) as wi:
+        result = SDWireController("sdw-1").flash_image(str(packed))
+    assert wi.call_args.kwargs["decompressor"] == ["xz", "-dc"]
+    assert result["bytes_written"] == 5 * 2**30
