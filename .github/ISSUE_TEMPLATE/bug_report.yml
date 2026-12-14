@@ -1,0 +1,74 @@
+name: Bug report
+description: Something labctl does wrong, with steps to reproduce.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Not sure it's a bug? Ask in [Discussions](https://github.com/johnjezl/Embedded-Lab-Control/discussions) first.
+        Remove API keys, passwords and Kasa credentials from anything you paste.
+  - type: input
+    id: version
+    attributes:
+      label: labctl version
+      description: Output of `labctl --version`
+      placeholder: "0.3.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is labctl installed?
+      options:
+        - pipx (PyPI)
+        - pip in a virtual environment (PyPI)
+        - System-wide with systemd services (scripts/install-services.sh)
+        - Source checkout (pip install -e)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS and Python version
+      placeholder: "Ubuntu 24.04, Python 3.12"
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where does it happen?
+      multiple: true
+      options:
+        - CLI
+        - Web dashboard
+        - REST API
+        - MCP server
+        - Monitor daemon
+        - Install or update scripts
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware involved
+      description: Plug or strip, serial adapter, SDWire, relay board, SBC (if relevant)
+      placeholder: "Kasa HS300, SDWire3, Raspberry Pi 4"
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands or tool calls, in order.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or logs
+      description: Error text, or the command run again with `labctl -v`.
+      render: shell

@@ -79,6 +79,7 @@ actuators = [
 Homepage = "https://github.com/johnjezl/Embedded-Lab-Control"
 Repository = "https://github.com/johnjezl/Embedded-Lab-Control"
 Issues = "https://github.com/johnjezl/Embedded-Lab-Control/issues"
+Discussions = "https://github.com/johnjezl/Embedded-Lab-Control/discussions"
 Changelog = "https://github.com/johnjezl/Embedded-Lab-Control/blob/main/CHANGELOG.md"
 
 [project.scripts]

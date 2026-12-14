@@ -917,6 +917,17 @@ you started by hand. As a group member, a write such as
 `labctl claim <sbc> -r test` then `labctl release <sbc>` should now work
 without `sudo -u labctl`.
 
+## Getting Help
+
+- **Questions, ideas, and lab setups**: [GitHub Discussions](https://github.com/johnjezl/Embedded-Lab-Control/discussions).
+  Ask there for setup help, "how do I ...", hardware you'd like supported,
+  or anything you're not sure is a bug.
+- **Bugs**: [open an issue](https://github.com/johnjezl/Embedded-Lab-Control/issues/new/choose)
+  with your labctl version (`labctl --version`), how you installed it, and
+  steps to reproduce.
+- **Security problems**: don't open a public issue; see the
+  [Security Policy](https://github.com/johnjezl/Embedded-Lab-Control/blob/main/SECURITY.md).
+
 ## Development
 
 ```bash
