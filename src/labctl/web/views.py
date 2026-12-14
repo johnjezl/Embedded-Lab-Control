@@ -156,20 +156,22 @@ def observed_parts(observed) -> list:
 def _flagged_holder(holders: list, nonfunctional) -> "int | None":
     """The index of the holder whose release is ``nonfunctional`` (the
     board's last release statement, when it said not functional), or
-    None when it isn't in the timeline."""
+    None when it isn't in the timeline.
+
+    That release is the board's newest claim ended ``released``
+    (:meth:`ResourceManager.last_nonfunctional_release`). Holders are the
+    board's claims newest first, and the listed ones are its newest, so it
+    is the first holder that ended ``released`` when it is listed at all:
+    no claim newer than a listed holder is left out. Matched by place, not
+    by time: a holder's ``ended_at`` is min(released_at, expires_at), so a
+    release recorded just past the deadline ends at the deadline.
+    """
     if nonfunctional is None:
         return None
-    released_at = timeutil.iso(nonfunctional.released_at)
     for i, holder in enumerate(holders):
-        statement = holder.get("statement") or {}
-        if (
-            holder.get("ended") == "released"
-            and statement.get("functional") == "no"
-            and holder.get("ended_at") == released_at
-            and holder.get("custody_id") == nonfunctional.custody_id
-            and holder.get("agent_name") == nonfunctional.agent_name
-        ):
-            return i
+        if holder.get("ended") == "released":
+            statement = holder.get("statement") or {}
+            return i if statement.get("functional") == "no" else None
     return None
 
 
@@ -354,7 +356,8 @@ def _custody_section(sbc) -> dict:
 
     All three are read in one database snapshot (db.snapshot nests: the
     manager's own snapshots join it), so a release recorded meanwhile is
-    in all of them or none. The badge's text is the block's ``warning``;
+    in all of them or none, and at one ``now``, so a claim running out
+    meanwhile is too. The badge's text is the block's ``warning``;
     its kind (and the acknowledgement state) is custody_status's, from the
     same snapshot and the same warning_text. Each part that fails is
     logged and left out; the page still renders.
@@ -368,6 +371,9 @@ def _custody_section(sbc) -> dict:
         "claims_enabled": g.config.claims.enabled,
     }
     status = None
+    # One time for every read: a claim reaching its deadline while the page
+    # renders is ended in the block and in the badge, or in neither.
+    now = timeutil.now()
     try:
         with g.manager.db.snapshot():
             try:
@@ -379,6 +385,7 @@ def _custody_section(sbc) -> dict:
                     retention_days=retention_days,
                     board_history=True,
                     max_holders=CUSTODY_MAX_HOLDERS,
+                    now=now,
                 )
             except Exception:  # noqa: BLE001 - the page still shows the rest
                 current_app.logger.exception("Custody of '%s' unavailable", sbc.name)
@@ -389,7 +396,7 @@ def _custody_section(sbc) -> dict:
                     "Last release of '%s' unavailable", sbc.name, exc_info=True
                 )
             try:
-                status = g.manager.custody_status(sbc.name).get(sbc.name)
+                status = g.manager.custody_status(sbc.name, now=now).get(sbc.name)
             except Exception:  # noqa: BLE001 - the page still shows the rest
                 current_app.logger.exception(
                     "Custody status of '%s' unavailable", sbc.name
@@ -403,7 +410,7 @@ def _custody_section(sbc) -> dict:
     if block is None:
         found["error"] = True
         return found
-    horizon = custody_rules.custody_horizon(timeutil.now(), retention_days)
+    horizon = custody_rules.custody_horizon(now, retention_days)
     found["horizon"] = timeutil.iso(horizon)
     # A board added after the window start has its whole history here.
     added = timeutil.from_db(getattr(sbc, "created_at", None))
