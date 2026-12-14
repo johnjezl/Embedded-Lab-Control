@@ -155,7 +155,12 @@ class TestMCP:
             sbc_name="test-sbc-1", image_path=str(image), stall_timeout=1
         )
         assert "no claim of yours keeps 'test-sbc-1' reserved" in result
-        fk.kill_all()
+        assert not _keepalive_threads()  # nothing held: nothing to renew
+        _kill_dd_when(fk, lambda: True)
+        end = monotonic() + 10
+        while writer.busy_reason(str(fk.card)) is not None and monotonic() < end:
+            sleep(0.05)
+        assert writer.busy_reason(str(fk.card)) is None
 
     @pytest.mark.parametrize("args", [{"timeout": 0}, {"stall_timeout": -1}])
     def test_bad_bounds_refused(self, keepalive_env, args):  # noqa: F811
@@ -235,7 +240,7 @@ class TestCLI:
         assert "could not be confirmed stopped" in result.output
         assert writer.BUSY_ADVICE in result.output
         assert "your claim on 'pi-1' is renewed until then" in result.output
-        assert "The write has ended (dd exited)" in result.output
+        assert "The write has ended; the card can be switched again" in result.output
         assert "left on host for inspection" not in result.output
         device.switch_dut.assert_not_called()
 
@@ -243,3 +248,30 @@ class TestCLI:
         config, (_, _, image) = cli_lab
         result = _cli(config, "sdwire", "flash", "pi-1", str(image), "--timeout", "0")
         assert result.exit_code == 2
+
+
+def test_cli_update_waits_for_an_unconfirmed_flush(cli_lab):
+    """`sdwire update`: a sync that couldn't be confirmed stopped is waited
+    for, with the claim kept, as `sdwire flash` does."""
+    config, (fk, device, image) = cli_lab
+    _cli(config, "claim", "pi-1", "--duration", "30m", "--reason", "r")
+    event = threading.Event()
+    stuck = writer.CardWriteError(
+        "sync after updating files didn't finish in 120s, and could not be "
+        f"confirmed stopped: {writer.BUSY_ADVICE}",
+        kind=writer.TIMED_OUT,
+        writer_stopped=False,
+        writer_exited=event,
+    )
+    threading.Timer(0.5, event.set).start()
+    with patch(
+        "labctl.sdwire.controller.SDWireController.update_files", side_effect=stuck
+    ):
+        result = _cli(
+            config, "sdwire", "update", "pi-1", "-p", "1", "-d", "x", "--no-plug-ok"
+        )
+    assert result.exit_code == 1
+    assert writer.BUSY_ADVICE in result.output
+    assert "your claim on 'pi-1' is renewed until then" in result.output
+    assert "The write has ended" in result.output
+    device.switch_dut.assert_not_called()

@@ -481,8 +481,13 @@ class SDWireController:
         else:
             image_fd_used = image_fd
         try:
+            st = os.fstat(image_fd_used)
+            if not stat.S_ISREG(st.st_mode):
+                # The write loop reads it directly and must never block on
+                # it (a FIFO, a device swapped in after the check).
+                raise RuntimeError(f"Not a regular file: {image_path}")
             os.lseek(image_fd_used, 0, os.SEEK_SET)
-            image_size = os.fstat(image_fd_used).st_size
+            image_size = st.st_size
             if timeout is None:
                 timeout = card_writer.default_flash_timeout(
                     image_size, decompressor is not None
@@ -670,6 +675,9 @@ class SDWireController:
                 "Cannot determine block device. "
                 "Is the SD card switched to host mode?"
             )
+        # Never mount a card a writer may still be writing (#71): a card
+        # left on the host after an unconfirmed stop is read in place.
+        self._refuse_if_busy(block_dev)
 
         part_dev = f"{block_dev}{partition}"
         mount_point = tempfile.mkdtemp(prefix="labctl-sdwire-")
@@ -711,14 +719,23 @@ class SDWireController:
             yield mount
         finally:
             logger.info("Unmounting %s", mount_point)
-            subprocess.run(
-                ["sudo", "umount", mount_point],
-                capture_output=True,
-            )
+            # Bounded (#71): umount flushes the partition first, which on a
+            # wedged card can block forever. Its exit status is still not
+            # checked here (an rw caller runs a bounded `sync` after it).
+            # A timeout raises CardWriteError, which says whether umount
+            # could be confirmed stopped.
             try:
-                os.rmdir(mount_point)
-            except OSError:
-                pass
+                card_writer.run_root_bounded(
+                    ["sudo", "-n", "umount", mount_point],
+                    timeout=card_writer.SYNC_TIMEOUT_SECONDS,
+                    what=f"umount of {part_dev}",
+                    busy_keys=(self.serial_number, block_dev),
+                )
+            finally:
+                try:
+                    os.rmdir(mount_point)
+                except OSError:
+                    pass
 
     def list_files(
         self,
@@ -945,6 +962,7 @@ class SDWireController:
                 "Cannot determine block device. "
                 "Is the SD card switched to host mode?"
             )
+        self._refuse_if_busy(block_dev)
 
         try:
             parted = subprocess.run(

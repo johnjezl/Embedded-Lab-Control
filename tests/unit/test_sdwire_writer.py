@@ -31,9 +31,13 @@ import os, signal, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
 pids = os.environ["FAKE_PIDS"]
 open(os.path.join(pids, "sudo.%d" % os.getpid()), "w").close()
+import json
 args = sys.argv[1:]
 if args[:1] != ["-n"]:
     sys.exit("fake sudo: expected -n")
+if json.load(open(os.path.join(here, "fake.json"))).get("sudo", {}).get("refuse"):
+    sys.stderr.write("sudo: a password is required\n")
+    sys.exit(1)
 args = args[1:]
 child = None
 pending = []
@@ -96,6 +100,8 @@ while True:
     out.write(block)
     out.flush()
     total += len(block)
+    if "exit_after" in cfg and total >= cfg["exit_after"]:
+        sys.exit(0)  # ends early without an error
     if "fail_after" in cfg and total >= cfg["fail_after"]:
         sys.stderr.write("dd: error writing '%s': Input/output error\n" % args["of"])
         sys.exit(1)
@@ -129,8 +135,9 @@ sys.stdout.buffer.write(data)
 FAKE_SYNC = r"""
 import json, os, signal, time
 here = os.path.dirname(os.path.abspath(__file__))
-cfg = json.load(open(os.path.join(here, "fake.json"))).get("sync", {})
-open(os.path.join(os.environ["FAKE_PIDS"], "sync.%d" % os.getpid()), "w").close()
+name = os.path.basename(__file__)
+cfg = json.load(open(os.path.join(here, "fake.json"))).get(name, {})
+open(os.path.join(os.environ["FAKE_PIDS"], "%s.%d" % (name, os.getpid())), "w").close()
 if cfg.get("ignore_term"):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 while cfg.get("hang"):
@@ -152,6 +159,7 @@ class Fakes:
             ("xz", FAKE_DECOMPRESSOR),
             ("gzip", FAKE_DECOMPRESSOR),
             ("sync", FAKE_SYNC),
+            ("umount", FAKE_SYNC),
         ):
             path = self.bin / name
             path.write_text(f"#!{sys.executable}\n{body}")
@@ -194,7 +202,7 @@ def fakes(tmp_path, monkeypatch):
     f = Fakes(tmp_path)
     monkeypatch.setenv("PATH", f"{f.bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("FAKE_PIDS", str(f.pids))
-    for tool in ("sudo", "dd", "xz", "gzip", "sync"):
+    for tool in ("sudo", "dd", "xz", "gzip", "sync", "umount"):
         assert shutil.which(tool) == str(f.bin / tool), tool
     # Every Popen of sudo in this test must resolve to the fake.
     real_init = subprocess.Popen.__init__
@@ -208,6 +216,11 @@ def fakes(tmp_path, monkeypatch):
     monkeypatch.setattr(writer, "KILL_GRACE_SECONDS", 2.0)
     monkeypatch.setattr(writer, "RESIGNAL_SECONDS", 0.3)
     yield f
+    # A process that is exiting (its child just died) gets a moment; one
+    # still running after that was left behind.
+    end = time.monotonic() + 5
+    while f.running() and time.monotonic() < end:
+        time.sleep(0.05)
     leftover = f.running()
     f.kill_all()
     assert not leftover, f"processes left running: {leftover}"
@@ -354,7 +367,7 @@ def test_overall_timeout_stops_a_slow_write(fakes, fmt):
     fakes.configure(dd={"delay": 0.1})
     err, took = _fail(fakes, fmt, timeout=0.6, stall=5)
     assert err.kind == writer.TIMED_OUT and err.writer_stopped
-    assert "timed out after 1s, and was stopped" in str(err)
+    assert "timed out after 0.6s, and was stopped" in str(err)
     assert took < 0.6 + writer.KILL_GRACE_SECONDS
 
 
@@ -449,7 +462,7 @@ def test_sync_that_hangs_is_stopped(fakes):
             ["sudo", "-n", "sync"], timeout=0.5, what="sync", busy_keys=("sdw-1",)
         )
     assert info.value.kind == writer.TIMED_OUT and info.value.writer_stopped
-    assert "sync didn't finish in 0s; it was stopped" in str(info.value)
+    assert "sync didn't finish in 0.5s; it was stopped" in str(info.value)
     assert time.monotonic() - start < 0.5 + writer.KILL_GRACE_SECONDS
 
 
@@ -495,3 +508,155 @@ def test_switch_refused_while_a_writer_may_be_running():
             device.switch_dut.assert_called_once()
     finally:
         writer._clear_busy(("sdw-busy",), event)
+
+
+# -- review round 1 ----------------------------------------------------------
+
+
+def test_dd_exiting_zero_early_is_a_failure(fakes):
+    """dd ends without an error before all of the image is written."""
+    fakes.configure(dd={"exit_after": 8192})
+    err, _ = _fail(fakes, "img")
+    assert err.kind == writer.FAILED and err.writer_stopped
+    assert "dd exited before the whole image was written" in str(err)
+
+
+def test_sudo_refusal_says_nothing_was_written(fakes):
+    fakes.configure(sudo={"refuse": True})
+    err, _ = _fail(fakes, "xz")
+    assert err.kind == writer.FAILED and err.writer_stopped
+    assert "a password is required" in str(err)
+    assert "nothing was written to the card" in str(err)
+    assert "incomplete" not in str(err)
+
+
+def test_reaper_survives_errors_and_clears_the_card(fakes, monkeypatch):
+    """A failing check in the reaper is retried: the card is freed once
+    the writer is gone, never left busy for good."""
+    fakes.configure(dd={"hang": True, "ignore_term": "forever"})
+    err, _ = _fail(fakes, "img", stall=0.3)
+    assert not err.writer_stopped
+    real = writer.dd_writers_on
+    fails = []
+
+    def flaky(dev):
+        if len(fails) < 2:
+            fails.append(1)
+            raise OSError("proc unreadable")
+        return real(dev)
+
+    monkeypatch.setattr(writer, "dd_writers_on", flaky)
+    for pid in fakes.started("dd"):
+        os.kill(pid, signal.SIGKILL)
+    assert err.wait_for_writer(timeout=15)
+    assert len(fails) == 2
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+
+
+def test_umount_that_hangs_is_bounded(fakes, monkeypatch):
+    """host_mount's umount (it flushes the partition first) can't block
+    forever either; a stuck one leaves the card busy."""
+    from unittest.mock import patch
+
+    from labctl.sdwire import SDWireController
+
+    fakes.configure(umount={"hang": True, "ignore_term": True})
+    monkeypatch.setattr(writer, "SYNC_TIMEOUT_SECONDS", 0.3)
+    ctrl = SDWireController("sdw-um")
+    with (
+        patch.object(ctrl, "get_block_device", return_value=str(fakes.card)),
+        patch("labctl.sdwire.controller.subprocess.run"),  # mount
+    ):
+        with pytest.raises(writer.CardWriteError) as info:
+            with ctrl.host_mount(1, mode="rw", owner_mount=True):
+                pass
+    err = info.value
+    assert "umount of" in str(err) and not err.writer_stopped
+    assert writer.busy_reason("sdw-um") is not None
+    for pid in fakes.started("umount"):
+        os.kill(pid, signal.SIGKILL)
+    assert err.wait_for_writer(timeout=10)
+
+
+def test_fifo_image_is_refused(tmp_path):
+    """The write loop reads the image directly: only a regular file."""
+    from unittest.mock import patch
+
+    from labctl.sdwire import SDWireController
+
+    fifo = tmp_path / "image.img"
+    os.mkfifo(fifo)
+    fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    ctrl = SDWireController("s")
+    try:
+        with (
+            patch.object(ctrl, "get_block_device", return_value="/dev/sdx"),
+            patch("labctl.sdwire.controller._validate_block_device"),
+            patch("labctl.sdwire.controller._validate_image_file"),
+            patch("labctl.sdwire.writer.write_image") as write,
+        ):
+            with pytest.raises(RuntimeError, match="Not a regular file"):
+                ctrl.flash_image(str(fifo), image_fd=fd)
+        write.assert_not_called()
+    finally:
+        os.close(fd)
+
+
+def test_reads_refused_while_a_writer_may_be_running():
+    """A card left on the host after an unconfirmed stop isn't mounted or
+    probed for reads (sdwire ls/cat/hash/info read it in place)."""
+    from unittest.mock import patch
+
+    from labctl.sdwire import SDWireController
+
+    event = threading.Event()
+    writer._mark_busy(("/dev/sdq",), "dd writing /dev/sdq", event)
+    ctrl = SDWireController("sdw-r")
+    with (
+        patch.object(ctrl, "get_block_device", return_value="/dev/sdq"),
+        patch("labctl.sdwire.controller.subprocess.run") as run,
+    ):
+        with pytest.raises(writer.CardBusyError):
+            with ctrl.host_mount(1):
+                pass
+        with pytest.raises(writer.CardBusyError):
+            ctrl.get_disk_info()
+    run.assert_not_called()
+
+
+def test_deploy_keeps_the_writer_state_and_the_card_on_the_host():
+    """boot_test's deploy: an unconfirmed flush isn't switched away from,
+    and the caller still sees writer_stopped=False (to hold the claim)."""
+    from unittest.mock import MagicMock, patch
+
+    from labctl.sdwire.power_guard import deploy_to_card
+
+    event = threading.Event()
+    stuck = writer.CardWriteError(
+        "sync didn't finish",
+        kind=writer.TIMED_OUT,
+        writer_stopped=False,
+        writer_exited=event,
+    )
+    ctrl = MagicMock()
+    sbc = MagicMock()
+    sbc.name = "pi"
+
+    def write():
+        raise stuck
+
+    with (
+        patch("labctl.sdwire.power_guard.power_off_before_host_switch"),
+        patch("labctl.actuators.runtime.boards_on_plug", return_value=[]),
+        patch("labctl.actuators.runtime._left_off", return_value="pi is left off"),
+        patch("labctl.sdwire.power_guard.time.sleep"),
+    ):
+        with pytest.raises(writer.CardWriteError) as info:
+            deploy_to_card(MagicMock(), sbc, ctrl, write)
+    err = info.value
+    assert not err.writer_stopped
+    assert "deploy to 'pi' failed: sync didn't finish" in str(err)
+    assert "stays on the host" in str(err)
+    ctrl.switch_to_dut.assert_not_called()
+    event.set()
+    assert err.wait_for_writer(timeout=1)

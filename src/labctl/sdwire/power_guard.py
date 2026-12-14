@@ -172,15 +172,26 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
         time.sleep(2)
         write()
     except Exception as e:
-        try:
-            ctrl.switch_to_dut()
-            card = ""
-        except Exception:
-            card = " (its SD card may still be on the host)"
-        raise RuntimeError(
+        from labctl.sdwire.writer import CardWriteError
+
+        still_writing = isinstance(e, CardWriteError) and not e.writer_stopped
+        if still_writing:
+            # Never switch a card that may still be written (#71).
+            card = " (its SD card stays on the host)"
+        else:
+            try:
+                ctrl.switch_to_dut()
+                card = ""
+            except Exception:
+                card = " (its SD card may still be on the host)"
+        message = (
             f"deploy to {sbc.name!r} failed: {e}; "
             f"{_left_off(sbc, boards_on_plug(manager, sbc))}{card}"
-        ) from e
+        )
+        if isinstance(e, CardWriteError):
+            # Keep what became of the writer for the caller (claim, wait).
+            raise e.with_message(message) from e
+        raise RuntimeError(message) from e
     try:
         ctrl.switch_to_dut()
     except Exception as e:
