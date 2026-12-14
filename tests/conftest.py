@@ -302,6 +302,31 @@ def pytest_unconfigure(config):
 
 
 @pytest.fixture(autouse=True)
+def root_bounded(request, monkeypatch):
+    """`sudo -n sync` / `umount` after card writes go through
+    labctl.sdwire.writer.run_root_bounded (#71), which spawns sudo: here
+    they succeed without running anything, and the calls are recorded
+    (``root_bounded`` is the list of argv). Tests marked ``allow_sudo``
+    run the real function, against fake executables on PATH
+    (tests/unit/test_sdwire_writer.py)."""
+    calls: list = []
+    if request.node.get_closest_marker("allow_sudo") is None:
+        from labctl.sdwire import writer
+
+        def fake(argv, **kwargs):
+            calls.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, "", "")
+
+        monkeypatch.setattr(writer, "run_root_bounded", fake)
+    yield calls
+    # A card left busy by one test must not refuse another's (same worker).
+    from labctl.sdwire import writer
+
+    with writer._busy_lock:
+        writer._busy.clear()
+
+
+@pytest.fixture(autouse=True)
 def _sudo_policy(request):
     """Let a test marked ``allow_sudo`` through the guard (only the test
     and its function-scoped fixtures: wider fixtures are set up before

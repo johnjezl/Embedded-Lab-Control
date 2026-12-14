@@ -15,18 +15,6 @@ from labctl.sdwire.controller import SDWireController
 pytestmark = pytest.mark.usefixtures("sdwire_stub")
 
 
-@pytest.fixture(autouse=True)
-def _sync_succeeds(request):
-    """`sudo sync` after file updates runs through writer.run_root_bounded
-    (Popen): succeed without running it. Its own behaviour is tested in
-    test_sdwire_writer.py."""
-    import subprocess
-
-    done = subprocess.CompletedProcess(["sudo", "-n", "sync"], 0, "", "")
-    with patch("labctl.sdwire.writer.run_root_bounded", return_value=done):
-        yield
-
-
 class TestSDWireController:
     """Tests for SDWireController."""
 
@@ -265,7 +253,7 @@ class TestUpdateFiles:
                         with pytest.raises(RuntimeError, match="Failed to mount"):
                             ctrl.update_files(1, [("src.bin", "dest.bin")])
 
-    def test_update_files_success(self):
+    def test_update_files_success(self, root_bounded):
         """Test update_files mounts, copies, unmounts."""
         ctrl = SDWireController("test_serial")
 
@@ -290,9 +278,11 @@ class TestUpdateFiles:
         assert "/tmp/labctl-test" in mount_cmd
         # Verify copy
         mock_copy.assert_called_once()
-        # Verify unmount
-        umount_call = mock_run.call_args_list[1]
-        assert umount_call[0][0] == ["sudo", "umount", "/tmp/labctl-test"]
+        # Verify unmount (bounded, #71), then the flush
+        assert root_bounded == [
+            ["sudo", "-n", "umount", "/tmp/labctl-test"],
+            ["sudo", "-n", "sync"],
+        ]
 
     def test_update_files_multiple(self):
         """Test update_files copies multiple files."""
@@ -456,12 +446,12 @@ class TestUpdateFiles:
         assert result["renamed"] == ["a.bin -> a.bin.bak"]
         assert result["deleted"] == ["old.txt"]
 
-    def test_update_files_unmounts_on_copy_error(self):
+    def test_update_files_unmounts_on_copy_error(self, root_bounded):
         """Test that unmount runs even if copy fails."""
         ctrl = SDWireController("test_serial")
 
         with patch.object(ctrl, "get_block_device", return_value="/dev/sdb"):
-            with patch("labctl.sdwire.controller.subprocess.run") as mock_run:
+            with patch("labctl.sdwire.controller.subprocess.run"):
                 with patch("tempfile.mkdtemp", return_value="/tmp/labctl-test"):
                     with patch("shutil.copy2", side_effect=OSError("disk full")):
                         with patch("os.rmdir"):
@@ -470,8 +460,7 @@ class TestUpdateFiles:
                                     ctrl.update_files(1, [("a.bin", "b.bin")])
 
         # Unmount should still have been called
-        umount_calls = [c for c in mock_run.call_args_list if c[0][0][1] == "umount"]
-        assert len(umount_calls) == 1
+        assert [c[2] for c in root_bounded] == ["umount"]
 
     def test_update_files_path_traversal_copy(self):
         """Test that path traversal in copy dest is rejected."""

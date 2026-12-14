@@ -60,7 +60,11 @@ TIMEOUT_BASE_SECONDS = 600
 TIMEOUT_MIN_RATE = 1024 * 1024  # bytes per second
 COMPRESSION_ESTIMATE = 8
 
-#: How long `sudo sync` (after file updates) may take.
+#: After the caller has given up waiting, the reaper sends SIGTERM again
+#: this often.
+REAPER_RESIGNAL_SECONDS = 30
+
+#: How long `sudo sync` and `sudo umount` (after file updates) may take.
 SYNC_TIMEOUT_SECONDS = 120
 
 _CHUNK = 1024 * 1024
@@ -102,6 +106,17 @@ class CardWriteError(RuntimeError):
         self._writer_exited = writer_exited
         self._watch_dev = watch_dev
 
+    def with_message(self, message: str) -> "CardWriteError":
+        """The same outcome, told with ``message`` (a caller's context)."""
+        return CardWriteError(
+            message,
+            kind=self.kind,
+            writer_stopped=self.writer_stopped,
+            bytes_written=self.bytes_written,
+            writer_exited=self._writer_exited,
+            watch_dev=self._watch_dev,
+        )
+
     def wait_for_writer(self, timeout: Optional[float] = None) -> bool:
         """Block until the writer has exited (True), or ``timeout`` passed
         (False). True at once when it was confirmed stopped."""
@@ -136,6 +151,11 @@ class CardBusyError(CardWriteError):
             writer_exited=writer_exited,
             watch_dev=watch_dev,
         )
+
+
+def _secs(seconds: float) -> str:
+    """``90s``, ``1.5s``: whole seconds without a fraction."""
+    return f"{seconds:g}s"
 
 
 def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
@@ -266,6 +286,7 @@ class _ProgressParser:
 
     def __init__(self) -> None:
         self.bytes = 0
+        self.seen = False  # dd printed a count or its records summary
         self._partial = b""
         self.tail: list[str] = []
 
@@ -286,8 +307,11 @@ class _ProgressParser:
     def _line(self, line: bytes) -> None:
         m = _PROGRESS.match(line)
         if m:
+            self.seen = True
             self.bytes = max(self.bytes, int(m.group(1)))
-        elif line.strip() and b"records in" not in line and b"records out" not in line:
+        elif b"records in" in line or b"records out" in line:
+            self.seen = True
+        elif line.strip():
             self.tail = (self.tail + [line.decode("utf-8", "replace").strip()])[-5:]
 
     def error_text(self) -> str:
@@ -378,6 +402,16 @@ class _Writer:
                 break
             sleep(0.02)
 
+    def dd_never_ran(self) -> bool:
+        """Provably wrote nothing: dd wasn't started, or sudo refused to run
+        it (sudo's message, and none of dd's output). A dd killed in its
+        first write prints nothing either, so silence alone isn't enough."""
+        if self.dd is None:
+            return True
+        return not self.progress.seen and any(
+            line.startswith("sudo:") for line in self.progress.tail
+        )
+
     def dd_exited(self) -> bool:
         return self.dd is None or self.dd.poll() is not None
 
@@ -422,33 +456,41 @@ class _Writer:
         _mark_busy(self.keys, what, event)
 
         def run() -> None:
-            try:
-                last = monotonic()
-                while not self.confirmed_stopped():
+            # Each pass is guarded: an error is logged and the next pass
+            # tries again, so the card is marked free only once the writer
+            # is confirmed gone, and is never left busy for good by a bug.
+            last = monotonic()
+            while True:
+                try:
+                    if self.confirmed_stopped() and (
+                        self.decomp is None or self.decomp.poll() is not None
+                    ):
+                        break
                     self.drain()
                     if self.decomp is not None and self.decomp.poll() is None:
                         _signal(self.decomp, signal.SIGKILL)
-                    if monotonic() - last >= 30 and self.dd is not None:
-                        _signal(self.dd, signal.SIGTERM)
+                    if monotonic() - last >= REAPER_RESIGNAL_SECONDS:
+                        if self.dd is not None:
+                            _signal(self.dd, signal.SIGTERM)
                         last = monotonic()
-                    sleep(1.0)
-                if self.decomp is not None:
-                    self.decomp.wait()
-                logger.warning(
-                    "%s on %s has exited; the card is no longer being written",
-                    what,
-                    self.block_dev,
-                )
-            except Exception:  # pragma: no cover - logged, card stays busy
-                logger.exception("Reaper for %s on %s failed", what, self.block_dev)
-                return
-            finally:
-                for f in (
-                    getattr(self.dd, "stderr", None),
-                    getattr(self.decomp, "stdout", None),
-                    getattr(self.decomp, "stderr", None),
-                ):
-                    _close(f)
+                except Exception:
+                    logger.exception(
+                        "Reaper for %s on %s: check failed; retrying",
+                        what,
+                        self.block_dev,
+                    )
+                sleep(1.0)
+            for f in (
+                getattr(self.dd, "stderr", None),
+                getattr(self.decomp, "stdout", None),
+                getattr(self.decomp, "stderr", None),
+            ):
+                _close(f)
+            logger.warning(
+                "%s on %s has exited; the card is no longer being written",
+                what,
+                self.block_dev,
+            )
             _clear_busy(self.keys, event)
             event.set()
 
@@ -492,13 +534,13 @@ def write_image(
         while not w.dd_exited():
             now = monotonic()
             if now >= deadline:
-                reason = (TIMED_OUT, f"timed out after {timeout:.0f}s")
+                reason = (TIMED_OUT, f"timed out after {_secs(timeout)}")
                 break
             if now - last_progress >= stall_timeout:
                 waiting = "from " + tool if (tool and not buf and not src_eof) else ""
                 reason = (
                     STALLED,
-                    f"stalled (no progress for {stall_timeout:.0f}s"
+                    f"stalled (no progress for {_secs(stall_timeout)}"
                     + (f"; no data {waiting})" if waiting else ")"),
                 )
                 break
@@ -547,7 +589,8 @@ def write_image(
             if w.dd.returncode != 0:
                 detail = w.progress.error_text() or f"exit status {w.dd.returncode}"
                 reason = (FAILED, f"dd failed: {detail}")
-            elif buf or not src_eof:
+            elif buf or not src_eof or (w.progress.bytes and w.progress.bytes != fed):
+                # dd ended without error before taking (or writing) all of it
                 reason = (FAILED, "dd exited before the whole image was written")
             elif w.decomp is not None and _decomp_failed(w):
                 reason = (FAILED, f"{tool} decompression failed")
@@ -595,7 +638,10 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
         logger.warning("Stopping dd on %s was interrupted", w.block_dev)
     written = w.progress.bytes or fed
     event = None
-    if stopped:
+    if stopped and w.dd_never_ran():
+        message = f"Flash {text}; nothing was written to the card"
+        written = 0
+    elif stopped:
         joint = "; " if kind == FAILED else ", and was stopped: "
         message = (
             f"Flash {text}{joint}dd has exited after {written} bytes; "
@@ -611,7 +657,7 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
         )
         message = (
             f"Flash {text}; dd was told to stop but could not be confirmed "
-            f"stopped after {KILL_GRACE_SECONDS}s{how}: {BUSY_ADVICE}"
+            f"stopped after {_secs(KILL_GRACE_SECONDS)}{how}: {BUSY_ADVICE}"
         )
         event = w.reap_in_background(f"dd writing {w.block_dev}")
     return CardWriteError(
@@ -665,14 +711,27 @@ def run_root_bounded(
             else:
                 text = (
                     f"{what} {_why(exc, timeout)}, and could not be confirmed "
-                    f"stopped {KILL_GRACE_SECONDS}s after it was told to stop: "
-                    f"{BUSY_ADVICE}"
+                    f"stopped {_secs(KILL_GRACE_SECONDS)} after it was told to "
+                    f"stop: {BUSY_ADVICE}"
                 )
                 event = threading.Event()
                 _mark_busy(busy_keys, what, event)
 
                 def reap() -> None:
-                    proc.communicate()
+                    last = monotonic()
+                    while True:
+                        try:
+                            proc.communicate(timeout=1.0)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if monotonic() - last >= REAPER_RESIGNAL_SECONDS:
+                                _signal(proc, signal.SIGTERM)
+                                last = monotonic()
+                        except Exception:
+                            logger.exception("Reaper for %s: retrying", what)
+                            if proc.poll() is not None:
+                                break
+                            sleep(1.0)
                     _clear_busy(busy_keys, event)
                     event.set()
 
@@ -689,5 +748,5 @@ def run_root_bounded(
 
 def _why(exc: BaseException, timeout: float) -> str:
     if isinstance(exc, subprocess.TimeoutExpired):
-        return f"didn't finish in {timeout:.0f}s"
+        return f"didn't finish in {_secs(timeout)}"
     return f"was interrupted ({type(exc).__name__})"

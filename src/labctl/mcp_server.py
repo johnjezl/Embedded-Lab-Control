@@ -3730,8 +3730,8 @@ def flash_image(
     error then says "timed out after Ns, and was stopped" or "stalled (no
     progress for Ns), and was stopped". If dd can't be confirmed stopped
     (it is stuck in a write), the error says "could not be confirmed
-    stopped: the card may still be being written; don't switch or pull
-    it": the card stays on the host, and a claim you hold is renewed
+    stopped" and "the card may still be being written; don't switch or
+    pull it": the card stays on the host, and a claim you hold is renewed
     until the write has ended.
 
     Args:
@@ -3748,7 +3748,7 @@ def flash_image(
             plug is always switched off first; a failed power-off still
             refuses.
         timeout: Most seconds the write may take (default: 600 plus 1 s
-            per MiB of image, 8 MiB per MiB for .xz/.gz)
+            per MiB of image; 8 s per MiB of a .xz/.gz file)
         stall_timeout: Stop the write when the card has taken no data for
             this many seconds (default 90)
     """  # noqa: E501
@@ -4336,33 +4336,40 @@ def boot_test(
     # The run can outlast the claim: keep the caller's claim alive, and
     # stop between runs once it is lost or someone else claims the board.
     keepalive = _claim_keepalive(manager, sbc_name)
+    handed_over = False
     try:
-        with keepalive:
-            result = run_boot_test(
-                sbc_name=sbc_name,
-                expect_pattern=expect_pattern,
-                tcp_host="localhost",
-                tcp_port=sbc.console_port.tcp_port,
-                power_cycle_fn=power_cycle_fn,
-                runs=runs,
-                timeout=timeout,
-                deploy_fn=deploy_fn,
-                image=image,
-                dest=dest,
-                partition=partition,
-                output_dir=output_dir,
-                output_dir_fd=output_dir_fd,
-                before_run_fn=keepalive.checkpoint,
-                target=Target(manager.db, sbc),
-            )
+        keepalive.start()
+        result = run_boot_test(
+            sbc_name=sbc_name,
+            expect_pattern=expect_pattern,
+            tcp_host="localhost",
+            tcp_port=sbc.console_port.tcp_port,
+            power_cycle_fn=power_cycle_fn,
+            runs=runs,
+            timeout=timeout,
+            deploy_fn=deploy_fn,
+            image=image,
+            dest=dest,
+            partition=partition,
+            output_dir=output_dir,
+            output_dir_fd=output_dir_fd,
+            before_run_fn=keepalive.checkpoint,
+            target=Target(manager.db, sbc),
+        )
         result_str = result.format_summary()
         if result.stopped_reason:
             result_str = f"Stopped: {result.stopped_reason}\n\n{result_str}"
         advisory = _claim_advisory(manager, sbc_name)
         return f"{result_str}\n\n{advisory}" if advisory else result_str
     except RuntimeError as e:
+        if not getattr(e, "writer_stopped", True):
+            # The deploy's flush may still be writing the card (#71).
+            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
+            return f"Error: {e}. {note}."
         return f"Error: {e}"
     finally:
+        if not handed_over:
+            keepalive.stop()
         for fd in (image_fd, output_dir_fd):
             if fd is not None:
                 os.close(fd)

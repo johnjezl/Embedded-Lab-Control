@@ -1909,7 +1909,7 @@ def sdwire_host_cmd(ctx: click.Context, sbc_name: str, force: bool) -> None:
     type=click.FloatRange(min=0, min_open=True),
     default=None,
     help="Stop the write after this many seconds (default: 600 plus 1 s per "
-    "MiB of image; 8 per MiB for .xz/.gz).",
+    "MiB of image; 8 s per MiB of a .xz/.gz file).",
 )
 @click.option(
     "--stall-timeout",
@@ -2170,13 +2170,14 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
     except KeyboardInterrupt:
         click.echo(
             "Stopped waiting: the card may still be being written; don't "
-            "switch or pull it.",
+            "switch or pull it. Once this command exits, your claim is no "
+            "longer renewed.",
             err=True,
         )
         return
     click.echo(
-        "The write has ended (dd exited); the card is incomplete. Flash it "
-        "again, or check the card.",
+        "The write has ended; the card can be switched again. Its contents "
+        "are incomplete: write it again, or check the card.",
         err=True,
     )
 
@@ -2333,6 +2334,7 @@ def sdwire_update_cmd(
     ctrl = SDWireController(
         sbc.sdwire.serial_number, sbc.sdwire.device_type, sbc=sbc, db=manager.db
     )
+    keepalive = None
 
     try:
         # The relays the reboot will need are checked before the board is
@@ -2357,6 +2359,10 @@ def sdwire_update_cmd(
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)
+
+        # Keep the user's claim alive while the card is written, and until
+        # a flush that couldn't be confirmed stopped has ended (#71).
+        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
         # Step 1: Switch to host
         click.echo("Switching SD card to host...")
@@ -2414,7 +2420,12 @@ def sdwire_update_cmd(
 
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
+        if not getattr(e, "writer_stopped", True):
+            _wait_for_card_writer(e, keepalive, sbc_name)
         sys.exit(1)
+    finally:
+        if keepalive is not None:
+            keepalive.stop()
 
 
 @sdwire_group.command("ls")
@@ -8473,24 +8484,24 @@ def boot_test_cmd(
     )
 
     try:
-        with keepalive:
-            result = run_boot_test(
-                sbc_name=sbc_name,
-                expect_pattern=expect_pattern,
-                tcp_host="localhost",
-                tcp_port=sbc.console_port.tcp_port,
-                power_cycle_fn=power_cycle_fn,
-                runs=runs,
-                timeout=timeout,
-                deploy_fn=deploy_fn,
-                image=image,
-                dest=dest,
-                partition=partition,
-                output_dir=output_dir,
-                progress_fn=progress,
-                before_run_fn=keepalive.checkpoint,
-                target=Target(manager.db, sbc),
-            )
+        keepalive.start()
+        result = run_boot_test(
+            sbc_name=sbc_name,
+            expect_pattern=expect_pattern,
+            tcp_host="localhost",
+            tcp_port=sbc.console_port.tcp_port,
+            power_cycle_fn=power_cycle_fn,
+            runs=runs,
+            timeout=timeout,
+            deploy_fn=deploy_fn,
+            image=image,
+            dest=dest,
+            partition=partition,
+            output_dir=output_dir,
+            progress_fn=progress,
+            before_run_fn=keepalive.checkpoint,
+            target=Target(manager.db, sbc),
+        )
 
         click.echo("")
         click.echo(result.format_summary())
@@ -8499,7 +8510,12 @@ def boot_test_cmd(
 
     except RuntimeError as e:
         click.echo(f"\nError: {e}", err=True)
+        if not getattr(e, "writer_stopped", True):
+            # The deploy's flush may still be writing the card (#71).
+            _wait_for_card_writer(e, keepalive, sbc_name)
         sys.exit(1)
+    finally:
+        keepalive.stop()
 
 
 # --- Health Check Commands ---
