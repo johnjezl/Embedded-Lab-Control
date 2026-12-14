@@ -46,7 +46,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_STALL_SECONDS = 90
 
 #: After being told to stop, dd can only die when its current write
-#: returns (uninterruptible I/O): one slow write plus margin.
+#: returns (uninterruptible I/O). With bs=4M and oflag=sync one write is
+#: many device commands (a USB reader sends ~120 KiB each); on a card
+#: failing each one after ~31 s (#71) that is minutes, so there the
+#: "could not be confirmed stopped" path (reaper, claim kept) is the
+#: likely outcome. This bounds how long the caller waits for an answer.
 KILL_GRACE_SECONDS = 60
 
 #: SIGTERM is sent again this often while waiting, in case the first one
@@ -329,6 +333,17 @@ class _Writer:
         self.progress = _ProgressParser()
         self.decomp_err = b""
         self.signal_refused = False
+        # The card is busy (in this process) from the first spawn until the
+        # writer is confirmed gone; the reaper sets it if the caller can't.
+        self.what = f"dd writing {block_dev}"
+        self.exited = threading.Event()
+        self.reaping = False
+        _mark_busy(keys, self.what, self.exited)
+
+    def done(self) -> None:
+        """Confirmed gone: the card is free."""
+        _clear_busy(self.keys, self.exited)
+        self.exited.set()
 
     # Both are spawned in their own session: no controlling terminal, so
     # sudo allocates no pty (one process fewer between labctl and dd), and
@@ -449,11 +464,14 @@ class _Writer:
         self.progress.finish()
         return not dd_writers_on(self.block_dev)
 
-    def reap_in_background(self, what: str) -> threading.Event:
+    def reap_in_background(self) -> threading.Event:
         """Keep stopping and waiting for the writer after the caller has
-        given up waiting, with the card marked busy until it exits."""
-        event = threading.Event()
-        _mark_busy(self.keys, what, event)
+        given up waiting; the card stays busy until it exits."""
+        if self.reaping:
+            return self.exited
+        self.reaping = True
+        what = self.what
+        event = self.exited
 
         def run() -> None:
             # Each pass is guarded: an error is logged and the next pass
@@ -491,8 +509,7 @@ class _Writer:
                 what,
                 self.block_dev,
             )
-            _clear_busy(self.keys, event)
-            event.set()
+            self.done()
 
         threading.Thread(target=run, daemon=True, name=f"card-reaper-{what}").start()
         return event
@@ -604,10 +621,13 @@ def write_image(
         raise
     if reason is not None:
         raise _finish(w, reason, fed)
-    if w.decomp is not None:
-        w.decomp.wait()
-        _close(w.decomp.stdout)
-        _close(w.decomp.stderr)
+    try:
+        if w.decomp is not None:
+            w.decomp.wait()
+            _close(w.decomp.stdout)
+            _close(w.decomp.stderr)
+    finally:
+        w.done()  # dd exited by itself and nothing writes the card
     return w.progress.bytes or fed
 
 
@@ -636,6 +656,13 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
         stopped = w.stop(KILL_GRACE_SECONDS)
     except BaseException:
         logger.warning("Stopping dd on %s was interrupted", w.block_dev)
+    finally:
+        # Decided first, whatever interrupts what follows: free the card
+        # only if the writer is confirmed gone, else hand it to the reaper.
+        if stopped:
+            w.done()
+        else:
+            w.reap_in_background()
     written = w.progress.bytes or fed
     event = None
     if stopped and w.dd_never_ran():
@@ -659,7 +686,7 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
             f"Flash {text}; dd was told to stop but could not be confirmed "
             f"stopped after {_secs(KILL_GRACE_SECONDS)}{how}: {BUSY_ADVICE}"
         )
-        event = w.reap_in_background(f"dd writing {w.block_dev}")
+        event = w.exited
     return CardWriteError(
         message,
         kind=kind,
@@ -682,16 +709,27 @@ def run_root_bounded(
     """
     if argv[:2] != ["sudo", "-n"]:
         raise ValueError("run_root_bounded runs `sudo -n ...`")
-    proc = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        text=True,
-    )
+    # The card is busy (in this process) from the spawn until it has
+    # exited: the /proc check sees only dd, not sync or umount.
+    event = threading.Event()
+    _mark_busy(busy_keys, what, event)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            text=True,
+        )
+    except BaseException:
+        _clear_busy(busy_keys, event)
+        event.set()
+        raise
     try:
         out, err = proc.communicate(timeout=timeout)
+        _clear_busy(busy_keys, event)
+        event.set()
         return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
     except BaseException as exc:
         stopped = False
@@ -705,17 +743,16 @@ def run_root_bounded(
                     _signal(proc, signal.SIGTERM)
             stopped = proc.poll() is not None
         finally:
-            event = None
             if stopped:
                 text = f"{what} {_why(exc, timeout)}; it was stopped"
+                _clear_busy(busy_keys, event)
+                event.set()
             else:
                 text = (
                     f"{what} {_why(exc, timeout)}, and could not be confirmed "
                     f"stopped {_secs(KILL_GRACE_SECONDS)} after it was told to "
                     f"stop: {BUSY_ADVICE}"
                 )
-                event = threading.Event()
-                _mark_busy(busy_keys, what, event)
 
                 def reap() -> None:
                     last = monotonic()
@@ -742,7 +779,7 @@ def run_root_bounded(
                 TIMED_OUT if isinstance(exc, subprocess.TimeoutExpired) else INTERRUPTED
             ),
             writer_stopped=stopped,
-            writer_exited=event,
+            writer_exited=None if stopped else event,
         ) from exc
 
 

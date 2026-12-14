@@ -10,10 +10,12 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NoReturn
 
@@ -2066,9 +2068,10 @@ def sdwire_flash_cmd(
         # Flash image (includes safety validation)
         click.echo(f"Flashing {image} to {block_dev}...")
         try:
-            result = ctrl.flash_image(
-                str(image), timeout=timeout, stall_timeout=stall_timeout
-            )
+            with _hangup_as_interrupt():
+                result = ctrl.flash_image(
+                    str(image), timeout=timeout, stall_timeout=stall_timeout
+                )
         except KeyboardInterrupt as e:
             # Ctrl-C: the writer was stopped first; say what became of it.
             if getattr(e, "card_write_error", None) is None:
@@ -2149,10 +2152,36 @@ def sdwire_flash_cmd(
             keepalive.stop()
 
 
+@contextmanager
+def _hangup_as_interrupt():
+    """While a card is written: SIGTERM and SIGHUP (a closed terminal, a
+    `kill`) raise KeyboardInterrupt, so the writer is stopped and reaped
+    as for Ctrl-C (#71). It runs in its own session, so they wouldn't
+    reach it otherwise. Only in the main thread (signal handlers)."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def interrupt(signum, frame):
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    previous = {
+        sig: signal.signal(sig, interrupt) for sig in (signal.SIGTERM, signal.SIGHUP)
+    }
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
     """A card write that couldn't be confirmed stopped (#71): keep the
     card on the host and the user's claim renewed (``keepalive``), and
     wait in the foreground until the writer has exited or Ctrl-C."""
+    from labctl.sdwire.writer import BUSY
+
+    refused = getattr(err, "kind", None) == BUSY  # another write; ours didn't start
     held = keepalive is not None and keepalive.held
     claim = (
         f"your claim on '{sbc_name}' is renewed until then"
@@ -2172,6 +2201,13 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str) -> None:
             "Stopped waiting: the card may still be being written; don't "
             "switch or pull it. Once this command exits, your claim is no "
             "longer renewed.",
+            err=True,
+        )
+        return
+    if refused:
+        click.echo(
+            "The other write has ended. Nothing of yours was written: run the "
+            "command again.",
             err=True,
         )
         return
@@ -2374,12 +2410,13 @@ def sdwire_update_cmd(
 
         # Step 2: Mount and perform operations
         click.echo(f"Mounting partition {partition}...")
-        result = ctrl.update_files(
-            partition,
-            file_pairs,
-            renames=rename_pairs or None,
-            deletes=delete_list or None,
-        )
+        with _hangup_as_interrupt():
+            result = ctrl.update_files(
+                partition,
+                file_pairs,
+                renames=rename_pairs or None,
+                deletes=delete_list or None,
+            )
         for f in result["copied"]:
             click.echo(f"  Copied: {f}")
         for f in result["renamed"]:

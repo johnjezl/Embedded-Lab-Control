@@ -694,7 +694,11 @@ class SDWireController:
             try:
                 subprocess.run(
                     [
+                        # -n, like umount/sync/dd: those run without a
+                        # terminal (#71), so a mount made with a typed
+                        # password could never be unmounted again.
                         "sudo",
+                        "-n",
                         "mount",
                         "-o",
                         ",".join(options),

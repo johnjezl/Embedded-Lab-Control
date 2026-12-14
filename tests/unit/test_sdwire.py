@@ -272,7 +272,7 @@ class TestUpdateFiles:
         # Verify mount was called with correct partition
         mount_call = mock_run.call_args_list[0]
         mount_cmd = mount_call[0][0]
-        assert mount_cmd[0:2] == ["sudo", "mount"]
+        assert mount_cmd[0:3] == ["sudo", "-n", "mount"]
         assert "-o" in mount_cmd
         assert "/dev/sdb1" in mount_cmd
         assert "/tmp/labctl-test" in mount_cmd
@@ -720,7 +720,7 @@ class TestReadOnlyMountNeverReplaysJournal:
                     raise head
                 result.returncode = head_rc
                 result.stdout = head if head is not None else b""
-            elif cmd[:2] == ["sudo", "mount"]:
+            elif cmd[:3] == ["sudo", "-n", "mount"]:
                 if log is not None:
                     log.append(cmd[cmd.index("-o") + 1])
                 if mount_fails:
@@ -858,7 +858,7 @@ class TestReadOnlyMountNeverReplaysJournal:
                 pass
 
         assert not any(c[0] == "lsblk" for c in calls)
-        mount = next(c for c in calls if c[:2] == ["sudo", "mount"])
+        mount = next(c for c in calls if c[:3] == ["sudo", "-n", "mount"])
         assert "ro" not in mount[mount.index("-o") + 1].split(",")
 
 

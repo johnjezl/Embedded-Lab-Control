@@ -660,3 +660,40 @@ def test_deploy_keeps_the_writer_state_and_the_card_on_the_host():
     ctrl.switch_to_dut.assert_not_called()
     event.set()
     assert err.wait_for_writer(timeout=1)
+
+
+def test_card_busy_while_writing_not_only_after(fakes):
+    """In-process callers are refused from the first spawn, during the
+    write and the grace wait, not only once the stop is unconfirmed."""
+    fakes.configure(dd={"delay": 0.2})
+    seen = []
+    t = threading.Thread(target=lambda: seen.append(_write(fakes, "img")))
+    t.start()
+    end = time.monotonic() + 5
+    while not fakes.started("dd") and time.monotonic() < end:
+        time.sleep(0.02)
+    assert writer.busy_reason("sdw-1") is not None
+    t.join(30)
+    assert seen == [len(IMAGE)]
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+
+
+def test_card_busy_while_sync_runs(fakes):
+    fakes.configure(sync={"hang": True})
+    t = threading.Thread(
+        target=lambda: pytest.raises(
+            writer.CardWriteError,
+            writer.run_root_bounded,
+            ["sudo", "-n", "sync"],
+            timeout=1.0,
+            what="sync",
+            busy_keys=("sdw-s",),
+        )
+    )
+    t.start()
+    end = time.monotonic() + 5
+    while not fakes.started("sync") and time.monotonic() < end:
+        time.sleep(0.02)
+    assert writer.busy_reason("sdw-s") is not None
+    t.join(30)
+    assert writer.busy_reason("sdw-s") is None
