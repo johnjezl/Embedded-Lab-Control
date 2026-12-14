@@ -129,7 +129,9 @@ class TestSwapAfterCheck:
 
 class TestControllerReadsDescriptors:
     def test_raw_flash_feeds_dd_from_descriptor(self, tmp_path):
-        """dd gets no if=<path>: root never opens a host path."""
+        """labctl reads the image from the descriptor and feeds dd through a
+        pipe: root never opens a host path (dd gets no if=; see
+        test_sdwire_writer.test_dd_never_opens_the_image)."""
         from labctl.sdwire.controller import SDWireController
 
         img = tmp_path / "x.img"
@@ -140,16 +142,14 @@ class TestControllerReadsDescriptors:
             with (
                 patch.object(ctrl, "get_block_device", return_value="/dev/sdx"),
                 patch("labctl.sdwire.controller._validate_block_device"),
-                patch("labctl.sdwire.controller.subprocess.run") as run,
+                patch("labctl.sdwire.writer.write_image", return_value=10) as write,
             ):
                 result = ctrl.flash_image(str(img), image_fd=fd)
         finally:
             os.close(fd)
 
-        dd_call = run.call_args_list[0]
-        assert dd_call.args[0][:2] == ["sudo", "dd"]
-        assert not any(a.startswith("if=") for a in dd_call.args[0])
-        assert dd_call.kwargs["stdin"] == fd
+        assert write.call_args.kwargs["source_fd"] == fd
+        assert write.call_args.kwargs["decompressor"] is None
         assert result["bytes_written"] == 10
 
     def test_update_files_copies_from_descriptor(self, tmp_path):
@@ -172,8 +172,9 @@ class TestControllerReadsDescriptors:
             with (
                 patch.object(ctrl, "get_block_device", return_value="/dev/sdx"),
                 patch.object(ctrl, "host_mount", fake_mount),
-                patch("labctl.sdwire.controller.subprocess.run"),  # sudo sync
+                patch("labctl.sdwire.writer.run_root_bounded") as sync,
             ):
+                sync.return_value.returncode = 0
                 ctrl.update_files(1, [(fd, "boot")], source_names=["Image"])
         finally:
             os.close(fd)

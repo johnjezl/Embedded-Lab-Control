@@ -36,7 +36,7 @@ import select
 import signal
 import subprocess
 import threading
-import time
+from time import monotonic, sleep
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -112,11 +112,11 @@ class CardWriteError(RuntimeError):
         if self._watch_dev is None:
             return True
         # A dd found in /proc (not labctl's child here): poll until it's gone.
-        end = None if timeout is None else time.monotonic() + timeout
+        end = None if timeout is None else monotonic() + timeout
         while dd_writers_on(self._watch_dev):
-            if end is not None and time.monotonic() >= end:
+            if end is not None and monotonic() >= end:
                 return False
-            time.sleep(1.0)
+            sleep(1.0)
         return True
 
 
@@ -371,12 +371,12 @@ class _Writer:
     def drain_to_eof(self, limit: float = 2.0) -> None:
         """After dd has exited: read the rest of its stderr (its error
         message, the final count), for at most ``limit`` seconds."""
-        end = time.monotonic() + limit
+        end = monotonic() + limit
         while self.dd.stderr and not self.dd.stderr.closed:
             self.drain()
-            if time.monotonic() >= end:
+            if monotonic() >= end:
                 break
-            time.sleep(0.02)
+            sleep(0.02)
 
     def dd_exited(self) -> bool:
         return self.dd is None or self.dd.poll() is not None
@@ -392,20 +392,20 @@ class _Writer:
             _close(self.dd.stdin)  # end of input: dd stops at its next read
             if not _signal(self.dd, signal.SIGTERM):
                 self.signal_refused = True
-        deadline = time.monotonic() + grace
-        next_signal = time.monotonic() + RESIGNAL_SECONDS
+        deadline = monotonic() + grace
+        next_signal = monotonic() + RESIGNAL_SECONDS
         while True:
             self.drain()
             done = self.dd_exited() and (
                 self.decomp is None or self.decomp.poll() is not None
             )
-            now = time.monotonic()
+            now = monotonic()
             if done or now >= deadline:
                 break
             if now >= next_signal and self.dd is not None:
                 _signal(self.dd, signal.SIGTERM)
                 next_signal = now + RESIGNAL_SECONDS
-            time.sleep(min(_TICK, max(0.0, deadline - now)))
+            sleep(min(_TICK, max(0.0, deadline - now)))
         self.drain()
         return self.confirmed_stopped()
 
@@ -423,15 +423,15 @@ class _Writer:
 
         def run() -> None:
             try:
-                last = time.monotonic()
+                last = monotonic()
                 while not self.confirmed_stopped():
                     self.drain()
                     if self.decomp is not None and self.decomp.poll() is None:
                         _signal(self.decomp, signal.SIGKILL)
-                    if time.monotonic() - last >= 30 and self.dd is not None:
+                    if monotonic() - last >= 30 and self.dd is not None:
                         _signal(self.dd, signal.SIGTERM)
-                        last = time.monotonic()
-                    time.sleep(1.0)
+                        last = monotonic()
+                    sleep(1.0)
                 if self.decomp is not None:
                     self.decomp.wait()
                 logger.warning(
@@ -479,7 +479,7 @@ def write_image(
     w = _Writer(block_dev, (block_dev, *busy_keys))
     tool = os.path.basename(decompressor[0]) if decompressor else None
     fed = 0
-    start = time.monotonic()
+    start = monotonic()
     deadline = start + timeout
     last_progress = start
     reason = None  # (kind, text) when we stop it
@@ -490,7 +490,7 @@ def write_image(
         buf = b""
         src_eof = False
         while not w.dd_exited():
-            now = time.monotonic()
+            now = monotonic()
             if now >= deadline:
                 reason = (TIMED_OUT, f"timed out after {timeout:.0f}s")
                 break
@@ -522,7 +522,7 @@ def write_image(
             wait = min(_TICK, deadline - now, last_progress + stall_timeout - now)
             poller.poll(max(0, int(wait * 1000)))
             if w.drain():
-                last_progress = time.monotonic()
+                last_progress = monotonic()
             if src is not None and not buf and not src_eof:
                 data = _read_ready(src)
                 if data is not None:
@@ -538,7 +538,7 @@ def write_image(
                 if n:
                     buf = buf[n:]
                     fed += n
-                    last_progress = time.monotonic()
+                    last_progress = monotonic()
         if reason is None:
             # dd exited on its own: finished, or failed.
             w.dd.wait()
@@ -651,8 +651,8 @@ def run_root_bounded(
         stopped = False
         try:
             _signal(proc, signal.SIGTERM)
-            deadline = time.monotonic() + KILL_GRACE_SECONDS
-            while proc.poll() is None and time.monotonic() < deadline:
+            deadline = monotonic() + KILL_GRACE_SECONDS
+            while proc.poll() is None and monotonic() < deadline:
                 try:
                     proc.communicate(timeout=RESIGNAL_SECONDS)
                 except subprocess.TimeoutExpired:
