@@ -966,7 +966,7 @@ class TestUploadedImageSha256:
             "sn", sbc=manager.get_sbc_by_name("pi-1"), db=manager.db
         )
 
-        def fake(*args):
+        def fake(*args, **kwargs):
             args[-1]()
             return {"bytes_written": 8}
 
@@ -2573,7 +2573,7 @@ class TestEchoesOutliveSharing:
     def _flash(self, manager):
         from labctl.sdwire.controller import SDWireController
 
-        def fake(*args):  # (image, bs, timeout, name, fd, touching)
+        def fake(*args, **kwargs):  # (image, bs, timeout, name, fd, touching)
             args[-1]()
             return {"bytes_written": 1}
 

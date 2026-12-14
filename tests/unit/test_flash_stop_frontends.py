@@ -1,0 +1,245 @@
+"""flash_image on the CLI and MCP when the write stalls or can't be
+stopped (#71): what they say, the card isn't switched, and the caller's
+claim is renewed until the writer has exited.
+
+The real SDWireController and writer run against the fake sudo/dd/xz/gzip
+of test_sdwire_writer.py; only the SDWire device lookup is faked (its
+"block device" is a file in tmp_path).
+"""
+
+import os
+import signal
+import threading
+from time import monotonic, sleep
+from unittest.mock import MagicMock, patch
+
+import pytest
+from click.testing import CliRunner
+
+from labctl.sdwire import writer
+from tests.unit.test_mcp_claim_keepalive import (  # noqa: F401 (fixtures)
+    _claim_as_caller,
+    _count_touches,
+    _keepalive_threads,
+    keepalive_env,
+)
+from tests.unit.test_mcp_server import (  # noqa: F401 (fixtures)
+    _skip_destructive_confirmation,
+    manager,
+    populated_manager,
+)
+from tests.unit.test_sdwire_writer import IMAGE, fakes  # noqa: F401
+
+pytestmark = pytest.mark.allow_sudo  # only the fake (the fakes fixture)
+
+
+@pytest.fixture
+def card(fakes, tmp_path):  # noqa: F811
+    """The SDWire's device answers with the fake card; its block device
+    checks pass. Yields (fakes, device mock, image path)."""
+    from labctl.sdwire.controller import SDWireController
+
+    image = tmp_path / "big.img"
+    image.write_bytes(IMAGE * 256)  # 16 MiB: four of dd's 4 MiB blocks
+    device = MagicMock(block_dev=str(fakes.card))
+    power = MagicMock()
+    power.power_off.return_value = True
+    with (
+        patch("labctl.power.base.PowerController.from_plug", return_value=power),
+        patch.object(SDWireController, "_get_device", return_value=device),
+        patch("labctl.sdwire.controller._block_device_has_media", return_value=True),
+        patch("labctl.sdwire.controller._validate_block_device"),
+        patch("time.sleep"),
+    ):
+        yield fakes, device, image
+
+
+def _kill_dd_when(fakes, condition, timeout=10):  # noqa: F811
+    """In a thread: once ``condition()`` holds, the stuck fake dd's write
+    "returns" (it is killed), as when the card is pulled."""
+    seen = {}
+
+    def run():
+        end = monotonic() + timeout
+        while monotonic() < end and not condition():
+            sleep(0.05)
+        seen["condition"] = condition()
+        for pid in fakes.started("dd"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, seen
+
+
+class TestMCP:
+    def test_stalled_write_is_stopped_and_reported(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+
+        fk, device, image = card
+        fk.configure(dd={"stall_after": 4 << 20})
+        _claim_as_caller()
+        result = flash_image(
+            sbc_name="test-sbc-1", image_path=str(image), stall_timeout=1
+        )
+        assert result.startswith("Error: Flash stalled (no progress for 1s), and")
+        assert "was stopped: dd has exited after 4194304 bytes" in result
+        assert result.endswith("SD card left on host for inspection.")
+        device.switch_dut.assert_not_called()
+        assert not _keepalive_threads()
+
+    def test_timed_out_write_is_stopped_and_reported(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+
+        fk, device, image = card
+        fk.configure(dd={"delay": 0.6})
+        result = flash_image(
+            sbc_name="test-sbc-1", image_path=str(image), timeout=1, stall_timeout=5
+        )
+        assert result.startswith("Error: Flash timed out after 1s, and was stopped")
+        device.switch_dut.assert_not_called()
+
+    def test_unconfirmed_stop_keeps_the_claim_until_dd_exits(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+
+        fk, device, image = card
+        fk.configure(dd={"hang": True, "ignore_term": "forever"})
+        _claim_as_caller()
+        calls, _ = _count_touches(keepalive_env)
+        result = flash_image(
+            sbc_name="test-sbc-1", image_path=str(image), stall_timeout=1
+        )
+        assert "could not be confirmed stopped" in result
+        assert writer.BUSY_ADVICE in result
+        assert "left on host for inspection" not in result
+        assert "your claim on 'test-sbc-1' is renewed until the write has ended" in (
+            result
+        )
+        device.switch_dut.assert_not_called()
+
+        # The call has returned; the claim is still renewed meanwhile.
+        before = len(calls)
+        sleep(0.3)
+        assert len(calls) > before
+        assert _keepalive_threads()
+        # The card is refused meanwhile, here and by switching.
+        refused = flash_image(sbc_name="test-sbc-1", image_path=str(image))
+        assert "is still running" in refused and writer.BUSY_ADVICE in refused
+
+        _kill_dd_when(fk, lambda: True)
+        end = monotonic() + 10
+        while _keepalive_threads() and monotonic() < end:
+            sleep(0.05)
+        assert not _keepalive_threads()
+        # Stopped renewing, not released: the claim is the caller's still.
+        assert keepalive_env.get_open_claim("test-sbc-1") is not None
+        assert writer.busy_reason(str(fk.card)) is None
+
+    def test_unconfirmed_without_a_claim_says_so(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+
+        fk, _, image = card
+        fk.configure(dd={"hang": True, "ignore_term": "forever"})
+        result = flash_image(
+            sbc_name="test-sbc-1", image_path=str(image), stall_timeout=1
+        )
+        assert "no claim of yours keeps 'test-sbc-1' reserved" in result
+        fk.kill_all()
+
+    @pytest.mark.parametrize("args", [{"timeout": 0}, {"stall_timeout": -1}])
+    def test_bad_bounds_refused(self, keepalive_env, args):  # noqa: F811
+        from labctl.mcp_server import flash_image
+
+        result = flash_image(sbc_name="test-sbc-1", image_path="x.img", **args)
+        assert result.startswith("Error:") and "positive" in result
+
+
+@pytest.fixture
+def cli_lab(tmp_path, card):  # noqa: F811
+    from labctl.core.manager import get_manager
+    from labctl.core.models import PlugType
+
+    db_path = tmp_path / "labctl.db"
+    config = tmp_path / "config.yaml"
+    config.write_text(f"database_path: {db_path}\nclaims:\n  enabled: true\n")
+    lab = get_manager(db_path)
+    sbc = lab.create_sbc(name="pi-1", project="t")
+    lab.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.9", 2)
+    dev = lab.create_sdwire_device(name="sdw-1", serial_number="sdw-cli")
+    lab.assign_sdwire(sbc.id, dev.id)
+    power = MagicMock()
+    power.power_off.return_value = True
+    with patch("labctl.power.base.PowerController.from_plug", return_value=power):
+        yield config, card
+
+
+def _cli(config, *args):
+    from labctl.cli import main
+
+    return CliRunner().invoke(main, ["-c", str(config), *args])
+
+
+class TestCLI:
+    def test_stall_is_stopped_and_reported(self, cli_lab):
+        config, (fk, device, image) = cli_lab
+        fk.configure(dd={"stall_after": 4096})
+        result = _cli(
+            config, "sdwire", "flash", "pi-1", str(image), "--stall-timeout", "1"
+        )
+        assert result.exit_code == 1
+        assert "Flash stalled (no progress for 1s), and was stopped" in result.output
+        assert "SD card left on host for inspection." in result.output
+        device.switch_dut.assert_not_called()
+
+    def test_unconfirmed_waits_for_the_writer_with_the_claim(self, cli_lab):
+        from labctl.core import claim_keepalive
+
+        config, (fk, device, image) = cli_lab
+        claimed = _cli(config, "claim", "pi-1", "--duration", "30m", "--reason", "r")
+        assert claimed.exit_code == 0, claimed.output
+        fk.configure(dd={"hang": True, "ignore_term": "forever"})
+
+        def waiting():
+            return any(
+                t.name.startswith("card-reaper") for t in threading.enumerate()
+            ) and any(
+                t.name.startswith("claim-keepalive") for t in threading.enumerate()
+            )
+
+        _, seen = _kill_dd_when(fk, waiting)
+        with patch.object(claim_keepalive, "MIN_INTERVAL_SECONDS", 0.01):
+            result = _cli(
+                config,
+                "sdwire",
+                "flash",
+                "pi-1",
+                str(image),
+                "--stall-timeout",
+                "1",
+                "--timeout",
+                "60",
+            )
+        assert seen["condition"], result.output
+        assert result.exit_code == 1
+        assert "could not be confirmed stopped" in result.output
+        assert writer.BUSY_ADVICE in result.output
+        assert "your claim on 'pi-1' is renewed until then" in result.output
+        assert "The write has ended (dd exited)" in result.output
+        assert "left on host for inspection" not in result.output
+        device.switch_dut.assert_not_called()
+
+    def test_bad_timeout_refused(self, cli_lab):
+        config, (_, _, image) = cli_lab
+        result = _cli(config, "sdwire", "flash", "pi-1", str(image), "--timeout", "0")
+        assert result.exit_code == 2

@@ -1,0 +1,497 @@
+"""Card writes can always be stopped (#71): labctl.sdwire.writer.
+
+Every process here is a fake on PATH in tmp_path (``sudo``, ``dd``,
+``xz``, ``gzip``, ``sync``), never the real one: the fixture checks that
+``sudo`` resolves to the fake before each test, and the "card" is a file.
+The fake sudo behaves like sudo in fork mode: it runs the command as its
+child, relays SIGTERM/SIGINT/SIGHUP/SIGQUIT to it, and exits only after
+the command has (sudo(8), "Process model", "Signal handling").
+"""
+
+import gzip
+import json
+import lzma
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from labctl.sdwire import writer
+
+pytestmark = pytest.mark.allow_sudo  # only the fake: see the fakes fixture
+
+FAKE_SUDO = r"""
+import os, signal, subprocess, sys
+here = os.path.dirname(os.path.abspath(__file__))
+pids = os.environ["FAKE_PIDS"]
+open(os.path.join(pids, "sudo.%d" % os.getpid()), "w").close()
+args = sys.argv[1:]
+if args[:1] != ["-n"]:
+    sys.exit("fake sudo: expected -n")
+args = args[1:]
+child = None
+pending = []
+def relay(sig, frame):
+    if child is None:
+        pending.append(sig)
+    else:
+        try:
+            child.send_signal(sig)
+        except ProcessLookupError:
+            pass
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    signal.signal(s, relay)
+# Only the fakes next to this file: never a real command.
+child = subprocess.Popen([os.path.join(here, args[0])] + args[1:])
+for s in pending:
+    child.send_signal(s)
+rc = child.wait()
+if rc < 0:
+    signal.signal(-rc, signal.SIG_DFL)
+    os.kill(os.getpid(), -rc)
+sys.exit(rc)
+"""
+
+FAKE_DD = r"""
+import json, os, signal, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+cfg = json.load(open(os.path.join(here, "fake.json"))).get("dd", {})
+with open(os.path.join(os.environ["FAKE_PIDS"], "dd.%d" % os.getpid()), "w") as f:
+    json.dump(sys.argv[1:], f)
+args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a)
+units = {"K": 1024, "M": 1024 * 1024}
+bs = args["bs"]
+bs = int(bs[:-1]) * units[bs[-1]] if bs[-1] in units else int(bs)
+term_at = []
+ignore = cfg.get("ignore_term")  # None: die at once; seconds; "forever"
+if ignore is not None:
+    signal.signal(signal.SIGTERM, lambda s, f: term_at.append(time.monotonic()))
+def check_term():
+    if term_at and ignore != "forever" and time.monotonic() - term_at[0] >= ignore:
+        os._exit(143)
+def idle():
+    while True:  # stuck in a "write": takes nothing more, never exits
+        check_term()
+        time.sleep(0.02)
+total = 0
+start = time.monotonic()
+out = open(args["of"], "wb")
+if cfg.get("hang"):
+    idle()
+while True:
+    check_term()
+    if "stall_after" in cfg and total >= cfg["stall_after"]:
+        idle()
+    block = sys.stdin.buffer.read(bs)
+    if not block:
+        break
+    if cfg.get("delay"):
+        time.sleep(cfg["delay"])
+    out.write(block)
+    out.flush()
+    total += len(block)
+    if "fail_after" in cfg and total >= cfg["fail_after"]:
+        sys.stderr.write("dd: error writing '%s': Input/output error\n" % args["of"])
+        sys.exit(1)
+    sys.stderr.write("%d bytes (%d B) copied, %.1f s, 1 MB/s\r"
+                     % (total, total, time.monotonic() - start))
+    sys.stderr.flush()
+out.close()
+sys.stderr.write("\n%d+0 records in\n%d+0 records out\n%d bytes copied\n"
+                 % (total // bs, total // bs, total))
+"""
+
+FAKE_DECOMPRESSOR = r"""
+import gzip, json, lzma, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+name = os.path.basename(__file__)
+cfg = json.load(open(os.path.join(here, "fake.json"))).get(name, {})
+open(os.path.join(os.environ["FAKE_PIDS"], "%s.%d" % (name, os.getpid())), "w").close()
+if sys.argv[1:] != ["-dc"]:
+    sys.exit("fake %s: expected -dc and stdin" % name)
+if cfg.get("hang"):
+    while True:
+        time.sleep(1)
+data = (lzma if name == "xz" else gzip).decompress(sys.stdin.buffer.read())
+if cfg.get("fail"):
+    sys.stdout.buffer.write(data[: len(data) // 2])
+    sys.stderr.write("%s: (stdin): Compressed data is corrupt\n" % name)
+    sys.exit(1)
+sys.stdout.buffer.write(data)
+"""
+
+FAKE_SYNC = r"""
+import json, os, signal, time
+here = os.path.dirname(os.path.abspath(__file__))
+cfg = json.load(open(os.path.join(here, "fake.json"))).get("sync", {})
+open(os.path.join(os.environ["FAKE_PIDS"], "sync.%d" % os.getpid()), "w").close()
+if cfg.get("ignore_term"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+while cfg.get("hang"):
+    time.sleep(0.05)
+"""
+
+
+class Fakes:
+    def __init__(self, root: Path):
+        self.root = root
+        self.bin = root / "bin"
+        self.pids = root / "pids"
+        self.card = root / "card"  # stands in for /dev/sdX
+        self.bin.mkdir()
+        self.pids.mkdir()
+        for name, body in (
+            ("sudo", FAKE_SUDO),
+            ("dd", FAKE_DD),
+            ("xz", FAKE_DECOMPRESSOR),
+            ("gzip", FAKE_DECOMPRESSOR),
+            ("sync", FAKE_SYNC),
+        ):
+            path = self.bin / name
+            path.write_text(f"#!{sys.executable}\n{body}")
+            path.chmod(0o755)
+        self.configure()
+
+    def configure(self, **cfg) -> None:
+        (self.bin / "fake.json").write_text(json.dumps(cfg))
+
+    def started(self, name: str) -> list[int]:
+        return [int(p.name.split(".")[1]) for p in self.pids.glob(f"{name}.*")]
+
+    def running(self) -> list[tuple[str, int]]:
+        """The fakes still running (not exited or zombie), by pid; a pid
+        reused by another process doesn't count (its cmdline differs)."""
+        alive = []
+        for p in self.pids.iterdir():
+            name, pid = p.name.split(".")
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text()
+                cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except OSError:
+                continue
+            if stat.rsplit(")", 1)[1].split()[0] == "Z":
+                continue
+            if str(self.bin).encode() in cmdline:
+                alive.append((name, int(pid)))
+        return alive
+
+    def kill_all(self) -> None:
+        for _, pid in self.running():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.fixture
+def fakes(tmp_path, monkeypatch):
+    f = Fakes(tmp_path)
+    monkeypatch.setenv("PATH", f"{f.bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FAKE_PIDS", str(f.pids))
+    for tool in ("sudo", "dd", "xz", "gzip", "sync"):
+        assert shutil.which(tool) == str(f.bin / tool), tool
+    # Every Popen of sudo in this test must resolve to the fake.
+    real_init = subprocess.Popen.__init__
+
+    def checked(self, args, *a, **kw):
+        if isinstance(args, (list, tuple)) and args and args[0] == "sudo":
+            assert shutil.which("sudo") == str(f.bin / "sudo")
+        return real_init(self, args, *a, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", checked)
+    monkeypatch.setattr(writer, "KILL_GRACE_SECONDS", 2.0)
+    monkeypatch.setattr(writer, "RESIGNAL_SECONDS", 0.3)
+    yield f
+    leftover = f.running()
+    f.kill_all()
+    assert not leftover, f"processes left running: {leftover}"
+
+
+IMAGE = bytes(range(256)) * 256  # 64 KiB
+FORMATS = ["img", "xz", "gz"]
+DECOMPRESSOR = {"img": None, "xz": ["xz", "-dc"], "gz": ["gzip", "-dc"]}
+
+
+def _image(tmp_path, fmt, data=IMAGE) -> int:
+    path = tmp_path / f"image.{fmt}"
+    packed = {"img": data, "xz": lzma.compress(data), "gz": gzip.compress(data)}
+    path.write_bytes(packed[fmt])
+    return os.open(path, os.O_RDONLY)
+
+
+def _write(fakes, fmt, *, timeout=30, stall=1.0, bs="4K", keys=("sdw-1",), **kw):
+    fd = _image(fakes.root, fmt, **kw)
+    try:
+        return writer.write_image(
+            block_dev=str(fakes.card),
+            block_size=bs,
+            source_fd=fd,
+            decompressor=DECOMPRESSOR[fmt],
+            timeout=timeout,
+            stall_timeout=stall,
+            busy_keys=keys,
+        )
+    finally:
+        os.close(fd)
+
+
+def _fail(fakes, fmt, **kw) -> tuple[writer.CardWriteError, float]:
+    start = time.monotonic()
+    with pytest.raises(writer.CardWriteError) as info:
+        _write(fakes, fmt, **kw)
+    return info.value, time.monotonic() - start
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_writes_the_whole_image(fakes, fmt):
+    assert _write(fakes, fmt) == len(IMAGE)
+    assert fakes.card.read_bytes() == IMAGE
+    assert fakes.started("sudo") and fakes.started("dd")
+
+
+def test_dd_never_opens_the_image(fakes):
+    """dd reads labctl's pipe (no if=: root never opens a host path),
+    writes the card synchronously, and reports progress."""
+    _write(fakes, "img")
+    (pid,) = fakes.started("dd")
+    argv = json.loads((fakes.pids / f"dd.{pid}").read_text())
+    assert not any(a.startswith("if=") for a in argv)
+    assert {"oflag=sync", "conv=fsync", "status=progress", "iflag=fullblock"} <= set(
+        argv
+    )
+    assert f"of={fakes.card}" in argv
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_stall_after_progress_is_stopped(fakes, fmt):
+    """The incident: some progress, then nothing. Stopped within the stall
+    window plus the grace period, and reaped."""
+    fakes.configure(dd={"stall_after": 8192})
+    err, took = _fail(fakes, fmt, stall=1.0)
+    assert err.kind == writer.STALLED and err.writer_stopped
+    assert "stalled (no progress for 1s), and was stopped" in str(err)
+    assert "dd has exited after 8192 bytes" in str(err)
+    assert took < 1.0 + writer.KILL_GRACE_SECONDS
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_writer_ignoring_sigterm_for_a_while_is_reaped(fakes, fmt):
+    """dd stuck in a write that returns after a while: the first SIGTERM
+    has no effect until then, and labctl waits for it."""
+    fakes.configure(dd={"stall_after": 4096, "ignore_term": 0.8})
+    err, took = _fail(fakes, fmt, stall=0.5)
+    assert err.kind == writer.STALLED and err.writer_stopped
+    assert 0.5 + 0.8 <= took < 0.5 + writer.KILL_GRACE_SECONDS
+    assert not writer.dd_writers_on(str(fakes.card))
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_writer_that_hangs_forever_is_reported_and_reaped_later(fakes, fmt):
+    """dd never returns from its write (ignores everything): labctl says it
+    couldn't confirm the stop, keeps the card busy, and reaps it once it
+    does exit."""
+    fakes.configure(dd={"hang": True, "ignore_term": "forever"})
+    err, took = _fail(fakes, fmt, stall=0.5)
+    assert err.kind == writer.STALLED and not err.writer_stopped
+    assert "could not be confirmed stopped" in str(err)
+    assert writer.BUSY_ADVICE in str(err)
+    assert "was stopped" not in str(err)
+    assert took < 0.5 + writer.KILL_GRACE_SECONDS + 1
+    busy = writer.busy_reason("sdw-1", None)
+    assert busy is not None and busy.kind == writer.BUSY
+    assert writer.busy_reason(None, str(fakes.card)) is not None
+    assert not err.wait_for_writer(timeout=0.2)
+    # Its write finally returns (the card was pulled): reaped, card free.
+    for pid in fakes.started("dd"):
+        os.kill(pid, signal.SIGKILL)
+    assert err.wait_for_writer(timeout=10)
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+
+
+@pytest.mark.parametrize("fmt", ["xz", "gz"])
+def test_decompressor_that_hangs_is_killed(fakes, fmt):
+    tool = "xz" if fmt == "xz" else "gzip"
+    fakes.configure(**{tool: {"hang": True}})
+    err, took = _fail(fakes, fmt, stall=0.5)
+    assert err.kind == writer.STALLED and err.writer_stopped
+    assert f"no data from {tool}" in str(err)
+    assert fakes.started(tool) and fakes.started("dd")
+
+
+@pytest.mark.parametrize("fmt", ["xz", "gz"])
+def test_decompressor_failing_first_fails_the_flash(fakes, fmt):
+    tool = "xz" if fmt == "xz" else "gzip"
+    fakes.configure(**{tool: {"fail": True}})
+    err, _ = _fail(fakes, fmt)
+    assert err.kind == writer.FAILED and err.writer_stopped
+    assert f"{tool} decompression failed" in str(err)
+    assert "Compressed data is corrupt" in str(err)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_dd_failing_mid_stream(fakes, fmt):
+    fakes.configure(dd={"fail_after": 8192})
+    err, _ = _fail(fakes, fmt)
+    assert err.kind == writer.FAILED and err.writer_stopped
+    assert "Input/output error" in str(err)
+
+
+def test_slow_but_steady_progress_is_not_a_stall(fakes):
+    """A block every 0.15 s, stall window 0.6 s: 16 blocks, ~2.4 s, no stall."""
+    fakes.configure(dd={"delay": 0.15})
+    assert _write(fakes, "img", stall=0.6) == len(IMAGE)
+
+
+@pytest.mark.parametrize("fmt", FORMATS)
+def test_overall_timeout_stops_a_slow_write(fakes, fmt):
+    fakes.configure(dd={"delay": 0.1})
+    err, took = _fail(fakes, fmt, timeout=0.6, stall=5)
+    assert err.kind == writer.TIMED_OUT and err.writer_stopped
+    assert "timed out after 1s, and was stopped" in str(err)
+    assert took < 0.6 + writer.KILL_GRACE_SECONDS
+
+
+def test_keyboard_interrupt_stops_the_writer_and_propagates(fakes, monkeypatch):
+    fakes.configure(dd={"delay": 0.1})
+    real_poll = writer.select.poll
+    calls = []
+
+    def poll():
+        calls.append(1)
+        if len(calls) == 4:
+            raise KeyboardInterrupt
+        return real_poll()
+
+    monkeypatch.setattr(writer.select, "poll", poll)
+    with pytest.raises(KeyboardInterrupt) as info:
+        _write(fakes, "xz")
+    err = info.value.card_write_error
+    assert err.kind == writer.INTERRUPTED and err.writer_stopped
+    assert "interrupted (KeyboardInterrupt), and was stopped" in str(err)
+
+
+def test_exception_between_spawn_and_loop_still_reaps(fakes, monkeypatch):
+    """dd and the decompressor are both running when something fails."""
+    fakes.configure(dd={"delay": 0.1})
+
+    def boom(fd, blocking):
+        raise OSError("boom")
+
+    real_start_dd = writer._Writer.start_dd
+
+    def start_dd(self, block_size):
+        real_start_dd(self, block_size)
+        monkeypatch.setattr(writer.os, "set_blocking", boom)
+        raise OSError("boom")
+
+    monkeypatch.setattr(writer._Writer, "start_dd", start_dd)
+    err, _ = _fail(fakes, "gz")
+    assert err.kind == writer.FAILED and err.writer_stopped
+    assert "OSError: boom" in str(err)
+
+
+def test_signal_refused_falls_back_to_end_of_input(fakes, monkeypatch):
+    """When sudo ran dd directly (as root), labctl may not signal it:
+    closing dd's input still ends it."""
+    fakes.configure(dd={"delay": 0.05, "ignore_term": "forever"})
+    real = writer._signal
+
+    def refuse(proc, sig):
+        if proc.args[0] == "sudo":
+            return False
+        return real(proc, sig)
+
+    monkeypatch.setattr(writer, "_signal", refuse)
+    err, _ = _fail(fakes, "img", timeout=0.3, stall=5)
+    assert err.kind == writer.TIMED_OUT and err.writer_stopped
+
+
+def test_default_timeout_scales_with_size():
+    mib = 1024 * 1024
+    assert writer.default_flash_timeout(0, False) == writer.TIMEOUT_BASE_SECONDS
+    assert writer.default_flash_timeout(1024 * mib, False) == 600 + 1024
+    assert writer.default_flash_timeout(100 * mib, True) == 600 + 800
+
+
+def test_progress_parser():
+    p = writer._ProgressParser()
+    assert p.feed(b"4096 bytes (4.1 kB, 4.0 KiB) copied, 1 s, 4 kB/s\r81")
+    assert p.bytes == 4096
+    assert p.feed(b"92 bytes (8.2 kB) copied, 2 s\r")
+    assert p.bytes == 8192
+    assert not p.feed(b"2+0 records in\n2+0 records out\n")
+    assert not p.feed(b"dd: error writing '/dev/sdd': Input/output error\n")
+    assert p.error_text() == "dd: error writing '/dev/sdd': Input/output error"
+
+
+# -- sync after file updates -------------------------------------------------
+
+
+def test_sync_runs(fakes):
+    done = writer.run_root_bounded(
+        ["sudo", "-n", "sync"], timeout=5, what="sync", busy_keys=("sdw-1",)
+    )
+    assert done.returncode == 0
+
+
+def test_sync_that_hangs_is_stopped(fakes):
+    fakes.configure(sync={"hang": True})
+    start = time.monotonic()
+    with pytest.raises(writer.CardWriteError) as info:
+        writer.run_root_bounded(
+            ["sudo", "-n", "sync"], timeout=0.5, what="sync", busy_keys=("sdw-1",)
+        )
+    assert info.value.kind == writer.TIMED_OUT and info.value.writer_stopped
+    assert "sync didn't finish in 0s; it was stopped" in str(info.value)
+    assert time.monotonic() - start < 0.5 + writer.KILL_GRACE_SECONDS
+
+
+def test_sync_that_cant_be_stopped_is_reported_and_reaped_later(fakes):
+    fakes.configure(sync={"hang": True, "ignore_term": True})
+    with pytest.raises(writer.CardWriteError) as info:
+        writer.run_root_bounded(
+            ["sudo", "-n", "sync"], timeout=0.3, what="sync", busy_keys=("sdw-2",)
+        )
+    err = info.value
+    assert not err.writer_stopped and writer.BUSY_ADVICE in str(err)
+    assert writer.busy_reason("sdw-2") is not None
+    for pid in fakes.started("sync"):
+        os.kill(pid, signal.SIGKILL)
+    assert err.wait_for_writer(timeout=10)
+    assert writer.busy_reason("sdw-2") is None
+
+
+def test_run_root_bounded_only_runs_sudo_n():
+    with pytest.raises(ValueError):
+        writer.run_root_bounded(["sync"], timeout=1, what="sync")
+
+
+# -- the busy card is refused ------------------------------------------------
+
+
+def test_switch_refused_while_a_writer_may_be_running():
+    from unittest.mock import MagicMock, patch
+
+    from labctl.sdwire import SDWireController
+
+    event = threading.Event()
+    writer._mark_busy(("sdw-busy",), "dd writing /dev/sdz", event)
+    try:
+        ctrl = SDWireController("sdw-busy")
+        device = MagicMock(block_dev="/dev/sdz")
+        with patch.object(ctrl, "_get_device", return_value=device):
+            with pytest.raises(writer.CardBusyError, match="still running"):
+                ctrl.switch_to_dut()
+            device.switch_dut.assert_not_called()
+            event.set()
+            ctrl.switch_to_dut()
+            device.switch_dut.assert_called_once()
+    finally:
+        writer._clear_busy(("sdw-busy",), event)
