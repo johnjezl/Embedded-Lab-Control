@@ -17,11 +17,14 @@ a copy that appeared meanwhile) or renamed into place.
 Only labctl's own copy is ever replaced or removed (#106): a project may
 keep its own skill under the same name (SLM-OS's ``deploy-and-test`` was
 once overwritten by ``--force``). labctl's copy is one that carries the
-marker line (:data:`MARKER`, in every bundled skill since #106) or is
-byte-identical to a version shipped before the marker
-(:data:`_PRE_MARKER_SHA256`). An unedited older version is updated without
-``--force``; an edited copy that keeps the marker needs ``--force``; any
-other file is never touched, with or without it.
+marker line right after its frontmatter (in every bundled skill since
+#106; it holds the sha256 of the rest of the file, so an unedited copy of
+any marked version is recognised), or one identical to a version shipped
+before the marker (:data:`_PRE_MARKER_SHA256`), line endings aside. An
+unedited older version is updated without ``--force``; an edited copy
+that keeps the marker needs ``--force``; any other file is never touched,
+with or without it. After editing a bundled SKILL.md, update its marker's
+digest (tests/unit/test_claude_skills.py prints the value).
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 from dataclasses import dataclass
@@ -72,9 +76,16 @@ class Outcome:
     path: Path
 
 
-#: The start of the line that marks a file as labctl's own copy of the
-#: skill ``{name}``.
-MARKER = "<!-- labctl-bundled-skill: {name}."
+#: The line that marks a file as labctl's own copy of a skill. It must be
+#: the first non-blank line after the frontmatter (anywhere else, a quoted
+#: copy in a project's own skill, doesn't count), and it carries the
+#: sha256 of the rest of the file (:func:`body_digest`), so an unedited
+#: copy of any marked version is told from an edited one without a list.
+_MARKER_RE = re.compile(
+    rb"<!-- labctl-bundled-skill: (?P<name>[A-Za-z0-9_-]+) "
+    rb"sha256=(?P<digest>[0-9a-f]{64})\.[^\n]*-->[ \t]*"
+)
+MARKER = "<!-- labctl-bundled-skill: {name} sha256="
 
 #: sha256 (of :func:`_normalized` bytes) of every version of the skill
 #: labctl shipped before the marker existed: ``SKILL.md`` in the package
@@ -112,21 +123,52 @@ def _normalized(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n").rstrip() + b"\n"
 
 
+def _split_marker(data: bytes) -> Optional[tuple[str, str, bytes]]:
+    """(name, digest, the file without the marker line) when ``data``
+    has the marker as the first non-blank line after its frontmatter;
+    else None."""
+    lines = data.replace(b"\r\n", b"\n").split(b"\n")
+    if not lines or lines[0].strip() != b"---":
+        return None
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == b"---")
+    except StopIteration:
+        return None
+    at = end + 1
+    while at < len(lines) and not lines[at].strip():
+        at += 1
+    m = _MARKER_RE.fullmatch(lines[at]) if at < len(lines) else None
+    if m is None:
+        return None
+    rest = b"\n".join(lines[:at] + lines[at + 1 :])
+    return m["name"].decode(), m["digest"].decode(), rest
+
+
+def body_digest(data: bytes) -> Optional[str]:
+    """The sha256 a marked file's marker should carry: of the file
+    without its marker line, line ends evened out. None if unmarked."""
+    split = _split_marker(data)
+    if split is None:
+        return None
+    return hashlib.sha256(_normalized(split[2])).hexdigest()
+
+
 def classify(name: str, existing: bytes) -> str:
     """Whose ``SKILL.md`` ``existing`` is: ``current`` (the bundled one),
-    ``older`` (an unedited version labctl shipped before the marker, line
-    ends aside), ``edited`` (labctl's copy, changed but still marked) or
-    ``foreign`` (not labctl's: a project's own skill under the same name,
-    #106; also labctl's pre-marker copy edited by hand, which can't be told
-    apart from one)."""
+    ``older`` (an unedited older version labctl shipped, line ends aside:
+    marked and matching its own digest, or a pre-marker version),
+    ``edited`` (labctl's marked copy, changed) or ``foreign`` (not
+    labctl's: a project's own skill under the same name, #106; also
+    labctl's pre-marker copy edited by hand, which can't be told apart
+    from one)."""
     if existing == text(name):
         return "current"
+    split = _split_marker(existing)
+    if split is not None and split[0] == name:
+        return "older" if body_digest(existing) == split[1] else "edited"
     digest = hashlib.sha256(_normalized(existing)).hexdigest()
     if digest in _PRE_MARKER_SHA256.get(name, frozenset()):
         return "older"
-    marker = MARKER.format(name=name).encode()
-    if any(line.lstrip().startswith(marker) for line in existing.splitlines()):
-        return "edited"
     return "foreign"
 
 
