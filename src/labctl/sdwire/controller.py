@@ -261,6 +261,13 @@ class SDWireController:
         if busy is not None:
             raise busy
 
+    def refuse_if_busy(self) -> None:
+        """Raise CardBusyError if a write is still on this card (#71).
+        For callers to check before anything changes (the board's power
+        off, the switch), so a refused card write changes nothing."""
+        device = self._get_device()
+        self._refuse_if_busy(getattr(device, "block_dev", None))
+
     def _refuse_if_mounted(self, block_dev: Optional[str]) -> None:
         """Refuse (CardWriteError, kind busy) while labctl (any process)
         still has one of the card's partitions mounted, e.g. an unmount
@@ -637,11 +644,13 @@ class SDWireController:
                 logger.info("Copying %s -> %s", src, dest_relative)
                 if isinstance(src, int):
                     _copy_from_fd(src, dest)
+                    written = dest
                 else:
-                    shutil.copy2(src, dest)
+                    # dest may be a directory: copy2 returns the file it wrote
+                    written = shutil.copy2(src, dest)
                 try:
-                    copied_bytes += os.path.getsize(dest)
-                except OSError:
+                    copied_bytes += os.path.getsize(written)
+                except (OSError, TypeError):
                     pass  # gone already: nothing of it left to flush
                 mount.copied_bytes = copied_bytes
                 result["copied"].append(dest_relative)

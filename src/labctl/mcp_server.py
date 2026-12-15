@@ -3149,9 +3149,13 @@ def sdwire_update(
 
         # The card must not leave a running board (bus contention):
         # nothing is written if the board can't be switched off.
-        from labctl.sdwire.power_guard import power_off_before_host_switch
+        from labctl.sdwire.power_guard import (
+            power_off_before_host_switch,
+            refuse_busy_card,
+        )
 
         try:
+            refuse_busy_card(ctrl)  # before the board is powered off
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."
@@ -3885,9 +3889,13 @@ def flash_image(
 
         # The card must not leave a running board (bus contention):
         # nothing is flashed if the board can't be switched off.
-        from labctl.sdwire.power_guard import power_off_before_host_switch
+        from labctl.sdwire.power_guard import (
+            power_off_before_host_switch,
+            refuse_busy_card,
+        )
 
         try:
+            refuse_busy_card(ctrl)  # before the board is powered off
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."

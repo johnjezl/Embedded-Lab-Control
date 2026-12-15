@@ -354,7 +354,9 @@ agents.
     are bounded the same way (no SIGKILL to sudo on a timeout). A failed
     `umount` (e.g. target busy) is reported and keeps the card on the
     host. Switching a card to the board, or flashing it, is refused while
-    labctl (any process) still has one of its partitions mounted.
+    labctl (any process) still has one of its partitions mounted. A card
+    another write is still on is refused before the board is powered
+    off, so the refusal changes nothing.
     `bytes_written` after a `.xz`/`.gz` flash is what dd wrote (the
     expanded image), no longer the compressed file's size. The image
     must be a regular file the labctl user can read (an image readable

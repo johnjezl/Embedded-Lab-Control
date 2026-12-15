@@ -2087,3 +2087,37 @@ def test_unstopped_fs_probe_marks_the_whole_card_busy(monkeypatch):
     monkeypatch.setattr(writer, "run_root_bounded", run)
     assert controller._fs_by_magic("/dev/sdz1") is None
     assert seen["busy_keys"] == ("/dev/sdz",)
+
+
+def test_flush_bound_counts_a_file_copied_into_a_directory(tmp_path, monkeypatch):
+    """`-c big.img:/`: copy2 writes dest/big.img; the umount/sync bound
+    counts that file's size, not the directory's."""
+    from contextlib import contextmanager
+
+    from labctl.sdwire import writer
+
+    part = tmp_path / "part"
+    part.mkdir()
+    big = tmp_path / "big.img"
+    big.write_bytes(b"x" * (3 * 1024 * 1024))
+    mount = MagicMock(copied_bytes=0)
+    mount.resolve_path.side_effect = lambda rel: str(part / rel.lstrip("/"))
+
+    @contextmanager
+    def host_mount(*a, **kw):
+        yield mount
+
+    timeouts = []
+
+    def run(argv, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    ctrl = SDWireController("sdw-c")
+    monkeypatch.setattr(ctrl, "get_block_device", lambda: "/dev/sdz")
+    monkeypatch.setattr(ctrl, "host_mount", host_mount)
+    monkeypatch.setattr(writer, "run_root_bounded", run)
+    ctrl._update_files(1, [(str(big), "/")])
+    assert (part / "big.img").stat().st_size == 3 * 1024 * 1024
+    assert timeouts == [writer.SYNC_TIMEOUT_SECONDS + 3]
+    assert mount.copied_bytes == 3 * 1024 * 1024

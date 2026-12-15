@@ -2043,8 +2043,16 @@ def sdwire_flash_cmd(
         keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
         # The card must not leave a running board (bus contention).
-        from labctl.sdwire.power_guard import power_off_before_host_switch
+        from labctl.sdwire.power_guard import (
+            power_off_before_host_switch,
+            refuse_busy_card,
+        )
 
+        try:
+            refuse_busy_card(ctrl)  # before the board is powered off
+        except RuntimeError as e:
+            click.echo(f"Error: {e}.", err=True)
+            sys.exit(1)
         if sbc.power_plug:
             click.echo("Powering off SBC...")
         try:
@@ -2457,8 +2465,16 @@ def sdwire_update_cmd(
 
         # Step 0: power off; the card must not leave a running board (bus
         # contention), so nothing is flashed if that fails.
-        from labctl.sdwire.power_guard import power_off_before_host_switch
+        from labctl.sdwire.power_guard import (
+            power_off_before_host_switch,
+            refuse_busy_card,
+        )
 
+        try:
+            refuse_busy_card(ctrl)  # before the board is powered off
+        except RuntimeError as e:
+            click.echo(f"Error: {e}.", err=True)
+            sys.exit(1)
         if sbc.power_plug:
             click.echo(f"Powering off {sbc_name}...")
         try:

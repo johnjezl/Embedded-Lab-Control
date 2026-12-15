@@ -287,3 +287,16 @@ def test_busy_card_says_it_was_not_switched(board, power):
     assert "its SD card wasn't switched: another write is still on it" in str(exc.value)
     assert "stays on the host" not in str(exc.value)
     ctrl.switch_to_dut.assert_not_called()
+
+
+def test_deploy_to_a_busy_card_changes_nothing(board, power):
+    from labctl.sdwire.writer import CardBusyError
+
+    ctrl = MagicMock()
+    ctrl.refuse_if_busy.side_effect = CardBusyError(
+        "dd writing /dev/sdz is still running"
+    )
+    with pytest.raises(RuntimeError, match="still running; nothing changed"):
+        deploy_to_card(None, board, ctrl, MagicMock())
+    power.power_off.assert_not_called()
+    ctrl.switch_to_host.assert_not_called()
