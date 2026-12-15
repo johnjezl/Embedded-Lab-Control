@@ -822,7 +822,7 @@ class KasaController(PowerController, PowerMeter):
 
         A read that timed out is remembered for KASA_TIMEOUT_MEMORY_SECONDS:
         asking again within that time raises the same error at once, unless
-        the device was switched meanwhile.
+        read_power or a switch call reached the device meanwhile.
         """
         logger.debug("Kasa get_state: %s[%d]", self.address, self.plug_index)
 
@@ -912,9 +912,12 @@ class KasaController(PowerController, PowerMeter):
         with self._host_lock("read_power", deadline):
             # One retry, not two (read_retries): a read holds this lock
             # while it retries, and a reading is cheap to ask for again.
-            return self._run_async(
+            reading = self._run_async(
                 factory, "read_power", retries=self.read_retries, deadline=deadline
             )
+        with _kasa_cache_meta_lock:  # the device answers again
+            _kasa_read_timeouts.pop(self.address, None)
+        return reading
 
     async def _read_iot_meter(self, device, sysinfo=None) -> PowerReading:
         """read_power for an IOT device: sysinfo, then the outlet's

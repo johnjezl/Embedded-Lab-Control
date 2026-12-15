@@ -34,7 +34,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Optional
 
 from labctl.core import timeutil
 from labctl.core.manager import outlet_key
@@ -77,8 +77,6 @@ OUTLET_BACKOFF_SECONDS = 30.0
 #: time (up to RECHECK_SECONDS), so it can't keep the device's other outlets
 #: from being read (#104).
 OUTLET_STRIKES = 2
-#: A session that gave readings for this long resets the reopening backoff.
-GOOD_SESSION_SECONDS = 10.0
 #: A lost session is reopened after 1 s, then 2, 4 ... up to this.
 MAX_BACKOFF_SECONDS = 60.0
 #: Readings kept in memory while the database refuses them.
@@ -160,12 +158,25 @@ class Scheduler:
         due = float("-inf") if last is None else last + self.period(index, watched)
         return max(due, self.paused_until.get(index, float("-inf")))
 
-    def pick(self, now: float, outlets: list[int], watched: set[int]) -> Optional[int]:
-        """The outlet to read now, or None if none is due."""
+    def pick(
+        self,
+        now: float,
+        outlets: list[int],
+        watched: set[int],
+        suspect: Collection[int] = (),
+    ) -> Optional[int]:
+        """The outlet to read now, or None if none is due. A ``suspect``
+        one (its last read lost the session) goes after every other, until
+        it is overdue by OUTLET_BACKOFF_SECONDS."""
         due = {i: self.due(i, watched) for i in outlets}
         ready = [i for i in outlets if due[i] <= now]
         if not ready:
             return None
+        ready = [
+            i
+            for i in ready
+            if i not in suspect or now - due[i] >= OUTLET_BACKOFF_SECONDS
+        ] or ready
         starving = [
             i for i in ready if i not in watched and now - due[i] >= self.interval
         ]
@@ -212,7 +223,7 @@ class DeviceWorker:
         self.outlet_state: dict[int, tuple[str, Optional[str]]] = {}
         self.last_sample_at: dict[int, str] = {}
         self.strikes: dict[int, int] = {}  # reads in a row that lost the session
-        self.good_for = 0.0  # how long this session has given readings
+        self.gave_reading = False  # this session, so far
 
     # -- the plan and the poller's view ------------------------------------
 
@@ -270,7 +281,7 @@ class DeviceWorker:
     async def run(self) -> None:
         backoff = 1.0
         while True:
-            self.good_for = 0.0
+            self.gave_reading = False
             try:
                 await self._session()
                 backoff = 1.0
@@ -285,7 +296,7 @@ class DeviceWorker:
                     self._set_all("missing_extra", str(e))
                     await asyncio.sleep(RECHECK_SECONDS)
                     continue
-                if self.good_for >= GOOD_SESSION_SECONDS:
+                if self.gave_reading:
                     backoff = 1.0
                 cause = e.__cause__ if isinstance(e, _SessionLost) else e
                 self._set_all("error", f"{type(cause).__name__}: {cause}")
@@ -451,7 +462,6 @@ class DeviceWorker:
         slot: float,
     ) -> None:
         """Read outlets in turn until cancelled or the session fails."""
-        opened = time.monotonic()
         self.state, self.message = "sampling", None
         self.active_slot = slot
         while True:
@@ -467,7 +477,7 @@ class DeviceWorker:
                 continue
             outlets = sorted(self.device.outlets)
             watched = self.watched()
-            index = self.scheduler.pick(started, outlets, watched)
+            index = self.scheduler.pick(started, outlets, watched, self.strikes)
             if index is None:
                 nxt = self.scheduler.next_due(outlets, watched)
                 wait = 1.0 if nxt is None else nxt - started
@@ -502,7 +512,7 @@ class DeviceWorker:
                 self.scheduler.done(index, started)
                 self.outlet_state.pop(index, None)
                 self.strikes.pop(index, None)
-                self.good_for = time.monotonic() - opened
+                self.gave_reading = True
                 outlet = self.device.outlets.get(index)
                 if outlet is not None:
                     self.poller.collect(outlet, reading)

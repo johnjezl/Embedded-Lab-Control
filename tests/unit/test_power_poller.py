@@ -61,6 +61,18 @@ class TestScheduler:
         assert s.pick(9.9, [1, 2], {2}) == 2
         assert s.pick(10.0, [1, 2], {2}) == 1
 
+    def test_a_suspect_outlet_goes_last_but_not_never(self):
+        s = Scheduler(interval=5.0, watch_period=0.3)
+        s.done(1, 0.0)
+        s.done(2, 4.9)
+        s.done(3, 0.0)
+        # 1 is due and more overdue than the watched 2, but suspect.
+        assert s.pick(6.0, [1, 2], {2}, suspect={1: 1}) == 2
+        assert s.pick(5.1, [1, 2], set(), suspect={1: 1}) == 1  # alone due
+        assert s.pick(34.0, [1, 3], set(), suspect={1: 1}) == 3
+        # 30 s overdue: ahead of the watched outlet, as any starving one.
+        assert s.pick(35.0, [1, 2], {2}, suspect={1: 1}) == 1
+
     def test_paused_outlet_waits(self):
         s = Scheduler(interval=1.0, watch_period=0.1)
         s.pause(1, until=100.0)
@@ -324,12 +336,47 @@ class TestPoll:
         assert worker.strikes == {}
         assert set(worker.outlet_state) == {3}
 
+    def test_a_healthy_watched_outlet_goes_before_failing_ones(self):
+        """Three outlets stop answering at once: the watched one keeps
+        being read between their retries."""
+        poller = fake_poller(interval=0.05, watch_hz=50.0, qps=200.0)
+        poller.watched = {40}
+        worker = self.worker(poller, 1, 2, 3, 4)
+        calls = []
+        waits = []
+
+        async def read(index):
+            calls.append(index)
+            if index != 4:
+                await _real_sleep(0.03)  # QUERY_TIMEOUT, scaled
+                raise TimeoutError()
+            return reading()
+
+        async def session():
+            await worker._poll(read, AsyncMock(), lambda: False, worker.slot)
+
+        async def sleep(seconds):
+            if seconds >= 1:
+                waits.append(seconds)
+            await _fast_sleep(seconds)
+
+        worker._session = session
+        with patch("labctl.power.poller.asyncio.sleep", new=sleep):
+            run_for(worker.run(), 1.0)
+
+        assert len(poller.collected) >= 10
+        assert [calls.count(i) for i in (1, 2, 3)] == [2, 2, 2]
+        # From the first reading on, each loss starts from 1 s again.
+        assert max(waits) <= 8
+        first = calls.index(4)
+        assert first <= 3  # each bad outlet once, at most, before it
+
     def test_a_good_session_resets_the_backoff(self):
         worker = self.worker(fake_poller(), 1)
         waits = []
 
         async def session():
-            worker.good_for = 60.0 if len(waits) == 3 else 0.0
+            worker.gave_reading = len(waits) == 3
             raise _SessionLost() from OSError("reset")
 
         async def sleep(seconds):

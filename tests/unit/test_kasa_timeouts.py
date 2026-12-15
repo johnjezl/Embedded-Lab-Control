@@ -206,6 +206,29 @@ class TestReads:
         assert "not asked again yet" in str(error)
         assert strip.update_calls == 3
 
+    def test_the_timeout_outlives_a_call_but_is_forgotten(self, controller):
+        """Longer than a call takes, so a page alternating between two dead
+        strips doesn't ask either again; not for good."""
+        strip = Strip(on=True, updates=[20, 20, 20, 0])
+        ctl = controller(strip)
+        with pytest.raises(RuntimeError):
+            ctl.get_state()
+        real = time.monotonic
+        with patch.object(kasa_module.time, "monotonic", lambda: real() + 25):
+            with pytest.raises(RuntimeError, match="not asked again yet"):
+                ctl.get_state()
+        with patch.object(kasa_module.time, "monotonic", lambda: real() + 35):
+            assert ctl.get_state() == PowerState.ON
+
+    def test_a_power_reading_forgets_the_timeout(self, controller):
+        strip = Strip(on=True, updates=[20, 20, 20, 0])
+        ctl = controller(strip)
+        with pytest.raises(RuntimeError):
+            ctl.get_state()
+        with patch.object(ctl, "_reading_from_module", return_value="reading"):
+            assert ctl.read_power() == "reading"
+        assert ctl.get_state() == PowerState.ON
+
     def test_another_error_is_not_remembered(self, controller):
         strip = Strip(on=True, updates=[OSError("reset")] * 3 + [0])
         ctl = controller(strip)
