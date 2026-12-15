@@ -31,8 +31,8 @@
   - No `sync` after dd; the update-files `sync` bounded; CLI
     `--timeout`/`--stall-timeout`, MCP `timeout`/`stall_timeout`
   - Tests with fake sudo/dd/xz/gzip/sync on PATH (never the real ones)
-- **Next**: review and merge (the user merges); run the manual check on
-  a bad card from the PR description; deploy (no schema change).
+- **Next**: review and merge (the user merges); the manual check on a
+  bad card is #126; deploy (no schema change).
   Follow-up idea: `mount` has no timeout yet
 
 ## Previous Session (#87)

@@ -305,7 +305,7 @@ def test_mcp_refused_by_another_write_says_nothing_was_written(
         "labctl.sdwire.controller.SDWireController.switch_to_host", side_effect=busy
     ):
         result = flash_image(sbc_name="test-sbc-1", image_path=str(image))
-    assert "Nothing was written by this call" in result
+    assert "Nothing was written or switched by this call" in result
     assert "left on host for inspection" not in result
 
 
@@ -576,3 +576,39 @@ def test_card_on_host_does_not_probe_a_busy_card(monkeypatch):
     finally:
         event.set()
         writer._clear_busy(("sdw-b",), event)
+
+
+def test_cli_wait_for_another_write_says_nothing_was_switched(capsys):
+    from labctl import cli
+
+    event = threading.Event()
+    event.set()
+    err = writer.CardBusyError("dd writing /dev/sdz is still running", event)
+    cli._wait_for_card_writer(err, None, "pi-1")
+    out = capsys.readouterr().err
+    assert "Another write is still on the SD card; this command didn't" in out
+    assert "The SD card stays on the host" not in out
+
+
+def test_mcp_update_with_stopped_umount_keeps_the_card_on_the_host(
+    keepalive_env, card, tmp_path  # noqa: F811
+):
+    from labctl.mcp_server import sdwire_update
+
+    fk, device, image = card
+    (tmp_path / "cfg.txt").write_text("x")
+    stopped = writer.CardWriteError(
+        "umount of /dev/x1 didn't finish in 120s; it was stopped",
+        kind=writer.TIMED_OUT,
+    )
+    with patch(
+        "labctl.sdwire.controller.SDWireController.update_files", side_effect=stopped
+    ):
+        result = sdwire_update(
+            sbc_name="test-sbc-1",
+            partition=1,
+            copies=[f"{tmp_path}/cfg.txt:cfg.txt"],
+        )
+    assert "umount of /dev/x1" in result
+    assert "The SD card stays on the host (its partition may still be mounted" in result
+    device.switch_dut.assert_not_called()

@@ -271,3 +271,19 @@ class TestNoPlugFailsClosed:
                 MagicMock(),
             )
         ctrl.switch_to_host.assert_not_called()
+
+
+def test_busy_card_says_it_was_not_switched(board, power):
+    """Refused because another write holds the card (#71): the deploy
+    didn't switch it, and says so (not "stays on the host")."""
+    from labctl.sdwire.writer import CardBusyError, CardWriteError
+
+    ctrl = MagicMock()
+    ctrl.switch_to_host.side_effect = CardBusyError(
+        "dd writing /dev/sdz is still running"
+    )
+    with pytest.raises(CardWriteError) as exc:
+        deploy_to_card(None, board, ctrl, MagicMock())
+    assert "its SD card wasn't switched: another write is still on it" in str(exc.value)
+    assert "stays on the host" not in str(exc.value)
+    ctrl.switch_to_dut.assert_not_called()

@@ -232,6 +232,7 @@ class SDWireController:
             logger.debug("Switching SDWire %s to DUT", self.serial_number)
             device = self._get_device()
             self._refuse_if_busy(getattr(device, "block_dev", None))
+            self._refuse_if_mounted(getattr(device, "block_dev", None))
             touching()
             device.switch_dut()
             logger.debug("SDWire %s switched to DUT", self.serial_number)
@@ -258,6 +259,15 @@ class SDWireController:
         busy = card_writer.busy_reason(self.serial_number, block_dev)
         if busy is not None:
             raise busy
+
+    def _refuse_if_mounted(self, block_dev: Optional[str]) -> None:
+        """Raise CardBusyError while labctl (any process) still has one of
+        the card's partitions mounted, e.g. an unmount that timed out in
+        another labctl process (#71). Before switching it to the board or
+        overwriting it; reads may share a mount-time with each other."""
+        mounted = card_writer.mounted_refusal(block_dev)
+        if mounted is not None:
+            raise mounted
 
     def get_block_device(self, settle_time: float = 0) -> Optional[str]:
         """Get the block device path when SD card is connected to host.
@@ -316,7 +326,10 @@ class SDWireController:
         keeps dd's message in English so the match is locale-independent.
         """
         try:
-            probe = subprocess.run(
+            # Bounded like the writes (#71): a timeout SIGTERMs sudo (never
+            # SIGKILL, which would orphan the root dd on a wedged reader);
+            # one that can't be confirmed stopped marks the card busy.
+            probe = card_writer.run_root_bounded(
                 [
                     "sudo",
                     "-n",
@@ -327,12 +340,13 @@ class SDWireController:
                     "count=1",
                     "status=none",
                 ],
-                capture_output=True,
-                text=True,
                 timeout=10,
+                what=f"media probe of {block_dev}",
+                busy_keys=(block_dev,),
                 env={**os.environ, "LC_ALL": "C"},
+                hold_while_running=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as e:
+        except (OSError, RuntimeError) as e:
             logger.debug("Media probe of %s unavailable: %s", block_dev, e)
             return None
         if probe.returncode == 0:
@@ -468,6 +482,7 @@ class SDWireController:
 
         # Safety checks
         self._refuse_if_busy(block_dev)
+        self._refuse_if_mounted(block_dev)
         _validate_block_device(block_dev)
         _validate_image_file(image_path, format_name, image_fd=image_fd)
         fmt = format_name or image_path
@@ -698,7 +713,7 @@ class SDWireController:
         self._refuse_if_busy(block_dev)
 
         part_dev = f"{block_dev}{partition}"
-        mount_point = tempfile.mkdtemp(prefix="labctl-sdwire-")
+        mount_point = tempfile.mkdtemp(prefix=card_writer.MOUNT_PREFIX)
         base = ["nosuid", "nodev", "noexec", "noatime"]
         if mode == "ro":
             attempts = [["ro", *extra, *base] for extra in _ro_no_replay(part_dev)]
@@ -747,17 +762,26 @@ class SDWireController:
             logger.info("Unmounting %s", mount_point)
             # Bounded (#71): umount flushes the partition first, which on a
             # wedged card can block forever; the bound grows with what an
-            # rw caller copied (mount.copied_bytes). Its exit status is
-            # still not checked here (an rw caller runs a bounded `sync`
-            # after it). A timeout raises CardWriteError, which says
-            # whether umount could be confirmed stopped.
+            # rw caller copied (mount.copied_bytes). A timeout raises
+            # CardWriteError, which says whether umount could be confirmed
+            # stopped; so does a failed umount (the partition stays
+            # mounted), so callers keep the card on the host.
             try:
-                card_writer.run_root_bounded(
+                unmounted = card_writer.run_root_bounded(
                     ["sudo", "-n", "umount", mount_point],
                     timeout=card_writer.flush_timeout(mount.copied_bytes),
                     what=f"umount of {part_dev}",
                     busy_keys=(self.serial_number, block_dev),
                 )
+                if unmounted.returncode != 0:
+                    detail = (unmounted.stderr or "").strip() or (
+                        f"exit status {unmounted.returncode}"
+                    )
+                    raise card_writer.CardWriteError(
+                        f"umount of {part_dev} failed: {detail}; it is still "
+                        f"mounted at {mount_point}",
+                        kind=card_writer.FAILED,
+                    )
             except card_writer.CardWriteError as e:
                 if body_error is None:
                     raise
@@ -1335,7 +1359,8 @@ def _fs_by_magic(part_dev: str) -> Optional[str]:
     read. Reads the first 68 KiB with ``sudo dd`` (already permitted).
     """
     try:
-        head = subprocess.run(
+        # Bounded without SIGKILL to sudo (#71), as _probe_media.
+        head = card_writer.run_root_bounded(
             [
                 "sudo",
                 "-n",
@@ -1345,10 +1370,13 @@ def _fs_by_magic(part_dev: str) -> Optional[str]:
                 f"count={_FS_PROBE_BYTES // 4096}",
                 "status=none",
             ],
-            capture_output=True,
             timeout=10,
+            what=f"filesystem probe of {part_dev}",
+            busy_keys=(part_dev,),
+            text=False,
+            hold_while_running=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError):
         return None
     if head.returncode != 0 or not head.stdout:
         return None

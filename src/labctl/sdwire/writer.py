@@ -106,6 +106,7 @@ class CardWriteError(RuntimeError):
         bytes_written: int = 0,
         writer_exited: Optional[threading.Event] = None,
         watch_dev: Optional[str] = None,
+        still_busy=None,
     ):
         super().__init__(message)
         self.kind = kind
@@ -113,6 +114,11 @@ class CardWriteError(RuntimeError):
         self.bytes_written = bytes_written
         self._writer_exited = writer_exited
         self._watch_dev = watch_dev
+        # Polled by wait_for_writer when there is no event: a dd seen in
+        # /proc (watch_dev), or a partition labctl left mounted.
+        if still_busy is None and watch_dev is not None:
+            still_busy = lambda: bool(dd_writers_on(watch_dev))  # noqa: E731
+        self._still_busy = still_busy
 
     def with_message(self, message: str) -> "CardWriteError":
         """The same outcome, told with ``message`` (a caller's context)."""
@@ -123,6 +129,7 @@ class CardWriteError(RuntimeError):
             bytes_written=self.bytes_written,
             writer_exited=self._writer_exited,
             watch_dev=self._watch_dev,
+            still_busy=self._still_busy,
         )
 
     def wait_for_writer(self, timeout: Optional[float] = None) -> bool:
@@ -132,11 +139,11 @@ class CardWriteError(RuntimeError):
             return True
         if self._writer_exited is not None:
             return self._writer_exited.wait(timeout)
-        if self._watch_dev is None:
+        if self._still_busy is None:
             return True
-        # A dd found in /proc (not labctl's child here): poll until it's gone.
+        # Seen in /proc (not labctl's child here): poll until it's gone.
         end = None if timeout is None else monotonic() + timeout
-        while dd_writers_on(self._watch_dev):
+        while self._still_busy():
             if end is not None and monotonic() >= end:
                 return False
             sleep(1.0)
@@ -151,6 +158,7 @@ class CardBusyError(CardWriteError):
         message: str,
         writer_exited: Optional[threading.Event] = None,
         watch_dev: Optional[str] = None,
+        still_busy=None,
     ):
         super().__init__(
             message,
@@ -158,6 +166,7 @@ class CardBusyError(CardWriteError):
             writer_stopped=False,
             writer_exited=writer_exited,
             watch_dev=watch_dev,
+            still_busy=still_busy,
         )
 
 
@@ -187,7 +196,6 @@ def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
 # -- busy cards (this process) -----------------------------------------------
 
 _busy_lock = threading.Lock()
-# key (SDWire serial or block device) -> (what is running, exit event)
 #: key (SDWire serial or block device) -> the operations holding it. A dd
 #: writer reserves a card exclusively; bounded sync/umount only add
 #: themselves (two reads of one card may unmount at once).
@@ -258,6 +266,51 @@ def busy_reason(*keys: Optional[str]) -> Optional[CardBusyError]:
                     watch_dev=key,
                 )
     return None
+
+
+#: host_mount's mount points (tempfile prefix): a partition labctl mounted.
+MOUNT_PREFIX = "labctl-sdwire-"
+MOUNTS_FILE = "/proc/self/mounts"
+
+
+def labctl_mounts_of(block_dev) -> list[str]:
+    """Mount points where labctl (any labctl process) still has a partition
+    of ``block_dev`` mounted, from /proc/self/mounts: an unmount that
+    didn't finish, here or in another process (#71)."""
+    if not isinstance(block_dev, str) or not block_dev.startswith("/dev/"):
+        return []
+    base = os.path.realpath(block_dev)
+    try:
+        with open(MOUNTS_FILE) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        source = fields[0]
+        point = fields[1].replace("\\040", " ")
+        if not os.path.basename(point).startswith(MOUNT_PREFIX):
+            continue
+        rest = source[len(base) :] if source.startswith(base) else None
+        if rest is not None and (rest == "" or rest.lstrip("p").isdigit()):
+            found.append(point)
+    return found
+
+
+def mounted_refusal(block_dev) -> Optional[CardBusyError]:
+    """CardBusyError while labctl still has a partition of the card
+    mounted: switching or overwriting it then would corrupt it."""
+    points = labctl_mounts_of(block_dev)
+    if not points:
+        return None
+    return CardBusyError(
+        f"a partition of {block_dev} is still mounted at {', '.join(points)} "
+        f"(an unmount that didn't finish): {BUSY_ADVICE}",
+        still_busy=lambda: bool(labctl_mounts_of(block_dev)),
+    )
 
 
 def dd_writers_on(block_dev: str) -> list[int]:
@@ -383,7 +436,13 @@ class _Writer:
         self.what = f"dd writing {block_dev}"
         self.exited = threading.Event()
         self.reaping = False
-        _reserve(keys, self.what, self.exited)
+        self.reserved = False
+
+    def reserve(self) -> None:
+        """Take the card (CardBusyError if another write holds it). Called
+        inside write_image's try, so an interrupt can't leave it marked."""
+        _reserve(self.keys, self.what, self.exited)
+        self.reserved = True
 
     def done(self) -> None:
         """Confirmed gone: the card is free."""
@@ -580,14 +639,15 @@ def write_image(
     could be confirmed). Any other exception, KeyboardInterrupt included,
     stops them the same way and is reported as ``interrupted``.
     """
-    w = _Writer(block_dev, (block_dev, *busy_keys))
     tool = os.path.basename(decompressor[0]) if decompressor else None
     fed = 0
     start = monotonic()
     deadline = start + timeout
     last_progress = start
     reason = None  # (kind, text) when we stop it
+    w = _Writer(block_dev, (block_dev, *busy_keys))
     try:
+        w.reserve()
         src = w.start_decompressor(decompressor, source_fd) if decompressor else None
         w.start_dd(block_size)
         dd_in = w.dd.stdin.fileno()
@@ -660,8 +720,15 @@ def write_image(
             elif w.decomp is not None and _decomp_failed(w):
                 reason = (FAILED, f"failed ({tool} couldn't decompress the image)")
     except Exception as exc:
+        if not w.reserved:
+            raise  # refused (CardBusyError): nothing was started
         raise _finish(w, (FAILED, _failed(exc)), fed) from exc
     except BaseException as exc:
+        if not w.reserved:
+            # Interrupted while taking the card: nothing was started; drop
+            # the mark if it was made just before the flag.
+            _clear_busy(w.keys, w.exited)
+            raise
         # KeyboardInterrupt, SystemExit: stop the writer, then let it go on
         # (callers record "interrupted"), carrying what became of the card.
         exc.card_write_error = _finish(w, (INTERRUPTED, _failed(exc)), fed)
@@ -759,22 +826,33 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
 
 
 def run_root_bounded(
-    argv: list[str], *, timeout: float, what: str, busy_keys: tuple = ()
+    argv: list[str],
+    *,
+    timeout: float,
+    what: str,
+    busy_keys: tuple = (),
+    text: bool = True,
+    env: Optional[dict] = None,
+    hold_while_running: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run ``argv`` (``["sudo", "-n", ...]``) for at most ``timeout`` seconds.
 
     On a timeout it is stopped as dd is (SIGTERM to sudo, relayed; never
     SIGKILL) and :class:`CardWriteError` is raised: ``timed_out`` if it
     exited within the grace period, else with ``writer_stopped`` False and
-    the card marked busy until it exits. Output is captured; the exit
-    status is the caller's to check.
+    the card marked busy until it exits. Output is captured (``text`` or
+    bytes); the exit status is the caller's to check.
+    ``hold_while_running`` False (a short read-only probe): the card is
+    marked busy only if the command can't be confirmed stopped, so a
+    probe doesn't make concurrent checks think a write is on the card.
     """
     if argv[:2] != ["sudo", "-n"]:
         raise ValueError("run_root_bounded runs `sudo -n ...`")
     # The card is busy (in this process) from the spawn until it has
     # exited: the /proc check sees only dd, not sync or umount.
     event = threading.Event()
-    _reserve(busy_keys, what, event, exclusive=False)
+    if hold_while_running:
+        _reserve(busy_keys, what, event, exclusive=False)
     try:
         proc = subprocess.Popen(
             argv,
@@ -782,7 +860,8 @@ def run_root_bounded(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             start_new_session=True,
-            text=True,
+            text=text,
+            env=env,
         )
     except BaseException:
         _clear_busy(busy_keys, event)
@@ -806,11 +885,13 @@ def run_root_bounded(
             stopped = proc.poll() is not None
         finally:
             if stopped:
-                text = f"{what} {_why(exc, timeout)}; it was stopped"
+                message = f"{what} {_why(exc, timeout)}; it was stopped"
                 _clear_busy(busy_keys, event)
                 event.set()
             else:
-                text = (
+                if not hold_while_running:
+                    _mark_busy(busy_keys, what, event)  # held until it exits
+                message = (
                     f"{what} {_why(exc, timeout)}, and could not be confirmed "
                     f"stopped {_secs(KILL_GRACE_SECONDS)} after it was told to "
                     f"stop: {BUSY_ADVICE}"
@@ -842,7 +923,7 @@ def run_root_bounded(
         else:
             kind = INTERRUPTED
         err = CardWriteError(
-            text,
+            message,
             kind=kind,
             writer_stopped=stopped,
             writer_exited=None if stopped else event,
