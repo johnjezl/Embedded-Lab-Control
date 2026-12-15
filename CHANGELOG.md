@@ -248,7 +248,9 @@ agents.
 - **MCP optional text arguments refuse `null`** (#114, D023): leave them
   out or send `""`. For `update_sbc`, `rename`, `ssh_user` and `status`
   given as `""` are now ignored; `project` and `description` given as `""`
-  are still cleared.
+  are still cleared. `release_sbc(functional="")` now releases with
+  `unknown` (it was refused). Confirmation plans list an argument left out
+  as `""`, not `null`.
 - The web UI pages are frozen (D021): they take fixes only, and new
   features ship on the CLI and MCP. The REST API stays open for automation
   and may gain endpoints. Nothing is removed.
@@ -315,10 +317,14 @@ agents.
   `add_serial_device`, `actuator_add`, `bind`, `bindings_list`,
   `run_health_check`, `power_samples`, `serial_capture`, `serial_send`,
   `boot_test`, and `confirm_token`.
+- MCP `update_sbc` with an unknown `status` names the valid ones instead
+  of failing with an internal error.
 - Claim text with no UTF-8 form (a lone surrogate) is refused with
   `invalid_claim_text`, naming the field, instead of an internal error or
-  a 500 (#115): `reason`, `agent_name` and `context` on claims, and the
-  reason of release requests and force releases, on MCP, CLI and REST.
+  a 500 (#115): `reason` and `agent_name` on claims, and the reason of
+  release requests and force releases, on MCP, CLI and REST.
+- `labctl custody --custody-id` with such text no longer ends in a
+  traceback.
 - A timed-out, stalled or failed `flash_image` / `labctl sdwire flash`
   now stops the card writer (#71, D022). Before, the root `dd` kept
   writing after labctl reported the failure: in #71 it ran until the card

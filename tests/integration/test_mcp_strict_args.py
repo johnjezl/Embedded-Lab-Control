@@ -31,7 +31,13 @@ pytest.importorskip("mcp")
 import anyio  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
 from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
-from pydantic import Field, Strict, StrictBool  # noqa: E402
+from pydantic import (  # noqa: E402
+    BeforeValidator,
+    Field,
+    Strict,
+    StrictBool,
+    StringConstraints,
+)
 
 from labctl import mcp_server  # noqa: E402
 
@@ -54,17 +60,16 @@ def _fields(server) -> dict:
     }
 
 
-def _is_strict(metadata) -> bool:
-    return any(isinstance(m, Strict) and m.strict for m in metadata)
-
-
 def _problem(annotation, metadata=()) -> Optional[str]:
     """Why an argument of this type breaks the rule, or None. Types are
-    allowed by name, so a new kind has to be considered here first."""
+    allowed by name, so a new kind has to be considered here first.
+    ``metadata`` (validators, constraints, a later strict=False) can change
+    or loosen a value, so only StrictBool's own is allowed."""
     if annotation is str:
-        return None
+        return "text takes no validators or constraints" if metadata else None
     if annotation is bool:
-        return None if _is_strict(metadata) else "a boolean must be StrictBool"
+        strict = [isinstance(m, Strict) and m.strict for m in metadata]
+        return None if strict and all(strict) else "a boolean must be StrictBool"
     if annotation in (int, float, dict) or annotation == list[str]:
         return None
     if get_origin(annotation) is Annotated:
@@ -80,10 +85,16 @@ def _problem(annotation, metadata=()) -> Optional[str]:
 
 
 def _violations(server) -> dict:
-    found = {
-        key: _problem(f.annotation, f.metadata) for key, f in _fields(server).items()
-    }
-    return {f"{tool}.{arg}": why for (tool, arg), why in found.items() if why}
+    found = {}
+    for tool in server._tool_manager.list_tools():
+        for arg, field in tool.fn_metadata.arg_model.model_fields.items():
+            why = _problem(field.annotation, field.metadata)
+            published = tool.parameters["properties"][arg]
+            if field.annotation is str and published.get("default", "") is None:
+                why = why or 'optional text defaults to "", not null'
+            if why:
+                found[f"{tool.name}.{arg}"] = why
+    return found
 
 
 def _is_bool(annotation) -> bool:
@@ -133,6 +144,12 @@ class TestTheRule:
             Union[StrictBool, str],
             Union[bool, int],
             list[bool],
+            Annotated[StrictBool, Field(strict=False)],
+            Annotated[bool, Strict(), Strict(False)],
+            Annotated[StrictBool, BeforeValidator(bool)],
+            Annotated[str, BeforeValidator(str)],
+            Annotated[str, StringConstraints(strip_whitespace=True)],
+            Annotated[str, Field(coerce_numbers_to_str=True)],
         ],
     )
     def test_a_tool_that_breaks_it_is_caught(self, annotation):
@@ -144,6 +161,17 @@ class TestTheRule:
         bad.__annotations__ = {"value": annotation, "return": str}
         server.tool()(bad)
         assert list(_violations(server)) == ["bad.value"]
+
+    def test_a_published_null_default_is_caught(self):
+        """``text: str = None`` invites a null that is then refused;
+        _TextOrOmittedArg hides it."""
+        server = MCPServer("bad")
+
+        @server.tool()
+        def bad(text: str = None, hidden: mcp_server._TextOrOmittedArg = None):
+            return "ok"
+
+        assert list(_violations(server)) == ["bad.text"]
 
     @pytest.mark.parametrize(
         "annotation",
@@ -373,6 +401,15 @@ class TestOtherTools:
         assert not sbc.project and not sbc.description
         assert (sbc.name, sbc.ssh_user, sbc.status.value) == ("a", "u", "online")
 
+    @pytest.mark.parametrize("status", ["null", "bogus"])
+    def test_update_sbc_unknown_status(self, env, status):
+        out = _sdk(env, "update_sbc", name="a", status=status, description="new")
+        assert out == (
+            "Error: status must be one of unknown, online, offline, booting, "
+            f"error; got {status!r}"
+        )
+        assert env[0].get_sbc_by_name("a").description == "d"
+
     def test_omitted_texts_are_stored_as_null(self, env):
         manager = env[0]
         _sdk(env, "add_sbc", name="b")
@@ -462,8 +499,6 @@ class TestClaimTextMcp:
         [
             ({"reason": BAD}, "reason"),
             ({"agent_name": BAD}, "agent_name"),
-            ({"context": {"k": BAD}}, "context"),
-            ({"context": {BAD: "v"}}, "context"),
         ],
     )
     def test_claim_refused(self, env, arguments, field):
@@ -476,6 +511,11 @@ class TestClaimTextMcp:
         assert r["_agent_name_after"] == "surfaces-agent"  # not remembered
         assert env[0].get_open_claim("a") is None
         assert _events(env[0]) == before
+
+    def test_context_is_stored_escaped_so_accepted(self, env):
+        r = _sdk(env, "claim_sbc", sbc_name="a", context={"k": BAD})
+        assert r["status"] == "claimed"
+        assert r["claim"]["context"] == {"k": BAD}
 
     def test_custody_id_refused(self, env):
         r = _sdk(env, "claim_sbc", sbc_name="a", custody_id=BAD)
@@ -534,11 +574,27 @@ class TestClaimTextCli:
         assert f"'{option}'" in res.output
         assert manager.get_open_claim("a") is None
 
+    def test_custody_answers_for_an_unprintable_id(self, env):
+        """As MCP and REST do: looked up, and shown, escaped."""
+        res = _run_cli(env[1], "custody", "a", "--custody-id", BAD)
+        assert res.exit_code == 0, res.output
+        assert "for x<U+D800>" in res.output
+
     def test_a_login_name_with_no_utf8_form(self, env, monkeypatch):
         manager, cfg = env
         monkeypatch.setattr("labctl.cli._default_agent_name", lambda: BAD)
         res = _run_cli(cfg, "claim", "a", "--reason", "r")
         assert res.exit_code == 2 and "agent_name is not valid text" in res.output
+
+    @pytest.mark.parametrize("args", [["request-release"], ["force-release", "--yes"]])
+    def test_a_bad_login_name_names_no_option(self, env, monkeypatch, args):
+        _, cfg = env
+        _run_cli(cfg, "claim", "a", "--reason", "r")
+        monkeypatch.setattr("labctl.cli._default_agent_name", lambda: BAD)
+        res = _run_cli(cfg, *args, "a", "--reason", "r")
+        assert res.exit_code == 1 and isinstance(res.exception, SystemExit)
+        assert "your login name can't be used" in res.output
+        assert "--name" not in res.output
 
     @pytest.mark.parametrize("args", [["request-release"], ["force-release", "--yes"]])
     def test_request_and_force_release(self, env, args):

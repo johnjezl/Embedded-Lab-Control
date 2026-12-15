@@ -6596,9 +6596,14 @@ def _default_agent_name() -> str:
 
 
 def _refuse_claim_text(exc, nothing_done: str) -> NoReturn:
-    """Exit for an InvalidClaimTextError, naming the option (#115)."""
-    option = {"agent_name": "--name"}.get(exc.field, f"--{exc.field}")
-    raise click.BadParameter(f"{exc}. {nothing_done}", param_hint=f"'{option}'")
+    """Exit for an InvalidClaimTextError, naming the option (#115), or the
+    login name where the command takes no --name."""
+    for param in click.get_current_context().command.params:
+        if param.name == exc.field:
+            raise click.BadParameter(
+                f"{exc}. {nothing_done}", param_hint=f"'{param.opts[0]}'"
+            )
+    raise click.ClickException(f"your login name can't be used: {exc}. {nothing_done}")
 
 
 def _parse_duration(raw: str) -> int:
@@ -7078,6 +7083,9 @@ def _print_custody(
     sbc_name: str, custody_id: str, since: str | None, block: dict
 ) -> None:
     """'labctl custody' as text: the full block."""
+    from labctl.core.models import normalize_custody_key
+
+    custody_id = normalize_custody_key(custody_id)  # as looked up: printable
     activity = "Activity" if block["activity_since_your_release"] else "No activity"
     click.echo(f"Custody of '{sbc_name}' for {custody_id}")
     click.echo(f"  {activity} recorded {_custody_since_text(block, since)}")
