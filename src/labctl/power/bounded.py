@@ -153,6 +153,10 @@ def run_bounded(
         raise AttemptTimeout(seconds, stuck=True)
     # (When only closing the loop is stuck, the outcome is known: use it.)
     result, error = outcome
+    if isinstance(error, asyncio.CancelledError):
+        # Not ours to pass on: in a caller's event loop it would look like
+        # the caller's own task being cancelled.
+        raise ConnectionError("the call was cancelled from inside") from error
     if error is not None:
         raise error
     return result

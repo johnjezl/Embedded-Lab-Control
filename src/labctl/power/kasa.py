@@ -40,7 +40,7 @@ import time
 import zoneinfo
 from contextlib import contextmanager
 from datetime import timezone
-from functools import lru_cache, wraps
+from functools import lru_cache, partial, wraps
 
 from labctl.core import timeutil
 from labctl.core.config import load_config
@@ -73,8 +73,10 @@ KASA_DISCONNECT_SECONDS = 1.0
 #: What a switch call keeps back to read the outlet if its command times out.
 _READ_BACK_SECONDS = KASA_RETRY_DELAY_SECONDS + KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS
 
-#: asyncio's is a class of its own on Python 3.10.
-_TIMEOUTS = (TimeoutError, asyncio.TimeoutError)
+#: How long a state read that timed out is remembered: longer than a call
+#: takes, so a page visiting the boards of two dead strips in turn asks
+#: each strip once.
+KASA_TIMEOUT_MEMORY_SECONDS = 30.0
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +93,9 @@ KASA_STATE_TTL_SECONDS = 5.0
 _kasa_state_cache: dict[str, tuple[float, dict[int, bool]]] = {}
 _kasa_host_locks: dict[str, threading.Lock] = {}
 _kasa_cache_meta_lock = threading.Lock()
-# host -> (when, message) of a state read that timed out. Remembered as long
-# as a state is, so a page or a health check asking for each outlet of a
-# strip that doesn't answer waits for it once, not once per outlet.
+# host -> (when, message) of a state read that timed out, so a page or a
+# health check asking for each outlet of a strip that doesn't answer waits
+# for it once, not once per outlet.
 _kasa_read_timeouts: dict[str, tuple[float, str]] = {}
 
 
@@ -132,7 +134,7 @@ def _raise_recent_timeout(host: str) -> None:
         if entry is None:
             return
         age = time.monotonic() - entry[0]
-        if age > KASA_STATE_TTL_SECONDS:
+        if age > KASA_TIMEOUT_MEMORY_SECONDS:
             del _kasa_read_timeouts[host]
             return
     raise RuntimeError(f"{entry[1]} ({age:.0f} s ago; not asked again yet)")
@@ -520,7 +522,7 @@ class KasaController(PowerController, PowerMeter):
         if not lock.acquire(timeout=max(0.0, deadline - started - need)):
             msg = (
                 f"Kasa {action} failed for {self.address} [{self.plug_index}]: "
-                "the device was busy with other labctl calls for "
+                "other labctl calls to the device had not finished after "
                 f"{time.monotonic() - started:.1f} s; gave up, nothing was sent"
             )
             logger.error(msg)
@@ -609,7 +611,7 @@ class KasaController(PowerController, PowerMeter):
                 if isinstance(e, RuntimeError) and not sent:
                     raise
                 last_error = e
-                timed_out = isinstance(e, _TIMEOUTS)
+                timed_out = _is_timeout(e)
                 stuck = isinstance(e, AttemptTimeout) and e.stuck
                 if timed_out:
                     took = (
@@ -743,6 +745,7 @@ class KasaController(PowerController, PowerMeter):
                     self.plug_index,
                 )
                 return True
+            _send_once(target)
             log.sending()
             await (target.turn_on() if on else target.turn_off())
             logger.debug("%s sent to %s[%d]", action, self.address, self.plug_index)
@@ -817,8 +820,9 @@ class KasaController(PowerController, PowerMeter):
         instead of one per outlet. This eliminates the parallel-handshake
         contention that the strip rate-limits as auth failures.
 
-        A read that timed out is remembered as long as a state is: asking
-        again within that time raises the same error at once.
+        A read that timed out is remembered for KASA_TIMEOUT_MEMORY_SECONDS:
+        asking again within that time raises the same error at once, unless
+        the device was switched meanwhile.
         """
         logger.debug("Kasa get_state: %s[%d]", self.address, self.plug_index)
 
@@ -839,7 +843,7 @@ class KasaController(PowerController, PowerMeter):
             try:
                 states = self._fetch_all_outlet_states(deadline)
             except _AttemptsFailed as e:
-                if isinstance(e.__cause__, _TIMEOUTS):
+                if _is_timeout(e.__cause__):
                     with _kasa_cache_meta_lock:
                         _kasa_read_timeouts[self.address] = (time.monotonic(), str(e))
                 raise
@@ -1073,6 +1077,26 @@ def _raise_if_refused(where: str, part: dict) -> None:
     if part.get("err_code", 0) != 0:
         reason = part.get("err_msg") or f"err_code {part.get('err_code')}"
         raise RuntimeError(f"{where} refused the meter read: {reason}")
+
+
+def _send_once(target) -> None:
+    """Keep python-kasa from repeating the next query on ``target`` itself:
+    by default its protocols send a request up to 4 times when the answer
+    times out or is lost, a switch command included."""
+    protocol = getattr(target, "protocol", None)
+    if protocol is not None:
+        protocol.query = partial(protocol.query, retry_count=0)
+
+
+def _is_timeout(error: BaseException | None) -> bool:
+    """Whether ``error`` is a timeout, or was caused by one: python-kasa
+    wraps those of an IOT device's queries in a plain KasaException."""
+    while error is not None:
+        # asyncio's is a class of its own on Python 3.10.
+        if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+            return True
+        error = error.__cause__
+    return False
 
 
 def _error_name(error: Exception) -> str:

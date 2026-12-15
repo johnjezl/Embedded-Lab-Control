@@ -231,7 +231,7 @@ class TestHostLock:
             for fn in (ctl.get_state, ctl.read_power, ctl.power_on):
                 error, took = timed(direct, fn)
                 assert took < 1.2
-                assert "busy with other labctl calls" in str(error)
+                assert "other labctl calls to the device had not finished" in str(error)
                 assert "nothing was sent" in str(error)
                 assert not isinstance(error, PowerOutcomeUnknownError)
         assert strip.discovered == 0
@@ -309,6 +309,63 @@ class TestSwitching:
             controller(strip).power_on()
 
 
+class _Transport:
+    """Under python-kasa's real IOT protocol and device classes: counts the
+    switch commands that go out, each ending in ``failure``."""
+
+    def __init__(self, fixture, failure):
+        from tests.unit.test_power import _FakeKasaIotProtocol
+
+        self.fake = _FakeKasaIotProtocol(fixture, HOST)
+        self.failure = failure
+        self.switches = 0
+        self._host, self._port, self._config = HOST, None, self.fake.config
+
+    async def send(self, request):
+        if "set_relay_state" in request:
+            self.switches += 1
+            raise self.failure
+        return await self.fake.query(request)
+
+    async def close(self):
+        pass
+
+    async def reset(self):
+        pass
+
+
+@pytest.mark.parametrize(
+    "failure, sent", [("TimeoutError", 1), ("_ConnectionError", 3)]
+)
+def test_python_kasa_does_not_repeat_the_switch(monkeypatch, failure, sent):
+    """Its protocol sends a lost request again up to 3 times by default,
+    without reading the outlet. A timeout, which an IOT device wraps in a
+    plain KasaException, ends the switching; after a lost connection each
+    of labctl's attempts reads the outlet and sends once."""
+    from kasa import exceptions
+    from kasa.iot import IotStrip
+
+    from tests.unit.test_power import TestKasaStripDiscoveredAsPlug
+
+    try:
+        from kasa.protocols import IotProtocol
+    except ImportError:  # python-kasa 0.7
+        from kasa.iotprotocol import IotProtocol
+
+    monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", 20.0)
+    transport = _Transport(
+        TestKasaStripDiscoveredAsPlug._fixture(), getattr(exceptions, failure)("lost")
+    )
+
+    async def discover(self):
+        return IotStrip(HOST, protocol=IotProtocol(transport=transport))
+
+    with patch.object(KasaController, "_discover", discover):
+        with pytest.raises(PowerOutcomeUnknownError, match="now reads off"):
+            KasaController(HOST, plug_index=1, timeout=3).power_on()
+    assert transport.switches == sent
+
+
 class TestCycle:
     def test_off_unknown_stops_the_cycle(self, controller):
         strip = Strip(on=True, switches=[20])
@@ -381,6 +438,14 @@ class TestRunBounded:
         assert call(lambda: run_bounded(ok, 1, key="k")) == 5
         with pytest.raises(ValueError):
             call(lambda: run_bounded(bad, 1, key="k"))
+
+    @both_paths
+    def test_a_cancellation_from_inside_is_an_ordinary_error(self, call):
+        async def cancelled():
+            raise asyncio.CancelledError
+
+        with pytest.raises(ConnectionError, match="cancelled from inside"):
+            call(lambda: run_bounded(cancelled, 1, key="k"))
 
     def test_the_devices_own_timeout_is_kept(self):
         async def own():

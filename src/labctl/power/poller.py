@@ -73,8 +73,9 @@ RECHECK_SECONDS = 600.0
 #: long before it is read again.
 OUTLET_BACKOFF_SECONDS = 30.0
 #: An outlet whose reads lose the session this many times in a row (a query
-#: that times out, say) waits that long too, so it can't keep the device's
-#: other outlets from being read (#104).
+#: that times out, say) waits that long too, and twice as long each further
+#: time (up to RECHECK_SECONDS), so it can't keep the device's other outlets
+#: from being read (#104).
 OUTLET_STRIKES = 2
 #: A session that gave readings for this long resets the reopening backoff.
 GOOD_SESSION_SECONDS = 10.0
@@ -311,13 +312,26 @@ class DeviceWorker:
 
     def _strike(self, index: int, started: float, error: Exception) -> None:
         """A read of ``index`` lost the session. The other outlets go before
-        it next time; after OUTLET_STRIKES in a row it waits, if there are
-        others to read."""
+        it next time; after OUTLET_STRIKES in a row it waits, longer each
+        time. When every outlet has struck out the device is at fault, not
+        they: none waits, and the reopening backoff paces the retries."""
         self.scheduler.done(index, started)
         self.strikes[index] = self.strikes.get(index, 0) + 1
-        if self.strikes[index] >= OUTLET_STRIKES and len(self.device.outlets) > 1:
-            self.outlet_state[index] = ("error", f"{type(error).__name__}: {error}")
-            self.scheduler.pause(index, time.monotonic() + OUTLET_BACKOFF_SECONDS)
+        over = self.strikes[index] - OUTLET_STRIKES
+        if over < 0:
+            return
+        self.outlet_state[index] = ("error", f"{type(error).__name__}: {error}")
+        wait = min(OUTLET_BACKOFF_SECONDS * 2 ** min(over, 10), RECHECK_SECONDS)
+        self.scheduler.pause(index, time.monotonic() + wait)
+        if all(
+            self.strikes.get(i, 0) >= OUTLET_STRIKES
+            or self.outlet_state.get(i, ("",))[0] == "not_metering"
+            for i in self.device.outlets
+        ):
+            for i in self.strikes:
+                self.scheduler.paused_until.pop(i, None)
+                self.outlet_state.pop(i, None)
+            self.strikes.clear()
 
     async def _session(self) -> None:
         try:
