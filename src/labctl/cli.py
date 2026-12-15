@@ -2085,13 +2085,16 @@ def sdwire_flash_cmd(
 
         # Post-flash copies
         if post_pairs:
-            import subprocess
-
             click.echo("Re-reading partition table...")
-            subprocess.run(
-                ["sudo", "partprobe", block_dev],
-                capture_output=True,
-                timeout=10,
+            # Bounded without SIGKILL to sudo (#71); its exit status is
+            # not checked (a failed re-read shows up in the copies).
+            from labctl.sdwire import writer as card_writer
+
+            card_writer.run_root_bounded(
+                ["sudo", "-n", "partprobe", block_dev],
+                timeout=30,
+                what=f"partprobe of {block_dev}",
+                busy_keys=(block_dev,),
             )
             time.sleep(2)
 
@@ -2245,9 +2248,15 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str, wrote: bool = True) -> 
             signal.SIGHUP, lambda signum, frame: _detach_output()
         )
     try:
+        where = (
+            "Another write is still on the SD card; this command didn't "
+            "switch or write it."
+            if refused
+            else "The SD card stays on the host."
+        )
         click.echo(
-            f"The SD card stays on the host. Waiting for the write to end "
-            f"({claim}; Ctrl-C stops waiting)...",
+            f"{where} Waiting for the write to end ({claim}; Ctrl-C stops "
+            "waiting)...",
             err=True,
         )
         while not err.wait_for_writer(timeout=60):

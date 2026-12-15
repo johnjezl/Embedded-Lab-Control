@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from labctl.sdwire.controller import SDWireController
+from labctl.sdwire.writer import TIMED_OUT, CardWriteError
 
 # Every test here runs against the sys.modules stub (tests/conftest.py), so the
 # suite passes without the optional sdwire package (which needs Python >= 3.12).
@@ -616,10 +617,12 @@ class TestCardOnHost:
 
     def _check(self, *, node="/dev/sdx", run=None, size_has_media=False):
         ctrl = SDWireController("s")
+        # The probe runs through run_root_bounded (#71: no SIGKILL to sudo).
+        target = "labctl.sdwire.writer.run_root_bounded"
         run_patch = (
-            patch("subprocess.run", side_effect=run)
+            patch(target, side_effect=run)
             if isinstance(run, BaseException)
-            else patch("subprocess.run", return_value=run)
+            else patch(target, return_value=run)
         )
         with (
             patch.object(ctrl, "_block_node", return_value=node),
@@ -672,7 +675,10 @@ class TestCardOnHost:
 
     @pytest.mark.parametrize(
         "exc",
-        [FileNotFoundError("sudo"), subprocess.TimeoutExpired("dd", 10)],
+        [
+            FileNotFoundError("sudo"),
+            CardWriteError("media probe didn't finish in 10s", kind=TIMED_OUT),
+        ],
     )
     def test_probe_unavailable_falls_back_to_size(self, exc):
         on_host, _ = self._check(run=exc, size_has_media=True)
@@ -730,6 +736,19 @@ class TestReadOnlyMountNeverReplaysJournal:
         return run
 
     @staticmethod
+    def _patched(run):
+        """The stand-in for subprocess.run and for run_root_bounded (the
+        signature read goes through it, #71)."""
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        stack.enter_context(patch("subprocess.run", side_effect=run))
+        stack.enter_context(
+            patch("labctl.sdwire.writer.run_root_bounded", side_effect=run)
+        )
+        return stack
+
+    @staticmethod
     def _image(fstype):
         """A fake partition head carrying `fstype`'s signature."""
         from labctl.sdwire.controller import _FS_PROBE_BYTES, _REPLAYING_FS_MAGIC
@@ -753,7 +772,7 @@ class TestReadOnlyMountNeverReplaysJournal:
     def test_options_by_lsblk_fstype(self, fstype, expected):
         from labctl.sdwire.controller import _ro_no_replay
 
-        with patch("subprocess.run", side_effect=self._fake_run(lsblk=fstype)):
+        with self._patched(self._fake_run(lsblk=fstype)):
             assert _ro_no_replay("/dev/sdx2") == expected
 
     @pytest.mark.parametrize(
@@ -770,7 +789,7 @@ class TestReadOnlyMountNeverReplaysJournal:
         from labctl.sdwire.controller import _ro_no_replay
 
         run = self._fake_run(lsblk="", head=self._image(magic_fs))
-        with patch("subprocess.run", side_effect=run):
+        with self._patched(run):
             assert _ro_no_replay("/dev/sdx2") == expected
 
     def test_no_signature_means_plain_ro_is_safe(self):
@@ -778,7 +797,7 @@ class TestReadOnlyMountNeverReplaysJournal:
         from labctl.sdwire.controller import _FS_PROBE_BYTES, _ro_no_replay
 
         run = self._fake_run(lsblk="", head=bytes(_FS_PROBE_BYTES))
-        with patch("subprocess.run", side_effect=run):
+        with self._patched(run):
             assert _ro_no_replay("/dev/sdx1") == [[]]
 
     @pytest.mark.parametrize(
@@ -786,7 +805,7 @@ class TestReadOnlyMountNeverReplaysJournal:
         [
             {"head": b"", "head_rc": 1},  # dd failed
             {"head": FileNotFoundError("sudo")},  # no sudo
-            {"head": subprocess.TimeoutExpired("dd", 10)},
+            {"head": CardWriteError("probe didn't finish in 10s", kind=TIMED_OUT)},
         ],
     )
     def test_type_undeterminable_never_plain_ro(self, kwargs):
@@ -794,7 +813,7 @@ class TestReadOnlyMountNeverReplaysJournal:
         from labctl.sdwire.controller import _ro_no_replay
 
         run = self._fake_run(lsblk=FileNotFoundError("lsblk"), **kwargs)
-        with patch("subprocess.run", side_effect=run):
+        with self._patched(run):
             assert _ro_no_replay("/dev/sdx2") == [["noload"]]
 
     def test_signature_offsets(self):
@@ -1992,3 +2011,54 @@ class TestHostMountUmountOutcome:
             with self._ctrl().host_mount(1, mode="rw") as mount:
                 mount.copied_bytes = 2000 * 1024 * 1024
         assert run.call_args.kwargs["timeout"] == writer.SYNC_TIMEOUT_SECONDS + 2000
+
+
+class TestLeftoverReviewFixes:
+    """The rest of the last /code-review of #71."""
+
+    def test_failed_umount_keeps_the_card_on_the_host(self):
+        """A umount that exits non-zero (EBUSY) leaves the partition
+        mounted: a CardWriteError, so callers don't switch the card."""
+        from labctl.sdwire.writer import FAILED
+
+        stack, _ = TestHostMountUmountOutcome()._patches(
+            [subprocess.CompletedProcess([], 32, "", "umount: target is busy.")]
+        )
+        with stack, pytest.raises(CardWriteError) as info:
+            with TestHostMountUmountOutcome()._ctrl().host_mount(1):
+                pass
+        assert info.value.kind == FAILED and info.value.writer_stopped
+        assert "umount of /dev/sdz1 failed: umount: target is busy." in str(info.value)
+        assert "still mounted" in str(info.value)
+
+    def test_switch_to_dut_refused_while_a_partition_is_mounted(
+        self, tmp_path, monkeypatch
+    ):
+        """Another labctl process's unmount didn't finish: don't hand the
+        card to the board under a mounted filesystem."""
+        from labctl.sdwire import writer
+
+        mounts = tmp_path / "mounts"
+        mounts.write_text("/dev/sdz1 /tmp/labctl-sdwire-q vfat rw 0 0\n")
+        monkeypatch.setattr(writer, "MOUNTS_FILE", str(mounts))
+        device = MagicMock(block_dev="/dev/sdz")
+        ctrl = SDWireController("sdw-m")
+        with patch.object(ctrl, "_get_device", return_value=device):
+            with pytest.raises(writer.CardBusyError, match="still mounted at"):
+                ctrl.switch_to_dut()
+            device.switch_dut.assert_not_called()
+            mounts.write_text("")
+            ctrl.switch_to_dut()
+        device.switch_dut.assert_called_once()
+
+    def test_partprobe_is_bounded_and_non_interactive(self, root_bounded):
+        """The post-flash partprobe goes through run_root_bounded (no
+        SIGKILL to sudo on a timeout), as `sudo -n`."""
+        import inspect
+
+        from labctl import cli, mcp_server
+
+        for module in (cli, mcp_server):
+            src = inspect.getsource(module)
+            assert '["sudo", "-n", "partprobe", block_dev]' in src
+            assert '["sudo", "partprobe"' not in src

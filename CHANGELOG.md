@@ -337,8 +337,9 @@ agents.
   - Raw images are now read by labctl, not by root `dd` (dd gets no
     `if=`), with `iflag=fullblock`, so piped images are written in full
     4 MiB blocks instead of a pipe's worth at a time. **Behaviour
-    change**: `dd`, `sync`, `mount` and `umount` run as `sudo -n` (no
-    password prompt; dd, sync and umount also without a terminal), so
+    change**: `dd`, `sync`, `mount`, `umount` and the post-flash
+    `partprobe` run as `sudo -n` (no password prompt; all but `mount`
+    also without a terminal), so
     a CLI user who typed a sudo password during `sdwire flash` or
     `sdwire update` now needs the documented NOPASSWD rule (already
     required for MCP and the services); without it the error says
@@ -349,6 +350,11 @@ agents.
     switching it back (MCP reads: error `card_left_on_host`). `boot-test`
     reports what became of the writer on Ctrl-C, SIGTERM or SIGHUP during
     its deploy. An image labctl can't open is an error, not a traceback.
+    The media and filesystem probes (`sudo -n dd if=`) and `partprobe`
+    are bounded the same way (no SIGKILL to sudo on a timeout). A failed
+    `umount` (e.g. target busy) is reported and keeps the card on the
+    host. Switching a card to the board, or flashing it, is refused while
+    labctl (any process) still has one of its partitions mounted.
     `bytes_written` after a `.xz`/`.gz` flash is what dd wrote (the
     expanded image), no longer the compressed file's size. The image
     must be a regular file the labctl user can read (an image readable

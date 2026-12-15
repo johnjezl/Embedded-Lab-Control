@@ -778,3 +778,84 @@ def test_flush_timeout_grows_with_the_bytes_copied():
     assert (
         writer.flush_timeout(1500 * 1024 * 1024) == writer.SYNC_TIMEOUT_SECONDS + 1500
     )
+
+
+# -- leftovers of the last /code-review -------------------------------------
+
+
+@pytest.mark.parametrize("flag_set", [False, True])
+def test_interrupt_while_taking_the_card_leaves_it_free(fakes, monkeypatch, flag_set):
+    """A signal right after the card is reserved (before or after the
+    flag): nothing was started, and the card isn't left marked busy."""
+    real = writer._Writer.reserve
+
+    def reserve(self):
+        if flag_set:
+            real(self)
+        else:
+            writer._reserve(self.keys, self.what, self.exited)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(writer._Writer, "reserve", reserve)
+    with pytest.raises(KeyboardInterrupt):
+        _write(fakes, "img")
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+    assert not fakes.started("sudo")
+
+
+def test_labctl_mounts_of(tmp_path, monkeypatch):
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        "/dev/sdz1 /tmp/labctl-sdwire-abc vfat rw 0 0\n"
+        "/dev/sdz2 /media/user/rootfs ext4 rw 0 0\n"
+        "/dev/sdz12 /tmp/labctl-sdwire-x\\040y ext4 ro 0 0\n"
+        "/dev/sdy1 /tmp/labctl-sdwire-other vfat rw 0 0\n"
+        "/dev/mmcblk0p1 /tmp/labctl-sdwire-m vfat rw 0 0\n"
+    )
+    monkeypatch.setattr(writer, "MOUNTS_FILE", str(mounts))
+    # only labctl's own mounts, of this card's partitions
+    assert writer.labctl_mounts_of("/dev/sdz") == [
+        "/tmp/labctl-sdwire-abc",
+        "/tmp/labctl-sdwire-x y",
+    ]
+    assert writer.labctl_mounts_of("/dev/mmcblk0") == ["/tmp/labctl-sdwire-m"]
+    assert writer.labctl_mounts_of("/dev/sdx") == []
+    assert writer.labctl_mounts_of(None) == []
+    refusal = writer.mounted_refusal("/dev/sdy")
+    assert "still mounted at /tmp/labctl-sdwire-other" in str(refusal)
+    assert refusal.kind == writer.BUSY
+    assert not refusal.wait_for_writer(timeout=0.01)  # still mounted
+    mounts.write_text("")
+    assert refusal.wait_for_writer(timeout=1)
+
+
+def test_probe_marks_the_card_only_if_it_cant_be_stopped(fakes):
+    """A short read-only probe (hold_while_running=False) doesn't mark the
+    card busy while it runs; one that can't be confirmed stopped does."""
+    fakes.configure(sync={"hang": True, "ignore_term": "forever"})
+    seen = {}
+
+    def probe():
+        try:
+            writer.run_root_bounded(
+                ["sudo", "-n", "sync"],
+                timeout=0.5,
+                what="probe",
+                busy_keys=("/dev/sdp",),
+                hold_while_running=False,
+            )
+        except writer.CardWriteError as e:
+            seen["err"] = e
+
+    t = threading.Thread(target=probe)
+    t.start()
+    end = time.monotonic() + 5
+    while not fakes.started("sync") and time.monotonic() < end:
+        time.sleep(0.02)
+    assert writer.busy_reason("/dev/sdp") is None  # running: not marked
+    t.join(30)
+    assert not seen["err"].writer_stopped
+    assert writer.busy_reason("/dev/sdp") is not None  # unconfirmed: marked
+    fakes.kill_all()
+    assert seen["err"].wait_for_writer(timeout=10)
+    assert writer.busy_reason("/dev/sdp") is None

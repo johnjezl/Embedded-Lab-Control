@@ -936,8 +936,12 @@ def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     from labctl.sdwire.writer import BUSY
 
     if getattr(err, "kind", None) == BUSY:
-        # Refused: another write is running; nothing of this call started.
-        lead = "Nothing was written by this call; the SD card stays on the host"
+        # Refused: another write is running; nothing of this call started,
+        # and the card wasn't switched by it.
+        lead = (
+            "Nothing was written or switched by this call; another write is "
+            "still on the SD card"
+        )
     else:
         lead = "The SD card stays on the host"
     if keepalive is not None and keepalive.held:
@@ -3209,6 +3213,14 @@ def sdwire_update(
             if handed_over:
                 keepalive = None
             return f"Error: {e}. {note}."
+        from labctl.sdwire.writer import CardWriteError
+
+        if isinstance(e, CardWriteError):
+            # umount/sync stopped: the partition may still be mounted.
+            return (
+                f"Error: {e}. The SD card stays on the host (its partition may "
+                "still be mounted there); check it, then sdwire_to_dut."
+            )
         return f"Error: {e}"
     finally:
         if keepalive is not None:
@@ -3901,12 +3913,15 @@ def flash_image(
         # Post-flash partition copies
         if post_flash_copies:
             try:
-                import subprocess
+                # Bounded without SIGKILL to sudo (#71); its exit status is
+                # not checked (a failed re-read shows up in the copies).
+                from labctl.sdwire import writer as card_writer
 
-                subprocess.run(
-                    ["sudo", "partprobe", block_dev],
-                    capture_output=True,
-                    timeout=10,
+                card_writer.run_root_bounded(
+                    ["sudo", "-n", "partprobe", block_dev],
+                    timeout=30,
+                    what=f"partprobe of {block_dev}",
+                    busy_keys=(block_dev,),
                 )
                 time_mod.sleep(2)
 

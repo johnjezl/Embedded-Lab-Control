@@ -172,9 +172,13 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
         time.sleep(2)
         write()
     except Exception as e:
-        from labctl.sdwire.writer import CardWriteError
+        from labctl.sdwire.writer import BUSY, CardWriteError
 
-        if isinstance(e, CardWriteError):
+        if isinstance(e, CardWriteError) and e.kind == BUSY:
+            # Refused: another write holds the card; this deploy didn't
+            # switch it (#71).
+            card = " (its SD card wasn't switched: another write is still on it)"
+        elif isinstance(e, CardWriteError):
             # Never switch a card that may still be written, or still be
             # mounted after a stopped umount (#71).
             card = " (its SD card stays on the host)"
