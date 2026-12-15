@@ -357,7 +357,10 @@ nothing is checked or logged as an override). Claiming over REST (`POST
 /api/claims/<name>`) records the user as the claim's owner and refuses a
 board whose shared hardware someone else holds, or one the caller already
 holds (`409 "already_claimed"`: renew it instead). Durations (claim and
-renew) must be whole minutes within the configured bounds.
+renew) must be whole minutes within the configured bounds. A `reason` or
+`agent_name` with no UTF-8 form (a lone surrogate) is `400
+"invalid_claim_text"` with `field`, as is the `reason` of a release
+request or force release; nothing is changed.
 
 **Custody (#84):** `POST /api/claims/<name>` takes an optional
 `custody_id` (default the caller's activity actor, `api:<user>`; a bad

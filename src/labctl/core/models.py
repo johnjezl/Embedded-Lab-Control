@@ -538,6 +538,37 @@ def _checked_text(
     return text
 
 
+class InvalidClaimTextError(ValueError):
+    """A claim's free text (reason, agent name, context) that has no UTF-8
+    form, so it can't be stored (#115). ``field`` names the offending
+    field and ``code`` is the error code the surfaces return. Nothing is
+    claimed, requested or released."""
+
+    code = "invalid_claim_text"
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+def check_claim_text(**fields: Any) -> None:
+    """Refuse claim text with a lone surrogate, as release statements and
+    declared changes do (:func:`_utf8_len`). Each keyword is a field and
+    its value: text, or a JSON object (a claim's ``context``). None is
+    skipped. ``custody_id`` has its own, stricter check
+    (:func:`validate_custody_id`).
+
+    Raises:
+        InvalidClaimTextError: naming the first such field.
+    """
+    for name, value in fields.items():
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        _utf8_len(value, name, InvalidClaimTextError)
+
+
 def _statement_text(name: str, value: Any, limit: int) -> Optional[str]:
     return _checked_text(name, value, limit, InvalidReleaseStatementError)
 

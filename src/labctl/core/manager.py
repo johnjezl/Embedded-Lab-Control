@@ -74,6 +74,7 @@ from labctl.core.models import (
     Status,
     TooManyChangesError,
     UnknownSBCError,
+    check_claim_text,
     custody_key,
     derived_custody_id,
     fingerprint_json,
@@ -2228,6 +2229,8 @@ class ResourceManager:
             TypeError: ``acknowledge_nonfunctional`` is not a bool
                 (checked first; nothing is claimed).
             InvalidCustodyIdError: ``custody_id`` is refused (see above).
+            InvalidClaimTextError: ``reason``, ``agent_name`` or
+                ``context`` has text with no UTF-8 form.
             UnknownSBCError: No such board.
             ClaimConflict: The board is claimed (the caller's own claim
                 included); checked before the acknowledgement.
@@ -2240,6 +2243,7 @@ class ResourceManager:
                 f"{type(acknowledge_nonfunctional).__name__}"
             )
         custody_id = validate_custody_id(custody_id)
+        check_claim_text(reason=reason, agent_name=agent_name, context=context)
         if custody_id is None and default_custody_id is not None:
             custody_id = normalize_custody_key(default_custody_id) or None
         if custody_id is None:
@@ -2851,7 +2855,9 @@ class ResourceManager:
 
         Differs from :meth:`release_claim` in that no session-match check
         applies. The reason is appended to the audit log prominently.
+        Raises InvalidClaimTextError for text with no UTF-8 form.
         """
+        check_claim_text(reason=reason, agent_name=released_by)
         claim = self.get_active_claim(sbc_name)
         if claim is None:
             raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")
@@ -3343,7 +3349,9 @@ class ResourceManager:
     def record_release_request(
         self, sbc_name: str, requested_by: str, reason: str
     ) -> ClaimRequest:
-        """Record a polite release request against the active claim."""
+        """Record a polite release request against the active claim.
+        Raises InvalidClaimTextError for text with no UTF-8 form."""
+        check_claim_text(reason=reason, agent_name=requested_by)
         claim = self.get_active_claim(sbc_name)
         if claim is None:
             raise ClaimNotFoundError(f"No active claim on SBC '{sbc_name}'")

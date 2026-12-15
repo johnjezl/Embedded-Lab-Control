@@ -6595,6 +6595,12 @@ def _default_agent_name() -> str:
     return _cli_user()
 
 
+def _refuse_claim_text(exc, nothing_done: str) -> NoReturn:
+    """Exit for an InvalidClaimTextError, naming the option (#115)."""
+    option = {"agent_name": "--name"}.get(exc.field, f"--{exc.field}")
+    raise click.BadParameter(f"{exc}. {nothing_done}", param_hint=f"'{option}'")
+
+
 def _parse_duration(raw: str) -> int:
     """Parse a duration string like '30m', '2h', or bare minutes into seconds."""
     s = raw.strip().lower()
@@ -6761,9 +6767,11 @@ def claim_cmd(
     """
     from labctl.core.models import (
         ClaimConflict,
+        InvalidClaimTextError,
         InvalidCustodyIdError,
         NonfunctionalUnacknowledgedError,
         UnknownSBCError,
+        check_claim_text,
         validate_custody_id,
     )
 
@@ -6772,6 +6780,11 @@ def claim_cmd(
         custody_id = validate_custody_id(custody_id)
     except InvalidCustodyIdError as exc:
         raise click.BadParameter(str(exc), param_hint="'--custody-id'")
+    agent_name = agent_name or _default_agent_name()
+    try:
+        check_claim_text(reason=reason, agent_name=agent_name)
+    except InvalidClaimTextError as exc:
+        _refuse_claim_text(exc, "Nothing was claimed.")
 
     config: Config = ctx.obj["config"]
     manager = _get_manager(ctx)
@@ -6810,7 +6823,7 @@ def claim_cmd(
     try:
         claim = manager.claim_sbc(
             sbc_name=sbc_name,
-            agent_name=agent_name or _default_agent_name(),
+            agent_name=agent_name,
             session_id=_cli_session_id(),
             session_kind="cli",
             duration_seconds=duration_seconds,
@@ -7442,13 +7455,19 @@ def force_release_cmd(ctx: click.Context, sbc_name: str, reason: str) -> None:
 
     Recorded in the activity log with the reason.
     """
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     manager = _get_manager(ctx)
     try:
         released = manager.force_release_claim(
             sbc_name, reason, released_by=_default_agent_name()
         )
+    except InvalidClaimTextError as exc:
+        _refuse_claim_text(exc, "Nothing was released.")
     except (ClaimNotFoundError, UnknownSBCError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)
@@ -7464,13 +7483,19 @@ def force_release_cmd(ctx: click.Context, sbc_name: str, reason: str) -> None:
 @click.pass_context
 def request_release_cmd(ctx: click.Context, sbc_name: str, reason: str) -> None:
     """Politely ask the current claimant to release an SBC."""
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     manager = _get_manager(ctx)
     try:
         manager.record_release_request(
             sbc_name, requested_by=_default_agent_name(), reason=reason
         )
+    except InvalidClaimTextError as exc:
+        _refuse_claim_text(exc, "Nothing was recorded.")
     except (ClaimNotFoundError, UnknownSBCError) as exc:
         click.echo(f"Error: {exc}", err=True)
         sys.exit(1)

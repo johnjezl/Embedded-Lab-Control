@@ -235,6 +235,20 @@ agents.
 
 ### Changed
 
+- **MCP booleans are strict (#116, D023): clients that send strings or
+  numbers for them are now refused.** Only JSON `true`/`false` are
+  accepted; `"true"`, `"yes"`, `"on"`, `"1"` and `1` get a validation error
+  naming the argument, and the tool doesn't run. Before, they were read as
+  true, also where they guard a destructive action. Changed:
+  `sdwire_to_host` `force`; `sdwire_update` and `flash_image` `reboot` and
+  `no_plug_ok`; `sdwire_ls` `recursive`; `power_samples`
+  `include_samples`; `serial_send` `newline` (there `null` still means "not
+  given"). `claim_sbc` `acknowledge_nonfunctional` and `update_sbc`
+  `custody_ack_required` already were.
+- **MCP optional text arguments refuse `null`** (#114, D023): leave them
+  out or send `""`. For `update_sbc`, `rename`, `ssh_user` and `status`
+  given as `""` are now ignored; `project` and `description` given as `""`
+  are still cleared.
 - The web UI pages are frozen (D021): they take fixes only, and new
   features ship on the CLI and MCP. The REST API stays open for automation
   and may gain endpoints. Nothing is removed.
@@ -292,6 +306,19 @@ agents.
 
 ### Fixed
 
+- MCP text arguments arrive exactly as sent (#114, D023). The MCP SDK
+  parsed text that looked like JSON, so `release_sbc(summary="null")` lost
+  the summary and `'{"BootOrder": "0001"}'` was refused. Fixed for
+  `release_sbc` (`summary`, `functional_state`, `functional`) and every
+  other optional text argument: `claim_sbc`, `get_custody`, `add_sbc`,
+  `update_sbc`, `assign_serial_port`, `set_network_address`,
+  `add_serial_device`, `actuator_add`, `bind`, `bindings_list`,
+  `run_health_check`, `power_samples`, `serial_capture`, `serial_send`,
+  `boot_test`, and `confirm_token`.
+- Claim text with no UTF-8 form (a lone surrogate) is refused with
+  `invalid_claim_text`, naming the field, instead of an internal error or
+  a 500 (#115): `reason`, `agent_name` and `context` on claims, and the
+  reason of release requests and force releases, on MCP, CLI and REST.
 - A timed-out, stalled or failed `flash_image` / `labctl sdwire flash`
   now stops the card writer (#71, D022). Before, the root `dd` kept
   writing after labctl reported the failure: in #71 it ran until the card

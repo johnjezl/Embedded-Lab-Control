@@ -1051,6 +1051,20 @@ def _refused_body(
     )
 
 
+def _invalid_claim_text(exc, nothing_done: str) -> tuple[Response, int]:
+    """The 400 for an InvalidClaimTextError (#115)."""
+    return (
+        jsonify(
+            {
+                "error": exc.code,
+                "field": exc.field,
+                "message": f"{exc}. {nothing_done}",
+            }
+        ),
+        400,
+    )
+
+
 @api_bp.route("/claims/<sbc_name>", methods=["POST"])
 def create_claim(sbc_name: str):
     """Claim exclusive access to an SBC.
@@ -1077,14 +1091,18 @@ def create_claim(sbc_name: str):
     #85: the defaults), but one carrying ``custody_id`` or
     ``acknowledge_nonfunctional`` is refused. Those and any other body
     that isn't a JSON object are ``400 invalid_request`` (``field``
-    ``body``), and nothing is claimed.
+    ``body``), and nothing is claimed. A ``reason`` or ``agent_name`` with
+    no UTF-8 form (a lone surrogate) is ``400 invalid_claim_text`` with
+    ``field``.
     """
     from labctl.actuators.runtime import ChannelBusyError
     from labctl.core.models import (
         ClaimConflict,
+        InvalidClaimTextError,
         InvalidCustodyIdError,
         NonfunctionalUnacknowledgedError,
         UnknownSBCError,
+        check_claim_text,
         validate_custody_id,
     )
 
@@ -1137,6 +1155,10 @@ def create_claim(sbc_name: str):
         agent_name = ""
     if not isinstance(reason, str) or not isinstance(agent_name, str):
         return jsonify({"error": "reason and agent_name must be strings"}), 400
+    try:
+        check_claim_text(reason=reason, agent_name=agent_name)
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was claimed.")
     agent_name = agent_name.strip()
     if not agent_name:
         # Without auth there is no user to name the claim after.
@@ -1464,7 +1486,11 @@ def renew_claim(sbc_name: str):
 @api_bp.route("/claims/<sbc_name>/force-release", methods=["POST"])
 def force_release_claim(sbc_name: str):
     """Operator override — forcibly release a claim (operators only)."""
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     if not claims.web_actor().operator:
         g.manager.record_override_refusal(sbc_name, f"{request.method} {request.path}")
@@ -1490,6 +1516,8 @@ def force_release_claim(sbc_name: str):
         released = g.manager.force_release_claim(
             sbc_name, str(reason), released_by=claims.web_user_name()
         )
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was released.")
     except UnknownSBCError:
         return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
     except ClaimNotFoundError:
@@ -1500,7 +1528,11 @@ def force_release_claim(sbc_name: str):
 @api_bp.route("/claims/<sbc_name>/request-release", methods=["POST"])
 def request_release(sbc_name: str):
     """Politely ask the claimant to release."""
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     data = _json_body()
     reason = data.get("reason") or "web request"
@@ -1508,6 +1540,8 @@ def request_release(sbc_name: str):
         g.manager.record_release_request(
             sbc_name, requested_by=claims.web_user_name(), reason=str(reason)
         )
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was recorded.")
     except UnknownSBCError:
         return jsonify({"error": f"SBC '{sbc_name}' not found"}), 404
     except ClaimNotFoundError:
