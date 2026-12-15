@@ -294,30 +294,61 @@ MOUNT_PREFIX = "labctl-sdwire-"
 MOUNTS_FILE = "/proc/self/mounts"
 
 
-def labctl_mounts_of(block_dev) -> list[str]:
-    """Mount points where labctl (any labctl process) still has a partition
-    of ``block_dev`` mounted, from /proc/self/mounts: an unmount that
-    didn't finish, here or in another process (#71)."""
+PROC_DIR = "/proc"
+
+
+def _mount_tables():
+    """(pid, mounts file) for this process (pid None) and every other
+    labctl process. Services run with PrivateTmp (their own mount
+    namespace), so a mount the MCP service left is in its table only;
+    any user may read a process's cmdline and mounts."""
+    yield None, MOUNTS_FILE
+    try:
+        names = os.listdir(PROC_DIR)
+    except OSError:
+        return
+    me = os.getpid()
+    for name in names:
+        if not name.isdigit() or int(name) == me:
+            continue
+        try:
+            with open(os.path.join(PROC_DIR, name, "cmdline"), "rb") as f:
+                if b"labctl" not in f.read():
+                    continue
+        except OSError:
+            continue
+        yield int(name), os.path.join(PROC_DIR, name, "mounts")
+
+
+def labctl_mounts_of(block_dev) -> list[tuple[str, Optional[int]]]:
+    """(mount point, pid) where labctl, in this process's mount namespace
+    (pid None) or another labctl process's, still has a partition of
+    ``block_dev`` mounted: an unmount that didn't finish (#71)."""
     if not isinstance(block_dev, str) or not block_dev.startswith("/dev/"):
         return []
     base = os.path.realpath(block_dev)
-    try:
-        with open(MOUNTS_FILE) as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return []
-    found = []
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 2:
+    found: list[tuple[str, Optional[int]]] = []
+    points: set[str] = set()
+    for pid, table in _mount_tables():
+        try:
+            with open(table) as f:
+                lines = f.read().splitlines()
+        except OSError:
             continue
-        source = fields[0]
-        point = fields[1].replace("\\040", " ")
-        if not os.path.basename(point).startswith(MOUNT_PREFIX):
-            continue
-        rest = source[len(base) :] if source.startswith(base) else None
-        if rest is not None and (rest == "" or rest.lstrip("p").isdigit()):
-            found.append(point)
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 2:
+                continue
+            source = fields[0]
+            point = fields[1].replace("\\040", " ")
+            if point in points:
+                continue
+            if not os.path.basename(point).startswith(MOUNT_PREFIX):
+                continue
+            rest = source[len(base) :] if source.startswith(base) else None
+            if rest is not None and (rest == "" or rest.lstrip("p").isdigit()):
+                points.add(point)
+                found.append((point, pid))
     return found
 
 
@@ -326,15 +357,26 @@ def mounted_refusal(block_dev) -> Optional[CardWriteError]:
     switching or overwriting it then would corrupt it. Nothing is running
     that will end it (``writer_stopped`` True: no one waits for it); the
     partition has to be unmounted."""
-    points = labctl_mounts_of(block_dev)
-    if not points:
+    mounts = labctl_mounts_of(block_dev)
+    if not mounts:
         return None
-    where = ", ".join(points)
+    where = ", ".join(
+        point if pid is None else f"{point} (labctl process {pid})"
+        for point, pid in mounts
+    )
+    point, pid = mounts[0]
+    if pid is None:
+        how = f"`sudo umount {point}`"
+    else:
+        # another mount namespace (a service's private /tmp)
+        how = (
+            f"`sudo nsenter -t {pid} -m umount {point}`, or restart that "
+            "labctl service"
+        )
     return CardWriteError(
         f"a partition of {block_dev} is still mounted at {where} (an unmount "
         f"that didn't finish): don't switch or pull the card; once nothing "
-        f"uses it, unmount it (`sudo umount {points[0]}`) and run the command "
-        "again",
+        f"uses it, unmount it ({how}) and run the command again",
         kind=BUSY,
     )
 

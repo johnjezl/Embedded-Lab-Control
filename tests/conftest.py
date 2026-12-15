@@ -310,6 +310,11 @@ def root_bounded(request, monkeypatch):
     run the real function, against fake executables on PATH
     (tests/unit/test_sdwire_writer.py)."""
     calls: list = []
+    from labctl.sdwire import writer as _writer
+
+    # Never read the host's other processes (the live labctl services'
+    # mount tables, #71): tests set up a fake /proc where they need one.
+    monkeypatch.setattr(_writer, "PROC_DIR", "/nonexistent/labctl-test-proc")
     if request.node.get_closest_marker("allow_sudo") is None:
         from labctl.sdwire import writer
 
