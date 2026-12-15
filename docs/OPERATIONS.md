@@ -437,8 +437,17 @@ is the default and the minimum, so a smaller value is raised to it;
 | `409` / `403` | Claim refusals as above (`sbc_claimed`, `claim_required`, `not_operator`) |
 | `429` | A `cycle` while another REST or web-UI cycle of the same plug outlet (this board or one sharing it) is running in this server, or within 5 s of the outlet's last successful one |
 | `409` | `{"error": ..., "switched": false}`: `on`/`off` while a REST or web-UI cycle of the board's outlet is running; or a pre_power relay (on this board or one sharing its outlet) couldn't be checked, or, for `on`, couldn't be set; power was not switched |
-| `500` | The plug failed, or for `cycle` a strap couldn't be set after power-off (the board was left off) |
+| `500` | The plug failed, or for `cycle` a strap couldn't be set after power-off (the board was left off). With `"outcome": "unknown"` and `"state"` (what the outlet read afterwards: `on`, `off`, `unknown`), a Kasa switch command was sent but not confirmed: it may still take effect, so check the state before switching again |
 | `200` | `{"name", "action", "success": true, "state"}`, plus `"delay_seconds"` (the delay used) and `"delay_source"` (e.g. `"SBC minimum"`, `"minimum of 'b' (on the same outlet)"`, `"requested"`) for `cycle` |
+
+**Kasa time limits (D024), on every surface:** one switch or read returns
+within 18 s, waiting for other labctl calls in the same process to the
+same strip included (an attempt gets 8 s). A `cycle` takes at most two of
+those plus its delay (39 s at the default 3 s), and REST reads the state
+afterwards (57 s). Reads are retried. A switch whose answer timed out is
+not sent again: the outlet is read, and unless it is in the wanted state
+the error says the outcome is unknown, with the state read. A cycle is
+never repeated; its error says how far it got.
 
 `on` and `cycle` set the pre_power relays first, as the CLI and MCP do.
 With several boards on one outlet, a `409` for `on` can follow relays that

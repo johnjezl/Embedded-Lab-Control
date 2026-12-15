@@ -5,10 +5,11 @@ Defines abstract interface and factory for smart plug implementations.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:
     from labctl.core.models import PlugType, PowerPlug
@@ -31,6 +32,43 @@ class MeteringNotSupportedError(RuntimeError):
     that only know RuntimeError still report it; callers that care catch
     it first, to report `not_metering` rather than "read failed".
     """
+
+
+class PowerOutcomeUnknownError(RuntimeError):
+    """A switch command was sent, but whether it took effect isn't known
+    (#104, D024). ``state`` is what the outlet read afterwards (UNKNOWN if
+    it couldn't be read); a slow device may still act on the command.
+
+    A RuntimeError, so callers that only know RuntimeError report its
+    message, which says all this.
+    """
+
+    def __init__(self, message: str, state: PowerState = PowerState.UNKNOWN):
+        super().__init__(message)
+        self.state = state
+
+
+@contextmanager
+def cycle_step(what: str, step: str) -> Iterator[None]:
+    """Around the ``"off"`` and ``"on"`` steps of a power cycle (``what``,
+    e.g. "power cycle of 'pi-5'"): a step's error says how far the cycle
+    got. Cycles aren't repeated: the second could interrupt a boot."""
+    try:
+        yield
+    except RuntimeError as e:
+        unknown = isinstance(e, PowerOutcomeUnknownError)
+        if step == "on":
+            msg = f"{what}: the outlet was switched off, but not confirmed on: {e}"
+        elif unknown:
+            msg = (
+                f"{what} stopped at switching off: it may or may not have "
+                f"happened, and the outlet was not switched back on: {e}"
+            )
+        else:  # nothing was switched
+            raise
+        if unknown:
+            raise PowerOutcomeUnknownError(msg, e.state) from e
+        raise RuntimeError(msg) from e
 
 
 @dataclass(frozen=True)
@@ -67,7 +105,12 @@ class PowerMeter(ABC):
     backend changes no tool signature. A class that opts in may still
     meet a device without a meter: ``read_power`` then raises
     MeteringNotSupportedError.
+
+    ``read_retries`` is how often a failed read is repeated; the power
+    poller sets 0 on its controllers, since it reads again anyway.
     """
+
+    read_retries: int = 1
 
     @abstractmethod
     def read_power(self) -> PowerReading:
@@ -127,10 +170,13 @@ class PowerController(ABC):
         """
         import time
 
-        if not self.power_off():
-            return False
+        what = f"power cycle of {self.address} [{self.plug_index}]"
+        with cycle_step(what, "off"):
+            if not self.power_off():
+                return False
         time.sleep(delay)
-        return self.power_on()
+        with cycle_step(what, "on"):
+            return self.power_on()
 
     @abstractmethod
     def get_state(self) -> PowerState:

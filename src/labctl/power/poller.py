@@ -72,6 +72,12 @@ RECHECK_SECONDS = 600.0
 #: An outlet whose read failed (the device answered, wrongly) waits this
 #: long before it is read again.
 OUTLET_BACKOFF_SECONDS = 30.0
+#: An outlet whose reads lose the session this many times in a row (a query
+#: that times out, say) waits that long too, so it can't keep the device's
+#: other outlets from being read (#104).
+OUTLET_STRIKES = 2
+#: A session that gave readings for this long resets the reopening backoff.
+GOOD_SESSION_SECONDS = 10.0
 #: A lost session is reopened after 1 s, then 2, 4 ... up to this.
 MAX_BACKOFF_SECONDS = 60.0
 #: Readings kept in memory while the database refuses them.
@@ -204,14 +210,17 @@ class DeviceWorker:
         self.active_slot = self.slot  # the slot the running session uses
         self.outlet_state: dict[int, tuple[str, Optional[str]]] = {}
         self.last_sample_at: dict[int, str] = {}
+        self.strikes: dict[int, int] = {}  # reads in a row that lost the session
+        self.good_for = 0.0  # how long this session has given readings
 
     # -- the plan and the poller's view ------------------------------------
 
     def update(self, device: Device) -> None:
         self.device = device
         self.scheduler.forget(set(device.outlets))
-        for index in [i for i in self.outlet_state if i not in device.outlets]:
-            del self.outlet_state[index]
+        for per_outlet in (self.outlet_state, self.strikes):
+            for index in [i for i in per_outlet if i not in device.outlets]:
+                del per_outlet[index]
 
     def watched(self) -> set[int]:
         ids = self.poller.watched
@@ -260,6 +269,7 @@ class DeviceWorker:
     async def run(self) -> None:
         backoff = 1.0
         while True:
+            self.good_for = 0.0
             try:
                 await self._session()
                 backoff = 1.0
@@ -274,6 +284,8 @@ class DeviceWorker:
                     self._set_all("missing_extra", str(e))
                     await asyncio.sleep(RECHECK_SECONDS)
                     continue
+                if self.good_for >= GOOD_SESSION_SECONDS:
+                    backoff = 1.0
                 cause = e.__cause__ if isinstance(e, _SessionLost) else e
                 self._set_all("error", f"{type(cause).__name__}: {cause}")
                 logger.warning(
@@ -287,12 +299,25 @@ class DeviceWorker:
                 backoff = min(backoff * 2, MAX_BACKOFF_SECONDS)
 
     def _set_all(self, state: str, message: Optional[str]) -> None:
-        """Set the device's state. An outlet found not to meter keeps that
-        state (and its scheduler pause) through a lost session."""
+        """Set the device's state. An outlet found not to meter, or struck
+        out, keeps that state (and its scheduler pause) through a lost
+        session."""
         self.state, self.message = state, message
         self.outlet_state = {
-            i: v for i, v in self.outlet_state.items() if v[0] == "not_metering"
+            i: v
+            for i, v in self.outlet_state.items()
+            if v[0] == "not_metering" or self.strikes.get(i, 0) >= OUTLET_STRIKES
         }
+
+    def _strike(self, index: int, started: float, error: Exception) -> None:
+        """A read of ``index`` lost the session. The other outlets go before
+        it next time; after OUTLET_STRIKES in a row it waits, if there are
+        others to read."""
+        self.scheduler.done(index, started)
+        self.strikes[index] = self.strikes.get(index, 0) + 1
+        if self.strikes[index] >= OUTLET_STRIKES and len(self.device.outlets) > 1:
+            self.outlet_state[index] = ("error", f"{type(error).__name__}: {error}")
+            self.scheduler.pause(index, time.monotonic() + OUTLET_BACKOFF_SECONDS)
 
     async def _session(self) -> None:
         try:
@@ -373,13 +398,14 @@ class DeviceWorker:
         async def read(index: int) -> PowerReading:
             ctl = controllers.get(index)
             if ctl is None:
-                ctl = get_controller(
-                    plug_type, self.device.address, index, timeout=QUERY_TIMEOUT
-                )
+                ctl = get_controller(plug_type, self.device.address, index)
                 if not isinstance(ctl, PowerMeter):
                     raise MeteringNotSupportedError(
                         f"labctl can't read power from {plug_type.value} plugs"
                     )
+                # One attempt: this loop reads again itself, and a retry
+                # would hold up the device's other outlets.
+                ctl.read_retries = 0
                 controllers[index] = ctl
             try:
                 executor = getattr(self.poller, "read_executor", None)
@@ -389,8 +415,8 @@ class DeviceWorker:
             except (MeteringNotSupportedError, MissingExtraError, BrokenExtraError):
                 raise  # RuntimeErrors too, but they keep their meaning
             except (RuntimeError, ValueError) as e:
-                # read_power() retries on its own; a failure stays this
-                # outlet's (each read is its own connection).
+                # A failure stays this outlet's: each read is its own
+                # connection.
                 raise _OutletFailed(str(e)) from e
 
         async def refresh() -> None:
@@ -411,6 +437,7 @@ class DeviceWorker:
         slot: float,
     ) -> None:
         """Read outlets in turn until cancelled or the session fails."""
+        opened = time.monotonic()
         self.state, self.message = "sampling", None
         self.active_slot = slot
         while True:
@@ -453,12 +480,15 @@ class DeviceWorker:
                 self.outlet_state[index] = ("error", str(cause or e))
                 self.scheduler.pause(index, time.monotonic() + OUTLET_BACKOFF_SECONDS)
             except Exception as e:  # noqa: BLE001 - transport: reopen
+                self._strike(index, started, e)
                 raise _SessionLost() from e
             else:
                 # Timed from the read's start, so the device's response
                 # time (~150 ms on an HS300) isn't added to every period.
                 self.scheduler.done(index, started)
                 self.outlet_state.pop(index, None)
+                self.strikes.pop(index, None)
+                self.good_for = time.monotonic() - opened
                 outlet = self.device.outlets.get(index)
                 if outlet is not None:
                     self.poller.collect(outlet, reading)
@@ -491,8 +521,9 @@ class PowerPoller:
         self._lost = False  # another poller took the heartbeat row
         self._owned_at = timeutil.now()  # when this poller last held it
         self._dropped = 0  # readings dropped while the database refused them
-        # Reads by read_power() block a thread each (timeout x retries):
-        # their own pool, so the heartbeat and store steps always get one.
+        # Reads by read_power() block a thread each, for as long as a slow
+        # device takes (bounded: kasa.KASA_CALL_SECONDS): their own pool,
+        # so the heartbeat and store steps always get one.
         self.read_executor: Optional[ThreadPoolExecutor] = None
         self._buffer: list[tuple[int, PowerReading]] = []
         self._workers: dict[tuple[str, str], tuple[DeviceWorker, asyncio.Task]] = {}

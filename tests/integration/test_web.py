@@ -523,6 +523,43 @@ class TestPowerEndpoints:
         assert response.status_code == 400
         assert "action is required" in json.loads(response.data)["error"]
 
+    @patch("labctl.web.api.PowerController")
+    def test_power_outcome_unknown(self, mock_power, client, manager, sample_sbc):
+        """#104: a switch that timed out after it was sent isn't reported
+        as a plain failure."""
+        from labctl.power import PowerOutcomeUnknownError, PowerState
+
+        manager.assign_power_plug(
+            sample_sbc.id, plug_type=PlugType.KASA, address="192.0.2.10"
+        )
+        mock_power.from_plug.return_value.power_off.side_effect = (
+            PowerOutcomeUnknownError("timed out", PowerState.ON)
+        )
+        response = client.post("/api/sbcs/test-pi/power", json={"action": "off"})
+
+        assert response.status_code == 500
+        assert response.get_json() == {
+            "error": "timed out",
+            "outcome": "unknown",
+            "state": "on",
+        }
+
+    @patch("labctl.web.api.PowerController")
+    def test_power_on_worked_but_state_unreadable(
+        self, mock_power, client, manager, sample_sbc
+    ):
+        """#104: a failed read after a switch that worked isn't an error."""
+        manager.assign_power_plug(
+            sample_sbc.id, plug_type=PlugType.KASA, address="192.0.2.10"
+        )
+        mock_power.from_plug.return_value.power_on.return_value = True
+        mock_power.from_plug.return_value.get_state.side_effect = RuntimeError("slow")
+        response = client.post("/api/sbcs/test-pi/power", json={"action": "on"})
+
+        assert response.status_code == 200
+        assert response.get_json()["success"] is True
+        assert response.get_json()["state"] == "unknown"
+
     def test_power_action_invalid_action(self, client, manager, sample_sbc):
         """Test power action with invalid action fails."""
         manager.assign_power_plug(

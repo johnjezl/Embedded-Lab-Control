@@ -3,9 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #114, #115, #116 (D023): strict MCP and claim arguments,
-  on branch `fix/114-116-strict-mcp-args` (PR for review); #117 (flaky
-  power-sampling test) is PR #131. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
+- **Sub-task**: #104 (D024): time limits on Kasa calls, on branch
+  `fix/104-kasa-timeout` (PR for review). #114, #115, #116 (D023) and
+  #117 merged 2026-12-15. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -16,6 +16,17 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-15
+- **Branch**: `fix/104-kasa-timeout` (#104), PR for review
+- **Completed**:
+  - Every Kasa attempt and call is bounded (8 s, 18 s), on a thread that
+    can't hold the caller; a timed-out switch is read, not repeated, and
+    reported as unknown unless it worked
+  - One unresponsive outlet no longer stalls the poller's others
+- **Next**: review and merge (the user merges); deploy (no schema change)
+
+## Previous Session (#114-#116)
 
 - **Date**: 2026-12-15
 - **Branch**: `fix/114-116-strict-mcp-args` (#114, #115, #116), PR for review

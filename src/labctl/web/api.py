@@ -22,7 +22,7 @@ from labctl.actuators.runtime import (
 from labctl.core import audit
 from labctl.core.manager import outlets_overlap, plug_outlet_key
 from labctl.core.models import PortType, Status
-from labctl.power import PowerController
+from labctl.power import PowerController, PowerOutcomeUnknownError, PowerState
 from labctl.web import claims
 
 api_bp = Blueprint("api", __name__)
@@ -473,7 +473,11 @@ def control_power(name: str):
             success = power_cycle_with_bindings(g.manager, sbc, controller, delay)
 
         if success:
-            state = controller.get_state()
+            try:
+                state = controller.get_state()
+            except Exception as e:  # noqa: BLE001 - the switch itself worked
+                logger.warning("%s: state after power %s: %s", name, action, e)
+                state = PowerState.UNKNOWN
             body = {
                 "name": name,
                 "action": action,
@@ -503,6 +507,10 @@ def control_power(name: str):
         if isinstance(e, PrePowerCheckError) or action == "on":
             return jsonify({"error": str(e), "switched": False}), 409
         return jsonify({"error": str(e)}), 500
+    except PowerOutcomeUnknownError as e:
+        # The command was sent: not a plain failure (#104).
+        body = {"error": str(e), "outcome": "unknown", "state": e.state.value}
+        return jsonify(body), 500
     except Exception as e:
         return jsonify({"error": str(e)}), 500
     finally:
