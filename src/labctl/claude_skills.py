@@ -76,11 +76,22 @@ class Outcome:
 #: skill ``{name}``.
 MARKER = "<!-- labctl-bundled-skill: {name}."
 
-#: sha256 of every ``SKILL.md`` labctl shipped before the marker existed.
-#: Frozen: every later version carries the marker.
+#: sha256 (of :func:`_normalized` bytes) of every version of the skill
+#: labctl shipped before the marker existed: ``SKILL.md`` in the package
+#: since #56, and ``skills/deploy-and-test.md`` in the repository before
+#: it, which the README then said to copy by hand. Frozen: every later
+#: version carries the marker.
 _PRE_MARKER_SHA256 = {
     "deploy-and-test": frozenset(
         {
+            # skills/deploy-and-test.md (before #56)
+            "a6ae671f6602ddad26d07ad1db5d7cf3648dd26b72017bab2eaee2056859947f",
+            "b680c71a1a8e9e348855f3019b645cf79806d6a8383bf78f2b752009ff408a84",
+            "b76968d083ca5ee9f1e5d87f10c54445beab1cbc5dc2b5bf6bea4042ba5efd9b",
+            "8679b3d9b8b45ef70439155500fc1008aa9ac707617b54c03c91c342c0d5182b",
+            "5cfb7c64dd7cc5994b64ffa9eba3169b4c3c310d4a8ae8c13a95b65daea72b57",
+            "757d53111bbde6ee5b3ccf73cb0dbfa193da33153cc749cac9c207a44c09b65b",
+            # src/labctl/skills/deploy-and-test/SKILL.md
             "7f3a84cd488aff978f9ed69025367f0a242fe704f2012c6a7040deed9f6dc824",
             "d743ff9767ea7f6dd6cc11b6d638b712cb27531edf77460874e469d3c031fc0a",
             "2a74d9a43b368e32b563adcaf7fe7d0f759b5df21d403f5727ff1b922200c822",
@@ -94,14 +105,23 @@ _PRE_MARKER_SHA256 = {
 }
 
 
+def _normalized(data: bytes) -> bytes:
+    """``data`` with CRLF line ends and trailing whitespace evened out, so
+    an editor's or a checkout's line-ending change doesn't hide an
+    unedited copy."""
+    return data.replace(b"\r\n", b"\n").rstrip() + b"\n"
+
+
 def classify(name: str, existing: bytes) -> str:
     """Whose ``SKILL.md`` ``existing`` is: ``current`` (the bundled one),
-    ``older`` (an unedited version labctl shipped before the marker),
-    ``edited`` (labctl's copy, changed but still marked) or ``foreign``
-    (not labctl's: a project's own skill under the same name, #106)."""
+    ``older`` (an unedited version labctl shipped before the marker, line
+    ends aside), ``edited`` (labctl's copy, changed but still marked) or
+    ``foreign`` (not labctl's: a project's own skill under the same name,
+    #106; also labctl's pre-marker copy edited by hand, which can't be told
+    apart from one)."""
     if existing == text(name):
         return "current"
-    digest = hashlib.sha256(existing).hexdigest()
+    digest = hashlib.sha256(_normalized(existing)).hexdigest()
     if digest in _PRE_MARKER_SHA256.get(name, frozenset()):
         return "older"
     marker = MARKER.format(name=name).encode()
@@ -114,7 +134,10 @@ def _foreign(path: Path, doing: str) -> SkillError:
     return SkillError(
         f"{path} is not labctl's skill (no labctl marker line): it looks like "
         f"this project's own skill of the same name, so labctl won't {doing} "
-        "it, even with --force. Move it aside yourself if you want labctl's"
+        "it, even with --force. If it is labctl's skill from 0.3.0 or "
+        "earlier that you edited by hand (no marker then), or you want labctl's "
+        "instead of the project's, move it aside or delete it yourself, "
+        "then run install again"
     )
 
 

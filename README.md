@@ -845,6 +845,12 @@ its own `deploy-and-test`, is never touched, even with `--force`: `install`
 refuses and `list` shows `not labctl's` (#106). To adapt labctl's skill into
 the project's own, delete the marker line.
 
+A copy from labctl 0.3.0 or earlier (before the marker), or one copied from
+the repository by hand before `labctl skill install` existed, counts as
+labctl's only while it is unedited (line endings aside). If you edited one,
+labctl can't tell it from a project's own skill: move it aside or delete it,
+then run `labctl skill install`.
+
 ## Systemd Services
 
 Install labctl system-wide with systemd services:
