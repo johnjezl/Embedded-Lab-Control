@@ -62,6 +62,9 @@ RESIGNAL_SECONDS = 5
 #: A healthy card writes 10-40 MB/s; the stall check catches a dead one
 #: long before this. Compressed images are assumed to expand this much.
 TIMEOUT_BASE_SECONDS = 600
+#: Never less than the old fixed bound: sparse images can expand far more
+#: than COMPRESSION_ESTIMATE, and a dead card is caught by the stall check.
+TIMEOUT_FLOOR_SECONDS = 1800
 TIMEOUT_MIN_RATE = 1024 * 1024  # bytes per second
 COMPRESSION_ESTIMATE = 8
 
@@ -173,9 +176,12 @@ def flush_timeout(copied_bytes: int = 0) -> float:
 def default_flash_timeout(source_bytes: int, compressed: bool) -> int:
     """The overall bound for writing an image of ``source_bytes`` (the
     file's size; compressed images are assumed to expand
-    COMPRESSION_ESTIMATE times)."""
+    COMPRESSION_ESTIMATE times), at least TIMEOUT_FLOOR_SECONDS."""
     expected = source_bytes * (COMPRESSION_ESTIMATE if compressed else 1)
-    return TIMEOUT_BASE_SECONDS + int(expected // TIMEOUT_MIN_RATE)
+    return max(
+        TIMEOUT_FLOOR_SECONDS,
+        TIMEOUT_BASE_SECONDS + int(expected // TIMEOUT_MIN_RATE),
+    )
 
 
 # -- busy cards (this process) -----------------------------------------------

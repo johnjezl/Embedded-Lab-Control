@@ -305,8 +305,11 @@ agents.
   - **Stall detection**: the write stops when the card has taken no
     data for 90 s (`--stall-timeout` on the CLI, `stall_timeout` on
     MCP). The overall bound now scales with the image (600 s plus 1 s
-    per MiB; 8 s per MiB of a `.xz`/`.gz` file) instead of a fixed 30 minutes
-    (`--timeout`, `timeout`).
+    per MiB; 8 s per MiB of a `.xz`/`.gz` file) instead of a fixed 30
+    minutes, which stays the least it can be (`--timeout`, `timeout`). A
+    closed terminal (SIGHUP) stops the write as Ctrl-C does, but doesn't
+    end the wait for one that couldn't be confirmed stopped: the claim
+    is still renewed until it has ended.
   - **The messages say what happened to the writer**: `Flash timed out
     after Ns, and was stopped: dd has exited after N bytes ...`, `Flash
     stalled (no progress for Ns), and was stopped: ...`, or, when dd is

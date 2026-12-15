@@ -353,6 +353,11 @@ class SDWireController:
         node = self._block_node()
         if not node:
             return False
+        if card_writer.busy_reason(self.serial_number, node) is not None:
+            # A write labctl started (or a dd of=) is still on the card: it
+            # is on the host. Don't add a root `dd if=` probe to its stuck
+            # I/O; the caller's next step refuses the busy card (#71).
+            return True
         probed = self._probe_media(node)
         if probed is not None:
             return probed

@@ -518,7 +518,7 @@ the board.
 | `sdwire_assign` | `sbc_name`, `device_name` | Assign SDWire device to SBC |
 | `sdwire_unassign` | `sbc_name` | Remove SDWire assignment from SBC |
 | `sdwire_discover` | | Scan for connected SDWire devices |
-| `flash_image` | `sbc_name`, `image_path`, `reboot`, `post_flash_copies`, `no_plug_ok`, `timeout`, `stall_timeout` | Flash raw disk image (.img/.img.xz/.img.gz) to SD card with safety checks. Host paths must be allowlisted (see [Host file access](#host-file-access-allowlist)). Stops after `timeout` seconds (default: 600 plus 1 s per MiB of image; 8 s per MiB of a .xz/.gz file) or when the card takes no data for `stall_timeout` seconds (default 90); see [Stopped writes](#stopped-card-writes) |
+| `flash_image` | `sbc_name`, `image_path`, `reboot`, `post_flash_copies`, `no_plug_ok`, `timeout`, `stall_timeout` | Flash raw disk image (.img/.img.xz/.img.gz) to SD card with safety checks. Host paths must be allowlisted (see [Host file access](#host-file-access-allowlist)). Stops after `timeout` seconds (default: 600 plus 1 s per MiB of image, 8 s per MiB of a .xz/.gz file, and at least 1800) or when the card takes no data for `stall_timeout` seconds (default 90); see [Stopped writes](#stopped-card-writes) |
 
 `sdwire_update` and `flash_image` power the SBC off first (if it can't
 be switched off they refuse and write nothing; a board with no power plug
