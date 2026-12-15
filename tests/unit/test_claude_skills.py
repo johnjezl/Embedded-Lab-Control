@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -304,9 +305,66 @@ class TestProjectOwnSkill:
         return d / "SKILL.md"
 
     def test_bundled_skill_carries_the_marker(self):
-        text = claude_skills.text("deploy-and-test").decode()
-        assert claude_skills.MARKER.format(name="deploy-and-test") in text
-        assert claude_skills.classify("deploy-and-test", text.encode()) == "current"
+        """The marker's digest matches the skill's text. After editing
+        SKILL.md, put the digest this test prints into its marker line."""
+        raw = claude_skills.text("deploy-and-test")
+        split = claude_skills._split_marker(raw)
+        assert split is not None, "the marker must follow the frontmatter"
+        name, digest, _ = split
+        assert name == "deploy-and-test"
+        expected = claude_skills.body_digest(raw)
+        assert digest == expected, f"set the marker's sha256 to {expected}"
+        assert claude_skills.classify("deploy-and-test", raw) == "current"
+
+    def _older_marked(self) -> bytes:
+        """A different, unedited marked version (a later release's view
+        of this one): body changed and its digest updated to match."""
+        raw = claude_skills.text("deploy-and-test") + b"\nan older line\n"
+        digest = claude_skills.body_digest(raw)
+        return re.sub(rb"sha256=[0-9a-f]{64}", b"sha256=" + digest.encode(), raw)
+
+    def test_older_marked_version_updates_without_force(self, proj):
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_bytes(self._older_marked().replace(b"\n", b"\r\n"))
+        assert claude_skills.status("deploy-and-test", project=proj) == (
+            "older version"
+        )
+        out = claude_skills.install("deploy-and-test", project=proj)
+        assert out.status == "updated"
+
+    def test_edited_older_marked_version_needs_force(self, proj):
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_bytes(self._older_marked() + b"my note\n")
+        assert claude_skills.status("deploy-and-test", project=proj) == "edited"
+        with pytest.raises(claude_skills.SkillError, match="--force"):
+            claude_skills.install("deploy-and-test", project=proj)
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_marker_quoted_elsewhere_doesnt_count(self, proj, force):
+        """Only the line right after the frontmatter is the marker: a copy
+        quoted in a project's own skill doesn't make it labctl's."""
+        quoted = claude_skills.text("deploy-and-test").decode()
+        own = (
+            self.PROJECT_SKILL
+            + "\nlabctl's skill looks like this:\n\n```\n"
+            + quoted
+            + "```\n"
+        )
+        path = self._own(proj)
+        path.write_text(own)
+        assert claude_skills.status("deploy-and-test", project=proj) == ("not labctl's")
+        with pytest.raises(claude_skills.SkillError, match="not labctl's skill"):
+            claude_skills.install("deploy-and-test", project=proj, force=force)
+        assert path.read_text() == own
+
+    def test_marker_of_another_skill_doesnt_count(self, proj):
+        raw = claude_skills.text("deploy-and-test").replace(
+            b"labctl-bundled-skill: deploy-and-test ",
+            b"labctl-bundled-skill: other-skill ",
+        )
+        assert claude_skills.classify("deploy-and-test", raw) == "foreign"
 
     def test_bundled_skill_is_not_in_the_frozen_list(self):
         """The pre-marker list is frozen; a new version needs no entry."""
@@ -400,7 +458,8 @@ def test_every_pre_marker_version_in_git_is_recognised():
 
     if shutil.which("git") is None or not (ROOT / ".git").exists():
         pytest.skip("not a git checkout")
-    marker = claude_skills.MARKER.format(name="deploy-and-test").encode()
+    # Any marker form, including the unreleased one without a digest.
+    marker = b"<!-- labctl-bundled-skill:"
     known = claude_skills._PRE_MARKER_SHA256["deploy-and-test"]
     checked = 0
     for path in (
