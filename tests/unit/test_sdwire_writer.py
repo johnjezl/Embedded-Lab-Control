@@ -876,3 +876,19 @@ def test_a_sudo_warning_is_not_a_refusal(fakes):
     assert err.writer_stopped
     assert "nothing was written" not in str(err)
     assert "before reporting any count" in str(err)
+
+
+def test_a_running_unmount_blocks_switches_not_other_reads():
+    """Another read's umount within its bound: a switch or write is
+    refused, another read's mount isn't. Once it can't be confirmed
+    stopped it blocks mounts too."""
+    event = threading.Event()
+    writer._reserve(("sdw-r",), "umount of /dev/sdr1", event, exclusive=False)
+    try:
+        assert writer.busy_reason("sdw-r") is not None
+        assert writer.busy_reason("sdw-r", lasting_only=True) is None
+        writer._make_lasting(("sdw-r",), event)
+        assert writer.busy_reason("sdw-r", lasting_only=True) is not None
+    finally:
+        event.set()
+        writer._clear_busy(("sdw-r",), event)

@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import threading
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -2121,3 +2122,38 @@ def test_flush_bound_counts_a_file_copied_into_a_directory(tmp_path, monkeypatch
     assert (part / "big.img").stat().st_size == 3 * 1024 * 1024
     assert timeouts == [writer.SYNC_TIMEOUT_SECONDS + 3]
     assert mount.copied_bytes == 3 * 1024 * 1024
+
+
+def test_refuse_if_busy_also_refuses_a_left_mount(tmp_path, monkeypatch):
+    """The check before power-off covers a partition labctl left mounted,
+    so flashing such a card changes nothing (not powered off, then
+    refused)."""
+    from labctl.sdwire import writer
+    from labctl.sdwire.power_guard import refuse_busy_card
+
+    mounts = tmp_path / "mounts"
+    mounts.write_text("/dev/sdz1 /tmp/labctl-sdwire-l vfat rw 0 0\n")
+    monkeypatch.setattr(writer, "MOUNTS_FILE", str(mounts))
+    ctrl = SDWireController("sdw-l")
+    monkeypatch.setattr(ctrl, "_get_device", lambda: MagicMock(block_dev="/dev/sdz"))
+    with pytest.raises(RuntimeError, match="still mounted at .*; nothing changed"):
+        refuse_busy_card(ctrl)
+
+
+def test_a_read_mounts_while_another_read_unmounts(monkeypatch):
+    """host_mount isn't refused by another read's umount still within its
+    bound (reads of one card may overlap)."""
+    from labctl.sdwire import writer
+
+    ctrl = SDWireController("sdw-o")
+    event = threading.Event()
+    writer._reserve(
+        ("sdw-o", "/dev/sdo"), "umount of /dev/sdo1", event, exclusive=False
+    )
+    try:
+        ctrl._refuse_if_busy("/dev/sdo", lasting_only=True)  # no raise
+        with pytest.raises(writer.CardBusyError):
+            ctrl._refuse_if_busy("/dev/sdo")  # a switch: refused
+    finally:
+        event.set()
+        writer._clear_busy(("sdw-o", "/dev/sdo"), event)

@@ -199,20 +199,36 @@ _busy_lock = threading.Lock()
 #: key (SDWire serial or block device) -> the operations holding it. A dd
 #: writer reserves a card exclusively; bounded sync/umount only add
 #: themselves (two reads of one card may unmount at once).
-_busy: dict[str, list[tuple[str, threading.Event]]] = {}
+#: Each entry is [what, exit event, lasting]: ``lasting`` for a dd writer
+#: and for a sync/umount that couldn't be confirmed stopped; a sync or
+#: umount still within its bound is transient (it blocks a switch or a
+#: write, not another read's mount).
+_busy: dict[str, list[list]] = {}
 
 
-def _mark_busy(keys, what: str, event: threading.Event) -> None:
+def _mark_busy(keys, what: str, event: threading.Event, lasting: bool = True) -> None:
     with _busy_lock:
         for key in keys:
             if key:
-                _busy.setdefault(key, []).append((what, event))
+                _busy.setdefault(key, []).append([what, event, lasting])
 
 
-def _live(key: str) -> Optional[tuple[str, threading.Event]]:
+def _make_lasting(keys, event: threading.Event) -> None:
+    """A transient hold that couldn't be confirmed stopped: from now on
+    it blocks mounts too."""
+    with _busy_lock:
+        for key in keys:
+            for entry in _busy.get(key, ()) if key else ():
+                if entry[1] is event:
+                    entry[2] = True
+
+
+def _live(
+    key: str, lasting_only: bool = False
+) -> Optional[tuple[str, threading.Event]]:
     """The first operation still holding ``key`` (under _busy_lock)."""
-    for what, event in _busy.get(key, ()):
-        if not event.is_set():
+    for what, event, lasting in _busy.get(key, ()):
+        if not event.is_set() and (lasting or not lasting_only):
             return what, event
     return None
 
@@ -220,7 +236,8 @@ def _live(key: str) -> Optional[tuple[str, threading.Event]]:
 def _reserve(keys, what: str, event: threading.Event, exclusive: bool = True) -> None:
     """Mark the card busy. ``exclusive`` (a writer): raise CardBusyError
     instead if anything of this process still holds it, checked and
-    marked in one step, so two writes can't both start on one card."""
+    marked in one step, so two writes can't both start on one card. Not
+    exclusive (a bounded sync/umount): a transient hold."""
     with _busy_lock:
         if exclusive:
             for key in keys:
@@ -231,7 +248,7 @@ def _reserve(keys, what: str, event: threading.Event, exclusive: bool = True) ->
                     )
         for key in keys:
             if key:
-                _busy.setdefault(key, []).append((what, event))
+                _busy.setdefault(key, []).append([what, event, exclusive])
 
 
 def _clear_busy(keys, event: threading.Event) -> None:
@@ -245,13 +262,17 @@ def _clear_busy(keys, event: threading.Event) -> None:
                 del _busy[key]
 
 
-def busy_reason(*keys: Optional[str]) -> Optional[CardBusyError]:
+def busy_reason(
+    *keys: Optional[str], lasting_only: bool = False
+) -> Optional[CardBusyError]:
     """A CardBusyError if a writer labctl couldn't stop is still running
     on one of these cards (by SDWire serial or block device): in this
-    process, or any ``dd of=<block device>`` on the host."""
+    process, or any ``dd of=<block device>`` on the host. ``lasting_only``
+    (before a read's mount): another read's sync/umount still within its
+    bound doesn't count."""
     with _busy_lock:
         for key in keys:
-            held = _live(key) if key else None
+            held = _live(key, lasting_only) if key else None
             if held:
                 return CardBusyError(
                     f"{held[0]} is still running: {BUSY_ADVICE}", held[1]
@@ -909,7 +930,9 @@ def run_root_bounded(
                 _clear_busy(busy_keys, event)
                 event.set()
             else:
-                if not hold_while_running:
+                if hold_while_running:
+                    _make_lasting(busy_keys, event)  # now blocks mounts too
+                else:
                     _mark_busy(busy_keys, what, event)  # held until it exits
                 message = (
                     f"{what} {_why(exc, timeout)}, and could not be confirmed "
