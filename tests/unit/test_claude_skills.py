@@ -28,6 +28,11 @@ def proj(tmp_path):
     return p
 
 
+def _edited() -> str:
+    """labctl's skill edited by hand, keeping the marker line."""
+    return claude_skills.text("deploy-and-test").decode() + "\nmy note\n"
+
+
 def _run(*args):
     return CliRunner().invoke(main, ["skill", *args])
 
@@ -60,10 +65,10 @@ class TestInstall:
         assert claude_skills.install("deploy-and-test", project=proj).status == (
             "unchanged"
         )
-        path.write_text("edited")
+        path.write_text(_edited())
         with pytest.raises(claude_skills.SkillError, match="--force"):
             claude_skills.install("deploy-and-test", project=proj)
-        assert path.read_text() == "edited"
+        assert path.read_text() == _edited()
         out = claude_skills.install("deploy-and-test", project=proj, force=True)
         assert out.status == "updated"
         assert path.read_bytes() == claude_skills.text("deploy-and-test")
@@ -229,7 +234,7 @@ class TestUninstall:
 
     def test_edited_copy_needs_force(self, proj):
         out = claude_skills.install("deploy-and-test", project=proj)
-        out.path.write_text("mine")
+        out.path.write_text(_edited())
         with pytest.raises(claude_skills.SkillError, match="--force"):
             claude_skills.uninstall("deploy-and-test", project=proj)
         assert claude_skills.uninstall(
@@ -268,7 +273,7 @@ class TestCli:
 
     def test_differs_exits_1(self, proj, home):
         _run("install", "-p", str(proj))
-        (proj / ".claude/skills/deploy-and-test/SKILL.md").write_text("x")
+        (proj / ".claude/skills/deploy-and-test/SKILL.md").write_text(_edited())
         result = _run("install", "-p", str(proj))
         assert result.exit_code == 1
         assert "--force" in result.output
@@ -281,3 +286,93 @@ class TestCli:
         result = _run("install", "--user", "--with-config")
         assert result.exit_code == 2
         assert not (home / ".claude" / "skills").exists()
+
+
+PRE_MARKER = b"---\nname: deploy-and-test\n---\nan old labctl version\n"
+
+
+class TestProjectOwnSkill:
+    """#106: a project's own skill under labctl's skill name is never
+    replaced or removed, even with --force (SLM-OS's was, once)."""
+
+    PROJECT_SKILL = "---\nname: deploy-and-test\n---\nSLM-OS's own procedure\n"
+
+    def _own(self, proj) -> Path:
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(self.PROJECT_SKILL)
+        return d / "SKILL.md"
+
+    def test_bundled_skill_carries_the_marker(self):
+        text = claude_skills.text("deploy-and-test").decode()
+        assert claude_skills.MARKER.format(name="deploy-and-test") in text
+        assert claude_skills.classify("deploy-and-test", text.encode()) == "current"
+
+    def test_bundled_skill_is_not_in_the_frozen_list(self):
+        """The pre-marker list is frozen; a new version needs no entry."""
+        import hashlib
+
+        digest = hashlib.sha256(claude_skills.text("deploy-and-test")).hexdigest()
+        assert digest not in claude_skills._PRE_MARKER_SHA256["deploy-and-test"]
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_install_refuses(self, proj, force):
+        path = self._own(proj)
+        with pytest.raises(claude_skills.SkillError, match="not labctl's skill"):
+            claude_skills.install("deploy-and-test", project=proj, force=force)
+        assert path.read_text() == self.PROJECT_SKILL
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_uninstall_refuses(self, proj, force):
+        path = self._own(proj)
+        with pytest.raises(claude_skills.SkillError, match="not labctl's skill"):
+            claude_skills.uninstall("deploy-and-test", project=proj, force=force)
+        assert path.read_text() == self.PROJECT_SKILL
+
+    def test_marker_removed_makes_it_the_projects(self, proj):
+        """Deleting the marker line is how a project adopts the skill."""
+        out = claude_skills.install("deploy-and-test", project=proj)
+        marker = claude_skills.MARKER.format(name="deploy-and-test")
+        adopted = "".join(
+            line
+            for line in out.path.read_text().splitlines(keepends=True)
+            if not line.startswith(marker)
+        )
+        out.path.write_text(adopted)
+        with pytest.raises(claude_skills.SkillError, match="not labctl's skill"):
+            claude_skills.install("deploy-and-test", project=proj, force=True)
+        assert out.path.read_text() == adopted
+
+    def test_older_shipped_version_updates_without_force(self, proj, monkeypatch):
+        import hashlib
+
+        monkeypatch.setitem(
+            claude_skills._PRE_MARKER_SHA256,
+            "deploy-and-test",
+            frozenset({hashlib.sha256(PRE_MARKER).hexdigest()}),
+        )
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_bytes(PRE_MARKER)
+        assert claude_skills.status("deploy-and-test", project=proj) == (
+            "older version"
+        )
+        out = claude_skills.install("deploy-and-test", project=proj)
+        assert out.status == "updated"
+        assert out.path.read_bytes() == claude_skills.text("deploy-and-test")
+
+    def test_status_names_each_kind(self, proj):
+        path = self._own(proj)
+        assert claude_skills.status("deploy-and-test", project=proj) == ("not labctl's")
+        path.write_text(_edited())
+        assert claude_skills.status("deploy-and-test", project=proj) == "edited"
+
+    def test_cli_refusal(self, proj, home):
+        path = self._own(proj)
+        for args in (["install", "--force"], ["uninstall", "--force"]):
+            result = _run(*args, "-p", str(proj))
+            assert result.exit_code == 1
+            assert "not labctl's skill" in result.output
+            assert "Traceback" not in result.output
+        assert path.read_text() == self.PROJECT_SKILL
+        assert "project not labctl's" in _run("list", "-p", str(proj)).output

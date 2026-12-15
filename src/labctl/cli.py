@@ -9386,7 +9386,11 @@ def skill_list_cmd(project: Path | None) -> None:
 @click.argument("name", default="deploy-and-test")
 @_skill_project_option
 @_skill_user_option
-@click.option("--force", is_flag=True, help="Replace an installed copy that differs")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Replace labctl's copy even if edited (never a project's own skill)",
+)
 @click.option(
     "--with-config",
     is_flag=True,
@@ -9449,7 +9453,11 @@ def skill_install_cmd(
 @click.argument("name", default="deploy-and-test")
 @_skill_project_option
 @_skill_user_option
-@click.option("--force", is_flag=True, help="Remove a copy that differs too")
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Remove labctl's copy even if edited (never a project's own skill)",
+)
 def skill_uninstall_cmd(
     name: str, project: Path | None, user: bool, force: bool
 ) -> None:

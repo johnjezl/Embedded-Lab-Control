@@ -326,6 +326,16 @@ agents.
   release requests and force releases, on MCP, CLI and REST.
 - `labctl custody --custody-id` with such text no longer ends in a
   traceback.
+- `labctl skill install --force` and `uninstall --force` no longer replace
+  or remove a project's own skill that has the same name as labctl's
+  (#106; SLM-OS's `deploy-and-test` was once overwritten). labctl now only
+  touches its own copy: the bundled skill carries a
+  `<!-- labctl-bundled-skill: ... -->` marker line, and the versions shipped
+  before it are recognised by hash. An unedited older copy is updated
+  without `--force`, and `--force` is only needed for labctl's copy edited
+  by hand. `labctl skill list` shows `current`, `older version`, `edited`
+  or `not labctl's` (replacing `differs`). To adapt labctl's skill into a
+  project's own, delete the marker line.
 - A timed-out, stalled or failed `flash_image` / `labctl sdwire flash`
   now stops the card writer (#71, D022). Before, the root `dd` kept
   writing after labctl reported the failure: in #71 it ran until the card
