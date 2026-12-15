@@ -22,9 +22,11 @@ marker line right after its frontmatter (in every bundled skill since
 file, so an unedited copy of any marked version is recognised and placed
 before or after this one), or one identical to a version shipped before
 the marker (:data:`_PRE_MARKER_SHA256`), line endings aside. An unedited
-older version is updated without ``--force``; a newer one (from a newer
-labctl) and an edited copy that keeps the marker need ``--force``; any
-other file is never touched, with or without it. After editing a bundled
+older marked version is updated without ``--force``; a newer one (from a
+newer labctl), an edited copy that keeps the marker, and a version from
+before the marker (nothing in it says labctl installed it) need
+``--force``; any other file is never touched, with or without it. The
+file is checked again right before it is replaced or removed. After editing a bundled
 SKILL.md, raise its marker's rev and update its digest
 (tests/unit/test_claude_skills.py prints the value).
 """
@@ -169,8 +171,11 @@ def classify(name: str, existing: bytes) -> str:
     """Whose ``SKILL.md`` ``existing`` is, line ends aside:
 
     - ``current``: the bundled one;
-    - ``older``: an unedited copy of an earlier revision (or a version
-      from before the marker);
+    - ``older``: an unedited copy of an earlier marked revision;
+    - ``legacy``: an unedited copy of a version from before the marker.
+      It has nothing that says labctl installed it (a project may have
+      adopted one as its own), so it is replaced or removed only with
+      ``--force``, as before #106;
     - ``newer``: an unedited copy of a later revision (from a newer
       labctl), or of the same revision with other text;
     - ``edited``: labctl's marked copy, changed by hand;
@@ -193,7 +198,7 @@ def classify(name: str, existing: bytes) -> str:
         return "current" if split.digest == ours.digest else "newer"
     digest = hashlib.sha256(_normalized(existing)).hexdigest()
     if digest in _PRE_MARKER_SHA256.get(name, frozenset()):
-        return "older"
+        return "legacy"
     return "foreign"
 
 
@@ -279,10 +284,27 @@ def _open_dir(path: Path, *, create: bool) -> int:
         raise SkillError(f"{path}: {e.strerror}") from e
 
 
-def _write_new(dir_fd: int, content: bytes, where: Path, *, replace: bool) -> None:
+def _check_unchanged(dir_fd: int, checked: bytes, where: Path) -> None:
+    """Refuse if ``SKILL.md`` is no longer the ``checked`` bytes: another
+    tool (a ``git checkout``, an editor) changed it after it was
+    classified, so it may now be a project's own skill. Done right before
+    the rename or unlink; it narrows the window, it can't close it."""
+    if _read_existing(dir_fd, where) != checked:
+        raise SkillError(f"{where} changed while installing; run the command again")
+
+
+def _write_new(
+    dir_fd: int,
+    content: bytes,
+    where: Path,
+    *,
+    replace: Optional[bytes],
+) -> None:
     """Write ``content`` to ``SKILL.md`` in ``dir_fd`` via a temporary
-    file: renamed over it with ``replace``, else linked, which fails if a
-    ``SKILL.md`` appeared since it was checked (no silent overwrite)."""
+    file. With ``replace`` (the bytes the existing file was classified
+    as), renamed over it once it is checked to still hold them; else
+    linked, which fails if a ``SKILL.md`` appeared since it was checked (no
+    silent overwrite)."""
     tmp = f".{SKILL_FILE}.{secrets.token_hex(8)}.tmp"
     fd = os.open(
         tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd
@@ -290,7 +312,8 @@ def _write_new(dir_fd: int, content: bytes, where: Path, *, replace: bool) -> No
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(content)
-        if replace:
+        if replace is not None:
+            _check_unchanged(dir_fd, replace, where)
             os.replace(tmp, SKILL_FILE, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             return
         try:
@@ -349,7 +372,13 @@ def install(
                     "a newer labctl); pass --force to replace it with this "
                     "labctl's version"
                 )
-            _write_new(dir_fd, content, path, replace=existing is not None)
+            if kind == "legacy" and not force:
+                raise SkillError(
+                    f"{path} is labctl's skill from before the marker line "
+                    "(or a project's copy of it); pass --force to replace it "
+                    "with the bundled version"
+                )
+            _write_new(dir_fd, content, path, replace=existing)
         except OSError as e:
             raise SkillError(f"{path}: {e.strerror or e}") from e
     finally:
@@ -395,11 +424,16 @@ def uninstall(
             kind = classify(name, existing)
             if kind == "foreign":
                 raise _foreign(path, "remove")
-            if kind == "edited" and not force:
-                raise SkillError(
-                    f"{path} is labctl's skill, edited by hand; pass --force "
-                    "to remove it"
+            if kind in ("edited", "legacy") and not force:
+                why = (
+                    "edited by hand"
+                    if kind == "edited"
+                    else "from before the marker line (or a project's copy of it)"
                 )
+                raise SkillError(
+                    f"{path} is labctl's skill, {why}; pass --force to remove it"
+                )
+            _check_unchanged(dir_fd, existing, path)
             os.unlink(SKILL_FILE, dir_fd=dir_fd)
         except OSError as e:
             raise SkillError(f"{path}: {e.strerror or e}") from e
@@ -436,6 +470,7 @@ def status(name: str, *, project: Optional[Path] = None, user: bool = False) -> 
     return {
         "current": "current",
         "older": "older version",
+        "legacy": "older version (before the marker)",
         "newer": "newer version",
         "edited": "edited",
         "foreign": "not labctl's",

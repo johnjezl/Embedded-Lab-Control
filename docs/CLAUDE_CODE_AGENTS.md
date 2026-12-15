@@ -417,7 +417,8 @@ labctl skill install --with-config   # .claude/skills/ + an example deploy-confi
 Edit `.claude/deploy-config.json` for the project's boards. The agent
 picks the skill up in its next session (`/deploy-and-test`). After
 upgrading labctl, `labctl skill install` updates an older copy (`--force`
-only for a copy edited by hand). If the project already has its own
+for a copy edited by hand, a newer one, or one from labctl 0.3.0 or
+earlier, which has no marker line). If the project already has its own
 `deploy-and-test` skill, labctl refuses to replace it, even with
 `--force` (#106). See the README's "Claude Code skill" section.
 

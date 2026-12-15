@@ -449,9 +449,10 @@ class TestProjectOwnSkill:
         ],
         ids=["as-shipped", "crlf", "extra-newlines", "no-final-newline"],
     )
-    def test_older_shipped_version_updates_without_force(
-        self, proj, monkeypatch, on_disk
-    ):
+    def test_pre_marker_version_needs_force(self, proj, monkeypatch, on_disk):
+        """A version from before the marker carries nothing that says labctl
+        installed it (a project may have adopted one), so it is replaced or
+        removed only with --force, as before #106."""
         import hashlib
 
         monkeypatch.setitem(
@@ -463,11 +464,35 @@ class TestProjectOwnSkill:
         d.mkdir(parents=True)
         (d / "SKILL.md").write_bytes(on_disk)
         assert claude_skills.status("deploy-and-test", project=proj) == (
-            "older version"
+            "older version (before the marker)"
         )
-        out = claude_skills.install("deploy-and-test", project=proj)
+        for call in (claude_skills.install, claude_skills.uninstall):
+            with pytest.raises(claude_skills.SkillError, match="--force"):
+                call("deploy-and-test", project=proj)
+            assert (d / "SKILL.md").read_bytes() == on_disk
+        out = claude_skills.install("deploy-and-test", project=proj, force=True)
         assert out.status == "updated"
         assert out.path.read_bytes() == claude_skills.text("deploy-and-test")
+
+    @pytest.mark.parametrize("action", ["install", "uninstall"])
+    def test_file_changed_after_check_is_left_alone(self, proj, monkeypatch, action):
+        """A project's own skill written between the check and the
+        replace/unlink (a git checkout, say) is not overwritten."""
+        older = TestProjectOwnSkill._marked(-1)
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_bytes(older)
+        real = claude_skills.classify
+
+        def classify_then_swap(name, existing):
+            kind = real(name, existing)
+            (d / "SKILL.md").write_text(self.PROJECT_SKILL)
+            return kind
+
+        monkeypatch.setattr(claude_skills, "classify", classify_then_swap)
+        with pytest.raises(claude_skills.SkillError, match="changed while"):
+            getattr(claude_skills, action)("deploy-and-test", project=proj)
+        assert (d / "SKILL.md").read_text() == self.PROJECT_SKILL
 
     def test_status_names_each_kind(self, proj):
         path = self._own(proj)
