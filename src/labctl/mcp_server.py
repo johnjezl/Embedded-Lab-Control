@@ -3277,6 +3277,10 @@ def sdwire_ls(
     keepalive_handed = False
     from labctl.sdwire.writer import BUSY, CardWriteError
 
+    # Renews the caller's claim while the card is held, and past the call
+    # for an umount that couldn't be confirmed stopped (#71).
+    keepalive = _claim_keepalive(manager, sbc_name).start()
+
     cleanup_error: RuntimeError | None = None
     response: str
 
@@ -3310,7 +3314,7 @@ def sdwire_ls(
             response = _sdwire_read_error("read_failed", str(e))
         else:
             card_held = True
-            response, keepalive_handed = _card_held_read_error(e, None, sbc_name)
+            response, keepalive_handed = _card_held_read_error(e, keepalive, sbc_name)
     except RuntimeError as e:
         msg = str(e)
         if "Failed to mount" in msg:
@@ -3318,11 +3322,15 @@ def sdwire_ls(
         else:
             response = _sdwire_read_error("read_failed", msg)
     finally:
-        if host_switched and not card_held:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
+        try:
+            if host_switched and not card_held:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            if not keepalive_handed:
+                keepalive.stop()
 
     if cleanup_error:
         return _sdwire_read_error(

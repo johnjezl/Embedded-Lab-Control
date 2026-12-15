@@ -2044,7 +2044,7 @@ class TestLeftoverReviewFixes:
         device = MagicMock(block_dev="/dev/sdz")
         ctrl = SDWireController("sdw-m")
         with patch.object(ctrl, "_get_device", return_value=device):
-            with pytest.raises(writer.CardBusyError, match="still mounted at"):
+            with pytest.raises(writer.CardWriteError, match="still mounted at"):
                 ctrl.switch_to_dut()
             device.switch_dut.assert_not_called()
             mounts.write_text("")
@@ -2062,3 +2062,28 @@ class TestLeftoverReviewFixes:
             src = inspect.getsource(module)
             assert '["sudo", "-n", "partprobe", block_dev]' in src
             assert '["sudo", "partprobe"' not in src
+
+
+def test_parent_disk():
+    from labctl.sdwire.controller import _parent_disk
+
+    assert _parent_disk("/dev/sda1") == "/dev/sda"
+    assert _parent_disk("/dev/sdb12") == "/dev/sdb"
+    assert _parent_disk("/dev/mmcblk0p1") == "/dev/mmcblk0"
+    assert _parent_disk("/dev/nvme0n1p2") == "/dev/nvme0n1"
+
+
+def test_unstopped_fs_probe_marks_the_whole_card_busy(monkeypatch):
+    """The filesystem probe (dd if=/dev/sdz1) that can't be confirmed
+    stopped marks /dev/sdz, the key the busy checks look up."""
+    from labctl.sdwire import controller, writer
+
+    seen = {}
+
+    def run(argv, **kwargs):
+        seen.update(kwargs)
+        raise writer.CardWriteError("probe stuck", kind=writer.TIMED_OUT)
+
+    monkeypatch.setattr(writer, "run_root_bounded", run)
+    assert controller._fs_by_magic("/dev/sdz1") is None
+    assert seen["busy_keys"] == ("/dev/sdz",)

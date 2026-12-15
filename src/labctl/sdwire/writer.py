@@ -300,16 +300,21 @@ def labctl_mounts_of(block_dev) -> list[str]:
     return found
 
 
-def mounted_refusal(block_dev) -> Optional[CardBusyError]:
-    """CardBusyError while labctl still has a partition of the card
-    mounted: switching or overwriting it then would corrupt it."""
+def mounted_refusal(block_dev) -> Optional[CardWriteError]:
+    """A refusal while labctl still has a partition of the card mounted:
+    switching or overwriting it then would corrupt it. Nothing is running
+    that will end it (``writer_stopped`` True: no one waits for it); the
+    partition has to be unmounted."""
     points = labctl_mounts_of(block_dev)
     if not points:
         return None
-    return CardBusyError(
-        f"a partition of {block_dev} is still mounted at {', '.join(points)} "
-        f"(an unmount that didn't finish): {BUSY_ADVICE}",
-        still_busy=lambda: bool(labctl_mounts_of(block_dev)),
+    where = ", ".join(points)
+    return CardWriteError(
+        f"a partition of {block_dev} is still mounted at {where} (an unmount "
+        f"that didn't finish): don't switch or pull the card; once nothing "
+        f"uses it, unmount it (`sudo umount {points[0]}`) and run the command "
+        "again",
+        kind=BUSY,
     )
 
 

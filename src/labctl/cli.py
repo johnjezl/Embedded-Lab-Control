@@ -2608,6 +2608,9 @@ def sdwire_ls_cmd(
 
     cleanup_error: RuntimeError | None = None
     output: str
+    # Renews the user's claim while the card is held (also while waiting
+    # for an umount that couldn't be confirmed stopped, #71).
+    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
     try:
         if needs_switch:
@@ -2639,22 +2642,25 @@ def sdwire_ls_cmd(
         click.echo(f"Error: Not a directory: {target_path}", err=True)
         sys.exit(1)
     except CardWriteError as e:  # a bounded umount cut short (#71)
-        card_held = _report_card_held(e, None, sbc_name)
+        card_held = _report_card_held(e, keepalive, sbc_name)
         sys.exit(1)
     except KeyboardInterrupt as e:  # Ctrl-C during the bounded umount
         if getattr(e, "card_write_error", None) is None:
             raise
-        card_held = _report_card_held(e.card_write_error, None, sbc_name)
+        card_held = _report_card_held(e.card_write_error, keepalive, sbc_name)
         sys.exit(1)
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     finally:
-        if host_switched and not card_held:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
+        try:
+            if host_switched and not card_held:
+                try:
+                    ctrl.switch_to_dut()
+                except RuntimeError as e:
+                    cleanup_error = e
+        finally:
+            keepalive.stop()
 
     if cleanup_error:
         click.echo(
