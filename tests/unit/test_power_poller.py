@@ -72,6 +72,9 @@ class TestScheduler:
         assert s.pick(34.0, [1, 3], set(), suspect={1: 1}) == 3
         # 30 s overdue: ahead of the watched outlet, as any starving one.
         assert s.pick(35.0, [1, 2], {2}, suspect={1: 1}) == 1
+        # But not before the session has given a reading: several such
+        # outlets would end every session before the watched one is read.
+        assert s.pick(35.0, [1, 2], {2}, suspect={1: 1}, proven=False) == 2
 
     def test_paused_outlet_waits(self):
         s = Scheduler(interval=1.0, watch_period=0.1)

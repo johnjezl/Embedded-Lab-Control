@@ -164,10 +164,12 @@ class Scheduler:
         outlets: list[int],
         watched: set[int],
         suspect: Collection[int] = (),
+        proven: bool = True,
     ) -> Optional[int]:
         """The outlet to read now, or None if none is due. A ``suspect``
         one (its last read lost the session) goes after every other, until
-        it is overdue by OUTLET_BACKOFF_SECONDS."""
+        it is overdue by OUTLET_BACKOFF_SECONDS and the session is
+        ``proven`` (has given a reading)."""
         due = {i: self.due(i, watched) for i in outlets}
         ready = [i for i in outlets if due[i] <= now]
         if not ready:
@@ -175,7 +177,7 @@ class Scheduler:
         ready = [
             i
             for i in ready
-            if i not in suspect or now - due[i] >= OUTLET_BACKOFF_SECONDS
+            if i not in suspect or (proven and now - due[i] >= OUTLET_BACKOFF_SECONDS)
         ] or ready
         starving = [
             i for i in ready if i not in watched and now - due[i] >= self.interval
@@ -477,7 +479,9 @@ class DeviceWorker:
                 continue
             outlets = sorted(self.device.outlets)
             watched = self.watched()
-            index = self.scheduler.pick(started, outlets, watched, self.strikes)
+            index = self.scheduler.pick(
+                started, outlets, watched, self.strikes, self.gave_reading
+            )
             if index is None:
                 nxt = self.scheduler.next_due(outlets, watched)
                 wait = 1.0 if nxt is None else nxt - started
