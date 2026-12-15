@@ -817,12 +817,13 @@ def test_labctl_mounts_of(tmp_path, monkeypatch):
         "/dev/mmcblk0p1 /tmp/labctl-sdwire-m vfat rw 0 0\n"
     )
     monkeypatch.setattr(writer, "MOUNTS_FILE", str(mounts))
+    monkeypatch.setattr(writer, "PROC_DIR", str(tmp_path / "noproc"))
     # only labctl's own mounts, of this card's partitions
     assert writer.labctl_mounts_of("/dev/sdz") == [
-        "/tmp/labctl-sdwire-abc",
-        "/tmp/labctl-sdwire-x y",
+        ("/tmp/labctl-sdwire-abc", None),
+        ("/tmp/labctl-sdwire-x y", None),
     ]
-    assert writer.labctl_mounts_of("/dev/mmcblk0") == ["/tmp/labctl-sdwire-m"]
+    assert writer.labctl_mounts_of("/dev/mmcblk0") == [("/tmp/labctl-sdwire-m", None)]
     assert writer.labctl_mounts_of("/dev/sdx") == []
     assert writer.labctl_mounts_of(None) == []
     refusal = writer.mounted_refusal("/dev/sdy")
@@ -892,3 +893,29 @@ def test_a_running_unmount_blocks_switches_not_other_reads():
     finally:
         event.set()
         writer._clear_busy(("sdw-r",), event)
+
+
+def test_a_mount_left_in_another_labctl_namespace_is_found(tmp_path, monkeypatch):
+    """The MCP service runs with PrivateTmp (its own mount namespace): its
+    leftover mount is found through its /proc/<pid>/mounts, and the
+    refusal says how to unmount it there."""
+    (tmp_path / "self").write_text("")
+    monkeypatch.setattr(writer, "MOUNTS_FILE", str(tmp_path / "self"))
+    proc = tmp_path / "proc"
+    for pid, cmd, table in (
+        (
+            "4242",
+            b"/usr/bin/python3\0/usr/bin/labctl\0mcp\0",
+            "/dev/sdz1 /tmp/labctl-sdwire-svc vfat rw 0 0\n",
+        ),
+        ("4343", b"/usr/bin/bash\0", "/dev/sdz1 /tmp/labctl-sdwire-nope vfat rw 0 0\n"),
+    ):
+        (proc / pid).mkdir(parents=True)
+        (proc / pid / "cmdline").write_bytes(cmd)
+        (proc / pid / "mounts").write_text(table)
+    (proc / "self").mkdir()
+    monkeypatch.setattr(writer, "PROC_DIR", str(proc))
+    assert writer.labctl_mounts_of("/dev/sdz") == [("/tmp/labctl-sdwire-svc", 4242)]
+    refusal = writer.mounted_refusal("/dev/sdz")
+    assert "/tmp/labctl-sdwire-svc (labctl process 4242)" in str(refusal)
+    assert "`sudo nsenter -t 4242 -m umount /tmp/labctl-sdwire-svc`" in str(refusal)
