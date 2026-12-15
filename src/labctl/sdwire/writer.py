@@ -251,6 +251,31 @@ def _reserve(keys, what: str, event: threading.Event, exclusive: bool = True) ->
                 _busy.setdefault(key, []).append([what, event, exclusive])
 
 
+def reserve_shared(keys, what: str, event: threading.Event) -> None:
+    """A read's hold for as long as its partition is mounted: refused
+    (CardBusyError) while a writer or an unconfirmed sync/umount holds
+    the card, and shared with other reads, but it makes a writer's
+    exclusive reservation refuse. Checked and taken in one step, so a
+    mount and a write can't both start (#71). Release with
+    :func:`release`."""
+    with _busy_lock:
+        for key in keys:
+            held = _live(key, lasting_only=True) if key else None
+            if held:
+                raise CardBusyError(
+                    f"{held[0]} is still running: {BUSY_ADVICE}", held[1]
+                )
+        for key in keys:
+            if key:
+                _busy.setdefault(key, []).append([what, event, False])
+
+
+def release(keys, event: threading.Event) -> None:
+    """End a hold taken with :func:`reserve_shared`."""
+    _clear_busy(keys, event)
+    event.set()
+
+
 def _clear_busy(keys, event: threading.Event) -> None:
     with _busy_lock:
         for key in keys:
@@ -957,6 +982,7 @@ def run_root_bounded(
         return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
     except BaseException as exc:
         stopped = False
+        again = None  # a second Ctrl-C/SIGTERM while waiting for it to stop
         try:
             _signal(proc, signal.SIGTERM)
             deadline = monotonic() + KILL_GRACE_SECONDS
@@ -965,6 +991,11 @@ def run_root_bounded(
                     proc.communicate(timeout=RESIGNAL_SECONDS)
                 except subprocess.TimeoutExpired:
                     _signal(proc, signal.SIGTERM)
+            stopped = proc.poll() is not None
+        except BaseException as second:
+            # Don't lose the report: the reaper takes over, and the card's
+            # state rides on this interrupt (as in _finish).
+            again = second
             stopped = proc.poll() is not None
         finally:
             if stopped:
@@ -976,10 +1007,14 @@ def run_root_bounded(
                     _make_lasting(busy_keys, event)  # now blocks mounts too
                 else:
                     _mark_busy(busy_keys, what, event)  # held until it exits
+                waited = (
+                    "(stopping it was interrupted)"
+                    if again is not None
+                    else f"{_secs(KILL_GRACE_SECONDS)} after it was told to stop"
+                )
                 message = (
                     f"{what} {_why(exc, timeout)}, and could not be confirmed "
-                    f"stopped {_secs(KILL_GRACE_SECONDS)} after it was told to "
-                    f"stop: {BUSY_ADVICE}"
+                    f"stopped {waited}: {BUSY_ADVICE}"
                 )
 
                 def reap() -> None:
@@ -1013,6 +1048,11 @@ def run_root_bounded(
             writer_stopped=stopped,
             writer_exited=None if stopped else event,
         )
+        if again is not None:
+            again.card_write_error = err
+            if isinstance(again, Exception):
+                raise err from again
+            raise again
         if kind == INTERRUPTED:
             # Ctrl-C, SystemExit: stopped as above, then let it go on, as
             # write_image does, carrying what became of the card.

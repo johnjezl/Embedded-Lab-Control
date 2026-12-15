@@ -919,3 +919,52 @@ def test_a_mount_left_in_another_labctl_namespace_is_found(tmp_path, monkeypatch
     refusal = writer.mounted_refusal("/dev/sdz")
     assert "/tmp/labctl-sdwire-svc (labctl process 4242)" in str(refusal)
     assert "`sudo nsenter -t 4242 -m umount /tmp/labctl-sdwire-svc`" in str(refusal)
+
+
+def test_second_interrupt_while_stopping_a_sync_keeps_the_report(fakes, monkeypatch):
+    """Ctrl-C again while a timed-out sync is being stopped: the
+    interrupt goes on, carrying what became of the card (not a bare
+    KeyboardInterrupt), and the reaper keeps the card busy."""
+    fakes.configure(sync={"hang": True, "ignore_term": "forever"})
+    real = subprocess.Popen.communicate
+    calls = []
+
+    def communicate(self, *a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    with pytest.raises(KeyboardInterrupt) as info:
+        writer.run_root_bounded(
+            ["sudo", "-n", "sync"], timeout=0.3, what="sync", busy_keys=("sdw-2",)
+        )
+    monkeypatch.setattr(subprocess.Popen, "communicate", real)
+    err = info.value.card_write_error
+    assert err.kind == writer.TIMED_OUT and not err.writer_stopped
+    assert "(stopping it was interrupted)" in str(err)
+    assert writer.busy_reason("sdw-2") is not None
+    fakes.kill_all()
+    assert err.wait_for_writer(timeout=10)
+    assert writer.busy_reason("sdw-2") is None
+
+
+def test_a_mounted_read_and_a_write_cannot_both_start(fakes):
+    """A read's mount hold and a writer's reservation exclude each other
+    (checked and taken in one step); reads share."""
+    read = threading.Event()
+    writer.reserve_shared(("sdw-1", str(fakes.card)), "a read", read)
+    other_read = threading.Event()
+    writer.reserve_shared(("sdw-1",), "another read", other_read)  # shared
+    with pytest.raises(writer.CardBusyError, match="a read is still running"):
+        _write(fakes, "img")
+    assert not fakes.started("sudo")
+    writer.release(("sdw-1", str(fakes.card)), read)
+    writer.release(("sdw-1",), other_read)
+
+    hold = threading.Event()
+    writer._mark_busy(("sdw-1",), "dd writing /dev/sdz", hold)  # a writer
+    with pytest.raises(writer.CardBusyError, match="dd writing /dev/sdz"):
+        writer.reserve_shared(("sdw-1",), "a read", threading.Event())
+    hold.set()
