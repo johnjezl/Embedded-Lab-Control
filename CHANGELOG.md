@@ -249,8 +249,9 @@ agents.
   out or send `""`. For `update_sbc`, `rename`, `ssh_user` and `status`
   given as `""` are now ignored; `project` and `description` given as `""`
   are still cleared. `release_sbc(functional="")` now releases with
-  `unknown` (it was refused). Confirmation plans list an argument left out
-  as `""`, not `null`.
+  `unknown` (it was refused). Confirmation plans list most optional
+  text arguments left out as `""`, not `null` (`serial_send`'s `data_hex`
+  is still `null`).
 - The web UI pages are frozen (D021): they take fixes only, and new
   features ship on the CLI and MCP. The REST API stays open for automation
   and may gain endpoints. Nothing is removed.
