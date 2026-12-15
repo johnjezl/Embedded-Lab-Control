@@ -38,6 +38,7 @@ from pydantic import (  # noqa: E402
     StrictBool,
     StringConstraints,
 )
+from pydantic.fields import FieldInfo  # noqa: E402
 
 from labctl import mcp_server  # noqa: E402
 
@@ -60,28 +61,44 @@ def _fields(server) -> dict:
     }
 
 
+def _unwrap(annotation, metadata=()) -> tuple:
+    """(type, optional, metadata): the type inside any Annotated and
+    Optional layers, with the metadata of every layer. A nested Field's
+    description isn't metadata; its constraints are."""
+    metadata = [
+        m
+        for item in metadata
+        for m in (item.metadata if isinstance(item, FieldInfo) else [item])
+    ]
+    if get_origin(annotation) is Annotated:
+        inner, *more = get_args(annotation)
+        base, optional, inner_metadata = _unwrap(inner, more)
+        return base, optional, inner_metadata + metadata
+    args = get_args(annotation)
+    if len(args) == 2 and type(None) in args and get_origin(annotation) is not list:
+        (inner,) = [a for a in args if a is not type(None)]
+        base, _, inner_metadata = _unwrap(inner)
+        return base, True, inner_metadata + metadata
+    return annotation, False, metadata
+
+
 def _problem(annotation, metadata=()) -> Optional[str]:
     """Why an argument of this type breaks the rule, or None. Types are
     allowed by name, so a new kind has to be considered here first.
-    ``metadata`` (validators, constraints, a later strict=False) can change
-    or loosen a value, so only StrictBool's own is allowed."""
-    if annotation is str:
+    Metadata (validators, constraints, a later strict=False) can change
+    or loosen a value, so only StrictBool's own is allowed on a boolean
+    and none on text."""
+    base, optional, metadata = _unwrap(annotation, metadata)
+    if base is str:
+        if optional:
+            return 'optional text must be plain str with a "" default'
         return "text takes no validators or constraints" if metadata else None
-    if annotation is bool:
+    if base is bool:
         strict = [isinstance(m, Strict) and m.strict for m in metadata]
         return None if strict and all(strict) else "a boolean must be StrictBool"
-    if annotation in (int, float, dict) or annotation == list[str]:
+    if base in (int, float, dict) or base == list[str]:
         return None
-    if get_origin(annotation) is Annotated:
-        inner, *more = get_args(annotation)
-        return _problem(inner, more)
-    args = [a for a in get_args(annotation) if a is not type(None)]
-    optional = len(args) == 1 and len(get_args(annotation)) == 2
-    if optional and get_origin(annotation) is not list:
-        if args[0] is str:
-            return 'optional text must be plain str with a "" default'
-        return _problem(args[0])
-    return f"unexpected type {annotation!r}: text must be exactly str"
+    return f"unexpected type {base!r}: text must be exactly str"
 
 
 def _violations(server) -> dict:
@@ -89,9 +106,10 @@ def _violations(server) -> dict:
     for tool in server._tool_manager.list_tools():
         for arg, field in tool.fn_metadata.arg_model.model_fields.items():
             why = _problem(field.annotation, field.metadata)
+            arg = field.alias or arg  # the SDK renames e.g. "json", "schema"
             published = tool.parameters["properties"][arg]
-            if field.annotation is str and published.get("default", "") is None:
-                why = why or 'optional text defaults to "", not null'
+            if field.annotation in (str, bool) and published.get("default", 0) is None:
+                why = why or "its default is null, which is refused when sent"
             if why:
                 found[f"{tool.name}.{arg}"] = why
     return found
@@ -147,6 +165,9 @@ class TestTheRule:
             Annotated[StrictBool, Field(strict=False)],
             Annotated[bool, Strict(), Strict(False)],
             Annotated[StrictBool, BeforeValidator(bool)],
+            Annotated[Optional[StrictBool], Field(strict=False)],
+            Annotated[Optional[StrictBool], BeforeValidator(bool)],
+            Optional[Annotated[StrictBool, Field(strict=False)]],
             Annotated[str, BeforeValidator(str)],
             Annotated[str, StringConstraints(strip_whitespace=True)],
             Annotated[str, Field(coerce_numbers_to_str=True)],
@@ -168,10 +189,24 @@ class TestTheRule:
         server = MCPServer("bad")
 
         @server.tool()
-        def bad(text: str = None, hidden: mcp_server._TextOrOmittedArg = None):
+        def bad(
+            text: str = None,
+            flag: StrictBool = None,
+            hidden: mcp_server._TextOrOmittedArg = None,
+            maybe: Optional[StrictBool] = None,
+        ):
             return "ok"
 
-        assert list(_violations(server)) == ["bad.text"]
+        assert list(_violations(server)) == ["bad.text", "bad.flag"]
+
+    def test_arguments_the_sdk_renames(self):
+        server = MCPServer("renamed")
+
+        @server.tool()
+        def renamed(json: str, copy: StrictBool = False, schema: bool = False):
+            return "ok"
+
+        assert list(_violations(server)) == ["renamed.schema"]
 
     @pytest.mark.parametrize(
         "annotation",
@@ -181,6 +216,9 @@ class TestTheRule:
             StrictBool,
             Annotated[StrictBool, Field(description="d")],
             Optional[StrictBool],
+            Optional[Annotated[StrictBool, Field(description="d")]],
+            Optional[Annotated[bool, Field(strict=True)]],
+            Annotated[Optional[StrictBool], Field(description="d")],
             int,
             Optional[float],
             Optional[dict],
