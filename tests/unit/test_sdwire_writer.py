@@ -35,9 +35,13 @@ import json
 args = sys.argv[1:]
 if args[:1] != ["-n"]:
     sys.exit("fake sudo: expected -n")
-if json.load(open(os.path.join(here, "fake.json"))).get("sudo", {}).get("refuse"):
+_cfg = json.load(open(os.path.join(here, "fake.json"))).get("sudo", {})
+if _cfg.get("refuse"):
     sys.stderr.write("sudo: a password is required\n")
     sys.exit(1)
+if _cfg.get("warn"):
+    sys.stderr.write("sudo: unable to resolve host lab: Name or service not known\n")
+    sys.stderr.flush()
 args = args[1:]
 child = None
 pending = []
@@ -861,3 +865,14 @@ def test_probe_marks_the_card_only_if_it_cant_be_stopped(fakes):
     fakes.kill_all()
     assert seen["err"].wait_for_writer(timeout=10)
     assert writer.busy_reason("/dev/sdp") is None
+
+
+def test_a_sudo_warning_is_not_a_refusal(fakes):
+    """sudo warns (unresolvable host) and runs dd, which stalls in its
+    first write: dd may have written part of the card, so the message
+    mustn't say nothing was written."""
+    fakes.configure(sudo={"warn": True}, dd={"hang": True, "ignore_term": 0.3})
+    err, _ = _fail(fakes, "img", stall=0.5)
+    assert err.writer_stopped
+    assert "nothing was written" not in str(err)
+    assert "before reporting any count" in str(err)

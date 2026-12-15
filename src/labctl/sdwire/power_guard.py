@@ -121,6 +121,17 @@ def no_plug_refusal(sbc) -> str:
     )
 
 
+def refuse_busy_card(ctrl) -> None:
+    """Before powering a board off for a card write: RuntimeError (``...;
+    nothing changed``) if another write is still on its card (#71)."""
+    from labctl.sdwire.writer import CardBusyError
+
+    try:
+        ctrl.refuse_if_busy()
+    except CardBusyError as e:
+        raise RuntimeError(f"{e}; nothing changed") from e
+
+
 def power_off_before_host_switch(manager, sbc, *, no_plug_ok: bool = False) -> None:
     """Switch ``sbc`` off before its SD card goes to the host.
 
@@ -166,6 +177,7 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
         ctrl.ensure_present()
     except Exception as e:
         raise RuntimeError(f"{e}; nothing changed") from e
+    refuse_busy_card(ctrl)
     power_off_before_host_switch(manager, sbc)
     try:
         ctrl.switch_to_host()

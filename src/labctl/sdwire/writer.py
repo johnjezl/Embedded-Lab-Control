@@ -425,6 +425,18 @@ class _ProgressParser:
         return "; ".join(self.tail)
 
 
+#: sudo's messages when it doesn't run the command (sudo -n, no rule).
+_SUDO_REFUSALS = (
+    "a password is required",
+    "a terminal is required",
+    "is not allowed to execute",
+    "is not in the sudoers file",
+    "may not run sudo",
+    "command not found",
+    "no tty present",
+)
+
+
 class _Writer:
     """The processes of one write: ``sudo dd`` and an optional decompressor."""
 
@@ -532,8 +544,11 @@ class _Writer:
         first write prints nothing either, so silence alone isn't enough."""
         if self.dd is None:
             return True
+        # Only sudo's refusals: sudo also prints warnings ("unable to
+        # resolve host", "setrlimit") and then runs dd all the same.
         return not self.progress.seen and any(
-            line.startswith("sudo:") for line in self.progress.tail
+            line.startswith("sudo:") and any(r in line for r in _SUDO_REFUSALS)
+            for line in self.progress.tail
         )
 
     def dd_exited(self) -> bool:

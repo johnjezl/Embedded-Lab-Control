@@ -683,3 +683,51 @@ def test_mcp_ls_hands_its_claim_keepalive_to_a_held_card(
     assert "card_left_on_host" in result
     assert seen and seen[0] is not None
     device.switch_dut.assert_not_called()
+
+
+def test_mcp_flash_on_a_busy_card_leaves_the_board_on(
+    keepalive_env, card  # noqa: F811
+):
+    """Another write is still on the card: refused before the board is
+    powered off, and the result says nothing changed."""
+    from labctl.mcp_server import flash_image
+
+    fk, device, image = card
+    busy = writer.CardBusyError(f"dd is still writing /dev/sdz: {writer.BUSY_ADVICE}")
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.refuse_if_busy", side_effect=busy
+        ),
+    ):
+        result = flash_image(sbc_name="test-sbc-1", image_path=str(image))
+    assert "dd is still writing /dev/sdz" in result and "nothing changed" in result
+    from_plug.return_value.power_off.assert_not_called()
+    device.switch_ts.assert_not_called()
+
+
+def test_cli_update_on_a_busy_card_leaves_the_board_on(cli_lab, tmp_path):
+    config, (fk, device, image) = cli_lab
+    (tmp_path / "cfg.txt").write_text("x")
+    busy = writer.CardBusyError(f"dd is still writing /dev/sdz: {writer.BUSY_ADVICE}")
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.refuse_if_busy", side_effect=busy
+        ),
+    ):
+        result = _cli(
+            config,
+            "sdwire",
+            "update",
+            "pi-1",
+            "-p",
+            "1",
+            "-c",
+            f"{tmp_path}/cfg.txt:cfg.txt",
+            "--yes",
+        )
+    assert result.exit_code == 1, result.output
+    assert "nothing changed" in result.output
+    assert "Powering off" not in result.output
+    from_plug.return_value.power_off.assert_not_called()
