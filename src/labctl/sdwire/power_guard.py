@@ -123,12 +123,15 @@ def no_plug_refusal(sbc) -> str:
 
 def refuse_busy_card(ctrl) -> None:
     """Before powering a board off for a card write: RuntimeError (``...;
-    nothing changed``) if another write is still on its card (#71)."""
-    from labctl.sdwire.writer import CardBusyError
+    nothing changed``) if another write is still on its card, or one of
+    its partitions is still mounted by labctl (#71)."""
+    from labctl.sdwire.writer import BUSY, CardWriteError
 
     try:
         ctrl.refuse_if_busy()
-    except CardBusyError as e:
+    except CardWriteError as e:
+        if e.kind != BUSY:
+            raise
         raise RuntimeError(f"{e}; nothing changed") from e
 
 

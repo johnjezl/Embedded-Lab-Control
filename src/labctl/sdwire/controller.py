@@ -253,20 +253,28 @@ class SDWireController:
 
         self._run("sdwire_to_host", run)
 
-    def _refuse_if_busy(self, block_dev: Optional[str]) -> None:
+    def _refuse_if_busy(
+        self, block_dev: Optional[str], lasting_only: bool = False
+    ) -> None:
         """Raise CardBusyError while a write labctl couldn't stop may still
         be running on this card (#71): switching or rewriting it then
         would corrupt it, or cut power to a card mid-write."""
-        busy = card_writer.busy_reason(self.serial_number, block_dev)
+        busy = card_writer.busy_reason(
+            self.serial_number, block_dev, lasting_only=lasting_only
+        )
         if busy is not None:
             raise busy
 
     def refuse_if_busy(self) -> None:
-        """Raise CardBusyError if a write is still on this card (#71).
-        For callers to check before anything changes (the board's power
-        off, the switch), so a refused card write changes nothing."""
+        """Refuse (CardWriteError, kind busy) if a write is still on this
+        card, or labctl left one of its partitions mounted (#71). For
+        callers to check before anything changes (the board's power off,
+        the switch), so a refused card write changes nothing."""
         device = self._get_device()
-        self._refuse_if_busy(getattr(device, "block_dev", None))
+        block_dev = getattr(device, "block_dev", None)
+        self._refuse_if_busy(block_dev)
+        # a partition labctl left mounted refuses the write later too
+        self._refuse_if_mounted(block_dev)
 
     def _refuse_if_mounted(self, block_dev: Optional[str]) -> None:
         """Refuse (CardWriteError, kind busy) while labctl (any process)
@@ -721,7 +729,9 @@ class SDWireController:
             )
         # Never mount a card a writer may still be writing (#71): a card
         # left on the host after an unconfirmed stop is read in place.
-        self._refuse_if_busy(block_dev)
+        # Another read's unmount still within its bound doesn't count:
+        # reads of one card may overlap.
+        self._refuse_if_busy(block_dev, lasting_only=True)
 
         part_dev = f"{block_dev}{partition}"
         mount_point = tempfile.mkdtemp(prefix=card_writer.MOUNT_PREFIX)
@@ -1033,7 +1043,7 @@ class SDWireController:
                 "Cannot determine block device. "
                 "Is the SD card switched to host mode?"
             )
-        self._refuse_if_busy(block_dev)
+        self._refuse_if_busy(block_dev, lasting_only=True)  # a read, as host_mount
 
         try:
             parted = subprocess.run(
