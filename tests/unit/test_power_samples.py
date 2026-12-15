@@ -537,7 +537,7 @@ class TestSbcWindow:
         assert result["coverage"] == 1.0
         assert result["energy_joules"] == pytest.approx(500.0, abs=0.01)
 
-    def test_a_window_that_just_ended_says_readings_are_pending(self, manager):
+    def test_a_window_that_just_ended_says_readings_are_pending(self, manager, clock):
         """#107 review: asked right after until, the next reading (the one
         that covers the window's end) may not be taken yet."""
         now = timeutil.now()
@@ -554,7 +554,7 @@ class TestSbcWindow:
         result = self.window(manager, since=timeutil.iso(now - timedelta(seconds=12)))
 
         assert result["readings_pending"] is True
-        assert re.search(r"ask again in about (2\.[5-9]|3) s", result["note"])
+        assert "ask again in about 3 s" in result["note"]
         assert result["coverage"] < 1.0
 
     @pytest.mark.parametrize(
@@ -796,7 +796,7 @@ class TestLatestPower:
             ],
         )
 
-    def test_every_plugged_board_with_its_newest_fresh_reading(self, manager):
+    def test_every_plugged_board_with_its_newest_fresh_reading(self, manager, clock):
         self.store(manager, "pi-a", 9, 5.0)
         self.store(manager, "pi-a", 2, 6.5)
         self.store(manager, "pi-c", 1, 0.0, on=False)
@@ -809,7 +809,7 @@ class TestLatestPower:
         assert set(result["boards"]) == {"pi-a", "pi-b", "pi-c"}  # not "bare"
         a = result["boards"]["pi-a"]
         assert a["watts"] == 6.5 and a["fresh"] is True and a["outlet_on"] is True
-        assert 1.5 <= a["age_seconds"] <= 4
+        assert a["age_seconds"] == 2.0
         assert a["state"] == "sampling" and a["watched"] is False
         c = result["boards"]["pi-c"]
         assert c["watts"] == 0.0 and c["outlet_on"] is False

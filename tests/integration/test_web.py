@@ -1194,7 +1194,9 @@ class TestPowerSamplingEndpoints:
         ):
             yield
 
-    def test_samples(self, client, manager, plugged_sbc):
+    def test_samples(self, client, manager, plugged_sbc, clock):
+        # The clock is stopped: the window ends when the endpoint handles the
+        # request, so on a running clock its energy grows with any delay (#117).
         from datetime import timedelta
 
         from labctl.core import timeutil
@@ -1210,9 +1212,10 @@ class TestPowerSamplingEndpoints:
         data = json.loads(response.data)
 
         assert response.status_code == 200, data
-        assert data["energy_joules"] == pytest.approx(60.0, abs=0.2)
+        assert data["window_seconds"] == 10.0
+        assert data["energy_joules"] == 60.0
         assert data["coverage"] == 1.0
-        assert len(data["samples"]) <= 4
+        assert len(data["samples"]) == 4
         assert data["server_time"].endswith("Z")
 
     @pytest.mark.parametrize(

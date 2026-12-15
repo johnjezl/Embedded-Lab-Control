@@ -3691,8 +3691,11 @@ class TestPowerSamplingCommands:
         write_heartbeat(manager.db, timeutil.now(), {"boards": boards or {}})
 
     # --- power samples ----------------------------------------------------
+    # The tests that check a window's contents stop the clock: "--since 10s"
+    # is relative to when the command runs, not to when the readings were
+    # stored, so on a running clock the results vary with any delay (#117).
 
-    def test_samples_summary(self, runner, manager):
+    def test_samples_summary(self, runner, manager, clock):
         self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
@@ -3705,7 +3708,7 @@ class TestPowerSamplingCommands:
         assert "Poller:    running" in result.output
         assert "also feeds" not in result.output
 
-    def test_samples_json_and_listed_readings(self, runner, manager):
+    def test_samples_json_and_listed_readings(self, runner, manager, clock):
         self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
@@ -3716,11 +3719,11 @@ class TestPowerSamplingCommands:
         assert result.exit_code == 0, result.output
         data = json.loads(result.output)
         assert data["sbc_name"] == "pi-a"
-        assert data["energy_joules"] == pytest.approx(60.0, abs=0.1)
-        assert data["window_seconds"] == pytest.approx(10.0, abs=0.5)
-        assert len(data["samples"]) >= 10  # more if the run was slow
+        assert data["energy_joules"] == 60.0
+        assert data["window_seconds"] == 10.0
+        assert len(data["samples"]) == 11  # every second, both ends included
 
-    def test_samples_lists_readings_for_people(self, runner, manager):
+    def test_samples_lists_readings_for_people(self, runner, manager, clock):
         self.store(manager, "pi-a", range(-12, 60))
         self.heartbeat(manager)
 
@@ -3730,9 +3733,9 @@ class TestPowerSamplingCommands:
 
         assert result.exit_code == 0, result.output
         assert "Readings:\n" in result.output
-        assert result.output.count("   6.000 W") >= 10  # more if the run was slow
+        assert result.output.count("   6.000 W") == 11
 
-    def test_samples_gaps_are_listed(self, runner, manager):
+    def test_samples_gaps_are_listed(self, runner, manager, clock):
         self.store(manager, "pi-a", [-61, -59, -2, -1, 1])
         self.heartbeat(manager)
 
