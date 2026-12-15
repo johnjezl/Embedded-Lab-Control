@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -732,91 +733,103 @@ class SDWireController:
         # Another read's unmount still within its bound doesn't count:
         # reads of one card may overlap.
         self._refuse_if_busy(block_dev, lasting_only=True)
-
-        part_dev = f"{block_dev}{partition}"
-        mount_point = tempfile.mkdtemp(prefix=card_writer.MOUNT_PREFIX)
-        base = ["nosuid", "nodev", "noexec", "noatime"]
-        if mode == "ro":
-            attempts = [["ro", *extra, *base] for extra in _ro_no_replay(part_dev)]
-        else:
-            attempts = [[f"uid={os.getuid()},gid={os.getgid()}", *base]]
-
-        logger.info("Mounting %s at %s (%s)", part_dev, mount_point, mode)
-
-        last_err: Optional[subprocess.CalledProcessError] = None
-        for options in attempts:
-            try:
-                subprocess.run(
-                    [
-                        # -n, like umount/sync/dd: those run without a
-                        # terminal (#71), so a mount made with a typed
-                        # password could never be unmounted again.
-                        "sudo",
-                        "-n",
-                        "mount",
-                        "-o",
-                        ",".join(options),
-                        part_dev,
-                        mount_point,
-                    ],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                last_err = None
-                break
-            except subprocess.CalledProcessError as e:
-                last_err = e
-        if last_err is not None:
-            os.rmdir(mount_point)
-            stderr = (last_err.stderr or "").strip()
-            raise RuntimeError(f"Failed to mount {part_dev}: {stderr}") from last_err
-
-        mount = _MountedPartition(mount_point, owner_mount=owner_mount)
-        body_error = None
+        # Held while the partition is mounted, taken in one step with the
+        # check: a write can't start under the mount, nor this mount under
+        # a write that starts meanwhile (shared with other reads).
+        mounted_hold = threading.Event()
+        hold_keys = (self.serial_number, block_dev)
+        card_writer.reserve_shared(hold_keys, f"a read of {block_dev}", mounted_hold)
         try:
-            yield mount
-        except BaseException as e:
-            body_error = e
-            raise
-        finally:
-            logger.info("Unmounting %s", mount_point)
-            # Bounded (#71): umount flushes the partition first, which on a
-            # wedged card can block forever; the bound grows with what an
-            # rw caller copied (mount.copied_bytes). A timeout raises
-            # CardWriteError, which says whether umount could be confirmed
-            # stopped; so does a failed umount (the partition stays
-            # mounted), so callers keep the card on the host.
-            try:
-                unmounted = card_writer.run_root_bounded(
-                    ["sudo", "-n", "umount", mount_point],
-                    timeout=card_writer.flush_timeout(mount.copied_bytes),
-                    what=f"umount of {part_dev}",
-                    busy_keys=(self.serial_number, block_dev),
-                )
-                if unmounted.returncode != 0:
-                    detail = (unmounted.stderr or "").strip() or (
-                        f"exit status {unmounted.returncode}"
-                    )
-                    raise card_writer.CardWriteError(
-                        f"umount of {part_dev} failed: {detail}; it is still "
-                        f"mounted at {mount_point}",
-                        kind=card_writer.FAILED,
-                    )
-            except card_writer.CardWriteError as e:
-                if body_error is None:
-                    raise
-                # Don't hide why the body failed; keep the umount outcome
-                # (callers leave the card on the host for it).
-                if not isinstance(body_error, Exception):
-                    body_error.card_write_error = e  # Ctrl-C: let it go on
-                    raise body_error
-                raise e.with_message(f"{body_error}; then {e}") from body_error
-            finally:
+
+            part_dev = f"{block_dev}{partition}"
+            mount_point = tempfile.mkdtemp(prefix=card_writer.MOUNT_PREFIX)
+            base = ["nosuid", "nodev", "noexec", "noatime"]
+            if mode == "ro":
+                attempts = [["ro", *extra, *base] for extra in _ro_no_replay(part_dev)]
+            else:
+                attempts = [[f"uid={os.getuid()},gid={os.getgid()}", *base]]
+
+            logger.info("Mounting %s at %s (%s)", part_dev, mount_point, mode)
+
+            last_err: Optional[subprocess.CalledProcessError] = None
+            for options in attempts:
                 try:
-                    os.rmdir(mount_point)
-                except OSError:
-                    pass
+                    subprocess.run(
+                        [
+                            # -n, like umount/sync/dd: those run without a
+                            # terminal (#71), so a mount made with a typed
+                            # password could never be unmounted again.
+                            "sudo",
+                            "-n",
+                            "mount",
+                            "-o",
+                            ",".join(options),
+                            part_dev,
+                            mount_point,
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+                    last_err = None
+                    break
+                except subprocess.CalledProcessError as e:
+                    last_err = e
+            if last_err is not None:
+                os.rmdir(mount_point)
+                stderr = (last_err.stderr or "").strip()
+                raise RuntimeError(
+                    f"Failed to mount {part_dev}: {stderr}"
+                ) from last_err
+
+            mount = _MountedPartition(mount_point, owner_mount=owner_mount)
+            body_error = None
+            try:
+                yield mount
+            except BaseException as e:
+                body_error = e
+                raise
+            finally:
+                logger.info("Unmounting %s", mount_point)
+                # Bounded (#71): umount flushes the partition first, which on a
+                # wedged card can block forever; the bound grows with what an
+                # rw caller copied (mount.copied_bytes). A timeout raises
+                # CardWriteError, which says whether umount could be confirmed
+                # stopped; so does a failed umount (the partition stays
+                # mounted), so callers keep the card on the host.
+                try:
+                    unmounted = card_writer.run_root_bounded(
+                        ["sudo", "-n", "umount", mount_point],
+                        timeout=card_writer.flush_timeout(mount.copied_bytes),
+                        what=f"umount of {part_dev}",
+                        busy_keys=(self.serial_number, block_dev),
+                    )
+                    if unmounted.returncode != 0:
+                        detail = (unmounted.stderr or "").strip() or (
+                            f"exit status {unmounted.returncode}"
+                        )
+                        raise card_writer.CardWriteError(
+                            f"umount of {part_dev} failed: {detail}; it is still "
+                            f"mounted at {mount_point}",
+                            kind=card_writer.FAILED,
+                        )
+                except card_writer.CardWriteError as e:
+                    if body_error is None:
+                        raise
+                    # Don't hide why the body failed; keep the umount outcome
+                    # (callers leave the card on the host for it).
+                    if not isinstance(body_error, Exception):
+                        body_error.card_write_error = e  # Ctrl-C: let it go on
+                        raise body_error
+                    raise e.with_message(f"{body_error}; then {e}") from body_error
+                finally:
+                    try:
+                        os.rmdir(mount_point)
+                    except OSError:
+                        pass
+
+        finally:
+            card_writer.release(hold_keys, mounted_hold)
 
     def list_files(
         self,

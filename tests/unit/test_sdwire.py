@@ -2157,3 +2157,21 @@ def test_a_read_mounts_while_another_read_unmounts(monkeypatch):
     finally:
         event.set()
         writer._clear_busy(("sdw-o", "/dev/sdo"), event)
+
+
+def test_host_mount_holds_the_card_while_mounted():
+    """While a partition is mounted a write's reservation is refused (and
+    a switch); the hold ends with the mount."""
+    from labctl.sdwire import writer
+
+    helper = TestHostMountUmountOutcome()
+    stack, _ = helper._patches()
+    ctrl = helper._ctrl()
+    with stack:
+        with ctrl.host_mount(1):
+            assert writer.busy_reason("sdw-x", "/dev/sdz") is not None
+            with pytest.raises(writer.CardBusyError, match="a read of /dev/sdz"):
+                writer._reserve(("/dev/sdz",), "dd", threading.Event())
+            # another read may still mount
+            assert writer.busy_reason("sdw-x", "/dev/sdz", lasting_only=True) is None
+        assert writer.busy_reason("sdw-x", "/dev/sdz") is None
