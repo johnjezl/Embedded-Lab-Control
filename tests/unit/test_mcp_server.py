@@ -8019,12 +8019,20 @@ class TestMcpPowerSamples:
         assert data["poller"]["running"] is True
         assert "samples" not in data
 
+    @staticmethod
+    def _since() -> str:
+        """An hour ago: a valid window whatever today is (a fixed date
+        falls outside the 7-day limit a week after it was written)."""
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        return timeutil.iso(timeutil.now() - timedelta(hours=1))
+
     def test_no_poller_and_no_readings(self, mock_manager):
         from labctl.mcp_server import power_samples
 
-        data = json.loads(
-            power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
-        )
+        data = json.loads(power_samples(sbc_name="test-sbc-1", since=self._since()))
 
         assert data["error"] == "no_poller"
         assert "no power poller running" in data["message"]
@@ -8045,7 +8053,7 @@ class TestMcpPowerSamples:
     def test_unknown_board(self, mock_manager):
         from labctl.mcp_server import power_samples
 
-        data = json.loads(power_samples(sbc_name="nope", since="2026-12-08T00:00Z"))
+        data = json.loads(power_samples(sbc_name="nope", since=self._since()))
 
         assert data["error"] == "sbc_not_found"
 
@@ -8058,7 +8066,7 @@ class TestMcpPowerSamples:
             ]
 
         before = count()
-        power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
+        power_samples(sbc_name="test-sbc-1", since=self._since())
         assert count() == before
 
     def test_not_refused_for_another_holders_claim(self, claims_env):
@@ -8068,9 +8076,7 @@ class TestMcpPowerSamples:
             "test-sbc-1", "someone-else", "other-session", "mcp-stdio", 1800, "r"
         )
 
-        data = json.loads(
-            power_samples(sbc_name="test-sbc-1", since="2026-12-08T00:00:00Z")
-        )
+        data = json.loads(power_samples(sbc_name="test-sbc-1", since=self._since()))
 
         assert data["error"] == "no_poller"  # answered, not refused
 
