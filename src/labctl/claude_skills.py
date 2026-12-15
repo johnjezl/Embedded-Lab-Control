@@ -18,13 +18,15 @@ Only labctl's own copy is ever replaced or removed (#106): a project may
 keep its own skill under the same name (SLM-OS's ``deploy-and-test`` was
 once overwritten by ``--force``). labctl's copy is one that carries the
 marker line right after its frontmatter (in every bundled skill since
-#106; it holds the sha256 of the rest of the file, so an unedited copy of
-any marked version is recognised), or one identical to a version shipped
-before the marker (:data:`_PRE_MARKER_SHA256`), line endings aside. An
-unedited older version is updated without ``--force``; an edited copy
-that keeps the marker needs ``--force``; any other file is never touched,
-with or without it. After editing a bundled SKILL.md, update its marker's
-digest (tests/unit/test_claude_skills.py prints the value).
+#106; it holds the skill's revision and the sha256 of the rest of the
+file, so an unedited copy of any marked version is recognised and placed
+before or after this one), or one identical to a version shipped before
+the marker (:data:`_PRE_MARKER_SHA256`), line endings aside. An unedited
+older version is updated without ``--force``; a newer one (from a newer
+labctl) and an edited copy that keeps the marker need ``--force``; any
+other file is never touched, with or without it. After editing a bundled
+SKILL.md, raise its marker's rev and update its digest
+(tests/unit/test_claude_skills.py prints the value).
 """
 
 from __future__ import annotations
@@ -39,7 +41,7 @@ import stat
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 from labctl.core.safe_open import open_dir_nofollow, open_regular_nonblocking
 
@@ -78,14 +80,25 @@ class Outcome:
 
 #: The line that marks a file as labctl's own copy of a skill. It must be
 #: the first non-blank line after the frontmatter (anywhere else, a quoted
-#: copy in a project's own skill, doesn't count), and it carries the
-#: sha256 of the rest of the file (:func:`body_digest`), so an unedited
-#: copy of any marked version is told from an edited one without a list.
+#: copy in a project's own skill, doesn't count). It carries the skill's
+#: revision (raised with every change to the bundled text; the versions
+#: before the marker count as revision 1), so an older labctl never
+#: silently downgrades a newer copy, and the sha256 of the rest of the file
+#: (:func:`body_digest`), so an unedited copy of any marked version is told
+#: from an edited one without a list.
 _MARKER_RE = re.compile(
-    rb"<!-- labctl-bundled-skill: (?P<name>[A-Za-z0-9_-]+) "
+    rb"<!-- labctl-bundled-skill: (?P<name>[A-Za-z0-9_-]+) rev=(?P<rev>[0-9]{1,9}) "
     rb"sha256=(?P<digest>[0-9a-f]{64})\.[^\n]*-->[ \t]*"
 )
-MARKER = "<!-- labctl-bundled-skill: {name} sha256="
+MARKER = "<!-- labctl-bundled-skill: {name} rev="
+
+
+class _Marker(NamedTuple):
+    name: str
+    rev: int
+    digest: str
+    rest: bytes  # the file without its marker line
+
 
 #: sha256 (of :func:`_normalized` bytes) of every version of the skill
 #: labctl shipped before the marker existed: ``SKILL.md`` in the package
@@ -123,10 +136,9 @@ def _normalized(data: bytes) -> bytes:
     return data.replace(b"\r\n", b"\n").rstrip() + b"\n"
 
 
-def _split_marker(data: bytes) -> Optional[tuple[str, str, bytes]]:
-    """(name, digest, the file without the marker line) when ``data``
-    has the marker as the first non-blank line after its frontmatter;
-    else None."""
+def _split_marker(data: bytes) -> Optional[_Marker]:
+    """The marker of ``data`` when it is the first non-blank line after
+    the frontmatter; else None."""
     lines = data.replace(b"\r\n", b"\n").split(b"\n")
     if not lines or lines[0].strip() != b"---":
         return None
@@ -141,7 +153,7 @@ def _split_marker(data: bytes) -> Optional[tuple[str, str, bytes]]:
     if m is None:
         return None
     rest = b"\n".join(lines[:at] + lines[at + 1 :])
-    return m["name"].decode(), m["digest"].decode(), rest
+    return _Marker(m["name"].decode(), int(m["rev"]), m["digest"].decode(), rest)
 
 
 def body_digest(data: bytes) -> Optional[str]:
@@ -150,22 +162,35 @@ def body_digest(data: bytes) -> Optional[str]:
     split = _split_marker(data)
     if split is None:
         return None
-    return hashlib.sha256(_normalized(split[2])).hexdigest()
+    return hashlib.sha256(_normalized(split.rest)).hexdigest()
 
 
 def classify(name: str, existing: bytes) -> str:
-    """Whose ``SKILL.md`` ``existing`` is: ``current`` (the bundled one),
-    ``older`` (an unedited older version labctl shipped, line ends aside:
-    marked and matching its own digest, or a pre-marker version),
-    ``edited`` (labctl's marked copy, changed) or ``foreign`` (not
-    labctl's: a project's own skill under the same name, #106; also
-    labctl's pre-marker copy edited by hand, which can't be told apart
-    from one)."""
-    if existing == text(name):
+    """Whose ``SKILL.md`` ``existing`` is, line ends aside:
+
+    - ``current``: the bundled one;
+    - ``older``: an unedited copy of an earlier revision (or a version
+      from before the marker);
+    - ``newer``: an unedited copy of a later revision (from a newer
+      labctl), or of the same revision with other text;
+    - ``edited``: labctl's marked copy, changed by hand;
+    - ``foreign``: not labctl's: a project's own skill under the same
+      name (#106), or labctl's pre-marker copy edited by hand, which
+      can't be told apart from one.
+    """
+    bundled_text = text(name)
+    if existing == bundled_text:
         return "current"
     split = _split_marker(existing)
-    if split is not None and split[0] == name:
-        return "older" if body_digest(existing) == split[1] else "edited"
+    if split is not None and split.name == name:
+        if body_digest(existing) != split.digest:
+            return "edited"
+        ours = _split_marker(bundled_text)
+        if ours is None or split.rev > ours.rev:
+            return "newer"
+        if split.rev < ours.rev:
+            return "older"
+        return "current" if split.digest == ours.digest else "newer"
     digest = hashlib.sha256(_normalized(existing)).hexdigest()
     if digest in _PRE_MARKER_SHA256.get(name, frozenset()):
         return "older"
@@ -318,6 +343,12 @@ def install(
                     f"{path} is labctl's skill, edited by hand; pass --force "
                     "to replace it with the bundled version"
                 )
+            if kind == "newer" and not force:
+                raise SkillError(
+                    f"{path} is a newer version of labctl's skill (installed by "
+                    "a newer labctl); pass --force to replace it with this "
+                    "labctl's version"
+                )
             _write_new(dir_fd, content, path, replace=existing is not None)
         except OSError as e:
             raise SkillError(f"{path}: {e.strerror or e}") from e
@@ -384,9 +415,9 @@ def uninstall(
 
 
 def status(name: str, *, project: Optional[Path] = None, user: bool = False) -> str:
-    """``current``, ``older version``, ``edited``, ``not labctl's``, ``not
-    installed`` or ``unreadable`` (with why) for an install of ``name``;
-    read-only."""
+    """``current``, ``older version``, ``newer version``, ``edited``,
+    ``not labctl's``, ``not installed`` or ``unreadable`` (with why) for an
+    install of ``name``; read-only."""
     try:
         path = target(name, project=project, user=user)
         dir_fd = _open_dir(path.parent, create=False)
@@ -405,6 +436,7 @@ def status(name: str, *, project: Optional[Path] = None, user: bool = False) -> 
     return {
         "current": "current",
         "older": "older version",
+        "newer": "newer version",
         "edited": "edited",
         "foreign": "not labctl's",
     }[classify(name, existing)]

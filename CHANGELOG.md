@@ -334,10 +334,13 @@ agents.
   before it are recognised by hash (line endings aside, including copies
   taken by hand from the repository before `labctl skill install`). A
   pre-marker copy edited by hand now counts as the project's own and must
-  be moved aside to install labctl's. An unedited older copy is updated
-  without `--force`, and `--force` is only needed for labctl's copy edited
-  by hand. `labctl skill list` shows `current`, `older version`, `edited`
-  or `not labctl's` (replacing `differs`). To adapt labctl's skill into a
+  be moved aside to install labctl's. The marker carries the skill's
+  revision and a hash of the file: an unedited older copy is updated
+  without `--force`; `--force` is needed for labctl's copy edited by hand
+  and for a newer copy (from a newer labctl), which an older labctl no
+  longer downgrades silently. `labctl skill list` shows `current`,
+  `older version`, `newer version`, `edited` or `not labctl's` (replacing
+  `differs`). To adapt labctl's skill into a
   project's own, delete the marker line.
 - A timed-out, stalled or failed `flash_image` / `labctl sdwire flash`
   now stops the card writer (#71, D022). Before, the root `dd` kept

@@ -306,22 +306,60 @@ class TestProjectOwnSkill:
 
     def test_bundled_skill_carries_the_marker(self):
         """The marker's digest matches the skill's text. After editing
-        SKILL.md, put the digest this test prints into its marker line."""
+        SKILL.md, raise its rev and put the digest this test prints into
+        its marker line."""
         raw = claude_skills.text("deploy-and-test")
         split = claude_skills._split_marker(raw)
         assert split is not None, "the marker must follow the frontmatter"
-        name, digest, _ = split
-        assert name == "deploy-and-test"
+        assert split.name == "deploy-and-test"
+        assert split.rev >= 2  # the versions before the marker are rev 1
         expected = claude_skills.body_digest(raw)
-        assert digest == expected, f"set the marker's sha256 to {expected}"
+        assert split.digest == expected, f"set the marker's sha256 to {expected}"
         assert claude_skills.classify("deploy-and-test", raw) == "current"
 
-    def _older_marked(self) -> bytes:
-        """A different, unedited marked version (a later release's view
-        of this one): body changed and its digest updated to match."""
-        raw = claude_skills.text("deploy-and-test") + b"\nan older line\n"
+    @staticmethod
+    def _marked(rev_delta: int, extra: bytes = b"\nanother version's line\n") -> bytes:
+        """An unedited marked version ``rev_delta`` revisions from the
+        bundled one, with different text and a digest that matches it."""
+        raw = claude_skills.text("deploy-and-test") + extra
+        rev = claude_skills._split_marker(raw).rev + rev_delta
+        raw = re.sub(rb"rev=[0-9]+", b"rev=%d" % rev, raw, count=1)
         digest = claude_skills.body_digest(raw)
         return re.sub(rb"sha256=[0-9a-f]{64}", b"sha256=" + digest.encode(), raw)
+
+    def _older_marked(self) -> bytes:
+        return self._marked(-1)
+
+    def _write(self, proj, data: bytes) -> Path:
+        d = proj / ".claude" / "skills" / "deploy-and-test"
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_bytes(data)
+        return d / "SKILL.md"
+
+    @pytest.mark.parametrize("rev_delta", [1, 0], ids=["later-rev", "same-rev"])
+    def test_newer_version_needs_force(self, proj, rev_delta):
+        """An older labctl doesn't silently downgrade a copy from a newer
+        one (or one whose text differs at the same revision)."""
+        newer = self._marked(rev_delta)
+        path = self._write(proj, newer)
+        assert claude_skills.status("deploy-and-test", project=proj) == (
+            "newer version"
+        )
+        with pytest.raises(claude_skills.SkillError, match="newer version.*--force"):
+            claude_skills.install("deploy-and-test", project=proj)
+        assert path.read_bytes() == newer
+        out = claude_skills.install("deploy-and-test", project=proj, force=True)
+        assert out.status == "updated"
+        assert path.read_bytes() == claude_skills.text("deploy-and-test")
+
+    def test_current_with_other_line_endings_is_current(self, proj):
+        crlf = claude_skills.text("deploy-and-test").replace(b"\n", b"\r\n")
+        path = self._write(proj, crlf)
+        assert claude_skills.status("deploy-and-test", project=proj) == "current"
+        assert claude_skills.install("deploy-and-test", project=proj).status == (
+            "unchanged"
+        )
+        assert path.read_bytes() == crlf
 
     def test_older_marked_version_updates_without_force(self, proj):
         d = proj / ".claude" / "skills" / "deploy-and-test"
@@ -485,3 +523,32 @@ def test_every_pre_marker_version_in_git_is_recognised():
             checked += 1
     if checked == 0:
         pytest.skip("shallow clone: no history")
+
+
+def test_marked_versions_in_git_raise_the_rev_when_the_text_changes():
+    """Each commit that changes the bundled skill's text raises its rev,
+    so an older labctl never sees a newer copy as older."""
+    import subprocess
+
+    if not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    path = "src/labctl/skills/deploy-and-test/SKILL.md"
+    log = subprocess.run(
+        ["git", "log", "--reverse", "--format=%H", "--", path],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if log.returncode:
+        pytest.skip("git history unavailable")
+    last = None
+    for commit in log.stdout.split():
+        shown = subprocess.run(
+            ["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True
+        )
+        split = None if shown.returncode else claude_skills._split_marker(shown.stdout)
+        if split is None:
+            continue  # before the marker (or its unreleased forms)
+        if last is not None and split.digest != last.digest:
+            assert split.rev > last.rev, f"{commit[:7]}: text changed, rev didn't"
+        last = split
