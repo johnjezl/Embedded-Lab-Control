@@ -4,6 +4,8 @@ description: Build, deploy to hardware via SDWire, boot, capture serial output, 
 argument-hint: "[sbc-name] [--runs N]"
 ---
 
+<!-- labctl-bundled-skill: deploy-and-test. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
+
 # Deploy and Test Skill
 
 Orchestrate the full embedded development inner loop: build, deploy to hardware, boot, capture serial output, and analyze results.

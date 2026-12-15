@@ -829,14 +829,21 @@ next session):
 | `labctl skill install [-p DIR]` | Install for one project: `DIR/.claude/skills/deploy-and-test/SKILL.md` (default: the current directory) |
 | `labctl skill install --user` | Install for all your projects: `~/.claude/skills/deploy-and-test/SKILL.md` |
 | `labctl skill install --with-config` | Also write an example `.claude/deploy-config.json` (only if there is none) |
-| `labctl skill install --force` | Replace an installed copy that differs (an older version, or edited by hand) |
-| `labctl skill list [-p DIR]` | Show each bundled skill: current, differs, or not installed, in the project and for the user |
+| `labctl skill install --force` | Also replace labctl's copy when it was edited by hand (an unedited older version is updated without it) |
+| `labctl skill list [-p DIR]` | Show each bundled skill: current, older version, edited, not labctl's, or not installed, in the project and for the user |
 | `labctl skill uninstall [-p DIR \| --user] [--force]` | Remove it (`--force` for an edited copy; only labctl's own skills) |
 
 The skill expects a connected labctl MCP server in the project, and reads
 per-board settings from `.claude/deploy-config.json` (`install` says where
-and shows the format). After upgrading labctl, `labctl skill list` shows
-`differs` for an install from an older version: re-run `install --force`.
+and shows the format). After upgrading labctl, re-run `labctl skill install`
+to update an older copy.
+
+labctl only replaces or removes its own copy, which carries a
+`<!-- labctl-bundled-skill: ... -->` marker line (or is an unedited version
+from before the marker). A project's own skill under the same name, such as
+its own `deploy-and-test`, is never touched, even with `--force`: `install`
+refuses and `list` shows `not labctl's` (#106). To adapt labctl's skill into
+the project's own, delete the marker line.
 
 ## Systemd Services
 

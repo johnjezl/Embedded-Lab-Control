@@ -12,12 +12,22 @@ followed: ``<name>/`` is opened with ``O_NOFOLLOW`` (labctl.core.safe_open),
 ``SKILL.md`` is read without following or blocking (a symlink or FIFO
 there is refused: remove it by hand), and the new file is written to a
 temporary name and then linked (a first install, which so can't overwrite
-a copy that appeared meanwhile) or renamed (``--force``) into place.
+a copy that appeared meanwhile) or renamed into place.
+
+Only labctl's own copy is ever replaced or removed (#106): a project may
+keep its own skill under the same name (SLM-OS's ``deploy-and-test`` was
+once overwritten by ``--force``). labctl's copy is one that carries the
+marker line (:data:`MARKER`, in every bundled skill since #106) or is
+byte-identical to a version shipped before the marker
+(:data:`_PRE_MARKER_SHA256`). An unedited older version is updated without
+``--force``; an edited copy that keeps the marker needs ``--force``; any
+other file is never touched, with or without it.
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 import secrets
@@ -60,6 +70,52 @@ class Outcome:
 
     status: str
     path: Path
+
+
+#: The start of the line that marks a file as labctl's own copy of the
+#: skill ``{name}``.
+MARKER = "<!-- labctl-bundled-skill: {name}."
+
+#: sha256 of every ``SKILL.md`` labctl shipped before the marker existed.
+#: Frozen: every later version carries the marker.
+_PRE_MARKER_SHA256 = {
+    "deploy-and-test": frozenset(
+        {
+            "7f3a84cd488aff978f9ed69025367f0a242fe704f2012c6a7040deed9f6dc824",
+            "d743ff9767ea7f6dd6cc11b6d638b712cb27531edf77460874e469d3c031fc0a",
+            "2a74d9a43b368e32b563adcaf7fe7d0f759b5df21d403f5727ff1b922200c822",
+            "2b2ec5f8558da440ae000caf502ce881099a55ed6cc4cd1e0d8e77b0e313be4e",
+            "99fb3fcc27455264998bc33d7918071f75d55e42abde3ecafe1468726750839f",
+            "1664fc557f2c33294a767b4244c1cc3a066ae46668b2a3b2a749727d937e2f2c",
+            "6f72416043ed1160c4396844efab7bc22832fc7243c2efefae94e07d6b40f262",
+            "1f5ac2959743587e9a57de83323326ae1f64c6d35fd8f8279d759d2f49fe3add",
+        }
+    ),
+}
+
+
+def classify(name: str, existing: bytes) -> str:
+    """Whose ``SKILL.md`` ``existing`` is: ``current`` (the bundled one),
+    ``older`` (an unedited version labctl shipped before the marker),
+    ``edited`` (labctl's copy, changed but still marked) or ``foreign``
+    (not labctl's: a project's own skill under the same name, #106)."""
+    if existing == text(name):
+        return "current"
+    digest = hashlib.sha256(existing).hexdigest()
+    if digest in _PRE_MARKER_SHA256.get(name, frozenset()):
+        return "older"
+    marker = MARKER.format(name=name).encode()
+    if any(line.lstrip().startswith(marker) for line in existing.splitlines()):
+        return "edited"
+    return "foreign"
+
+
+def _foreign(path: Path, doing: str) -> SkillError:
+    return SkillError(
+        f"{path} is not labctl's skill (no labctl marker line): it looks like "
+        f"this project's own skill of the same name, so labctl won't {doing} "
+        "it, even with --force. Move it aside yourself if you want labctl's"
+    )
 
 
 def bundled() -> list[str]:
@@ -177,21 +233,25 @@ def install(
     user: bool = False,
     force: bool = False,
 ) -> Outcome:
-    """Install the bundled skill ``name``. An existing ``SKILL.md`` that
-    differs (an older version, or one edited by hand) is replaced only
-    with ``force``."""
+    """Install the bundled skill ``name``. An existing ``SKILL.md`` is
+    replaced when it is an unedited version labctl shipped, or, with
+    ``force``, an edited copy of labctl's. A file that isn't labctl's
+    (#106) never is."""
     content = text(name)
     path = target(name, project=project, user=user)
     dir_fd = _open_dir(path.parent, create=True)
     try:
         try:
             existing = _read_existing(dir_fd, path)
-            if existing == content:
+            kind = None if existing is None else classify(name, existing)
+            if kind == "current":
                 return Outcome("unchanged", path)
-            if existing is not None and not force:
+            if kind == "foreign":
+                raise _foreign(path, "replace")
+            if kind == "edited" and not force:
                 raise SkillError(
-                    f"{path} exists and differs from the bundled skill (an "
-                    "older version, or edited); pass --force to replace it"
+                    f"{path} is labctl's skill, edited by hand; pass --force "
+                    "to replace it with the bundled version"
                 )
             _write_new(dir_fd, content, path, replace=existing is not None)
         except OSError as e:
@@ -209,10 +269,11 @@ def uninstall(
     force: bool = False,
 ) -> Outcome:
     """Remove an installed bundled skill (and its directory, if then
-    empty). Only labctl's own skills: another skill of the same layout is
-    never touched. A copy that differs from the bundled one is removed
-    only with ``force``."""
-    content = text(name)  # SkillError for a skill labctl doesn't ship
+    empty). Only labctl's own skills: another skill of the same layout,
+    or a file under a bundled skill's name that isn't labctl's (#106), is
+    never touched. An edited copy of labctl's is removed only with
+    ``force``."""
+    text(name)  # SkillError for a skill labctl doesn't ship
     path = target(name, project=project, user=user)
     try:
         skills_fd = _open_dir(path.parent.parent, create=False)
@@ -235,10 +296,13 @@ def uninstall(
             existing = _read_existing(dir_fd, path)
             if existing is None:
                 return Outcome("absent", path)
-            if not force and existing != content:
+            kind = classify(name, existing)
+            if kind == "foreign":
+                raise _foreign(path, "remove")
+            if kind == "edited" and not force:
                 raise SkillError(
-                    f"{path} differs from the bundled skill (edited?); pass "
-                    "--force to remove it"
+                    f"{path} is labctl's skill, edited by hand; pass --force "
+                    "to remove it"
                 )
             os.unlink(SKILL_FILE, dir_fd=dir_fd)
         except OSError as e:
@@ -255,8 +319,9 @@ def uninstall(
 
 
 def status(name: str, *, project: Optional[Path] = None, user: bool = False) -> str:
-    """``current``, ``differs``, ``not installed`` or ``unreadable`` (with
-    why) for an install of ``name``; read-only."""
+    """``current``, ``older version``, ``edited``, ``not labctl's``, ``not
+    installed`` or ``unreadable`` (with why) for an install of ``name``;
+    read-only."""
     try:
         path = target(name, project=project, user=user)
         dir_fd = _open_dir(path.parent, create=False)
@@ -272,7 +337,12 @@ def status(name: str, *, project: Optional[Path] = None, user: bool = False) -> 
         os.close(dir_fd)
     if existing is None:
         return "not installed"
-    return "current" if existing == text(name) else "differs"
+    return {
+        "current": "current",
+        "older": "older version",
+        "edited": "edited",
+        "foreign": "not labctl's",
+    }[classify(name, existing)]
 
 
 def deploy_config_path(project: Path) -> Path:
