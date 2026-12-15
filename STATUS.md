@@ -3,9 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #71 (D022): a timed-out or stalled `flash_image` stops
-  and reaps its `dd`, on branch `fix/71-flash-stop` (PR for review).
-  Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
+- **Sub-task**: #114, #115, #116 (D023): strict MCP and claim arguments,
+  on branch `fix/114-116-strict-mcp-args` (PR for review); #117 (flaky
+  power-sampling test) is PR #131. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -16,6 +16,19 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-15
+- **Branch**: `fix/114-116-strict-mcp-args` (#114, #115, #116), PR for review
+- **Completed**:
+  - Every MCP text argument is plain `str` (arrives as sent) and every
+    MCP boolean is `StrictBool`; a test reads the registered tools and
+    fails on any other type
+  - Claim text with no UTF-8 form is refused (`invalid_claim_text`) on
+    MCP, CLI and REST
+- **Next**: review and merge (the user merges); deploy (no schema
+  change). Clients sending string booleans or `null` texts are refused
+
+## Previous Session (#71)
 
 - **Date**: 2026-12-14
 - **Branch**: `fix/71-flash-stop` (#71), PR for review

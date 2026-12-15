@@ -876,6 +876,10 @@ Custody says what labctl recorded about a board since your last claim on
 it ended (#84): who held it since, what they said when they released it,
 and actions on it (or on hardware it shares) outside their claims.
 
+- **Claim text.** `reason`, `agent_name` or `context` text with a lone
+  surrogate, which has no UTF-8 form, is refused: `invalid_claim_text`,
+  with `field`; nothing is claimed. So is the `reason` of
+  `request_sbc_release` and `force_release_sbc`.
 - **Custody identity.** `custody_id` (at most 128 characters; a bad one
   is `invalid_custody_id` and nothing is claimed) names you for custody;
   it grants no claim rights. The default is your session: over stdio
@@ -997,6 +1001,24 @@ returned as formatted JSON. Errors are prefixed with "Error:" or returned as
 structured JSON with an `"error"` field (claim conflicts). A second
 content block may carry the caller's claim status and warnings
 ([above](#claim-status-and-warnings-in-results)).
+
+### Argument types
+
+Text arguments arrive exactly as sent, text that looks like JSON
+(`{"a": "b"}`, `[1, 2]`, `null`) included. Leave an optional one out, or
+send `""`, for "not given"; a JSON `null` is refused. Three keep a meaning
+for `""`: `update_sbc`'s `project` and `description` (it clears them) and
+`serial_send`'s `data_hex` (no bytes).
+
+Booleans are JSON `true` or `false` only. Strings (`"true"`, `"yes"`,
+`"1"`) and numbers are refused, as is `null` except for `update_sbc`'s
+`custody_ack_required` and `serial_send`'s `newline`, where it means "not
+given". A refusal is the SDK's validation error naming the argument, and
+the tool doesn't run.
+
+**For new tools** (D023): declare text as plain `str` (optional: `= ""`)
+and booleans as `StrictBool`.
+`tests/integration/test_mcp_strict_args.py` fails otherwise.
 
 ## Prompts (Guided Workflows)
 

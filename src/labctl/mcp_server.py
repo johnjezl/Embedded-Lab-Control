@@ -1472,13 +1472,13 @@ def _with_confirmation(func):
     sig = inspect.signature(func)
 
     @wraps(func)
-    def wrapper(*args, confirm_token: Optional[str] = None, **kwargs):
+    def wrapper(*args, confirm_token: str = "", **kwargs):
         if not _confirmation_required(name):
             return func(*args, **kwargs)
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         arguments = dict(bound.arguments)
-        if confirm_token is None:
+        if not confirm_token:
             preview = _CONFIRM_PREVIEWS.get(name)
             try:
                 extra = preview(arguments) if preview else None
@@ -1509,8 +1509,8 @@ def _with_confirmation(func):
         inspect.Parameter(
             "confirm_token",
             inspect.Parameter.KEYWORD_ONLY,
-            default=None,
-            annotation=Optional[str],
+            default="",
+            annotation=str,
         )
     )
     wrapper.__signature__ = sig.replace(parameters=params)
@@ -2193,8 +2193,8 @@ def power_read(sbc_name: str) -> str:
 def power_samples(
     sbc_name: str,
     since: str,
-    until: Optional[str] = None,
-    include_samples: bool = False,
+    until: str = "",
+    include_samples: StrictBool = False,
     max_samples: int = 200,
 ) -> str:
     """An SBC's power over a time window, from labctl's stored readings
@@ -2312,7 +2312,7 @@ def power_watch(sbc_name: str, minutes: float = 10) -> str:
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["run_health_check"])
 @_with_mcp_activity
-def run_health_check(sbc_name: Optional[str] = None) -> str:
+def run_health_check(sbc_name: str = "") -> str:
     """Run health checks on one or all SBCs and return results.
 
     Args:
@@ -2359,8 +2359,8 @@ def run_health_check(sbc_name: Optional[str] = None) -> str:
 @_with_mcp_activity
 def add_sbc(
     name: str,
-    project: Optional[str] = None,
-    description: Optional[str] = None,
+    project: str = "",
+    description: str = "",
     ssh_user: str = "root",
 ) -> str:
     """Create a new SBC record in the lab inventory.
@@ -2376,8 +2376,8 @@ def add_sbc(
     try:
         sbc = manager.create_sbc(
             name=name,
-            project=project,
-            description=description,
+            project=project or None,
+            description=description or None,
             ssh_user=ssh_user,
         )
         return json.dumps({"created": _sbc_to_dict(sbc)}, indent=2)
@@ -2439,15 +2439,26 @@ def remove_sbc(name: str) -> str:
     return f"Failed to remove SBC: {name}"
 
 
+def _without_default(schema: dict) -> None:
+    schema.pop("default", None)
+
+
+# An optional text argument for which "" says something of its own (clear the
+# field, send no bytes), so leaving it out must stay distinguishable: exactly
+# ``str`` like every other one (D023), but None when left out. The published
+# schema doesn't show that default, as a null sent for it is refused.
+_TextOrOmittedArg = Annotated[str, Field(json_schema_extra=_without_default)]
+
+
 @mcp.tool(annotations=TOOL_ANNOTATIONS["update_sbc"])
 @_with_mcp_activity
 def update_sbc(
     name: str,
-    rename: Optional[str] = None,
-    project: Optional[str] = None,
-    description: Optional[str] = None,
-    ssh_user: Optional[str] = None,
-    status: Optional[str] = None,
+    rename: str = "",
+    project: _TextOrOmittedArg = None,
+    description: _TextOrOmittedArg = None,
+    ssh_user: str = "",
+    status: str = "",
     custody_ack_required: Optional[StrictBool] = None,
 ) -> str:
     """Update an SBC's properties.
@@ -2455,8 +2466,8 @@ def update_sbc(
     Args:
         name: Current name of the SBC
         rename: New name for the SBC (optional)
-        project: New project name (optional)
-        description: New description (optional)
+        project: New project name (optional; "" clears it)
+        description: New description (optional; "" clears it)
         ssh_user: New SSH username (optional)
         status: New status: unknown, online, offline, booting, error (optional)
         custody_ack_required: true: once the board's last release said
@@ -2493,10 +2504,10 @@ def update_sbc(
     try:
         updated = manager.update_sbc(
             sbc.id,
-            name=rename,
+            name=rename or None,
             project=project,
             description=description,
-            ssh_user=ssh_user,
+            ssh_user=ssh_user or None,
             status=status_enum,
             custody_ack_required=custody_ack_required,
         )
@@ -2511,7 +2522,7 @@ def assign_serial_port(
     sbc_name: str,
     port_type: str,
     device: str,
-    alias: Optional[str] = None,
+    alias: str = "",
     baud_rate: int = 115200,
 ) -> str:
     """Assign a serial port to an SBC.
@@ -2550,7 +2561,7 @@ def assign_serial_port(
             port_type=port_kind,
             device_path=device,
             baud_rate=baud_rate,
-            alias=alias,
+            alias=alias or None,
         )
         return (
             f"Assigned {port_type} port to {sbc_name}: {device} (tcp:{port.tcp_port})"
@@ -2612,8 +2623,8 @@ def set_network_address(
     sbc_name: str,
     address_type: str,
     ip_address: str,
-    mac: Optional[str] = None,
-    hostname: Optional[str] = None,
+    mac: str = "",
+    hostname: str = "",
 ) -> str:
     """Set a network address for an SBC (used for ping health checks).
 
@@ -2639,8 +2650,8 @@ def set_network_address(
             sbc_id=sbc.id,
             address_type=AddressType(address_type),
             ip_address=ip_address,
-            mac_address=mac,
-            hostname=hostname,
+            mac_address=mac or None,
+            hostname=hostname or None,
         )
         return f"Set {address_type} address for {sbc_name}: {addr.ip_address}"
     except (ValueError, KeyError) as e:
@@ -2737,9 +2748,9 @@ def remove_power_plug(sbc_name: str) -> str:
 def add_serial_device(
     name: str,
     usb_path: str,
-    vendor: str | None = None,
-    model: str | None = None,
-    serial_number: str | None = None,
+    vendor: str = "",
+    model: str = "",
+    serial_number: str = "",
 ) -> str:
     """Register a USB-serial adapter.
 
@@ -2755,9 +2766,9 @@ def add_serial_device(
         device = manager.create_serial_device(
             name=name,
             usb_path=usb_path,
-            vendor=vendor,
-            model=model,
-            serial_number=serial_number,
+            vendor=vendor or None,
+            model=model or None,
+            serial_number=serial_number or None,
         )
         return f"Registered serial device: {device.name} (usb: {device.usb_path})"
     except Exception as e:
@@ -2991,7 +3002,7 @@ def sdwire_to_dut(sbc_name: str) -> str:
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_to_host"])
 @_with_mcp_activity
-def sdwire_to_host(sbc_name: str, force: bool = False) -> str:
+def sdwire_to_host(sbc_name: str, force: StrictBool = False) -> str:
     """Switch an SBC's SD card to host mode (dev machine can read/write the SD card).
 
     Proceeds only when the SBC's plug reports it off, to prevent SD card bus
@@ -3050,8 +3061,8 @@ def sdwire_update(
     copies: list[str] = [],
     renames: list[str] = [],
     deletes: list[str] = [],
-    reboot: bool = False,
-    no_plug_ok: bool = False,
+    reboot: StrictBool = False,
+    no_plug_ok: StrictBool = False,
 ) -> str:
     """Copy, rename, and/or delete files on a partition on an SBC's SD card.
 
@@ -3238,7 +3249,7 @@ def sdwire_ls(
     sbc_name: str,
     partition: int,
     path: str = "/",
-    recursive: bool = False,
+    recursive: StrictBool = False,
     max_entries: int = 1000,
 ) -> str:
     """List directory contents on an SBC SD card partition.
@@ -3787,9 +3798,9 @@ def sdwire_info(sbc_name: str) -> str:
 def flash_image(
     sbc_name: str,
     image_path: str,
-    reboot: bool = False,
+    reboot: StrictBool = False,
     post_flash_copies: list[str] = [],
-    no_plug_ok: bool = False,
+    no_plug_ok: StrictBool = False,
     timeout: int | None = None,
     stall_timeout: int = 90,
 ) -> str:
@@ -4023,7 +4034,7 @@ def flash_image(
 def serial_capture(
     port_name: str,
     timeout: float = 15.0,
-    until_pattern: str | None = None,
+    until_pattern: str = "",
     tail: int | None = None,
 ) -> str:
     """Capture serial output from a port.
@@ -4069,7 +4080,7 @@ def serial_capture(
                 tcp_host="localhost",
                 tcp_port=port.tcp_port,
                 timeout=timeout,
-                until_pattern=until_pattern,
+                until_pattern=until_pattern or None,
                 tail=tail,
             )
         return result.to_mcp_string(pattern=until_pattern)
@@ -4200,11 +4211,11 @@ _CONFIRM_PREVIEWS["flash_image"] = _sdwire_write_preview
 def serial_send(
     port_name: str,
     data: str = "",
-    newline: bool | None = None,
+    newline: Optional[StrictBool] = None,
     capture_timeout: float | None = None,
-    capture_until: str | None = None,
+    capture_until: str = "",
     keys: list[str] | None = None,
-    data_hex: str | None = None,
+    data_hex: _TextOrOmittedArg = None,
 ) -> str:
     """Send data to a serial port, optionally capturing the response.
 
@@ -4271,7 +4282,7 @@ def serial_send(
             data=payload,
             newline=False,
             capture_timeout=capture_timeout,
-            capture_until=capture_until,
+            capture_until=capture_until or None,
             target=port_target(manager, port),
         )
         result_str = result.to_mcp_string()
@@ -4295,10 +4306,10 @@ def boot_test(
     expect_pattern: str,
     runs: int = 10,
     timeout: float = 30.0,
-    image: str | None = None,
-    dest: str | None = None,
+    image: str = "",
+    dest: str = "",
     partition: int = 1,
-    output_dir: str | None = None,
+    output_dir: str = "",
 ) -> str:
     """Automated boot reliability testing.
 
@@ -4322,7 +4333,7 @@ def boot_test(
         expect_pattern: Regex that indicates successful boot
         runs: Number of boot cycles (default: 10)
         timeout: Seconds to wait per boot (default: 30)
-        image: File to deploy (None = skip deploy): an uploaded image's bare
+        image: File to deploy (omit to skip the deploy): an uploaded image's bare
             name (see list_images), or an absolute host path inside
             mcp.allowed_read_paths
         dest: Destination filename on SD card (required with image)
@@ -4442,10 +4453,10 @@ def boot_test(
             runs=runs,
             timeout=timeout,
             deploy_fn=deploy_fn,
-            image=image,
-            dest=dest,
+            image=image or None,
+            dest=dest or None,
             partition=partition,
-            output_dir=output_dir,
+            output_dir=output_dir or None,
             output_dir_fd=output_dir_fd,
             before_run_fn=keepalive.checkpoint,
             target=Target(manager.db, sbc),
@@ -4891,16 +4902,27 @@ def get_activity_for_sbc_resource(sbc_name: str) -> str:
     )
 
 
+def _invalid_claim_text(exc, nothing_done: str) -> str:
+    """The answer for an InvalidClaimTextError (#115)."""
+    return json.dumps(
+        {
+            "error": exc.code,
+            "field": exc.field,
+            "message": f"{exc}. {nothing_done}",
+        }
+    )
+
+
 @mcp.tool(annotations=TOOL_ANNOTATIONS["claim_sbc"])
 @_with_mcp_activity
 def claim_sbc(
     sbc_name: str,
     duration_minutes: int | None = None,
     reason: str = "",
-    agent_name: str | None = None,
+    agent_name: str = "",
     context: dict | None = None,
     hold: str = "fixed",
-    custody_id: str | None = None,
+    custody_id: str = "",
     acknowledge_nonfunctional: StrictBool = False,
     ctx: Context | None = None,
 ) -> str:
@@ -4979,15 +5001,21 @@ def claim_sbc(
             only where the board requires it; otherwise ignored). Default
             false. A JSON boolean only: a string ("true", "yes") or a
             number is refused and nothing is claimed.
+
+    reason, agent_name or context text with a lone surrogate, which has no
+    UTF-8 form, is refused (invalid_claim_text, naming the field) and
+    nothing is claimed.
     """
     from labctl.core.models import (
         ClaimConflict,
         ClaimError,
         ClaimNotFoundError,
+        InvalidClaimTextError,
         InvalidCustodyIdError,
         NonfunctionalUnacknowledgedError,
         NotClaimantError,
         UnknownSBCError,
+        check_claim_text,
         validate_custody_id,
     )
 
@@ -5010,6 +5038,11 @@ def claim_sbc(
         return json.dumps(
             {"error": "invalid_custody_id", "message": f"{exc}. Nothing was claimed."}
         )
+    # So is text that can't be stored, before agent_name is remembered.
+    try:
+        check_claim_text(reason=reason, agent_name=agent_name, context=context)
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was claimed.")
 
     call_name = agent_name.strip() if isinstance(agent_name, str) else ""
     if call_name:
@@ -5268,9 +5301,9 @@ def _session_hold_text() -> str:
 @_with_mcp_activity
 def release_sbc(
     sbc_name: str,
-    summary: str | None = None,
-    functional_state: str | None = None,
-    functional: str | None = None,
+    summary: str = "",
+    functional_state: str = "",
+    functional: str = "",
     fingerprint: dict | None = None,
 ) -> str:
     """Release a claim held by the calling session.
@@ -5302,6 +5335,8 @@ def release_sbc(
             VERSION_ID": "12"} (optional; at most 32 keys and 2048 bytes as
             compact JSON)
 
+    The three texts are strings, taken as given (leave one out, or send
+    "", for none; null is refused by the MCP argument validation).
     An invalid statement is refused (invalid_release_statement, naming
     the field) and nothing is released: fix it and call again.
     """
@@ -5317,7 +5352,7 @@ def release_sbc(
         statement = ReleaseStatement(
             summary=summary,
             functional_state=functional_state,
-            functional=functional,
+            functional=functional or None,
             fingerprint=fingerprint,
         )
     except InvalidReleaseStatementError as exc:
@@ -5639,8 +5674,8 @@ def get_claim(sbc_name: str) -> str:
 @_with_mcp_activity
 def get_custody(
     sbc_name: str,
-    custody_id: str | None = None,
-    since: str | None = None,
+    custody_id: str = "",
+    since: str = "",
     ctx: Context | None = None,
 ) -> str:
     """What labctl recorded about an SBC since your last claim on it ended.
@@ -5717,13 +5752,19 @@ def request_sbc_release(sbc_name: str, reason: str) -> str:
         sbc_name: Name of the SBC
         reason: Why you need the SBC
     """
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     manager = _get_manager()
     try:
         manager.record_release_request(
             sbc_name, requested_by=_get_agent_name(), reason=reason
         )
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was recorded.")
     except UnknownSBCError:
         return json.dumps(
             {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
@@ -5761,10 +5802,17 @@ def _force_release_refusal(sbc_name: str) -> str | None:
 
 def _force_release_preview(arguments: dict) -> None:
     """Refuse a non-operator on the first call, not after a confirm_token
-    (so the attempt is answered, and recorded, as a refusal)."""
+    (so the attempt is answered, and recorded, as a refusal); nor hand out
+    a token for a reason that can't be stored."""
+    from labctl.core.models import InvalidClaimTextError, check_claim_text
+
     refusal = _force_release_refusal(arguments.get("sbc_name"))
     if refusal:
         raise _PreviewRefusal(refusal)
+    try:
+        check_claim_text(reason=arguments.get("reason"))
+    except InvalidClaimTextError as exc:
+        raise _PreviewRefusal(_invalid_claim_text(exc, "Nothing was released."))
     return None
 
 
@@ -5783,7 +5831,11 @@ def force_release_sbc(sbc_name: str, reason: str) -> str:
         sbc_name: Name of the SBC
         reason: Why the override is needed (logged prominently)
     """
-    from labctl.core.models import ClaimNotFoundError, UnknownSBCError
+    from labctl.core.models import (
+        ClaimNotFoundError,
+        InvalidClaimTextError,
+        UnknownSBCError,
+    )
 
     refusal = _force_release_refusal(sbc_name)
     if refusal:
@@ -5794,6 +5846,8 @@ def force_release_sbc(sbc_name: str, reason: str) -> str:
         released = manager.force_release_claim(
             sbc_name, reason, released_by=_authenticated_user() or _get_agent_name()
         )
+    except InvalidClaimTextError as exc:
+        return _invalid_claim_text(exc, "Nothing was released.")
     except UnknownSBCError:
         return json.dumps(
             {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
@@ -5945,10 +5999,10 @@ def actuator_probe(name: str) -> str:
 def actuator_add(
     name: str,
     driver: str,
-    device_path: Optional[str] = None,
-    vid: Optional[str] = None,
-    pid: Optional[str] = None,
-    serial_no: Optional[str] = None,
+    device_path: str = "",
+    vid: str = "",
+    pid: str = "",
+    serial_no: str = "",
     channels: int = 1,
 ) -> str:
     """Register a new actuator (PRIVILEGED — gated by config).
@@ -6004,10 +6058,10 @@ def actuator_add(
     actuator = manager.create_actuator(
         name,
         driver_name,
-        device_path=device_path,
-        vid=vid,
-        pid=pid,
-        serial_no=serial_no,
+        device_path=device_path or None,
+        vid=vid or None,
+        pid=pid or None,
+        serial_no=serial_no or None,
     )
     for i in range(1, channels + 1):
         manager.add_actuator_channel(actuator.id, i, default_state=ChannelState.OPEN)
@@ -6148,7 +6202,7 @@ def bind(
     active_when: str = "closed",
     pulse_ms: Optional[int] = None,
     sample_phase: str = "none",
-    notes: Optional[str] = None,
+    notes: str = "",
 ) -> str:
     """Create a binding linking an actuator channel to (SBC, purpose).
 
@@ -6218,7 +6272,7 @@ def bind(
             shape_active=shape_active,
             momentary_pulse_ms=pulse_ms,
             sample_phase=phase,
-            notes=notes,
+            notes=notes or None,
         )
     except ValueError as e:  # e.g. post_power, which isn't implemented
         return f"Error: {e}"
@@ -6250,7 +6304,7 @@ def unbind(sbc_name: str, purpose: str) -> str:
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["bindings_list"])
 @_with_mcp_activity
-def bindings_list(sbc_name: Optional[str] = None) -> str:
+def bindings_list(sbc_name: str = "") -> str:
     """List bindings (read-only), optionally filtered by SBC.
 
     Args:

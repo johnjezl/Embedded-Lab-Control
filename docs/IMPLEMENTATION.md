@@ -979,6 +979,10 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   Unconfirmed writers are reaped in the background, with the card
   refused for switching and the caller's claim renewed until they exit;
   no `sync` after dd; the update-files `sync` bounded (120 s)
+- ✅ #114, #115, #116 Strict MCP and claim arguments (D023): MCP text
+  arguments are plain `str` and arrive as sent, booleans are strict, a
+  test enforces both; claim text with no UTF-8 form is refused
+  (`invalid_claim_text`) on MCP, CLI and REST
 - Device custody (spec #84):
   - ✅ #85 Phase 1 (schema v16, D016): `claim_sbc` / `labctl claim` /
     `POST /api/claims/<sbc>` report `custody` (activity since your last

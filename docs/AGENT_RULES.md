@@ -514,6 +514,9 @@ def assign_port(sbc_name: str, port_type: str, device_path: str) -> bool:
     ...
 ```
 
+MCP tool arguments: text is plain `str` (optional: `= ""`, never
+`str | None`), booleans are `StrictBool` (D023). A test enforces it.
+
 ### 6.3 Error Handling
 
 - Use specific exceptions, not bare `except:`
