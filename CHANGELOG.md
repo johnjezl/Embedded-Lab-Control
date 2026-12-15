@@ -413,6 +413,15 @@ agents.
 - The dead-session sweep no longer releases a claim twice when two
   sweeps race.
 
+### Tests
+
+- The power-sampling tests no longer depend on how fast they run (#117):
+  `test_web.py`'s `test_samples` failed when its request was handled more
+  than about 33 ms late, because the window ends when the endpoint runs.
+  It, the `labctl power samples` tests and two unit tests with the same
+  pattern now stop labctl's clock (the `clock` fixture) and check exact
+  values.
+
 ## [0.3.0] - 2026-11-02
 
 Activity stream and timekeeping release: hardware actions, claim
