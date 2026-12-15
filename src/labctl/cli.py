@@ -1911,7 +1911,7 @@ def sdwire_host_cmd(ctx: click.Context, sbc_name: str, force: bool) -> None:
     type=click.FloatRange(min=0, min_open=True),
     default=None,
     help="Stop the write after this many seconds (default: 600 plus 1 s per "
-    "MiB of image; 8 s per MiB of a .xz/.gz file).",
+    "MiB of image, 8 s per MiB of a .xz/.gz file, and at least 1800).",
 )
 @click.option(
     "--stall-timeout",
@@ -2162,6 +2162,22 @@ def sdwire_flash_cmd(
             keepalive.stop()
 
 
+def _detach_output() -> None:
+    """The terminal has hung up: send stdout and stderr to /dev/null, so a
+    message (EIO on the closed terminal) can't end a command that still
+    has to stop a writer, wait for it and keep the claim renewed (#71)."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+    except OSError:
+        return
+    for fd in (1, 2):
+        try:
+            os.dup2(devnull, fd)
+        except OSError:
+            pass
+    os.close(devnull)
+
+
 @contextmanager
 def _hangup_as_interrupt():
     """While a card is written: SIGTERM and SIGHUP (a closed terminal, a
@@ -2173,6 +2189,8 @@ def _hangup_as_interrupt():
         return
 
     def interrupt(signum, frame):
+        if signum == signal.SIGHUP:
+            _detach_output()  # the terminal is gone: messages can't fail
         raise KeyboardInterrupt(signal.Signals(signum).name)
 
     previous = {
@@ -2219,12 +2237,19 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str, wrote: bool = True) -> 
         if held
         else f"no claim of yours keeps '{sbc_name}' reserved"
     )
-    click.echo(
-        f"The SD card stays on the host. Waiting for the write to end ({claim}; "
-        "Ctrl-C stops waiting)...",
-        err=True,
-    )
+    # A closed terminal doesn't end the wait (the claim must outlast the
+    # writer): output goes to /dev/null and the wait goes on.
+    previous_hup = None
+    if threading.current_thread() is threading.main_thread():
+        previous_hup = signal.signal(
+            signal.SIGHUP, lambda signum, frame: _detach_output()
+        )
     try:
+        click.echo(
+            f"The SD card stays on the host. Waiting for the write to end "
+            f"({claim}; Ctrl-C stops waiting)...",
+            err=True,
+        )
         while not err.wait_for_writer(timeout=60):
             click.echo("  still writing...", err=True)
     except KeyboardInterrupt:
@@ -2235,6 +2260,9 @@ def _wait_for_card_writer(err, keepalive, sbc_name: str, wrote: bool = True) -> 
             err=True,
         )
         return
+    finally:
+        if previous_hup is not None:
+            signal.signal(signal.SIGHUP, previous_hup)
     if refused:
         click.echo(
             "The other write has ended. Nothing of yours was written: run the "

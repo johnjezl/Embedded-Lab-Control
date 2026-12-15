@@ -3805,7 +3805,7 @@ def flash_image(
             plug is always switched off first; a failed power-off still
             refuses.
         timeout: Most seconds the write may take (default: 600 plus 1 s
-            per MiB of image; 8 s per MiB of a .xz/.gz file)
+            per MiB of image, 8 s per MiB of a .xz/.gz file, at least 1800)
         stall_timeout: Stop the write when the card has taken no data for
             this many seconds (default 90)
     """  # noqa: E501

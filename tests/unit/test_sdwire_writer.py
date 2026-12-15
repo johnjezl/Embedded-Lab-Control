@@ -429,9 +429,11 @@ def test_signal_refused_falls_back_to_end_of_input(fakes, monkeypatch):
 
 def test_default_timeout_scales_with_size():
     mib = 1024 * 1024
-    assert writer.default_flash_timeout(0, False) == writer.TIMEOUT_BASE_SECONDS
-    assert writer.default_flash_timeout(1024 * mib, False) == 600 + 1024
-    assert writer.default_flash_timeout(100 * mib, True) == 600 + 800
+    # never under the old fixed 30 minutes (sparse images expand > 8x)
+    assert writer.default_flash_timeout(0, False) == writer.TIMEOUT_FLOOR_SECONDS
+    assert writer.default_flash_timeout(100 * mib, True) == 1800
+    assert writer.default_flash_timeout(4096 * mib, False) == 600 + 4096
+    assert writer.default_flash_timeout(400 * mib, True) == 600 + 3200
 
 
 def test_progress_parser():

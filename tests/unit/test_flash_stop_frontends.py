@@ -506,3 +506,73 @@ def test_flash_reports_dd_count_for_a_compressed_image(card, tmp_path):
         result = SDWireController("sdw-1").flash_image(str(packed))
     assert wi.call_args.kwargs["decompressor"] == ["xz", "-dc"]
     assert result["bytes_written"] == 5 * 2**30
+
+
+# -- third /code-review ---------------------------------------------------------
+
+
+def test_hangup_detaches_output_before_stopping(monkeypatch):
+    """SIGHUP (the terminal closed): output goes to /dev/null first, so
+    the messages and the wait that follow can't die on EIO."""
+    import signal as sig
+
+    from labctl import cli
+
+    detached = []
+    monkeypatch.setattr(cli, "_detach_output", lambda: detached.append(1))
+    with pytest.raises(KeyboardInterrupt):
+        with cli._hangup_as_interrupt():
+            sig.raise_signal(sig.SIGHUP)
+    assert detached == [1]
+    with pytest.raises(KeyboardInterrupt):
+        with cli._hangup_as_interrupt():
+            sig.raise_signal(sig.SIGTERM)
+    assert detached == [1]  # SIGTERM: the terminal is still there
+
+
+def test_hangup_while_waiting_keeps_waiting_with_the_claim(monkeypatch, capsys):
+    """A closed terminal during the wait for an unconfirmed writer doesn't
+    end it: the keepalive goes on until the writer has exited."""
+    import signal as sig
+
+    from labctl import cli
+
+    detached = []
+    monkeypatch.setattr(cli, "_detach_output", lambda: detached.append(1))
+    before = sig.getsignal(sig.SIGHUP)
+    calls = []
+
+    def wait_for_writer(timeout=None):
+        calls.append(timeout)
+        if len(calls) == 1:
+            sig.raise_signal(sig.SIGHUP)
+            return False
+        return True
+
+    err = writer.CardWriteError("x", kind=writer.STALLED, writer_stopped=False)
+    monkeypatch.setattr(err, "wait_for_writer", wait_for_writer)
+    keepalive = MagicMock(held=True)
+    cli._wait_for_card_writer(err, keepalive, "pi-1")
+    assert detached == [1] and len(calls) == 2
+    assert "The write has ended" in capsys.readouterr().err
+    keepalive.stop.assert_not_called()
+    assert sig.getsignal(sig.SIGHUP) == before
+
+
+def test_card_on_host_does_not_probe_a_busy_card(monkeypatch):
+    """A card a writer is still on: no root `dd if=` probe joins its stuck
+    I/O; it is reported on the host, and the read is then refused."""
+    from labctl.sdwire.controller import SDWireController
+
+    ctrl = SDWireController("sdw-b")
+    monkeypatch.setattr(ctrl, "_block_node", lambda: "/dev/sdq")
+    probe = MagicMock()
+    monkeypatch.setattr(SDWireController, "_probe_media", probe)
+    event = threading.Event()
+    writer._mark_busy(("sdw-b",), "dd writing /dev/sdq", event)
+    try:
+        assert ctrl.card_on_host() is True
+        probe.assert_not_called()
+    finally:
+        event.set()
+        writer._clear_busy(("sdw-b",), event)
