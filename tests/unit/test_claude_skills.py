@@ -343,7 +343,19 @@ class TestProjectOwnSkill:
             claude_skills.install("deploy-and-test", project=proj, force=True)
         assert out.path.read_text() == adopted
 
-    def test_older_shipped_version_updates_without_force(self, proj, monkeypatch):
+    @pytest.mark.parametrize(
+        "on_disk",
+        [
+            PRE_MARKER,
+            PRE_MARKER.replace(b"\n", b"\r\n"),
+            PRE_MARKER + b"\n\n",
+            PRE_MARKER.rstrip(b"\n"),
+        ],
+        ids=["as-shipped", "crlf", "extra-newlines", "no-final-newline"],
+    )
+    def test_older_shipped_version_updates_without_force(
+        self, proj, monkeypatch, on_disk
+    ):
         import hashlib
 
         monkeypatch.setitem(
@@ -353,7 +365,7 @@ class TestProjectOwnSkill:
         )
         d = proj / ".claude" / "skills" / "deploy-and-test"
         d.mkdir(parents=True)
-        (d / "SKILL.md").write_bytes(PRE_MARKER)
+        (d / "SKILL.md").write_bytes(on_disk)
         assert claude_skills.status("deploy-and-test", project=proj) == (
             "older version"
         )
@@ -376,3 +388,41 @@ class TestProjectOwnSkill:
             assert "Traceback" not in result.output
         assert path.read_text() == self.PROJECT_SKILL
         assert "project not labctl's" in _run("list", "-p", str(proj)).output
+
+
+def test_every_pre_marker_version_in_git_is_recognised():
+    """Every version of the skill in the repository's history that lacks
+    the marker, at its current path and at the pre-#56
+    ``skills/deploy-and-test.md``, is in the frozen list."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None or not (ROOT / ".git").exists():
+        pytest.skip("not a git checkout")
+    marker = claude_skills.MARKER.format(name="deploy-and-test").encode()
+    known = claude_skills._PRE_MARKER_SHA256["deploy-and-test"]
+    checked = 0
+    for path in (
+        "skills/deploy-and-test.md",
+        "src/labctl/skills/deploy-and-test/SKILL.md",
+    ):
+        log = subprocess.run(
+            ["git", "log", "--format=%H", "--", path],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if log.returncode:
+            pytest.skip("git history unavailable")
+        for commit in log.stdout.split():
+            shown = subprocess.run(
+                ["git", "show", f"{commit}:{path}"], cwd=ROOT, capture_output=True
+            )
+            if shown.returncode or marker in shown.stdout:
+                continue  # deleted in this commit, or already marked
+            digest = hashlib.sha256(claude_skills._normalized(shown.stdout)).hexdigest()
+            assert digest in known, f"{path} at {commit[:7]} not recognised"
+            checked += 1
+    if checked == 0:
+        pytest.skip("shallow clone: no history")

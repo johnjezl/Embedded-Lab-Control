@@ -331,7 +331,10 @@ agents.
   (#106; SLM-OS's `deploy-and-test` was once overwritten). labctl now only
   touches its own copy: the bundled skill carries a
   `<!-- labctl-bundled-skill: ... -->` marker line, and the versions shipped
-  before it are recognised by hash. An unedited older copy is updated
+  before it are recognised by hash (line endings aside, including copies
+  taken by hand from the repository before `labctl skill install`). A
+  pre-marker copy edited by hand now counts as the project's own and must
+  be moved aside to install labctl's. An unedited older copy is updated
   without `--force`, and `--force` is only needed for labctl's copy edited
   by hand. `labctl skill list` shows `current`, `older version`, `edited`
   or `not labctl's` (replacing `differs`). To adapt labctl's skill into a
