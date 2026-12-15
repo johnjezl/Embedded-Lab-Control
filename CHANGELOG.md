@@ -305,7 +305,7 @@ agents.
   refusal of a caller whose own claim lapsed (in the last 24 hours) names
   that claim and how it ended, on MCP (with `lapsed_claim`) and REST.
 - The `/deploy-and-test` skill claims with `hold="session"` instead of
-  sizing a fixed claim (`labctl skill install --force` updates a copy).
+  sizing a fixed claim (`labctl skill install` updates a copy; #106).
 
 ### Fixed
 
