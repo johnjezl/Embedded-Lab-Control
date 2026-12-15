@@ -829,8 +829,8 @@ next session):
 | `labctl skill install [-p DIR]` | Install for one project: `DIR/.claude/skills/deploy-and-test/SKILL.md` (default: the current directory) |
 | `labctl skill install --user` | Install for all your projects: `~/.claude/skills/deploy-and-test/SKILL.md` |
 | `labctl skill install --with-config` | Also write an example `.claude/deploy-config.json` (only if there is none) |
-| `labctl skill install --force` | Also replace labctl's copy when it was edited by hand, or is newer than this labctl's (an unedited older version is updated without it) |
-| `labctl skill list [-p DIR]` | Show each bundled skill: current, older version, newer version, edited, not labctl's, or not installed, in the project and for the user |
+| `labctl skill install --force` | Also replace labctl's copy when it was edited by hand, or is newer than this labctl's (an unedited older version with the marker line is updated without it; one from 0.3.0 or earlier needs it) |
+| `labctl skill list [-p DIR]` | Show each bundled skill: current, older version (with `(before the marker)` for 0.3.0 or earlier), newer version, edited, not labctl's, or not installed, in the project and for the user |
 | `labctl skill uninstall [-p DIR \| --user] [--force]` | Remove it (`--force` for an edited copy; only labctl's own skills) |
 
 The skill expects a connected labctl MCP server in the project, and reads
@@ -847,9 +847,11 @@ the project's own, delete the marker line.
 
 A copy from labctl 0.3.0 or earlier (before the marker), or one copied from
 the repository by hand before `labctl skill install` existed, counts as
-labctl's only while it is unedited (line endings aside). If you edited one,
-labctl can't tell it from a project's own skill: move it aside or delete it,
-then run `labctl skill install`.
+labctl's only while it is unedited (line endings aside), and is replaced or
+removed only with `--force`: nothing in it says labctl installed it, and a
+project may have adopted it as its own. If you edited one, labctl can't
+tell it from a project's own skill: move it aside or delete it, then run
+`labctl skill install`.
 
 ## Systemd Services
 
