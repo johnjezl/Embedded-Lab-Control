@@ -876,8 +876,8 @@ Custody says what labctl recorded about a board since your last claim on
 it ended (#84): who held it since, what they said when they released it,
 and actions on it (or on hardware it shares) outside their claims.
 
-- **Claim text.** `reason`, `agent_name` or `context` text with a lone
-  surrogate, which has no UTF-8 form, is refused: `invalid_claim_text`,
+- **Claim text.** A `reason` or `agent_name` with a lone surrogate,
+  which has no UTF-8 form, is refused: `invalid_claim_text`,
   with `field`; nothing is claimed. So is the `reason` of
   `request_sbc_release` and `force_release_sbc`.
 - **Custody identity.** `custody_id` (at most 128 characters; a bad one

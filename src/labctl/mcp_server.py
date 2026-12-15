@@ -2495,11 +2495,14 @@ def update_sbc(
     sbc = manager.get_sbc_by_name(name)
     if not sbc:
         return f"Error: SBC '{name}' not found"
+    try:
+        status_enum = Status(status) if status else None
+    except ValueError:  # before the claim check, which heartbeats
+        valid = ", ".join(s.value for s in Status)
+        return f"Error: status must be one of {valid}; got {status!r}"
     claim_err = _check_claim(manager, name, shared=False)
     if claim_err:
         return claim_err
-
-    status_enum = Status(status) if status else None
 
     try:
         updated = manager.update_sbc(
@@ -5002,9 +5005,9 @@ def claim_sbc(
             false. A JSON boolean only: a string ("true", "yes") or a
             number is refused and nothing is claimed.
 
-    reason, agent_name or context text with a lone surrogate, which has no
-    UTF-8 form, is refused (invalid_claim_text, naming the field) and
-    nothing is claimed.
+    A reason or agent_name with a lone surrogate, which has no UTF-8 form,
+    is refused (invalid_claim_text, naming the field) and nothing is
+    claimed.
     """
     from labctl.core.models import (
         ClaimConflict,
@@ -5040,7 +5043,7 @@ def claim_sbc(
         )
     # So is text that can't be stored, before agent_name is remembered.
     try:
-        check_claim_text(reason=reason, agent_name=agent_name, context=context)
+        check_claim_text(reason=reason, agent_name=agent_name)
     except InvalidClaimTextError as exc:
         return _invalid_claim_text(exc, "Nothing was claimed.")
 

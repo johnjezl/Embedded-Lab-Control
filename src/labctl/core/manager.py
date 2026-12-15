@@ -2229,8 +2229,8 @@ class ResourceManager:
             TypeError: ``acknowledge_nonfunctional`` is not a bool
                 (checked first; nothing is claimed).
             InvalidCustodyIdError: ``custody_id`` is refused (see above).
-            InvalidClaimTextError: ``reason``, ``agent_name`` or
-                ``context`` has text with no UTF-8 form.
+            InvalidClaimTextError: ``reason`` or ``agent_name`` has no
+                UTF-8 form.
             UnknownSBCError: No such board.
             ClaimConflict: The board is claimed (the caller's own claim
                 included); checked before the acknowledgement.
@@ -2243,7 +2243,7 @@ class ResourceManager:
                 f"{type(acknowledge_nonfunctional).__name__}"
             )
         custody_id = validate_custody_id(custody_id)
-        check_claim_text(reason=reason, agent_name=agent_name, context=context)
+        check_claim_text(reason=reason, agent_name=agent_name)
         if custody_id is None and default_custody_id is not None:
             custody_id = normalize_custody_key(default_custody_id) or None
         if custody_id is None:
