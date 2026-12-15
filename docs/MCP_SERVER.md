@@ -348,6 +348,13 @@ switched too, and a claim someone else holds on one of them refuses the
 call. `power_on` and `power_cycle` also check and set those boards'
 `pre_power` relays.
 
+On a Kasa plug, `power_on` and `power_off` take at most 18 s and
+`power_cycle` two of those plus its delay (39 s at the default 3 s), once
+any other hardware tool call has finished (D024). An error that says the
+outcome is unknown means the switch command was sent but not confirmed:
+it gives the state the outlet read afterwards, which may still change.
+Read `lab://power/{sbc_name}` before switching again.
+
 ### Power Readings
 
 | Tool | Parameters | Description |
@@ -399,7 +406,8 @@ request per outlet plus usage statistics. Because each read connects
 afresh, it is for spot checks: don't poll `power_read` in a loop (each
 call adds handshakes to the load switching shares, and that rate hasn't
 been tested); `power_samples` reads what the monitor daemon sampled
-over one open session. A failed read is retried once.
+over one open session. A failed read is retried once, and a call takes at
+most 18 s (D024).
 
 #### Power over a window
 

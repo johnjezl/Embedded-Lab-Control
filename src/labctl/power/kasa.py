@@ -18,6 +18,17 @@ This module caches the *state* (channel → is_on) per host with a
 short TTL and serializes refreshes through a per-host lock. The first
 caller in a cycle pays the KLAP cost; concurrent callers on the same
 host wait briefly and read from the cache. Writes invalidate.
+
+Time limits (#104, D024)
+========================
+
+Every call (power_on, power_off, get_state, read_power) returns within
+``KASA_CALL_SECONDS``, the wait for the per-host lock, every attempt and
+the pauses between them included. An attempt (connect, read the device,
+act) gets ``timeout + KASA_CONNECT_SECONDS`` at most. Reads are retried. A
+switch command that may have reached the device is never repeated blindly:
+the outlet is read first, and if that doesn't settle it the call raises
+PowerOutcomeUnknownError with the state it read.
 """
 
 import asyncio
@@ -27,6 +38,7 @@ import sys
 import threading
 import time
 import zoneinfo
+from contextlib import contextmanager
 from datetime import timezone
 from functools import lru_cache, wraps
 
@@ -37,11 +49,32 @@ from labctl.power.base import (
     MeteringNotSupportedError,
     PowerController,
     PowerMeter,
+    PowerOutcomeUnknownError,
     PowerReading,
     PowerState,
 )
+from labctl.power.bounded import GRACE_SECONDS, AttemptTimeout, run_bounded
 
 logger = logging.getLogger(__name__)
+
+#: The longest any one call takes, in seconds (see "Time limits" above). A
+#: power cycle is two calls and its delay: 39 s at the default 3 s, and REST
+#: reads the state after it (57 s), both within the 60 s that MCP clients
+#: and HTTP proxies commonly allow.
+KASA_CALL_SECONDS = 18.0
+#: An attempt's time limit is the controller's ``timeout`` plus this.
+KASA_CONNECT_SECONDS = 3.0
+#: The pause before another attempt.
+KASA_RETRY_DELAY_SECONDS = 2
+#: An attempt isn't started with less time than this left for it.
+KASA_MIN_ATTEMPT_SECONDS = 2.0
+#: Disconnecting may take this long; it runs inside run_bounded's grace.
+KASA_DISCONNECT_SECONDS = 1.0
+#: What a switch call keeps back to read the outlet if its command times out.
+_READ_BACK_SECONDS = KASA_RETRY_DELAY_SECONDS + KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS
+
+#: asyncio's is a class of its own on Python 3.10.
+_TIMEOUTS = (TimeoutError, asyncio.TimeoutError)
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +91,10 @@ KASA_STATE_TTL_SECONDS = 5.0
 _kasa_state_cache: dict[str, tuple[float, dict[int, bool]]] = {}
 _kasa_host_locks: dict[str, threading.Lock] = {}
 _kasa_cache_meta_lock = threading.Lock()
+# host -> (when, message) of a state read that timed out. Remembered as long
+# as a state is, so a page or a health check asking for each outlet of a
+# strip that doesn't answer waits for it once, not once per outlet.
+_kasa_read_timeouts: dict[str, tuple[float, str]] = {}
 
 
 def _get_host_lock(host: str) -> threading.Lock:
@@ -85,12 +122,27 @@ def _read_cached_state(host: str, channel: int) -> bool | None:
 def _store_host_state(host: str, states: dict[int, bool]) -> None:
     with _kasa_cache_meta_lock:
         _kasa_state_cache[host] = (time.monotonic(), dict(states))
+        _kasa_read_timeouts.pop(host, None)
+
+
+def _raise_recent_timeout(host: str) -> None:
+    """Raise the host's last read timeout again while it is fresh."""
+    with _kasa_cache_meta_lock:
+        entry = _kasa_read_timeouts.get(host)
+        if entry is None:
+            return
+        age = time.monotonic() - entry[0]
+        if age > KASA_STATE_TTL_SECONDS:
+            del _kasa_read_timeouts[host]
+            return
+    raise RuntimeError(f"{entry[1]} ({age:.0f} s ago; not asked again yet)")
 
 
 def _invalidate_host(host: str) -> None:
     """Drop the cache entry for a host so the next read refreshes."""
     with _kasa_cache_meta_lock:
         _kasa_state_cache.pop(host, None)
+        _kasa_read_timeouts.pop(host, None)
 
 
 def _clear_kasa_caches() -> None:
@@ -98,6 +150,7 @@ def _clear_kasa_caches() -> None:
     with _kasa_cache_meta_lock:
         _kasa_state_cache.clear()
         _kasa_host_locks.clear()
+        _kasa_read_timeouts.clear()
     with _zone_fallback_lock:  # the fallback's hook adds to it under this
         _zones_reported.clear()
 
@@ -288,6 +341,32 @@ def _missing_zone_message(action: str, address: str, error: Exception) -> str:
     )
 
 
+class _AttemptsFailed(RuntimeError):
+    """Every attempt failed; ``__cause__`` is the last error."""
+
+
+class _SwitchLog:
+    """Whether a switch call's command may have reached the device, shared
+    by its attempts. Locked: an attempt left behind on a stuck thread must
+    not send after the call has reported that nothing was sent."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._closed = False
+        self.sent = False
+
+    def sending(self) -> None:
+        """Call just before the command is sent."""
+        with self._lock:
+            if self._closed:
+                raise TimeoutError("the call this attempt belongs to has ended")
+            self.sent = True
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+
 class KasaController(PowerController, PowerMeter):
     """
     Power controller for TP-Link Kasa devices.
@@ -381,7 +460,7 @@ class KasaController(PowerController, PowerMeter):
             )
             await device.update()
         except BaseException:
-            await device.disconnect()
+            await _disconnect_quietly(device)
             raise
         return device
 
@@ -400,7 +479,7 @@ class KasaController(PowerController, PowerMeter):
         if device.children:
             idx = self.plug_index - 1  # Convert 1-based to 0-based
             if idx < 0 or idx >= len(device.children):
-                await device.disconnect()
+                await _disconnect_quietly(device)
                 raise RuntimeError(
                     f"Outlet index {self.plug_index} out of range "
                     f"(device has {len(device.children)} outlets)"
@@ -418,26 +497,68 @@ class KasaController(PowerController, PowerMeter):
         # itself. Anything else is a misconfiguration or a strip that
         # wasn't recognised; switching the root would switch every outlet.
         if self.plug_index > 1:
-            await device.disconnect()
+            await _disconnect_quietly(device)
             raise RuntimeError(
                 f"Outlet index {self.plug_index} given, but the Kasa device "
                 f"at {self.address} reports no outlets"
             )
         return device, device
 
-    def _run_async(self, coro_factory, action: str, retries: int = 2):
+    def _attempt_seconds(self, deadline: float, reserve: float = 0.0) -> float:
+        """The time limit for an attempt started now: less than
+        KASA_MIN_ATTEMPT_SECONDS means there is no time for one."""
+        left = deadline - time.monotonic() - reserve - GRACE_SECONDS
+        return min(self.timeout + KASA_CONNECT_SECONDS, left)
+
+    @contextmanager
+    def _host_lock(self, action: str, deadline: float, reserve: float = 0.0):
+        """Hold the per-host lock, waiting for it only as long as leaves
+        time for an attempt before ``deadline``."""
+        started = time.monotonic()
+        need = KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS + reserve
+        lock = _get_host_lock(self.address)
+        if not lock.acquire(timeout=max(0.0, deadline - started - need)):
+            msg = (
+                f"Kasa {action} failed for {self.address} [{self.plug_index}]: "
+                "the device was busy with other labctl calls for "
+                f"{time.monotonic() - started:.1f} s; gave up, nothing was sent"
+            )
+            logger.error(msg)
+            raise RuntimeError(msg)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _run_async(
+        self,
+        coro_factory,
+        action: str,
+        retries: int = 2,
+        *,
+        deadline: float | None = None,
+        switch: _SwitchLog | None = None,
+    ):
         """
-        Execute an async coro factory with retry/logging.
+        Execute an async coro factory with a time limit, retry and logging.
 
         The *factory* pattern (rather than passing the coro directly)
         ensures each retry attempt creates a fresh awaitable — async
         coros are single-shot.
 
-        Retries on authentication / transient errors (e.g. a strip
-        refusing a burst of concurrent handshakes). An authentication
+        Each attempt runs under run_bounded: cancelled at its limit, its
+        cleanup run, and the caller back on time even if it is stuck. No
+        attempt starts that couldn't end by ``deadline`` (default:
+        KASA_CALL_SECONDS from now).
+
+        Retries on timeouts and authentication / transient errors (e.g. a
+        strip refusing a burst of concurrent handshakes). An authentication
         error that persists with python-kasa < 0.12 is usually the
         device needing KLAP v2, which no retry fixes; the final error
-        says so (see _klap_v2_hint).
+        says so (see _klap_v2_hint). Not retried: a RuntimeError before
+        anything was sent; an attempt whose thread is stuck (the next
+        would be too); and, for a switch call (``switch``), a timeout once
+        the command was sent: the device may still be working on it.
 
         Logging policy:
           - Retry attempts log at WARNING so they show in default
@@ -445,36 +566,31 @@ class KasaController(PowerController, PowerMeter):
           - A successful retry logs at INFO so the recovery is visible.
           - Final failure logs at ERROR (in addition to raising), so
             the full attempt history is captured even when the caller
-            only surfaces the exception text.
+            only surfaces the exception text. (_switch logs it instead
+            when the command was sent: the outlet's state decides.)
         """
-        last_error = None
+        if deadline is None:
+            deadline = time.monotonic() + KASA_CALL_SECONDS
+        reserve = _READ_BACK_SECONDS if switch is not None else 0.0
+        last_error: Exception | None = None
+        timeouts: list[str] = []
         total_attempts = 1 + retries
-        for attempt in range(total_attempts):
+        made = 0
+        while made < total_attempts:
+            seconds = self._attempt_seconds(deadline, reserve)
+            if seconds < KASA_MIN_ATTEMPT_SECONDS:
+                break
+            made += 1
+            started = time.monotonic()
             try:
-                # If already inside an async event loop (e.g., MCP server),
-                # run in a new thread to avoid "cannot call asyncio.run()
-                # from a running event loop" error.
-                try:
-                    asyncio.get_running_loop()
-                    in_loop = True
-                except RuntimeError:
-                    in_loop = False
-                if in_loop:
-                    import concurrent.futures
-
-                    with concurrent.futures.ThreadPoolExecutor() as pool:
-                        future = pool.submit(asyncio.run, coro_factory())
-                        result = future.result(timeout=self.timeout + 10)
-                else:
-                    result = asyncio.run(coro_factory())
-
-                if attempt > 0:
+                result = run_bounded(coro_factory, seconds, key=self.address)
+                if made > 1:
                     logger.info(
                         "Kasa %s for %s[%d] succeeded on attempt %d/%d",
                         action,
                         self.address,
                         self.plug_index,
-                        attempt + 1,
+                        made,
                         total_attempts,
                     )
                 return result
@@ -488,38 +604,67 @@ class KasaController(PowerController, PowerMeter):
                 msg = _missing_zone_message(action, self.address, e)
                 logger.error(msg)
                 raise RuntimeError(msg) from e
-            except RuntimeError:
-                raise
             except Exception as e:
+                sent = switch is not None and switch.sent
+                if isinstance(e, RuntimeError) and not sent:
+                    raise
                 last_error = e
-                if attempt < retries:
-                    logger.warning(
-                        "Kasa %s attempt %d/%d failed for %s[%d]: "
-                        "%s: %s — retrying in 2s",
-                        action,
-                        attempt + 1,
-                        total_attempts,
-                        self.address,
-                        self.plug_index,
-                        type(e).__name__,
-                        e,
+                timed_out = isinstance(e, _TIMEOUTS)
+                stuck = isinstance(e, AttemptTimeout) and e.stuck
+                if timed_out:
+                    took = (
+                        e.seconds
+                        if isinstance(e, AttemptTimeout)
+                        else time.monotonic() - started
                     )
-                    time.sleep(2)
-                    continue
-                break
+                    timeouts.append(
+                        f"attempt {made} of {total_attempts} timed out after "
+                        f"{took:.1f} s" + (" and is stuck" if stuck else "")
+                    )
+                if stuck or (sent and timed_out) or made == total_attempts:
+                    break
+                after_pause = deadline - KASA_RETRY_DELAY_SECONDS
+                next_seconds = self._attempt_seconds(after_pause, reserve)
+                if next_seconds < KASA_MIN_ATTEMPT_SECONDS:
+                    break
+                logger.warning(
+                    "Kasa %s attempt %d/%d failed for %s[%d]: "
+                    "%s: %s — retrying in %ds",
+                    action,
+                    made,
+                    total_attempts,
+                    self.address,
+                    self.plug_index,
+                    _error_name(e),
+                    e,
+                    KASA_RETRY_DELAY_SECONDS,
+                )
+                time.sleep(KASA_RETRY_DELAY_SECONDS)
 
-        error_type = type(last_error).__name__
+        if last_error is None:
+            raise RuntimeError(
+                f"Kasa {action} failed for {self.address} [{self.plug_index}]: "
+                "no time was left for an attempt; nothing was sent"
+            )
+        error_type = _error_name(last_error)
         msg = (
             f"Kasa {action} failed for {self.address} "
-            f"[{self.plug_index}] after {total_attempts} attempts: "
+            f"[{self.plug_index}] after {made} attempt{'s' if made > 1 else ''}: "
             f"{error_type}: {last_error}"
         )
+        if timeouts:
+            msg += f" ({'; '.join(timeouts)})"
         if error_type == "AuthenticationError" and self._load_credentials():
             msg += _klap_v2_hint()
+        if switch is not None:
+            switch.close()
+            if switch.sent:
+                raise _AttemptsFailed(msg) from last_error
+            msg += "; the switch command was not sent"
         logger.error(msg)
-        raise RuntimeError(msg) from last_error
+        raise _AttemptsFailed(msg) from last_error
 
-    def _run(self, coro_func, action: str, retries: int = 2):
+    def _run(self, coro_func, action: str, retries: int = 2, **limits):
         """Per-outlet flow used by writes — discovers, runs, disconnects."""
 
         def factory():
@@ -528,13 +673,15 @@ class KasaController(PowerController, PowerMeter):
                 try:
                     return await coro_func(device, target)
                 finally:
-                    await device.disconnect()
+                    await _disconnect_quietly(device)
 
             return go()
 
-        return self._run_async(factory, action, retries)
+        return self._run_async(factory, action, retries, **limits)
 
-    def _fetch_all_outlet_states(self) -> dict[int, bool]:
+    def _fetch_all_outlet_states(
+        self, deadline: float | None = None
+    ) -> dict[int, bool]:
         """Discover device, update once, return is_on for every outlet.
 
         One KLAP handshake covers every child outlet — caller stores
@@ -554,43 +701,113 @@ class KasaController(PowerController, PowerMeter):
                         states[1] = bool(device.is_on)
                     return states
                 finally:
-                    await device.disconnect()
+                    await _disconnect_quietly(device)
 
             return go()
 
-        return self._run_async(factory, "get_state", retries=2)
+        return self._run_async(factory, "get_state", retries=2, deadline=deadline)
 
     def power_on(self) -> bool:
-        """Turn power on."""
-        logger.debug("Kasa power_on: %s[%d]", self.address, self.plug_index)
+        """Turn power on (see _switch)."""
+        return self._switch(True)
 
-        async def _on(device, target):
-            await target.turn_on()
-            logger.debug("Power ON sent to %s[%d]", self.address, self.plug_index)
+    def power_off(self) -> bool:
+        """Turn power off (see _switch)."""
+        return self._switch(False)
+
+    def _switch(self, on: bool) -> bool:
+        """Switch the outlet, and return True once it is known to be in the
+        wanted state: the device accepted the command, or a command whose
+        answer was lost turns out to have worked.
+
+        Once a command may have reached the device, nothing is repeated
+        before the outlet has been read (each attempt reads it on
+        connecting), and after a timeout nothing is repeated at all.
+
+        Raises:
+            PowerOutcomeUnknownError: the command was sent, and the outlet
+                isn't (or can't be read as) in the wanted state.
+            RuntimeError: it failed; nothing was sent.
+        """
+        action = "power_on" if on else "power_off"
+        logger.debug("Kasa %s: %s[%d]", action, self.address, self.plug_index)
+        deadline = time.monotonic() + KASA_CALL_SECONDS
+        log = _SwitchLog()
+
+        async def switch(device, target):
+            if log.sent and bool(target.is_on) == on:
+                logger.info(
+                    "Kasa %s for %s[%d]: an earlier attempt's command worked",
+                    action,
+                    self.address,
+                    self.plug_index,
+                )
+                return True
+            log.sending()
+            await (target.turn_on() if on else target.turn_off())
+            logger.debug("%s sent to %s[%d]", action, self.address, self.plug_index)
             return True
 
         # Serialize with concurrent reads on the same host and invalidate
         # so the next get_state() reflects the change.
-        with _get_host_lock(self.address):
+        with self._host_lock(action, deadline, _READ_BACK_SECONDS):
             try:
-                return self._run(_on, "power_on")
+                return self._run(switch, action, deadline=deadline, switch=log)
+            except RuntimeError as e:
+                if not log.sent:
+                    raise
+                failure = e
+                state = self._read_back(deadline)
             finally:
                 _invalidate_host(self.address)
 
-    def power_off(self) -> bool:
-        """Turn power off."""
-        logger.debug("Kasa power_off: %s[%d]", self.address, self.plug_index)
-
-        async def _off(device, target):
-            await target.turn_off()
-            logger.debug("Power OFF sent to %s[%d]", self.address, self.plug_index)
+        wanted = PowerState.ON if on else PowerState.OFF
+        if state == wanted:
+            logger.warning(
+                "%s; the outlet reads %s, so the command worked",
+                failure,
+                state.value,
+            )
             return True
+        if state == PowerState.UNKNOWN:
+            now = "the outlet could not be read afterwards"
+        else:
+            now = f"the outlet now reads {state.value}, but may still change"
+        msg = (
+            f"{failure}. The outcome is unknown: the switch command was sent, "
+            f"and {now}. Check the power state before switching again"
+        )
+        logger.error(msg)
+        raise PowerOutcomeUnknownError(msg, state) from failure
 
-        with _get_host_lock(self.address):
+    def _read_back(self, deadline: float) -> PowerState:
+        """The outlet's state after a switch that didn't answer, from one
+        attempt; UNKNOWN if that fails. The caller holds the host lock."""
+        time.sleep(KASA_RETRY_DELAY_SECONDS)
+        seconds = self._attempt_seconds(deadline)
+        if seconds < KASA_MIN_ATTEMPT_SECONDS:
+            return PowerState.UNKNOWN
+
+        async def read():
+            device, target = await self._get_device()
             try:
-                return self._run(_off, "power_off")
+                return bool(target.is_on)
             finally:
-                _invalidate_host(self.address)
+                await _disconnect_quietly(device)
+
+        try:
+            is_on = run_bounded(read, seconds, key=self.address)
+        except Exception as e:  # noqa: BLE001 - reported as unknown
+            logger.warning(
+                "Kasa %s[%d]: reading the outlet after a failed switch "
+                "failed: %s: %s",
+                self.address,
+                self.plug_index,
+                _error_name(e),
+                e,
+            )
+            return PowerState.UNKNOWN
+        return PowerState.ON if is_on else PowerState.OFF
 
     def get_state(self) -> PowerState:
         """Get current power state, using the per-host cache when fresh.
@@ -599,21 +816,33 @@ class KasaController(PowerController, PowerMeter):
         lock so the strip sees one KLAP handshake per cache window
         instead of one per outlet. This eliminates the parallel-handshake
         contention that the strip rate-limits as auth failures.
+
+        A read that timed out is remembered as long as a state is: asking
+        again within that time raises the same error at once.
         """
         logger.debug("Kasa get_state: %s[%d]", self.address, self.plug_index)
 
         cached = _read_cached_state(self.address, self.plug_index)
         if cached is not None:
             return PowerState.ON if cached else PowerState.OFF
+        _raise_recent_timeout(self.address)
 
-        with _get_host_lock(self.address):
+        deadline = time.monotonic() + KASA_CALL_SECONDS
+        with self._host_lock("get_state", deadline):
             # Double-check after acquiring the lock — another caller may
             # have just populated the cache while we were waiting.
             cached = _read_cached_state(self.address, self.plug_index)
             if cached is not None:
                 return PowerState.ON if cached else PowerState.OFF
+            _raise_recent_timeout(self.address)
 
-            states = self._fetch_all_outlet_states()
+            try:
+                states = self._fetch_all_outlet_states(deadline)
+            except _AttemptsFailed as e:
+                if isinstance(e.__cause__, _TIMEOUTS):
+                    with _kasa_cache_meta_lock:
+                        _kasa_read_timeouts[self.address] = (time.monotonic(), str(e))
+                raise
             _store_host_state(self.address, states)
 
         is_on = states.get(self.plug_index)
@@ -675,10 +904,13 @@ class KasaController(PowerController, PowerMeter):
         # this process, so a read never adds a concurrent handshake there.
         # (The lock is per process: another labctl process can still switch
         # the strip meanwhile, as two processes' switches can.)
-        with _get_host_lock(self.address):
-            # One retry, not two: a read holds this lock while it retries,
-            # and a reading is cheap to ask for again.
-            return self._run_async(factory, "read_power", retries=1)
+        deadline = time.monotonic() + KASA_CALL_SECONDS
+        with self._host_lock("read_power", deadline):
+            # One retry, not two (read_retries): a read holds this lock
+            # while it retries, and a reading is cheap to ask for again.
+            return self._run_async(
+                factory, "read_power", retries=self.read_retries, deadline=deadline
+            )
 
     async def _read_iot_meter(self, device, sysinfo=None) -> PowerReading:
         """read_power for an IOT device: sysinfo, then the outlet's
@@ -826,11 +1058,12 @@ def _sysinfo_of(info) -> dict | None:
 
 
 async def _disconnect_quietly(device) -> None:
-    """Disconnect, logging rather than raising a failure, so it never
-    replaces the error that ended the read."""
+    """Disconnect, for KASA_DISCONNECT_SECONDS at most, logging rather than
+    raising a failure, so it never replaces the result or error of the
+    call that ends with it, or holds up its cancellation."""
     try:
-        await device.disconnect()
-    except Exception as e:  # noqa: BLE001 - the read's own result matters
+        await asyncio.wait_for(device.disconnect(), KASA_DISCONNECT_SECONDS)
+    except Exception as e:  # noqa: BLE001 - the call's own result matters
         logger.debug("Kasa disconnect failed: %s: %s", type(e).__name__, e)
 
 
@@ -840,6 +1073,13 @@ def _raise_if_refused(where: str, part: dict) -> None:
     if part.get("err_code", 0) != 0:
         reason = part.get("err_msg") or f"err_code {part.get('err_code')}"
         raise RuntimeError(f"{where} refused the meter read: {reason}")
+
+
+def _error_name(error: Exception) -> str:
+    """The error's type, as messages show it."""
+    if isinstance(error, AttemptTimeout):
+        return "TimeoutError"
+    return type(error).__name__
 
 
 def _rounded(value) -> float | None:

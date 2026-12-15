@@ -624,24 +624,15 @@ class TestKasaMissingTimeZone:
     def test_reported_at_once_naming_tzdata(self, in_loop):
         """A host without the zone (an install from before the [kasa] extra
         brought tzdata): retrying can't help, so say what to install. Also
-        from inside an event loop (the MCP server), where the call runs on
-        a worker thread and its error comes back through future.result()."""
+        from inside an event loop (the MCP server). The call runs on a
+        thread of its own; its error comes back to the caller."""
         import asyncio
-        import concurrent.futures
         import zoneinfo
 
         from labctl.power.kasa import KasaController
 
         controller = KasaController("192.168.1.100", plug_index=1)
         calls = []
-        pools = []
-
-        class Pool(concurrent.futures.ThreadPoolExecutor):
-            """Records that _run_async used its in-loop branch."""
-
-            def __init__(self, *args, **kwargs):
-                pools.append(1)
-                super().__init__(*args, **kwargs)
 
         async def lookup():
             calls.append(1)
@@ -655,7 +646,6 @@ class TestKasaMissingTimeZone:
 
         with (
             patch("labctl.power.kasa.time.sleep") as sleep,
-            patch("concurrent.futures.ThreadPoolExecutor", Pool),
             pytest.raises(RuntimeError) as exc,
         ):
             if in_loop:
@@ -663,7 +653,6 @@ class TestKasaMissingTimeZone:
             else:
                 call()
         assert len(calls) == 1
-        assert bool(pools) is in_loop  # the branch this case is for
         sleep.assert_not_called()
         message = str(exc.value)
         assert "(No time zone found with key PST8PDT)" in message
@@ -1109,7 +1098,7 @@ class TestKasaHostStateCache:
 
         calls = {"n": 0}
 
-        def fake_fetch(self):
+        def fake_fetch(self, deadline=None):
             i = calls["n"]
             calls["n"] += 1
             return states_seq[min(i, len(states_seq) - 1)]
@@ -1166,20 +1155,14 @@ class TestKasaHostStateCache:
         host = "10.0.0.50"
         ctx, calls = self._patch_fetch(states_seq=[{1: True}, {1: False}])
 
-        # Sequence of monotonic calls during the three get_state()s:
-        #   #1: cache empty → no TTL check → store @ T=100.0
-        #   #2: TTL check @ T=100.5 (within TTL) → cache hit
-        #   #3: TTL check @ T=200.0 (past TTL) → miss
-        #       in-lock TTL re-check @ T=200.1 → still miss
-        #       store @ T=200.2
         with ctx:
-            with patch(
-                "labctl.power.kasa.time.monotonic",
-                side_effect=[100.0, 100.5, 200.0, 200.1, 200.2],
-            ):
+            with patch("labctl.power.kasa.time.monotonic") as clock:
                 c = KasaController(host)
+                clock.return_value = 100.0
                 assert c.get_state().value == "on"
+                clock.return_value = 100.5
                 assert c.get_state().value == "on"  # cache hit
+                clock.return_value = 200.0
                 assert c.get_state().value == "off"  # TTL expired → refetch
 
         assert calls["n"] == 2

@@ -264,6 +264,61 @@ class TestPoll:
         assert isinstance(error, _SessionLost)
         assert isinstance(error.__cause__, OSError)
 
+    def test_one_slow_outlet_does_not_stall_the_others(self):
+        """#104: an outlet whose query times out loses the session each
+        time. Never having been read, it was also the most overdue, so it
+        went first after every reconnect and the others were never read."""
+        poller = fake_poller(interval=0.05, qps=200.0)
+        worker = self.worker(poller, 1, 2, 3)
+        calls = []
+
+        async def read(index):
+            calls.append(index)
+            if index == 1:
+                await _real_sleep(0.05)  # QUERY_TIMEOUT, scaled
+                raise TimeoutError()
+            return reading()
+
+        async def session():
+            await worker._poll(read, AsyncMock(), lambda: False, worker.slot)
+
+        worker._session = session
+        with patch("labctl.power.poller.asyncio.sleep", new=_fast_sleep):
+            run_for(worker.run(), 1.0)
+
+        assert calls.count(1) == 2  # then it waits OUTLET_BACKOFF_SECONDS
+        counts = [sum(1 for i, _ in poller.collected if i == n) for n in (2, 3)]
+        assert min(counts) >= 5
+        states = worker.board_states()
+        assert states["b1"]["state"] == "error"
+        assert "TimeoutError" in states["b1"]["message"]
+        assert states["b2"]["state"] == "sampling"
+
+    def test_a_devices_only_outlet_is_not_paused(self):
+        """No others to protect: the reopening backoff paces it."""
+        worker = self.worker(fake_poller(), 1)
+        for _ in range(3):
+            worker._strike(1, time.monotonic(), TimeoutError())
+        assert worker.scheduler.paused_until == {}
+
+    def test_a_good_session_resets_the_backoff(self):
+        worker = self.worker(fake_poller(), 1)
+        waits = []
+
+        async def session():
+            worker.good_for = 60.0 if len(waits) == 3 else 0.0
+            raise _SessionLost() from OSError("reset")
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            await _real_sleep(0.001 if len(waits) < 6 else 10)
+
+        worker._session = session
+        with patch("labctl.power.poller.asyncio.sleep", new=sleep):
+            run_for(worker.run(), 0.3)
+
+        assert waits == [1, 2, 4, 1, 2, 4]
+
     def test_a_failed_refresh_ends_the_session(self):
         poller = fake_poller()
         worker = self.worker(poller, 1)
@@ -482,6 +537,22 @@ class TestGenericSession:
         states = worker.board_states()
         assert {s["state"] for s in states.values()} == {"not_metering"}
         assert len(refreshes) == 1
+
+    def test_reads_are_not_retried(self):
+        """#104: the poller reads again itself; a retry would hold up the
+        device's other outlets."""
+        from labctl.power.kasa import KasaController
+
+        seen = []
+
+        def read_power(self):
+            seen.append(self.read_retries)
+            return reading()
+
+        worker = DeviceWorker(fake_poller(), device(1))
+        with patch.object(KasaController, "read_power", read_power):
+            run_for(worker._generic_session(), 0.2)
+        assert seen and set(seen) == {0}
 
     def test_a_failed_read_is_this_outlets_error(self):
         worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))

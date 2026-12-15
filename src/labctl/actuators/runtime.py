@@ -46,6 +46,7 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
+from labctl.power.base import cycle_step
 
 if TYPE_CHECKING:
     from labctl.core.manager import ResourceManager
@@ -1186,15 +1187,18 @@ def power_cycle_with_bindings(
     power_on.
     """
     delay_s = _resolved_delay(manager, sbc, delay_s)
+    what = f"power cycle of {sbc.name!r}"
 
     def run(switching):
         boards = check_power_on(manager, sbc)
         switching()
-        if not controller.power_off():
-            raise RuntimeError(f"power_off failed on {sbc.name!r}")
+        with cycle_step(what, "off"):
+            if not controller.power_off():
+                raise RuntimeError(f"power_off failed on {sbc.name!r}")
         (sleep_fn or time.sleep)(delay_s)
         _apply_after_power_off(manager, sbc, boards)
-        return controller.power_on()
+        with cycle_step(what, "on"):
+            return controller.power_on()
 
     return _run_on_outlet(
         manager, sbc, "power_cycle", run, delay_seconds=float(delay_s)
@@ -1208,6 +1212,7 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
     # The board's stored delay is the minimum; an out-of-range one raises
     # ValueError before anything is touched.
     delay_s = _resolved_delay(manager, sbc, delay_s)
+    what = f"{action} of {sbc.name!r}"
 
     def run(switching):
         binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
@@ -1228,7 +1233,9 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
 
         # 1. Power off.
         switching()
-        if not controller.power_off():
+        with cycle_step(what, "off"):
+            switched = controller.power_off()
+        if not switched:
             raise ActuationError(f"power_off failed on {sbc.name!r}")
         # 2. Settling delay.
         (sleep_fn or time.sleep)(delay_s)
@@ -1236,7 +1243,9 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
         set_strap(manager, binding)
         # 4. Power on (re-applies the strap via apply_pre_power_bindings).
         _apply_after_power_off(manager, sbc, boards)
-        if not controller.power_on():
+        with cycle_step(what, "on"):
+            switched = controller.power_on()
+        if not switched:
             raise ActuationError(f"power_on failed on {sbc.name!r}")
 
     _run_on_outlet(
