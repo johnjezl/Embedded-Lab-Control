@@ -612,3 +612,74 @@ def test_mcp_update_with_stopped_umount_keeps_the_card_on_the_host(
     assert "umount of /dev/x1" in result
     assert "The SD card stays on the host (its partition may still be mounted" in result
     device.switch_dut.assert_not_called()
+
+
+def test_cli_ls_keeps_the_claim_while_waiting_for_an_unconfirmed_umount(cli_lab):
+    """ls holds the user's claim like cat and hash: an umount that can't
+    be confirmed stopped is waited for with the claim renewed."""
+    from labctl.core import claim_keepalive
+    from labctl.power.base import PowerState
+
+    config, (fk, device, image) = cli_lab
+    claimed = _cli(config, "claim", "pi-1", "--duration", "30m", "--reason", "r")
+    assert claimed.exit_code == 0, claimed.output
+    event = threading.Event()
+    stuck = writer.CardWriteError(
+        "umount of /dev/x1 didn't finish in 120s, and could not be confirmed",
+        kind=writer.TIMED_OUT,
+        writer_stopped=False,
+        writer_exited=event,
+    )
+    threading.Timer(0.5, event.set).start()
+    renewals = []
+    real = claim_keepalive.ClaimKeepalive.start
+
+    def start(self):
+        renewals.append(self)
+        return real(self)
+
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.list_files", side_effect=stuck
+        ),
+        patch.object(claim_keepalive.ClaimKeepalive, "start", start),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = _cli(config, "sdwire", "ls", "pi-1", "-p", "1")
+    assert result.exit_code == 1, result.output
+    assert "your claim on 'pi-1' is renewed until then" in result.output
+    assert renewals and renewals[0].held
+    device.switch_dut.assert_not_called()
+
+
+def test_mcp_ls_hands_its_claim_keepalive_to_a_held_card(
+    keepalive_env, card  # noqa: F811
+):
+    """sdwire_ls passes its keepalive (not None) when the umount can't be
+    confirmed stopped, so the caller's claim is renewed until it ends."""
+    from labctl import mcp_server
+    from labctl.power.base import PowerState
+
+    fk, device, image = card
+    stuck = writer.CardWriteError(
+        "umount stuck", kind=writer.TIMED_OUT, writer_stopped=False
+    )
+    seen = []
+
+    def held(err, keepalive, sbc_name):
+        seen.append(keepalive)
+        return '{"error": "card_left_on_host"}', False
+
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.list_files", side_effect=stuck
+        ),
+        patch.object(mcp_server, "_card_held_read_error", held),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = mcp_server.sdwire_ls(sbc_name="test-sbc-1", partition=1)
+    assert "card_left_on_host" in result
+    assert seen and seen[0] is not None
+    device.switch_dut.assert_not_called()

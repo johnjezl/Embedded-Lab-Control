@@ -823,10 +823,12 @@ def test_labctl_mounts_of(tmp_path, monkeypatch):
     assert writer.labctl_mounts_of(None) == []
     refusal = writer.mounted_refusal("/dev/sdy")
     assert "still mounted at /tmp/labctl-sdwire-other" in str(refusal)
+    assert "`sudo umount /tmp/labctl-sdwire-other`" in str(refusal)
     assert refusal.kind == writer.BUSY
-    assert not refusal.wait_for_writer(timeout=0.01)  # still mounted
-    mounts.write_text("")
-    assert refusal.wait_for_writer(timeout=1)
+    # Nothing running will end a stale mount: no caller waits for it (a
+    # wait would renew the claim for ever).
+    assert refusal.writer_stopped
+    assert refusal.wait_for_writer(timeout=0) is True
 
 
 def test_probe_marks_the_card_only_if_it_cant_be_stopped(fakes):

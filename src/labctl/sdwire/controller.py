@@ -10,6 +10,7 @@ Supported device types:
 
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -261,10 +262,11 @@ class SDWireController:
             raise busy
 
     def _refuse_if_mounted(self, block_dev: Optional[str]) -> None:
-        """Raise CardBusyError while labctl (any process) still has one of
-        the card's partitions mounted, e.g. an unmount that timed out in
-        another labctl process (#71). Before switching it to the board or
-        overwriting it; reads may share a mount-time with each other."""
+        """Refuse (CardWriteError, kind busy) while labctl (any process)
+        still has one of the card's partitions mounted, e.g. an unmount
+        that timed out in another labctl process (#71). Before switching
+        it to the board or overwriting it; concurrent reads may each have
+        their own mount, so reads don't check this."""
         mounted = card_writer.mounted_refusal(block_dev)
         if mounted is not None:
             raise mounted
@@ -1351,6 +1353,14 @@ _REPLAYING_FS_MAGIC = {
 _FS_PROBE_BYTES = 17 * 4096  # covers the btrfs superblock at 64 KiB
 
 
+def _parent_disk(part_dev: str) -> str:
+    """/dev/sda1 -> /dev/sda, /dev/mmcblk0p1 -> /dev/mmcblk0."""
+    m = re.match(r"^(/dev/(?:mmcblk|nvme|loop)\S*?\d+)p\d+$", part_dev)
+    if m:
+        return m.group(1)
+    return re.sub(r"\d+$", "", part_dev)
+
+
 def _fs_by_magic(part_dev: str) -> Optional[str]:
     """Identify a journal-replaying filesystem from its on-disk signature.
 
@@ -1372,7 +1382,8 @@ def _fs_by_magic(part_dev: str) -> Optional[str]:
             ],
             timeout=10,
             what=f"filesystem probe of {part_dev}",
-            busy_keys=(part_dev,),
+            # the whole disk: the key busy checks look up (not sda1)
+            busy_keys=(_parent_disk(part_dev),),
             text=False,
             hold_while_running=False,
         )
