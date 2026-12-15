@@ -3986,18 +3986,21 @@ def flash_image(
                 ActuationError,
                 power_on_with_bindings,
             )
-            from labctl.power import PowerController
+            from labctl.power import PowerController, PowerOutcomeUnknownError
 
             power_ctrl = PowerController.from_plug(sbc.power_plug)
+            how = "not powered on"
             try:
                 ok = power_on_with_bindings(manager, sbc, power_ctrl)
                 failure = None if ok else f"power_on failed on {sbc_name!r}"
+            except PowerOutcomeUnknownError as e:
+                failure, how = str(e), "not confirmed on"
             except (ActuationError, RuntimeError) as e:
                 failure = str(e)
             if failure is None:
                 parts.append(f"Powered on {sbc_name}")
             else:
-                parts.insert(0, f"Error: {sbc_name} not powered on: {failure}")
+                parts.insert(0, f"Error: {sbc_name} {how}: {failure}")
 
         result = ". ".join(parts)
         advisory = _claim_advisory(manager, sbc_name)

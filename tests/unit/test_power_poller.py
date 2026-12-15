@@ -301,6 +301,29 @@ class TestPoll:
             worker._strike(1, time.monotonic(), TimeoutError())
         assert worker.scheduler.paused_until == {}
 
+    def test_an_outlet_that_keeps_failing_waits_longer(self):
+        """With fixed waits, two bad outlets and the reopening backoff left
+        the others almost unread."""
+        worker = self.worker(fake_poller(), 1, 2)
+        waits = []
+        for _ in range(9):
+            worker._strike(1, time.monotonic(), TimeoutError())
+            until = worker.scheduler.paused_until.get(1)
+            waits.append(until and round(until - time.monotonic()))
+        assert waits == [None, 30, 60, 120, 240, 480, 600, 600, 600]
+
+    def test_a_dead_device_does_not_pause_its_outlets(self):
+        """So they are all read as soon as it recovers."""
+        worker = self.worker(fake_poller(), 1, 2, 3)
+        worker.outlet_state[3] = ("not_metering", "no meter")
+        worker.scheduler.pause(3, time.monotonic() + 600)
+        for _ in range(2):
+            for index in (1, 2):
+                worker._strike(index, time.monotonic(), TimeoutError())
+        assert set(worker.scheduler.paused_until) == {3}
+        assert worker.strikes == {}
+        assert set(worker.outlet_state) == {3}
+
     def test_a_good_session_resets_the_backoff(self):
         worker = self.worker(fake_poller(), 1)
         waits = []

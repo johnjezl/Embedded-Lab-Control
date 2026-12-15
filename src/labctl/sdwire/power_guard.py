@@ -150,17 +150,20 @@ def power_off_before_host_switch(manager, sbc, *, no_plug_ok: bool = False) -> N
             return
         raise NoPlugError(no_plug_refusal(sbc))
     from labctl.actuators.runtime import power_off_board
-    from labctl.power import PowerController
+    from labctl.power import PowerController, PowerOutcomeUnknownError
 
+    failed = "could not power off"
     try:
         ok = power_off_board(manager, sbc, PowerController.from_plug(sbc.power_plug))
     except Exception as e:
         ok, why = False, f": {e}"
+        if isinstance(e, PowerOutcomeUnknownError):
+            failed = "could not confirm the power-off of"
     else:
         why = ""
     if not ok:
         raise RuntimeError(
-            f"could not power off {sbc.name!r} before switching its SD card "
+            f"{failed} {sbc.name!r} before switching its SD card "
             f"to the host{why}; nothing was written to the card"
         )
     time.sleep(1)

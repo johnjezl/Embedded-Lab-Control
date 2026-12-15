@@ -323,10 +323,10 @@ agents.
   - A failed power cycle (or recovery) says how far it got.
   - `POST /api/sbcs/<name>/power` no longer fails when the switch worked
     and only reading the state afterwards failed (`"state": "unknown"`).
-  - A state read that timed out is remembered for 5 s, so the dashboard
+  - A state read that timed out is remembered for 30 s, so the dashboard
     and status overviews wait once for a dead strip, not once per outlet.
-  - One outlet that doesn't answer no longer keeps the power poller from
-    reading the others on its strip.
+  - Outlets that don't answer no longer keep the power poller from
+    reading the others on their strip: they are tried less and less often.
 - MCP text arguments arrive exactly as sent (#114, D023). The MCP SDK
   parsed text that looked like JSON, so `release_sbc(summary="null")` lost
   the summary and `'{"BootOrder": "0001"}'` was refused. Fixed for
