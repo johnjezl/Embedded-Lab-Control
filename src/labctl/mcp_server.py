@@ -745,14 +745,27 @@ def _left_by_ended_server(claim: "Claim") -> bool:
 # another session (D015). The oldest entries go past the cap.
 _ADOPTED_CLAIMS: dict[int, str] = {}
 _ADOPTED_CLAIMS_MAX = 1024
+# The agent_name each HTTP connection last gave claim_sbc, on any board, by
+# its default custody identity: who it says it is, when it adopts a claim.
+# (_USER_AGENT_NAMES is per user, so shared by the user's connections.)
+_CONNECTION_AGENT_NAMES: dict[str, str] = {}
+
+
+def _remember_connection_name(ctx: Context | None, agent_name: str) -> None:
+    """Keep the agent_name this HTTP connection gave (the newest
+    _ADOPTED_CLAIMS_MAX connections)."""
+    if _SESSION_KIND != "mcp-http" or not _authenticated_user():
+        return
+    me = _default_custody_id(ctx)
+    with _GIVEN_CUSTODY_IDS_LOCK:
+        _CONNECTION_AGENT_NAMES.pop(me, None)
+        _CONNECTION_AGENT_NAMES[me] = agent_name
+        while len(_CONNECTION_AGENT_NAMES) > _ADOPTED_CLAIMS_MAX:
+            del _CONNECTION_AGENT_NAMES[next(iter(_CONNECTION_AGENT_NAMES))]
 
 
 def _adopt_claim(
-    ctx: Context | None,
-    claim: "Claim",
-    *,
-    custody_id: str | None = None,
-    agent_name: str = "",
+    ctx: Context | None, claim: "Claim", *, custody_id: str | None = None
 ) -> None:
     """Make ``claim``, which the caller just renewed (claim_sbc,
     renew_sbc_claim), this connection's own when an ended server process
@@ -763,7 +776,8 @@ def _adopt_claim(
     labctl can't see which of the user's connections made the claim, so
     the first to renew it is taken to be it, unless what it says names
     someone else: another ``custody_id`` (given now, or kept for the
-    board) or another ``agent_name`` than the claim's. Not adopted, the
+    board) or another ``agent_name`` (the last this connection gave, on any
+    board) than the claim's. Not adopted, the
     claim stays another session's of the same user (D015): the caller sees
     it as another holder, the safe direction.
     """
@@ -774,10 +788,11 @@ def _adopt_claim(
     if named:
         if named != claim.custody_id:
             return
-    elif agent_name and agent_name != claim.agent_name:
-        return
     me = _default_custody_id(ctx)
     with _GIVEN_CUSTODY_IDS_LOCK:
+        agent_name = _CONNECTION_AGENT_NAMES.get(me, "")
+        if not named and agent_name and agent_name != claim.agent_name:
+            return
         if _ADOPTED_CLAIMS.setdefault(claim.id, me) != me and not named:
             return
         while len(_ADOPTED_CLAIMS) > _ADOPTED_CLAIMS_MAX:
@@ -5123,6 +5138,7 @@ def claim_sbc(
     call_name = agent_name.strip() if isinstance(agent_name, str) else ""
     if call_name:
         _set_agent_name(call_name)
+        _remember_connection_name(ctx, call_name)
 
     config = _get_config()
     hold = hold or "fixed"
@@ -5340,7 +5356,7 @@ def claim_sbc(
             )
         except ClaimError as renew_exc:
             return json.dumps({"error": "renew_failed", "message": str(renew_exc)})
-        _adopt_claim(ctx, renewed, custody_id=custody_id, agent_name=call_name)
+        _adopt_claim(ctx, renewed, custody_id=custody_id)
         return claimed(
             "already_claimed",
             renewed,

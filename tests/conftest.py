@@ -540,6 +540,7 @@ def _fresh_given_custody_ids():
         if mcp_server is not None:
             mcp_server._GIVEN_CUSTODY_IDS.clear()
             mcp_server._ADOPTED_CLAIMS.clear()
+            mcp_server._CONNECTION_AGENT_NAMES.clear()
 
     clear()
     yield

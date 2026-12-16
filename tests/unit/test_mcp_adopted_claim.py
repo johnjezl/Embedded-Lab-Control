@@ -145,9 +145,19 @@ def test_a_caller_naming_someone_else_does_not_adopt(http, args):
     other = http("claim_sbc", "new", **args)
     assert other["status"] == "already_claimed"
     assert short_custody_id(held) in _holders(other["custody"])
+    # What it said holds for its later bare calls.
+    assert http("renew_sbc_claim", "new")["status"] == "renewed"
+    http("claim_sbc", "new")
+    assert short_custody_id(held) in _holders(http("get_custody", "new"))
     # Nor does it take the claim from the agent that made it.
     mine = http("claim_sbc", "new-a")
     assert mine["custody"]["activity_since_your_release"] is False
+
+
+def test_the_same_agent_name_adopts(http):
+    _before_restart(http, agent_name="agent-a")
+    http("claim_sbc", "new", agent_name="agent-a")
+    assert http("get_custody", "new")["activity_since_your_release"] is False
 
 
 def test_claim_through_a_running_server_is_not_adopted(http):
