@@ -575,10 +575,16 @@ def select_claims(
 
 class Row(NamedTuple):
     """A counted activity row: who, when (to the millisecond), its label,
-    and the board it went through when that isn't the reported one."""
+    and the board it went through when that isn't the reported one.
+
+    ``at`` is None when the stored time can't be read (not a timestamp, or
+    out of range once in UTC). Such a row counts as activity at an unknown
+    time (#101): something was done to the board, and custody warns rather
+    than hides. It can't be tied to a claim (:func:`unattributed`), and
+    :func:`actions_by_period` lists it apart."""
 
     actor: str
-    at: datetime
+    at: Optional[datetime]
     label: str
     via: Optional[str]
 
@@ -590,6 +596,7 @@ def unattributed(
     (the claim checks' own rule: :meth:`ClaimActor.for_activity`, then
     :meth:`ClaimActor.holds`, through the same keys), from its start (to
     the millisecond, as rows are logged) up to ``selection.until(claim)``.
+    A row at an unknown time (``at`` None) is never under a claim.
 
     Claim windows are indexed by holder identity
     (:meth:`ClaimActor.claim_keys`) and bisected, so the cost grows with
@@ -632,7 +639,7 @@ def unattributed(
                 i -= 1
         return False
 
-    return [row for row in rows if not held(row.actor, row.at)]
+    return [row for row in rows if row.at is None or not held(row.actor, row.at)]
 
 
 # ---------------------------------------------------------------------------
@@ -840,6 +847,10 @@ def actions_by_period(
     holder acquired at or before it. Each row is in exactly one period, so
     the counts summed over the periods are ``actions_since``'s.
 
+    Rows at an unknown time (``at`` None) are in one more period, last:
+    from the start to now, not ``during``, with ``time_unknown`` true (a
+    key no other period has).
+
     Newest first, only the periods with actions, each ``{"from", "to",
     "during", "actions"}``; ``actions`` is shaped as ``actions_since``
     (:func:`group_actions`).
@@ -862,7 +873,11 @@ def actions_by_period(
     # Slot 2*i+1: holder i's window; slot 2*i: the gap before holder i;
     # slot 2*len(holders): the gap after the newest holder.
     placed: dict[int, list[tuple[str, Optional[str], str]]] = {}
+    undated: list[tuple[str, Optional[str], str]] = []
     for row in rows:
+        if row.at is None:
+            undated.append((row.actor, row.via, row.label))
+            continue
         k = bisect_right(starts, row.at)  # holders acquired at or before it
         slot = 2 * k
         i = k - 1
@@ -895,6 +910,16 @@ def actions_by_period(
                 "to": end,
                 "during": during,
                 "actions": group_actions(placed[slot]),
+            }
+        )
+    if undated:
+        periods.append(
+            {
+                "from": timeutil.iso(selection.baseline),
+                "to": None,
+                "during": False,
+                "time_unknown": True,
+                "actions": group_actions(undated),
             }
         )
     if before_listed:

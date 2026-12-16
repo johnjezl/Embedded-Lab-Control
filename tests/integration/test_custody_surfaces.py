@@ -134,6 +134,31 @@ def test_three_surfaces_agree(lab, since_days):
     assert via_mcp["history_complete"] is (since_days != RETENTION_DAYS + 1)
 
 
+@pytest.mark.parametrize("bad", ["not a time", "9999-12-31T23:59:59-05:00"])
+def test_unreadable_activity_time_on_every_surface(lab, bad):
+    """#101: counted at an unknown time; no surface fails."""
+    manager, config_path = lab
+    manager.db.execute_modify(
+        "UPDATE audit_log SET logged_at = ? WHERE actor = 'cli:bob'", (bad,)
+    )
+    via_mcp = _mcp(config_path, manager, custody_id="agent-x")
+    assert via_mcp == _cli(config_path, "agent-x", None)
+    assert via_mcp == _rest(config_path, "agent-x", None)
+    bob = [{"actor": "cli:bob", "counts": {"update_sbc": 1}}]
+    assert via_mcp["actions_since"] == bob
+    assert [p["actions"] for p in via_mcp["actions_by_period"]] == [bob]
+    assert via_mcp["actions_by_period"][0]["time_unknown"] is True
+    text = CliRunner().invoke(
+        main, ["-c", str(config_path), "custody", "pi", "--custody-id", "agent-x"]
+    )
+    assert text.exit_code == 0, text.output
+    assert "cli:bob" in text.output
+    app = create_app(load_config(config_path))
+    app.config["TESTING"] = True
+    page = app.test_client().get("/sbc/pi")  # shows the same block
+    assert page.status_code == 200 and b"cli:bob" in page.data
+
+
 class TestExtremeSince:
     """A since with no UTC time (year 1 east of UTC, 9999 west of it) is
     invalid on every surface; year 1 in UTC is a valid since."""

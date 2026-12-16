@@ -309,6 +309,26 @@ agents.
 
 ### Fixed
 
+- Assigning a board the SDWire it already has no longer hides its card
+  history (#98): the state recorded at release keeps the card's position
+  and the image flashed. Only getting a different SDWire (or one after
+  having none) starts anew. The repeated assignment is still recorded;
+  assignment rows in the activity log now carry `previous_device_id`, and
+  a repeat's message ends in "(it already had it)". Works on existing
+  history, with no schema change.
+- An activity row with an unreadable time no longer breaks `get_custody`,
+  `labctl custody`, REST custody or a release (#101). It counts as an
+  action at an unknown time: `actions_by_period` lists it in a period of
+  its own with `time_unknown: true`.
+- A relay driver that fails to close after a good write no longer turns
+  the action into a failure (#101): `actuate`, `release`, `press`,
+  pre_power straps and `actuator set` report and record success, here and
+  on the boards sharing the channel, and update the channel's last state.
+  The close error is logged as a warning. A power-on is no longer refused
+  for it.
+- After an MCP HTTP server restart, an agent's claim is no longer listed
+  to it as another holder once it calls `claim_sbc` or `renew_sbc_claim`
+  (#101, D025). Two live sessions of one user stay separate.
 - Kasa calls have a time limit that holds (#104, D024). An attempt is
   cancelled after 8 s, and a whole call (waiting for the strip, retries
   and pauses included) returns within 18 s, also when the attempt is

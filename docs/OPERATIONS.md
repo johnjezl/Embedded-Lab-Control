@@ -389,6 +389,9 @@ when the caller holds the board (the same claim session), else
 claim is made, so there is no new baseline: `activity_since_your_release`
 stays true unless an older claim of yours is the baseline, and claims
 still in the table show as holders alongside the actions.
+An activity row whose recorded time can't be read still counts as an
+action since your release, in a period with `time_unknown: true`. It
+keeps counting until the row is repaired or deleted from `audit_log`.
 Custody shows only activity recorded through labctl. Both `POST`s read
 the body as JSON whatever its content type (so `curl -d '{...}'`
 works); an empty body, `null` or `{}` means no fields. A form body

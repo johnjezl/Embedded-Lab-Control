@@ -361,6 +361,29 @@ class TestActuators:
             ("relay-1[2]", "error")
         ]
 
+    def test_actuator_set_close_error_after_a_good_write(self, lab, relay):
+        """#101: the relay was switched, so the set succeeded."""
+        from labctl.actuators.mock import MockRelayDriver
+
+        run, manager, _ = lab
+        driver = MockRelayDriver(channel_count=2)
+
+        def fail():
+            raise OSError("port vanished")
+
+        driver.close = fail
+        with patch("labctl.actuators.get_driver", return_value=driver):
+            result = run("actuator", "set", "relay-1", "2", "closed", "--yes")
+        assert result.exit_code == 0, result.output
+        assert "Set relay-1[2] -> closed" in result.output
+        rows = manager.db.execute(
+            "SELECT result FROM audit_log"
+            " WHERE action = 'actuator_set' AND entity_type = 'actuator_channel'"
+        )
+        assert [r["result"] for r in rows] == ["ok"]
+        channel = manager.get_actuator_channel(relay.id, 2)
+        assert channel.last_state.value == "closed"
+
     def test_actuator_set_refuses_before_asking(self, lab, relay, monkeypatch):
         run, _, _ = lab
         monkeypatch.setattr("labctl.cli._stdin_is_tty", lambda: True)

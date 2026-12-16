@@ -173,9 +173,28 @@ def _build_transport(actuator: Actuator) -> Transport:
     )
 
 
+def _close_driver(driver: RelayDriver, actuator: Actuator) -> None:
+    """Close ``driver``; an error doing so is logged, not raised (#101).
+
+    Closing comes after the write: what the write returned (or raised) is
+    what happened to the relay, and a failed close doesn't change it. So
+    the verbs record and report the write's result alone. An interrupt
+    (Ctrl+C while closing) is not an Exception and still propagates.
+    """
+    try:
+        driver.close()
+    except Exception as e:  # noqa: BLE001
+        logger.warning(
+            "closing the driver of actuator %r failed: %s",
+            actuator.name,
+            str(e) or type(e).__name__,
+        )
+
+
 @contextmanager
 def open_driver_for(actuator: Actuator) -> RelayDriver:
-    """Open a driver for ``actuator`` and close it on exit.
+    """Open a driver for ``actuator`` and close it on exit (an error
+    closing it is only logged: :func:`_close_driver`).
 
     A driver that isn't implemented or can't open its device raises
     :class:`ActuationError`, which the verbs' callers report, rather than
@@ -191,7 +210,7 @@ def open_driver_for(actuator: Actuator) -> RelayDriver:
     try:
         yield driver
     finally:
-        driver.close()
+        _close_driver(driver, actuator)
 
 
 def _opposite(state: ChannelState) -> ChannelState:
@@ -387,21 +406,37 @@ def drive_raw(
     write that raises once the driver is open (a serial error, Ctrl+C) may
     have moved the relay, so it is recorded, ``error`` or ``interrupted``,
     as the binding verbs record theirs, and re-raised; a driver that
-    didn't open records nothing. The caller records the returned outcome.
+    didn't open records nothing. The caller records the returned outcome
+    (and stamps the channel's state if it is OK). An error closing the
+    driver is only logged (:func:`_close_driver`); Ctrl+C while closing
+    propagates, so the outcome is recorded here: the caller never sees it.
     """
     opened = False
     try:
         driver.open(transport)
         opened = True
-        return driver.set_channel(
-            channel.channel_index, closed=target is ChannelState.CLOSED
-        )
+        outcome = _drive(driver, channel.channel_index, target)
     except BaseException as exc:
         if opened:
             _audit_raw_actuator_set(manager, actuator, channel, target, **_raised(exc))
+        _close_driver(driver, actuator)
         raise
-    finally:
-        driver.close()
+    try:
+        _close_driver(driver, actuator)
+    except BaseException:
+        ok = outcome is WriteOutcome.OK
+        if ok:
+            manager.update_channel_state(channel.id, target)
+        _audit_raw_actuator_set(
+            manager,
+            actuator,
+            channel,
+            target,
+            ok=ok,
+            error=None if ok else outcome.value,
+        )
+        raise
+    return outcome
 
 
 def _audit_safe_drive(
@@ -532,8 +567,37 @@ def actuate_binding(manager, binding: Binding) -> None:
             with open_driver_for(actuator) as driver:
                 driving = True
                 outcome = _drive(driver, channel.channel_index, target)
+                driving = False  # returned: recorded here, before the close
+                if outcome is not WriteOutcome.OK:
+                    _audit_actuator_event(
+                        manager,
+                        "actuate",
+                        binding,
+                        actuator,
+                        channel,
+                        target,
+                        ok=False,
+                        error=outcome.value,
+                    )
+                    raise ActuationError(
+                        f"actuate failed: driver returned {outcome.value}"
+                    )
+                # Atomic: channel state + binding desired_state in one
+                # transaction.
+                manager.commit_actuation(
+                    channel.id, target, binding.id, DesiredState.ASSERTED
+                )
+                _audit_actuator_event(
+                    manager,
+                    "actuate",
+                    binding,
+                    actuator,
+                    channel,
+                    target,
+                    ok=True,
+                )
         except BaseException as exc:
-            if driving:  # a driver that didn't open changed nothing
+            if driving:  # the write raised (not the open or the close)
                 _audit_actuator_event(
                     manager,
                     "actuate",
@@ -544,29 +608,6 @@ def actuate_binding(manager, binding: Binding) -> None:
                     **_raised(exc),
                 )
             raise
-        if outcome is not WriteOutcome.OK:
-            _audit_actuator_event(
-                manager,
-                "actuate",
-                binding,
-                actuator,
-                channel,
-                target,
-                ok=False,
-                error=outcome.value,
-            )
-            raise ActuationError(f"actuate failed: driver returned {outcome.value}")
-        # Atomic: channel state + binding desired_state in one transaction.
-        manager.commit_actuation(channel.id, target, binding.id, DesiredState.ASSERTED)
-        _audit_actuator_event(
-            manager,
-            "actuate",
-            binding,
-            actuator,
-            channel,
-            target,
-            ok=True,
-        )
 
 
 def release_binding(manager, binding: Binding) -> None:
@@ -581,8 +622,35 @@ def release_binding(manager, binding: Binding) -> None:
             with open_driver_for(actuator) as driver:
                 driving = True
                 outcome = _drive(driver, channel.channel_index, target)
+                driving = False  # returned: recorded here, before the close
+                if outcome is not WriteOutcome.OK:
+                    _audit_actuator_event(
+                        manager,
+                        "release",
+                        binding,
+                        actuator,
+                        channel,
+                        target,
+                        ok=False,
+                        error=outcome.value,
+                    )
+                    raise ActuationError(
+                        f"release failed: driver returned {outcome.value}"
+                    )
+                manager.commit_actuation(
+                    channel.id, target, binding.id, DesiredState.RELEASED
+                )
+                _audit_actuator_event(
+                    manager,
+                    "release",
+                    binding,
+                    actuator,
+                    channel,
+                    target,
+                    ok=True,
+                )
         except BaseException as exc:
-            if driving:  # a driver that didn't open changed nothing
+            if driving:  # the write raised (not the open or the close)
                 _audit_actuator_event(
                     manager,
                     "release",
@@ -593,28 +661,6 @@ def release_binding(manager, binding: Binding) -> None:
                     **_raised(exc),
                 )
             raise
-        if outcome is not WriteOutcome.OK:
-            _audit_actuator_event(
-                manager,
-                "release",
-                binding,
-                actuator,
-                channel,
-                target,
-                ok=False,
-                error=outcome.value,
-            )
-            raise ActuationError(f"release failed: driver returned {outcome.value}")
-        manager.commit_actuation(channel.id, target, binding.id, DesiredState.RELEASED)
-        _audit_actuator_event(
-            manager,
-            "release",
-            binding,
-            actuator,
-            channel,
-            target,
-            ok=True,
-        )
 
 
 def press_binding(manager, binding: Binding, *, sleep_fn=None) -> None:
@@ -659,6 +705,37 @@ def press_binding(manager, binding: Binding, *, sleep_fn=None) -> None:
                 (sleep_fn or time.sleep)(binding.momentary_pulse_ms / 1000.0)
 
                 out2 = _drive(driver, channel.channel_index, inactive)
+                driving = False  # returned: recorded here, before the close
+                if out2 is not WriteOutcome.OK:
+                    _audit_actuator_event(
+                        manager,
+                        "press",
+                        binding,
+                        actuator,
+                        channel,
+                        inactive,
+                        ok=False,
+                        error=f"release: {out2.value}",
+                        extra={
+                            "pulse_ms": binding.momentary_pulse_ms,
+                            "left_in_state": active.value,
+                        },
+                    )
+                    raise ActuationError(
+                        f"press: assert ok, but release failed ({out2.value}). "
+                        f"Channel may be left in {active.value} state."
+                    )
+                manager.update_channel_state(channel.id, inactive)
+                _audit_actuator_event(
+                    manager,
+                    "press",
+                    binding,
+                    actuator,
+                    channel,
+                    inactive,
+                    ok=True,
+                    extra={"pulse_ms": binding.momentary_pulse_ms},
+                )
         except BaseException as exc:
             if driving:
                 extra: dict = {"pulse_ms": binding.momentary_pulse_ms}
@@ -675,36 +752,6 @@ def press_binding(manager, binding: Binding, *, sleep_fn=None) -> None:
                     **_raised(exc),
                 )
             raise
-        if out2 is not WriteOutcome.OK:
-            _audit_actuator_event(
-                manager,
-                "press",
-                binding,
-                actuator,
-                channel,
-                inactive,
-                ok=False,
-                error=f"release: {out2.value}",
-                extra={
-                    "pulse_ms": binding.momentary_pulse_ms,
-                    "left_in_state": active.value,
-                },
-            )
-            raise ActuationError(
-                f"press: assert ok, but release failed ({out2.value}). "
-                f"Channel may be left in {active.value} state."
-            )
-        manager.update_channel_state(channel.id, inactive)
-        _audit_actuator_event(
-            manager,
-            "press",
-            binding,
-            actuator,
-            channel,
-            inactive,
-            ok=True,
-            extra={"pulse_ms": binding.momentary_pulse_ms},
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -840,8 +887,33 @@ def apply_pre_power_bindings(manager, sbc) -> None:
                 with open_driver_for(actuator) as driver:
                     driving = True
                     outcome = _drive(driver, channel.channel_index, target)
+                    driving = False  # returned: recorded here, before the close
+                    if outcome is not WriteOutcome.OK:
+                        _audit_pre_power_apply(
+                            manager,
+                            binding,
+                            actuator,
+                            channel,
+                            target,
+                            ok=False,
+                            error=outcome.value,
+                        )
+                        raise ActuationError(
+                            f"pre_power binding {binding.purpose!r} on "
+                            f"{binding.sbc_name!r}: {outcome.value}"
+                        )
+                    manager.update_channel_state(channel.id, target)
+                    _audit_pre_power_apply(
+                        manager,
+                        binding,
+                        actuator,
+                        channel,
+                        target,
+                        ok=True,
+                        cycle_changed=(prior_state != target),
+                    )
             except BaseException as exc:
-                if driving:
+                if driving:  # the write raised (not the open or the close)
                     _audit_actuator_event(
                         manager,
                         "pre_power_apply",
@@ -853,30 +925,6 @@ def apply_pre_power_bindings(manager, sbc) -> None:
                         **_raised(exc),
                     )
                 raise
-            if outcome is not WriteOutcome.OK:
-                _audit_pre_power_apply(
-                    manager,
-                    binding,
-                    actuator,
-                    channel,
-                    target,
-                    ok=False,
-                    error=outcome.value,
-                )
-                raise ActuationError(
-                    f"pre_power binding {binding.purpose!r} on "
-                    f"{binding.sbc_name!r}: {outcome.value}"
-                )
-            manager.update_channel_state(channel.id, target)
-            _audit_pre_power_apply(
-                manager,
-                binding,
-                actuator,
-                channel,
-                target,
-                ok=True,
-                cycle_changed=(prior_state != target),
-            )
 
 
 def boards_on_plug(manager, sbc) -> list:

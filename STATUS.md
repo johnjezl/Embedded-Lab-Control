@@ -3,8 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #104 (D024): time limits on Kasa calls, on branch
-  `fix/104-kasa-timeout` (PR for review). #114, #115, #116 (D023) and
+- **Sub-task**: #98 and #101 (D025): custody robustness, on branch
+  `fix/98-101-custody-robustness` (PR for review). #104 (D024, PR #135)
+  merged 2026-12-15, not deployed. #114, #115, #116 (D023) and
   #117 merged 2026-12-15. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
@@ -18,7 +19,19 @@
 ## Last Session
 
 - **Date**: 2026-12-15
-- **Branch**: `fix/104-kasa-timeout` (#104), PR for review
+- **Branch**: `fix/98-101-custody-robustness` (#98, #101), PR for review
+- **Completed**:
+  - Assigning a board the SDWire it has keeps its card history
+  - Custody counts activity rows with unreadable times instead of failing
+  - A relay driver's close error after a good write is logged, not
+    recorded as a failure
+  - A claim renewed after an MCP HTTP restart is the caller's own (D025)
+- **Next**: review and merge (the user merges); deploy (no schema change)
+
+## Previous Session (#104)
+
+- **Date**: 2026-12-15
+- **Branch**: `fix/104-kasa-timeout` (#104), merged (PR #135)
 - **Completed**:
   - Every Kasa attempt and call is bounded (8 s, 18 s), on a thread that
     can't hold the caller; a timed-out switch is read, not repeated, and

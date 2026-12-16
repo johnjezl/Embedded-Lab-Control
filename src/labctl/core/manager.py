@@ -1333,7 +1333,14 @@ class ResourceManager:
             ids |= found
 
     def assign_sdwire(self, sbc_id: int, sdwire_device_id: int) -> None:
-        """Assign an SDWire device to an SBC."""
+        """Assign an SDWire device to an SBC.
+
+        Recorded each time, also when the board already had this device
+        (someone did it, and custody counts it). The row says which device
+        the board had before (``previous_device_id``, None: none), so that
+        only a real change starts the board's card history anew
+        (:meth:`_sdwire_given_at`, #98).
+        """
         sbc = self.get_sbc(sbc_id)
         if not sbc:
             raise ValueError(f"SBC with ID {sbc_id} not found")
@@ -1342,19 +1349,32 @@ class ResourceManager:
         if not device:
             raise ValueError(f"SDWire device with ID {sdwire_device_id} not found")
 
-        # Atomic upsert
-        self.db.execute_insert(
-            """INSERT INTO sdwire_assignments (sbc_id, sdwire_device_id) VALUES (?, ?)
-               ON CONFLICT (sbc_id) DO UPDATE SET sdwire_device_id = excluded.sdwire_device_id""",  # noqa: E501
-            (sbc_id, sdwire_device_id),
-        )
+        with self.db.connect() as conn:
+            # Under the write lock, so the previous device is the one this
+            # replaces.
+            self._begin_write(conn)
+            row = conn.execute(
+                "SELECT sdwire_device_id FROM sdwire_assignments WHERE sbc_id = ?",
+                (sbc_id,),
+            ).fetchone()
+            conn.execute(
+                "INSERT INTO sdwire_assignments (sbc_id, sdwire_device_id)"
+                " VALUES (?, ?) ON CONFLICT (sbc_id)"
+                " DO UPDATE SET sdwire_device_id = excluded.sdwire_device_id",
+                (sbc_id, sdwire_device_id),
+            )
+        previous = row["sdwire_device_id"] if row else None
 
-        self._audit_log(
-            "assign",
-            "sdwire",
-            sdwire_device_id,
-            sbc.name,
-            f"Assigned SDWire '{device.name}' to {sbc.name}",
+        message = f"Assigned SDWire '{device.name}' to {sbc.name}"
+        if previous == sdwire_device_id:
+            message += " (it already had it)"
+        audit.emit(
+            self.db,
+            action="assign",
+            entity_type="sdwire",
+            entity_id=sdwire_device_id,
+            entity_name=sbc.name,
+            details={"message": message, "previous_device_id": previous},
         )
 
     def unassign_sdwire(self, sbc_id: int) -> bool:
@@ -1928,6 +1948,30 @@ class ResourceManager:
             return True
         return started <= epoch + self._SESSION_START_SLACK_SECONDS
 
+    @staticmethod
+    def _session_process(session_id: str) -> Optional[tuple[int, Optional[int]]]:
+        """The (pid, epoch) in an MCP session ID,
+        ``mcp-<transport>:<pid>-<epoch>`` (over authenticated HTTP followed
+        by ``:<username>``); epoch None for old IDs without one, and None
+        for any other session ID."""
+        try:
+            payload = session_id.split(":", 1)[1]
+            pid_part, _, epoch_part = payload.partition("-")
+            pid = int(pid_part)
+        except (IndexError, ValueError):
+            return None
+        try:
+            return pid, int(epoch_part.split(":", 1)[0])
+        except ValueError:
+            return pid, None
+
+    def session_server_gone(self, session_id: str) -> bool:
+        """True if the MCP server process of ``session_id`` has exited, as
+        far as this host can see (a process in another PID namespace looks
+        gone); False for a session ID that names no process."""
+        process = self._session_process(session_id)
+        return process is not None and not self._is_session_alive(*process)
+
     def release_dead_sessions(self, grace_seconds: int = 60) -> int:
         """Release claims whose MCP server process has exited.
 
@@ -1954,21 +1998,10 @@ class ResourceManager:
         cutoff = timeutil.now() - timedelta(seconds=grace_seconds)
         for row in rows:
             claim = Claim.from_row(row)
-            # Parse "mcp-<transport>:<pid>-<epoch>" (epoch optional for old IDs)
-            try:
-                payload = claim.session_id.split(":", 1)[1]
-                pid_part, _, epoch_part = payload.partition("-")
-                pid = int(pid_part)
-            except (IndexError, ValueError):
+            process = self._session_process(claim.session_id)
+            if process is None or self._is_session_alive(*process):
                 continue
-            try:
-                # Authenticated MCP HTTP appends ":<username>".
-                epoch = int(epoch_part.split(":", 1)[0])
-            except ValueError:
-                epoch = None
-
-            if self._is_session_alive(pid, epoch):
-                continue
+            pid = process[0]
 
             # PID is dead — but only release if past grace
             if claim.expires_at and claim.expires_at > cutoff:
@@ -3493,7 +3526,11 @@ class ResourceManager:
             return None
         # On a tie (the monitor's time is to the second) the action wins:
         # it is what someone did, the observation may predate it.
-        newest = max(candidates, key=lambda c: (c["at"], c["source"] == "action"))
+        # An action whose stored time can't be read (#101) comes last.
+        newest = max(
+            candidates,
+            key=lambda c: (c["at"] or _EARLIEST, c["source"] == "action"),
+        )
         return {**newest, "at": timeutil.iso(newest["at"])}
 
     def _observed_relays(self, sbc: SBC) -> list[dict]:
@@ -3515,6 +3552,44 @@ class ResourceManager:
             for r in rows
         ]
 
+    def _sdwire_given_at(self, sbc_name: str, device_id: int) -> str:
+        """When the board got the SDWire it has now (``device_id``), as
+        stored: the cutoff for its card events. "" when it isn't on record.
+
+        Assigning the device a board already has is recorded too, but the
+        card stayed the same, so it is no cutoff (#98). Reading the board's
+        assignment rows from the newest back, the cutoff is the first
+        assignment of ``device_id`` that gave the board the device:
+
+        - its row says the board had another device, or none
+          (``previous_device_id``); or
+        - for a row from before that was recorded, the row before it is an
+          unassignment (which has no device id) or names another device
+          (``entity_id`` is the device assigned), or there is none. A lone
+          old row may be a repeat whose first assignment was pruned (30
+          days) or recorded under the board's old name; it counts as the
+          cutoff, since what came before may be another card's.
+        """
+        rows = self.db.execute(
+            "SELECT action, entity_id, details, logged_at FROM audit_log"
+            " WHERE entity_type = 'sdwire' AND entity_name = ?"
+            " AND action IN ('assign', 'remove') AND result = 'ok'"
+            " ORDER BY id DESC",
+            (sbc_name,),
+        )
+        given_at = ""
+        for row in rows:
+            if row["action"] != "assign" or row["entity_id"] != device_id:
+                break
+            details = json_object(row["details"]) or {}
+            if "previous_device_id" not in details:
+                given_at = row["logged_at"]
+            elif details["previous_device_id"] != device_id:
+                return row["logged_at"]
+            else:
+                given_at = ""  # a repeat: the assignment is further back
+        return given_at
+
     def _latest_card_event(
         self,
         sbc: SBC,
@@ -3525,8 +3600,9 @@ class ResourceManager:
         """The latest event of these actions on ``sbc``'s SD card.
 
         The SDWire is one physical mux: a board sharing it moves and writes
-        this board's card too. Each sharing board's events count only since
-        it was given the device (its latest SDWire assignment on record).
+        this board's card too. Each board's events count only since it was
+        given the device (:meth:`_sdwire_given_at`): assigning it the same
+        device again doesn't hide what it did before (#98).
         Without an SDWire, the board's own events.
         """
         if sbc.sdwire is None:
@@ -3536,18 +3612,13 @@ class ResourceManager:
             " JOIN sbcs s ON s.id = a.sbc_id WHERE a.sdwire_device_id = ?",
             (sbc.sdwire.id,),
         )
-        since_assigned = (
-            " AND logged_at > COALESCE((SELECT MAX(logged_at) FROM audit_log"
-            " WHERE action = 'assign' AND entity_type = 'sdwire'"
-            " AND entity_name = ?), '')"
-        )
         rows = [
             self._latest_board_event(
                 board["id"],
                 board["name"],
                 actions,
-                extra + since_assigned,
-                (*params, board["name"]),
+                extra + " AND logged_at > ?",
+                (*params, self._sdwire_given_at(board["name"], sbc.sdwire.id)),
             )
             for board in boards
         ]
@@ -4022,6 +4093,9 @@ class ResourceManager:
               start to the oldest holder and the one after the newest
               (:func:`labctl.core.custody.actions_by_period`). Summed over
               the periods, the counts are ``actions_since``'s.
+            - An action whose stored time can't be read counts, at an
+              unknown time (#101): never under a claim, and in a period of
+              its own with ``time_unknown`` true.
             - ``activity_since_your_release``: any holder, any action, or
               incomplete history.
             - ``last_fingerprint``: from the board's most recent release.
