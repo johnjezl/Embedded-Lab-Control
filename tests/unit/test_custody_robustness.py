@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from labctl.core import audit
+from labctl.core import audit, timeutil
 from tests.unit.test_custody import (  # noqa: F401 (manager: a fixture)
     MCP_A,
     MCP_B,
@@ -87,6 +87,22 @@ class TestCardHistoryAcrossAssignments:
         assert self._observed(manager) == ("host", "on-b.img")
         step("pi-1", "A")  # back to A: B's events are another card's
         assert self._observed(manager) == (None, None)
+
+    def test_assignment_missing_from_the_log(self, manager, step):  # noqa: F811
+        """Recording is best effort: B's assignment may not be on record.
+        The repeat is then the first sign of B."""
+        step("pi-1", "A")
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-a.img")
+        step("pi-1", "B")
+        manager.db.execute_modify(
+            "DELETE FROM audit_log WHERE id ="
+            " (SELECT MAX(id) FROM audit_log WHERE entity_type = 'sdwire')"
+        )
+        step("pi-1", "B")
+        assert self._observed(manager) == (None, None)
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-b.img")
+        step("pi-1", "B")
+        assert self._observed(manager) == ("host", "on-b.img")
 
     def test_assign_unassign_assign(self, manager, step):  # noqa: F811
         step("pi-1", "A")
@@ -254,8 +270,8 @@ class TestUnreadableActivityTime:
         assert _custody(manager, "me")["activity_since_your_release"] is True
 
     def test_release_survives(self, manager):  # noqa: F811
-        """The state observed at release is from the latest action whose
-        time can be read, not from a damaged row before it."""
+        """The state observed at release is from the latest action, or from
+        a monitor reading after it; never from a damaged row before it."""
         for bad in ("x", "9999-12-31T23:59:59-05:00", "2026-13-45 00:00:00"):
             _claim(manager)
             _act(manager, "pi-1", MCP_A, "power_off")
@@ -269,3 +285,32 @@ class TestUnreadableActivityTime:
             _act(manager, "pi-1", MCP_A, "power_on")
             power = manager._observed_power(manager.get_sbc_by_name("pi-1"))
             assert power["state"] == "on" and power["at"] is not None
+
+    @pytest.mark.parametrize("bad", ["x", "2026-13-45 00:00:00", "2099-02-31 10:00:00"])
+    def test_release_state_when_the_latest_time_is_damaged(
+        self, manager, clock, bad  # noqa: F811
+    ):
+        """The latest action still gives the state, at an unknown time; the
+        older ones aren't passed off as the latest."""
+        device = manager.create_sdwire_device(name="A", serial_number="A")
+        sbc_id = manager.get_sbc_by_name("pi-1").id
+        manager.assign_sdwire(sbc_id, device.id)
+        manager.update_power_observation(sbc_id, "on")
+        clock.advance(5)
+        for action in ("power_on", "sdwire_to_host", "power_off", "sdwire_to_dut"):
+            _act(manager, "pi-1", MCP_A, action)
+            clock.advance(1)
+        manager.db.execute_modify(
+            "UPDATE audit_log SET logged_at = ?"
+            " WHERE action IN ('power_off', 'sdwire_to_dut')",
+            (bad,),
+        )
+        observed = manager.observed_state(manager.get_sbc_by_name("pi-1"))
+        power = {"state": "off", "at": None, "source": "action"}
+        assert observed["power"] == power
+        assert observed["sdwire"] == {"device": "A", "position": "dut", "at": None}
+        # A later observation is newer than the damaged action.
+        manager.db.execute_modify(
+            "UPDATE sbcs SET last_power_at = ?", (timeutil.to_db(clock.now),)
+        )
+        assert manager._observed_power(manager.get_sbc_by_name("pi-1"))["state"] == "on"

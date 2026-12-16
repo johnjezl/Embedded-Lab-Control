@@ -320,7 +320,8 @@ agents.
 - An activity row with an unreadable time no longer breaks `get_custody`,
   `labctl custody`, REST custody or a release (#101). It counts as an
   action at an unknown time: `actions_by_period` lists it in a period of
-  its own with `time_unknown: true`.
+  its own with `time_unknown: true`. The state recorded at release still
+  comes from the latest action, with `at` null when its time is unreadable.
 - A relay driver that fails to close after a good write no longer turns
   the action into a failure (#101): `actuate`, `release`, `press`,
   pre_power straps and `actuator set` report and record success, here and
