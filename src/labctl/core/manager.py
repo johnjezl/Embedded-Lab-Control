@@ -3509,17 +3509,20 @@ class ResourceManager:
             (sbc_id, *actions, *extra_params, sbc_name, *actions, *extra_params),
         )
 
-    def _recorded_after(self, row_id: int) -> datetime:
-        """The last readable time in the activity log before this row: no
-        later than when the row, whose own time can't be read, was made."""
-        for row in self.db.execute(
-            "SELECT logged_at FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT 100",
-            (row_id,),
-        ):
-            at = timeutil.from_db(row["logged_at"])
-            if at is not None:
-                return at
-        return _EARLIEST
+    def _recorded_between(self, row_id: int) -> tuple[datetime, Optional[datetime]]:
+        """When an activity row whose own time can't be read was made: no
+        earlier than the last readable time before it, no later than the
+        first one after it (None: none yet)."""
+
+        def nearest(where: str) -> Optional[datetime]:
+            rows = self.db.execute(
+                f"SELECT logged_at FROM audit_log WHERE {where} LIMIT 100", (row_id,)
+            )
+            times = (timeutil.from_db(r["logged_at"]) for r in rows)
+            return next((t for t in times if t is not None), None)
+
+        before = nearest("id < ? ORDER BY id DESC")
+        return before or _EARLIEST, nearest("id > ? ORDER BY id")
 
     def _observed_power(self, sbc: SBC) -> Optional[dict]:
         row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)
@@ -3550,15 +3553,21 @@ class ResourceManager:
             return None
         # On a tie (the monitor's time is to the second) the action wins:
         # it is what someone did, the observation may predate it.
-        # An action whose stored time can't be read (#101) is placed by the
-        # activity recorded before it.
-        newest = max(
-            candidates,
-            key=lambda c: (
-                c["at"] or self._recorded_after(row["id"]),
-                c["source"] == "action",
-            ),
-        )
+        if len(candidates) == 2 and candidates[0]["at"] is None:
+            # The action's stored time can't be read (#101): it is placed by
+            # the activity around it. A reading from that span may be from
+            # before or after the action, so if they differ, which holds
+            # now is unknown.
+            action, monitor = candidates
+            after, before = self._recorded_between(row["id"])
+            if before is not None and monitor["at"] > before:
+                newest = monitor
+            elif monitor["at"] <= after or monitor["state"] == action["state"]:
+                newest = action
+            else:
+                newest = {**action, "state": "unknown"}
+        else:
+            newest = max(candidates, key=lambda c: (c["at"], c["source"] == "action"))
         return {**newest, "at": timeutil.iso(newest["at"])}
 
     def _observed_relays(self, sbc: SBC) -> list[dict]:
@@ -3602,9 +3611,15 @@ class ResourceManager:
 
         Assignment rows name the board, so they are found under every name
         it has had: those its own rows carry (a rename is one, and so is
-        any card event). A row by another board that has used such a name
-        is told apart by its ``sbc_id``, which older rows don't have.
+        any card event). Another board may have used such a name: a row
+        says whose it is by its ``sbc_id``, and one from before that was
+        recorded is this board's if it names the board as the board's own
+        rows did at that point.
         """
+        own = (
+            "SELECT entity_name FROM audit_log WHERE entity_type = 'sbc'"
+            " AND entity_id = ? AND entity_name IS NOT NULL"
+        )
         names = {
             r["entity_name"]
             for r in self.db.execute(
@@ -3615,17 +3630,22 @@ class ResourceManager:
             )
         } | {sbc_name}
         rows = self.db.execute(
-            "SELECT id, action, entity_id, details FROM audit_log"
-            " WHERE entity_type = 'sdwire'"
+            "SELECT id, action, entity_id, entity_name, details,"
+            f" COALESCE(({own} AND id < a.id ORDER BY id DESC LIMIT 1),"
+            f" ({own} AND id > a.id ORDER BY id LIMIT 1), ?) AS name_then"
+            " FROM audit_log a WHERE entity_type = 'sdwire'"
             f" AND entity_name IN ({', '.join('?' * len(names))})"
             " AND action IN ('assign', 'remove') AND result = 'ok'"
             " ORDER BY id DESC",
-            tuple(sorted(names)),
+            (sbc_id, sbc_id, sbc_name, *sorted(names)),
         )
         oldest, repeat = 0, False
         for row in rows:
             details = json_object(row["details"]) or {}
-            if details.get("sbc_id", sbc_id) != sbc_id:
+            if "sbc_id" in details:
+                if details["sbc_id"] != sbc_id:
+                    continue
+            elif row["entity_name"] != row["name_then"]:
                 continue
             if row["action"] != "assign" or row["entity_id"] != device_id:
                 # The assignment itself may be missing (recording is best
