@@ -24,7 +24,8 @@ Time limits (#104, D024)
 
 Every call (power_on, power_off, get_state, read_power) returns within
 ``KASA_CALL_SECONDS``, the wait for the per-host lock, every attempt and
-the pauses between them included. An attempt (connect, read the device,
+the pauses between them included (a process's first call also imports
+python-kasa, before that time starts). An attempt (connect, read the device,
 act) gets ``timeout + KASA_CONNECT_SECONDS`` at most. Reads are retried. A
 switch command that may have reached the device is never repeated blindly:
 the outlet is read first, and if that doesn't settle it the call raises
@@ -691,14 +692,14 @@ class KasaController(PowerController, PowerMeter):
                 logger.error(msg)
                 raise RuntimeError(msg) from e
             except Exception as e:
-                if lock is not None and lock.switch_waiting:
+                stuck = isinstance(e, AttemptTimeout) and e.stuck
+                if lock is not None and lock.switch_waiting and not stuck:
                     raise _Preempted() from e
                 sent = switch is not None and switch.sent
                 if isinstance(e, RuntimeError) and not sent:
                     raise
                 last_error = e
                 timed_out = _is_timeout(e)
-                stuck = isinstance(e, AttemptTimeout) and e.stuck
                 if timed_out:
                     if seconds >= self.timeout + KASA_CONNECT_SECONDS:
                         no_answer = True
@@ -770,7 +771,7 @@ class KasaController(PowerController, PowerMeter):
                 try:
                     return await coro_func(device, target)
                 finally:
-                    await _disconnect_quietly(device)
+                    await _end_attempt(device)
 
             return go()
 
@@ -798,7 +799,7 @@ class KasaController(PowerController, PowerMeter):
                         states[1] = bool(device.is_on)
                     return states
                 finally:
-                    await _disconnect_quietly(device)
+                    await _end_attempt(device)
 
             return go()
 
@@ -834,6 +835,7 @@ class KasaController(PowerController, PowerMeter):
         """
         action = "power_on" if on else "power_off"
         logger.debug("Kasa %s: %s[%d]", action, self.address, self.plug_index)
+        _preload_kasa()
         deadline = time.monotonic() + KASA_CALL_SECONDS
         log = _SwitchLog()
 
@@ -898,7 +900,7 @@ class KasaController(PowerController, PowerMeter):
             try:
                 return bool(target.is_on)
             finally:
-                await _disconnect_quietly(device)
+                await _end_attempt(device)
 
         try:
             is_on = run_bounded(read, seconds, key=self.address)
@@ -933,6 +935,7 @@ class KasaController(PowerController, PowerMeter):
             return PowerState.ON if cached else PowerState.OFF
         _raise_recent_timeout(self.address)
 
+        _preload_kasa()
         deadline = time.monotonic() + KASA_CALL_SECONDS
 
         def read() -> dict[int, bool]:
@@ -1002,12 +1005,12 @@ class KasaController(PowerController, PowerMeter):
                     try:
                         return await self._read_iot_meter(device)
                     finally:
-                        await _disconnect_quietly(device)
+                        await _end_attempt(device)
                 root, target = await self._get_device(device)
                 try:
                     return self._reading_from_module(root, target)
                 finally:
-                    await _disconnect_quietly(root)
+                    await _end_attempt(root)
 
             return go()
 
@@ -1015,6 +1018,7 @@ class KasaController(PowerController, PowerMeter):
         # this process, so a read never adds a concurrent handshake there.
         # (The lock is per process: another labctl process can still switch
         # the strip meanwhile, as two processes' switches can.)
+        _preload_kasa()
         deadline = time.monotonic() + KASA_CALL_SECONDS
 
         def read() -> PowerReading:
@@ -1187,6 +1191,29 @@ async def _disconnect_quietly(device) -> None:
         await asyncio.wait_for(device.disconnect(), KASA_DISCONNECT_SECONDS)
     except Exception as e:  # noqa: BLE001 - the call's own result matters
         logger.debug("Kasa disconnect failed: %s: %s", type(e).__name__, e)
+
+
+async def _end_attempt(device) -> None:
+    """Disconnect as an attempt's last step. If the attempt is cancelled
+    (its time is up, say) meanwhile, only the disconnecting stops: the
+    device has answered, and that result or error stands. Not for a
+    long-lived task, which must see its cancellation."""
+    try:
+        await _disconnect_quietly(device)
+    except asyncio.CancelledError:
+        logger.debug("Kasa disconnect cut short")
+
+
+def _preload_kasa() -> None:
+    """Import python-kasa before a call's time starts to count: a fresh
+    process on a loaded host may need seconds, and an import can't be
+    cancelled. A failure is left to the attempt, which reports it."""
+    try:
+        importlib.import_module("kasa")
+        importlib.import_module("kasa.device_factory")
+        importlib.import_module("kasa.iot")
+    except Exception as e:  # noqa: BLE001 - raised again by the attempt
+        logger.debug("Importing python-kasa failed: %s", e)
 
 
 def _raise_if_refused(where: str, part: dict) -> None:
