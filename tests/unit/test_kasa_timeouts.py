@@ -250,13 +250,79 @@ class TestHostLock:
         monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", 1.2)
         strip = Strip()
         ctl = controller(strip)
-        with kasa_module._get_host_lock(HOST):
-            for fn in (ctl.get_state, ctl.read_power, ctl.power_on):
-                error, took = timed(direct, fn)
-                assert took < 1.2
-                assert "other labctl calls to the device had not finished" in str(error)
-                assert "nothing was sent" in str(error)
-                assert not isinstance(error, PowerOutcomeUnknownError)
+        lock = kasa_module._get_host_lock(HOST)
+        assert lock.acquire(0)
+        for fn in (ctl.get_state, ctl.read_power, ctl.power_on):
+            error, took = timed(direct, fn)
+            assert took < 1.2 + MARGIN
+            assert "other labctl calls to the device had not finished" in str(error)
+            assert "nothing was sent" in str(error)
+            assert not isinstance(error, PowerOutcomeUnknownError)
+        lock.release()
+        assert strip.discovered == 0
+
+    @pytest.mark.parametrize("read", ["get_state", "read_power"])
+    def test_a_switch_goes_before_a_slow_read(self, controller, read):
+        """Else a page's read could use up the time of a cycle's "on", and
+        leave the board off. The read starts again afterwards."""
+        strip = Strip(updates=[20, 0])
+        ctl = controller(strip, timeout=5)  # 5 s an attempt, 6 s a call
+        results = []
+
+        def reading():
+            with patch.object(ctl, "_reading_from_module", return_value="reading"):
+                results.append(getattr(ctl, read)())
+
+        reader = threading.Thread(target=reading)
+        reader.start()
+        while strip.update_calls == 0:
+            time.sleep(0.01)
+        started = time.monotonic()
+        assert KasaController(HOST, timeout=5).power_on() is True
+        assert time.monotonic() - started < MARGIN
+        reader.join(5)
+        assert results == [PowerState.ON if read == "get_state" else "reading"]
+        assert strip.sent == [True]
+        assert strip.disconnects == strip.discovered == 3
+
+    def test_a_read_goes_on_when_the_switch_gave_up(self):
+        """Nor does a reader take the lock from a waiting switch."""
+        lock = kasa_module._HostLock()
+        cancelled = []
+        assert lock.acquire(0)
+        lock.set_cancel(lambda: cancelled.append(1))
+        assert not lock.acquire(0.05, switch=True)
+        assert cancelled == [1] and not lock.switch_waiting
+
+        got = []
+        switch = threading.Thread(target=lambda: got.append(lock.acquire(5, True)))
+        switch.start()
+        while not lock.switch_waiting:
+            time.sleep(0.005)
+        assert not lock.acquire(0.05)  # a read
+        lock.release()
+        switch.join(5)
+        assert got == [True]
+        assert not lock.acquire(0)
+
+    def test_a_waiting_state_read_uses_a_late_answer(self, controller, monkeypatch):
+        """The call ahead may answer when no attempt would fit any more:
+        the monitor reads all of a strip's outlets at once."""
+        monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", 2.0)
+        monkeypatch.setattr(kasa_module, "KASA_MIN_ATTEMPT_SECONDS", 1.5)
+        strip = Strip()
+        ctl = controller(strip)
+        lock = kasa_module._get_host_lock(HOST)
+        assert lock.acquire(0)
+
+        def answer():
+            kasa_module._store_host_state(HOST, {1: True})
+            lock.release()
+
+        timer = threading.Timer(1.0, answer)  # after 2.0 - 1.5 - GRACE
+        timer.start()
+        assert ctl.get_state() == PowerState.ON
+        timer.join()
         assert strip.discovered == 0
 
     def test_the_lock_is_free_after_a_timeout(self, controller):
@@ -264,7 +330,7 @@ class TestHostLock:
         with pytest.raises(RuntimeError):
             ctl.get_state()
         lock = kasa_module._get_host_lock(HOST)
-        assert lock.acquire(blocking=False)
+        assert lock.acquire(0)
         lock.release()
 
 
@@ -499,6 +565,26 @@ class TestRunBounded:
             release.set()
         thread.join(2)
         assert not thread.is_alive()
+
+    def test_a_hung_name_lookup_is_not_repeated(self, controller):
+        """It hangs on an executor thread: the attempt itself can be
+        cancelled, but closing its loop can't."""
+        release = threading.Event()
+
+        async def lookup():
+            await asyncio.get_running_loop().run_in_executor(None, release.wait, 10)
+
+        strip = Strip()
+        strip.update = lookup
+        try:
+            error, took = timed(direct, controller(strip).get_state)
+            assert took < ATTEMPT + GRACE + MARGIN
+            assert "attempt 1 of 3 timed out after 0.5 s and is stuck" in str(error)
+            (thread,) = bounded._stuck[HOST]
+        finally:
+            release.set()
+        thread.join(2)
+        assert strip.discovered == 1
 
     def test_a_stuck_attempt_cannot_switch_later(self, controller):
         """The caller was told nothing was sent; that stays true."""

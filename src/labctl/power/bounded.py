@@ -68,6 +68,7 @@ class _Attempt:
     async def _bounded(self) -> None:
         with self._lock:
             if self._cancelled:
+                self.outcome = (None, asyncio.CancelledError())
                 return
             self._loop = asyncio.get_running_loop()
             self._task = asyncio.current_task()
@@ -114,11 +115,17 @@ def _check_stuck(key: str) -> None:
 
 
 def run_bounded(
-    factory: Callable[[], Awaitable[Any]], seconds: float, *, key: str
+    factory: Callable[[], Awaitable[Any]],
+    seconds: float,
+    *,
+    key: str,
+    on_start: Optional[Callable[[Callable[[], None]], None]] = None,
 ) -> Any:
     """Run ``factory()``'s coroutine and return its result, or raise its
     error. Returns within ``seconds + GRACE_SECONDS``. Works with or
     without a running event loop (which it blocks, as any sync call does).
+    ``on_start`` is given a function that cancels the attempt early, from
+    any thread; the call then raises a ConnectionError.
 
     Raises:
         AttemptTimeout: it took longer than ``seconds``.
@@ -129,6 +136,8 @@ def run_bounded(
     thread = threading.Thread(
         target=attempt.main, name=f"labctl-bounded-{key}", daemon=True
     )
+    if on_start is not None:
+        on_start(attempt.cancel)
     try:
         thread.start()
         thread.join(seconds + GRACE_SECONDS)
@@ -157,6 +166,10 @@ def run_bounded(
         # Not ours to pass on: in a caller's event loop it would look like
         # the caller's own task being cancelled.
         raise ConnectionError("the call was cancelled from inside") from error
+    if stuck and isinstance(error, AttemptTimeout):
+        # The coroutine ended, but closing the loop hangs (a name lookup on
+        # an executor thread): another attempt would hang there too.
+        raise AttemptTimeout(seconds, stuck=True) from error
     if error is not None:
         raise error
     return result

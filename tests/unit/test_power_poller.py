@@ -628,10 +628,38 @@ class TestGenericSession:
         assert seen and set(seen) == {0}
 
     def test_a_failed_read_is_this_outlets_error(self):
-        worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
+        with (
+            patch("labctl.power.poller.GENERIC_RETRY_SECONDS", 0.01),
+            patch("labctl.power.poller.GENERIC_MAX_HZ", 100.0),
+        ):
+            worker = self.run_with(RuntimeError("read_power failed after 2 attempts"))
 
         assert worker.board_states()["b1"]["state"] == "error"
         assert "after 2 attempts" in worker.board_states()["b1"]["message"]
+
+    @pytest.mark.parametrize("failures, state", [(1, "sampling"), (2, "error")])
+    def test_one_failed_read_is_repeated_soon(self, failures, state):
+        """A hiccup costs a watch 2 s of readings; only a second failure in
+        a row costs OUTLET_BACKOFF_SECONDS."""
+        from labctl.power.kasa import KasaController
+
+        calls = []
+
+        def read_power(self):
+            calls.append(1)
+            if 2 <= len(calls) < 2 + failures:
+                raise RuntimeError("handshake refused")
+            return reading()
+
+        worker = DeviceWorker(fake_poller(interval=0.01), device(1))
+        with (
+            patch.object(KasaController, "read_power", read_power),
+            patch("labctl.power.poller.GENERIC_RETRY_SECONDS", 0.01),
+            patch("labctl.power.poller.GENERIC_MAX_HZ", 100.0),
+        ):
+            run_for(worker._generic_session(), 0.5)
+        assert worker.board_states()["b1"]["state"] == state
+        assert (len(calls) > 3) is (failures == 1)
 
 
 class TestKasaSession:

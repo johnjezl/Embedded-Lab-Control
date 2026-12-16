@@ -442,7 +442,8 @@ is the default and the minimum, so a smaller value is raised to it;
 
 **Kasa time limits (D024), on every surface:** one switch or read returns
 within 18 s, waiting for other labctl calls in the same process to the
-same strip included (an attempt gets 8 s). A `cycle` takes at most two of
+same strip included (an attempt gets 8 s); a switch doesn't wait for a
+read, which is stopped and started again after it. A `cycle` takes at most two of
 those plus its delay (39 s at the default 3 s), and REST reads the state
 afterwards (57 s). Reads are retried. A switch whose answer timed out is
 not sent again: the outlet is read, and unless it is in the wanted state
