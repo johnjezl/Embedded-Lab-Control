@@ -1019,6 +1019,10 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
     quiet "Ack required" indicator on the dashboard) from
     one batched `custody_status` lookup (the last release statement, the
     custody warning's rule and Phase 2's acknowledgement condition)
+  - ✅ #98, #101 Robustness: the same SDWire assigned again keeps the
+    card history, unreadable activity times count at an unknown time, a
+    relay driver's close error after a good write is logged, and a claim
+    renewed after an MCP HTTP restart is the caller's own (D025)
   - ⏸️ #88 Deferred: post-release health check and serial capture
 - Power readings (#94, D017):
   - ✅ Part 1: `PowerMeter` interface and `PowerReading`; Kasa meters

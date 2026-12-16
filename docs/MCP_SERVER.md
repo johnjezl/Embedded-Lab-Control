@@ -912,6 +912,16 @@ and actions on it (or on hardware it shares) outside their claims.
   Another connection under the same API key gets `already_claimed` on
   your claim, reported for its own identity; a release statement it
   gives is recorded on the held claim.
+
+  After a restart of the HTTP server your claim is still open and
+  yours, but you are on a new connection. Call `claim_sbc` again (or
+  `renew_sbc_claim`): the first connection to do so adopts the claim and
+  its `custody_id`, and it is no other holder to you, until and after
+  its release. Until then a bare `get_custody` lists it as another
+  holder. A connection that passes another `custody_id` or `agent_name`
+  than the claim's doesn't adopt it, nor does a second one (D025).
+  Passing the same `custody_id` each time is the sure way to keep one
+  identity.
 - **`claim_sbc`'s `custody`.** `activity_since_your_release`,
   `baseline` (when your last claim ended) and `history_complete` (false
   without such a claim, or when it is older than the history kept:
@@ -942,7 +952,9 @@ and actions on it (or on hardware it shares) outside their claims.
   (string keys and values the next holder can check: at most 32 keys,
   2048 bytes). labctl adds the state it recorded (power, relays, SD card
   position, image flashed, with its sha256 when it was an uploaded image
-  flashed as uploaded; nothing is probed). A bad statement is refused
+  flashed as uploaded; nothing is probed). The card's position and image
+  come from what was done since the board got its SDWire; assigning it
+  the same SDWire again doesn't reset them. A bad statement is refused
   (`invalid_release_statement`, with `field`) and nothing is released.
 - **`get_custody`** returns the full record, plus `sbc_name`: every
   holder since your baseline, or since the retention horizon without
@@ -953,8 +965,12 @@ and actions on it (or on hardware it shares) outside their claims.
   as `actions_since`). The periods are each holder's window (`during`
   true: actions by others while it held the board) and the gaps around
   them; `to` null is now, and a `from` null is the start of the record
-  (the retention horizon, without a baseline). Summed over the periods,
-  the counts are `actions_since`'s. The web dashboard's custody card
+  (the retention horizon, without a baseline). An action whose recorded
+  time can't be read (a damaged activity row) counts too, whoever made
+  it, since labctl can't tell when it was: it is in one more period,
+  last, from the start to now with `time_unknown: true`. (A damaged time
+  that sorts, as text, before the start is taken as older.) Summed over
+  the periods, the counts are `actions_since`'s. The web dashboard's custody card
   (#87) shows the same full block for nobody's custody
   (`ResourceManager.get_custody(..., board_history=True)`: every claim in
   the window a holder, since the retention horizon), which equals this

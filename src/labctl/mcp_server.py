@@ -704,8 +704,15 @@ def _is_callers_own_claim(claim: "Claim", ctx: Context | None) -> bool:
     """True when ``claim`` was made by this very caller, not by another
     session of the same user (D015): over stdio, by this process's
     session; over HTTP, also by this client connection, whose claim
-    carries its default custody identity or the custody_id it gave."""
-    if claim.session_id != _get_session_id() or not claim.custody_id:
+    carries its default custody identity or the custody_id it gave.
+
+    Over HTTP a claim of the same user left by a server process that has
+    exited counts too, once this connection adopted it
+    (_adopt_claim, D025): adopting keeps the claim's custody_id as the one
+    this connection gave."""
+    if not claim.custody_id:
+        return False
+    if claim.session_id != _get_session_id() and not _left_by_ended_server(claim):
         return False
     if _SESSION_KIND != "mcp-http":
         return True
@@ -713,6 +720,69 @@ def _is_callers_own_claim(claim: "Claim", ctx: Context | None) -> bool:
         _default_custody_id(ctx),
         _given_custody_id(ctx, claim.sbc_name or ""),
     )
+
+
+def _left_by_ended_server(claim: "Claim") -> bool:
+    """Whether ``claim`` is this authenticated user's, made over MCP HTTP
+    through a server process that has exited (a restart leaves claims
+    open, D013, D016). No connection to that process is left, so the claim
+    is no live session's. One made through another server still running
+    isn't."""
+    user = _authenticated_user()
+    return (
+        _SESSION_KIND == "mcp-http"
+        and claim.session_kind == "mcp-http"
+        and bool(user)
+        and claim.owner == user
+        and claim.session_id != _get_session_id()
+        and _get_manager().session_server_gone(claim.session_id)
+    )
+
+
+# Claims left by an ended server process and adopted since (D025): the
+# claim's id, and the default custody identity of the connection that
+# adopted it. The first one keeps it: a second connection of the user is
+# another session (D015). The oldest entries go past the cap.
+_ADOPTED_CLAIMS: dict[int, str] = {}
+_ADOPTED_CLAIMS_MAX = 1024
+
+
+def _adopt_claim(
+    ctx: Context | None,
+    claim: "Claim",
+    *,
+    custody_id: str | None = None,
+    agent_name: str = "",
+) -> None:
+    """Make ``claim``, which the caller just renewed (claim_sbc,
+    renew_sbc_claim), this connection's own when an ended server process
+    left it (_left_by_ended_server): after a restart the same agent comes
+    back on a new connection, and its claim must not be another holder to
+    it (#101, D025).
+
+    labctl can't see which of the user's connections made the claim, so
+    the first to renew it is taken to be it, unless what it says names
+    someone else: another ``custody_id`` (given now, or kept for the
+    board) or another ``agent_name`` than the claim's. Not adopted, the
+    claim stays another session's of the same user (D015): the caller sees
+    it as another holder, the safe direction.
+    """
+    if not claim.custody_id or not _left_by_ended_server(claim):
+        return
+    sbc_name = claim.sbc_name or ""
+    named = custody_id or _given_custody_id(ctx, sbc_name)
+    if named:
+        if named != claim.custody_id:
+            return
+    elif agent_name and agent_name != claim.agent_name:
+        return
+    me = _default_custody_id(ctx)
+    with _GIVEN_CUSTODY_IDS_LOCK:
+        if _ADOPTED_CLAIMS.setdefault(claim.id, me) != me and not named:
+            return
+        while len(_ADOPTED_CLAIMS) > _ADOPTED_CLAIMS_MAX:
+            del _ADOPTED_CLAIMS[next(iter(_ADOPTED_CLAIMS))]
+    _remember_custody_id(ctx, sbc_name, claim.custody_id)
 
 
 def _custody_retention_days() -> int:
@@ -5270,6 +5340,7 @@ def claim_sbc(
             )
         except ClaimError as renew_exc:
             return json.dumps({"error": "renew_failed", "message": str(renew_exc)})
+        _adopt_claim(ctx, renewed, custody_id=custody_id, agent_name=call_name)
         return claimed(
             "already_claimed",
             renewed,
@@ -5557,7 +5628,11 @@ def record_change(
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["renew_sbc_claim"])
 @_with_mcp_activity
-def renew_sbc_claim(sbc_name: str, duration_minutes: int | None = None) -> str:
+def renew_sbc_claim(
+    sbc_name: str,
+    duration_minutes: int | None = None,
+    ctx: Context | None = None,
+) -> str:
     """Extend an active claim. Bounded by config max_duration.
 
     Args:
@@ -5599,6 +5674,7 @@ def renew_sbc_claim(sbc_name: str, duration_minutes: int | None = None) -> str:
             duration_seconds=duration_s,
             owner=_authenticated_user(),
         )
+        _adopt_claim(ctx, claim)
         if claim.session_held and duration_s is not None:
             renew_note = {
                 "note": (
@@ -5697,7 +5773,8 @@ def get_custody(
     hardware it shares, made outside those claims, counted per actor);
     actions_by_period (the same actions placed in time, newest first:
     each holder's window and the gaps between, {from, to, during,
-    actions}); last_fingerprint (from the board's most recent release); and a
+    actions}, and one with time_unknown for actions whose recorded time
+    can't be read); last_fingerprint (from the board's most recent release); and a
     warning when the last holder left it broken or ended without a
     statement.
 

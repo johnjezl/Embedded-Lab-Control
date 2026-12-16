@@ -532,12 +532,14 @@ def absent_packages(monkeypatch):
 def _fresh_given_custody_ids():
     """Start and end every test with no remembered claim_sbc custody_id
     (labctl.mcp_server._GIVEN_CUSTODY_IDS): tests share session IDs, so
-    one test's custody_id would become another's get_custody default."""
+    one test's custody_id would become another's get_custody default. Nor
+    any adopted claim (_ADOPTED_CLAIMS): tests share claim ids too."""
 
     def clear():
         mcp_server = sys.modules.get("labctl.mcp_server")
         if mcp_server is not None:
             mcp_server._GIVEN_CUSTODY_IDS.clear()
+            mcp_server._ADOPTED_CLAIMS.clear()
 
     clear()
     yield
