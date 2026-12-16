@@ -143,6 +143,27 @@ class TestCardHistoryAcrossAssignments:
         step("newer", "B")
         assert self._observed(manager, "newer") == ("host", "on-b.img")
 
+    @pytest.mark.parametrize("old_rows", [False, True])
+    def test_old_name_taken_after_a_flash(self, manager, old_rows):  # noqa: F811
+        """Another board's assignment under the old name is no cutoff, also
+        when its row doesn't say whose it is (before sbc_id)."""
+        a, b = (
+            manager.create_sdwire_device(name=n, serial_number=n) for n in ("A", "B")
+        )
+        sbc = manager.get_sbc_by_name("pi-1")
+        manager.assign_sdwire(sbc.id, a.id)
+        manager.update_sbc(sbc.id, name="new")
+        _act(manager, "new", MCP_A, "flash_image", image="on-a.img")
+        other = manager.create_sbc(name="pi-1")
+        manager.assign_sdwire(other.id, b.id)
+        if old_rows:
+            manager.db.execute_modify(
+                "UPDATE audit_log SET details = ? WHERE entity_type = 'sdwire'",
+                (json.dumps({"message": "Assigned"}),),
+            )
+        assert self._observed(manager, "new") == ("host", "on-a.img")
+        assert self._observed(manager, "pi-1") == (None, None)
+
     def test_another_board_with_the_old_name(self, manager):  # noqa: F811
         a, b = (
             manager.create_sdwire_device(name=n, serial_number=n) for n in ("A", "B")
@@ -270,15 +291,15 @@ class TestUnreadableActivityTime:
         assert _custody(manager, "me")["activity_since_your_release"] is True
 
     def test_release_survives(self, manager):  # noqa: F811
-        """The state observed at release is from the latest action, or from
-        a monitor reading after it; never from a damaged row before it."""
+        """No time in the log can be read: an action and a reading that
+        differ can't be ordered. A damaged row hides no later action."""
         for bad in ("x", "9999-12-31T23:59:59-05:00", "2026-13-45 00:00:00"):
             _claim(manager)
             _act(manager, "pi-1", MCP_A, "power_off")
             manager.db.execute_modify("UPDATE audit_log SET logged_at = ?", (bad,))
             manager.update_power_observation(manager.get_sbc_by_name("pi-1").id, "on")
             power = _release(manager).release_observed["power"]
-            assert (power["state"], power["source"]) == ("on", "monitor")
+            assert power == {"state": "unknown", "at": None, "source": "action"}
         for bad in ("x", "2999-13-45 00:00:00"):
             _act(manager, "pi-1", MCP_A, "power_off")
             manager.db.execute_modify("UPDATE audit_log SET logged_at = ?", (bad,))
@@ -309,8 +330,20 @@ class TestUnreadableActivityTime:
         power = {"state": "off", "at": None, "source": "action"}
         assert observed["power"] == power
         assert observed["sdwire"] == {"device": "A", "position": "dut", "at": None}
-        # A later observation is newer than the damaged action.
-        manager.db.execute_modify(
-            "UPDATE sbcs SET last_power_at = ?", (timeutil.to_db(clock.now),)
-        )
-        assert manager._observed_power(manager.get_sbc_by_name("pi-1"))["state"] == "on"
+
+        def power_with_reading_now(state):
+            manager.db.execute_modify(
+                "UPDATE sbcs SET last_power_state = ?, last_power_at = ?",
+                (state, timeutil.to_db(clock.now)),
+            )
+            return manager._observed_power(manager.get_sbc_by_name("pi-1"))
+
+        # A reading that may be from before or after the action.
+        assert power_with_reading_now("off") == power
+        assert power_with_reading_now("on") == {**power, "state": "unknown"}
+        # Later activity shows the action was before the next reading.
+        clock.advance(1)
+        _act(manager, "pi-1", MCP_A, "serial_send")
+        clock.advance(1)
+        later = power_with_reading_now("on")
+        assert (later["state"], later["source"]) == ("on", "monitor")

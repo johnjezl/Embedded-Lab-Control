@@ -321,7 +321,8 @@ agents.
   `labctl custody`, REST custody or a release (#101). It counts as an
   action at an unknown time: `actions_by_period` lists it in a period of
   its own with `time_unknown: true`. The state recorded at release still
-  comes from the latest action, with `at` null when its time is unreadable.
+  comes from the latest action, with `at` null when its time is unreadable;
+  power is `unknown` if a monitor reading differs and may be older or newer.
 - A relay driver that fails to close after a good write no longer turns
   the action into a failure (#101): `actuate`, `release`, `press`,
   pre_power straps and `actuator set` report and record success, here and
