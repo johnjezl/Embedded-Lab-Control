@@ -313,7 +313,8 @@ agents.
   history (#98): the state recorded at release keeps the card's position
   and the image flashed. Only getting a different SDWire (or one after
   having none) starts anew. The repeated assignment is still recorded;
-  assignment rows in the activity log now carry `previous_device_id`, and
+  assignment rows in the activity log now carry `previous_device_id` and
+  `sbc_id` (removals too: `sbc_id`), and
   a repeat's message ends in "(it already had it)". Works on existing
   history, with no schema change.
 - An activity row with an unreadable time no longer breaks `get_custody`,
