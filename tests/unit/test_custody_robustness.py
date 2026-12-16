@@ -113,6 +113,46 @@ class TestCardHistoryAcrossAssignments:
         assert self._observed(manager) == ("host", "theirs.img")
         assert self._observed(manager, "pi-2") == ("host", "theirs.img")
 
+    def test_renamed_board(self, manager, step):  # noqa: F811
+        """Assignments under the board's old name still count."""
+        step("pi-1", "A")
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-a.img")
+        step("pi-1", "B")
+        manager.update_sbc(manager.get_sbc_by_name("pi-1").id, name="new")
+        assert self._observed(manager, "new") == (None, None)
+        step("new", "B")
+        assert self._observed(manager, "new") == (None, None)
+        _act(manager, "new", MCP_A, "flash_image", image="on-b.img")
+        manager.update_sbc(manager.get_sbc_by_name("new").id, name="newer")
+        step("newer", "B")
+        assert self._observed(manager, "newer") == ("host", "on-b.img")
+
+    def test_another_board_with_the_old_name(self, manager):  # noqa: F811
+        a, b = (
+            manager.create_sdwire_device(name=n, serial_number=n) for n in ("A", "B")
+        )
+        sbc = manager.get_sbc_by_name("pi-1")
+        manager.assign_sdwire(sbc.id, b.id)
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-b.img")
+        manager.assign_sdwire(sbc.id, a.id)
+        manager.update_sbc(sbc.id, name="new")
+        other = manager.create_sbc(name="pi-1")
+        manager.assign_sdwire(other.id, b.id)
+        manager.unassign_sdwire(other.id)
+        assert self._observed(manager, "new") == (None, None)
+
+    @pytest.mark.parametrize("bad", ["x", "9999-12-31T23:59:59-05:00"])
+    def test_unreadable_assignment_time(self, manager, step, bad):  # noqa: F811
+        step("pi-1", "B")
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-b.img")
+        step("pi-1", "A")
+        manager.db.execute_modify(
+            "UPDATE audit_log SET logged_at = ? WHERE entity_type = 'sdwire'", (bad,)
+        )
+        assert self._observed(manager) == (None, None)
+        _act(manager, "pi-1", MCP_A, "flash_image", image="on-a.img")
+        assert self._observed(manager) == ("host", "on-a.img")
+
     def test_repeat_is_recorded_with_the_previous_device(self, manager):  # noqa: F811
         """Every assignment has its row, and custody counts it."""
         sbc = manager.get_sbc_by_name("pi-1")
@@ -223,7 +263,9 @@ class TestUnreadableActivityTime:
             manager.update_power_observation(manager.get_sbc_by_name("pi-1").id, "on")
             power = _release(manager).release_observed["power"]
             assert (power["state"], power["source"]) == ("on", "monitor")
-        manager.db.execute_modify("UPDATE audit_log SET logged_at = 'x'")
-        _act(manager, "pi-1", MCP_A, "power_on")
-        power = manager._observed_power(manager.get_sbc_by_name("pi-1"))
-        assert power["state"] == "on" and power["at"] is not None
+        for bad in ("x", "2999-13-45 00:00:00"):
+            _act(manager, "pi-1", MCP_A, "power_off")
+            manager.db.execute_modify("UPDATE audit_log SET logged_at = ?", (bad,))
+            _act(manager, "pi-1", MCP_A, "power_on")
+            power = manager._observed_power(manager.get_sbc_by_name("pi-1"))
+            assert power["state"] == "on" and power["at"] is not None

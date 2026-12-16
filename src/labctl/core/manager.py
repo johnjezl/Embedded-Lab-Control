@@ -966,8 +966,12 @@ class ResourceManager:
         """Record that ``what`` was removed from an SBC (#57)."""
         sbc = self.get_sbc(sbc_id)
         name = sbc.name if sbc else str(sbc_id)
-        self._audit_log(
-            "remove", entity_type, None, name, f"Removed {what} from {name}"
+        audit.emit(
+            self.db,
+            action="remove",
+            entity_type=entity_type,
+            entity_name=name,
+            details={"message": f"Removed {what} from {name}", "sbc_id": sbc_id},
         )
 
     # --- Power Plug Operations ---
@@ -1374,7 +1378,11 @@ class ResourceManager:
             entity_type="sdwire",
             entity_id=sdwire_device_id,
             entity_name=sbc.name,
-            details={"message": message, "previous_device_id": previous},
+            details={
+                "message": message,
+                "sbc_id": sbc_id,
+                "previous_device_id": previous,
+            },
         )
 
     def unassign_sdwire(self, sbc_id: int) -> bool:
@@ -3481,7 +3489,7 @@ class ResourceManager:
         the first match (an OR of the two would read every row of the kind
         and sort them).
 
-        A row whose time isn't a date is passed over (#101): it can't be
+        A row whose time can't be read is passed over (#101): it can't be
         placed, and as text it would sort after every later event.
         """
         actions = list(actions)
@@ -3490,6 +3498,7 @@ class ResourceManager:
             f" AND result != 'forbidden' {extra}"
             " AND logged_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
             " AND logged_at < '9999-'"  # '9999' would compare as a number
+            " AND julianday(logged_at) IS NOT NULL"
             " ORDER BY logged_at DESC, id DESC LIMIT 1"
         )
         cols = "SELECT action, result, logged_at, details, id FROM audit_log"
@@ -3557,9 +3566,11 @@ class ResourceManager:
             for r in rows
         ]
 
-    def _sdwire_given_at(self, sbc_name: str, device_id: int) -> str:
-        """When the board got the SDWire it has now (``device_id``), as
-        stored: the cutoff for its card events. "" when it isn't on record.
+    def _sdwire_given_at(self, sbc_id: int, sbc_name: str, device_id: int) -> int:
+        """The activity row that gave the board the SDWire it has now
+        (``device_id``): its card events are the rows after it. 0 when it
+        isn't on record. By row id, the order things were recorded in, so
+        a row whose time is damaged (#101) is still a cutoff.
 
         Assigning the device a board already has is recorded too, but the
         card stayed the same, so it is no cutoff (#98). Reading the board's
@@ -3572,27 +3583,44 @@ class ResourceManager:
           unassignment (which has no device id) or names another device
           (``entity_id`` is the device assigned), or there is none. A lone
           old row may be a repeat whose first assignment was pruned (30
-          days) or recorded under the board's old name; it counts as the
-          cutoff, since what came before may be another card's.
+          days); it counts as the cutoff, since what came before may be
+          another card's.
+
+        Assignment rows name the board, so they are found under every name
+        it has had: those its own rows carry (a rename is one, and so is
+        any card event). A row by another board that has used such a name
+        is told apart by its ``sbc_id``, which older rows don't have.
         """
+        names = {
+            r["entity_name"]
+            for r in self.db.execute(
+                "SELECT DISTINCT entity_name FROM audit_log"
+                " WHERE entity_type = 'sbc' AND entity_id = ?"
+                " AND entity_name IS NOT NULL",
+                (sbc_id,),
+            )
+        } | {sbc_name}
         rows = self.db.execute(
-            "SELECT action, entity_id, details, logged_at FROM audit_log"
-            " WHERE entity_type = 'sdwire' AND entity_name = ?"
+            "SELECT id, action, entity_id, details FROM audit_log"
+            " WHERE entity_type = 'sdwire'"
+            f" AND entity_name IN ({', '.join('?' * len(names))})"
             " AND action IN ('assign', 'remove') AND result = 'ok'"
             " ORDER BY id DESC",
-            (sbc_name,),
+            tuple(sorted(names)),
         )
-        given_at = ""
+        given_at = 0
         for row in rows:
+            details = json_object(row["details"]) or {}
+            if details.get("sbc_id", sbc_id) != sbc_id:
+                continue
             if row["action"] != "assign" or row["entity_id"] != device_id:
                 break
-            details = json_object(row["details"]) or {}
             if "previous_device_id" not in details:
-                given_at = row["logged_at"]
+                given_at = row["id"]
             elif details["previous_device_id"] != device_id:
-                return row["logged_at"]
+                return row["id"]
             else:
-                given_at = ""  # a repeat: the assignment is further back
+                given_at = 0  # a repeat: the assignment is further back
         return given_at
 
     def _latest_card_event(
@@ -3622,8 +3650,11 @@ class ResourceManager:
                 board["id"],
                 board["name"],
                 actions,
-                extra + " AND logged_at > ?",
-                (*params, self._sdwire_given_at(board["name"], sbc.sdwire.id)),
+                extra + " AND id > ?",
+                (
+                    *params,
+                    self._sdwire_given_at(board["id"], board["name"], sbc.sdwire.id),
+                ),
             )
             for board in boards
         ]
