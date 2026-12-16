@@ -3480,11 +3480,16 @@ class ResourceManager:
         Each half reads idx_audit_log_entity_time newest first and stops at
         the first match (an OR of the two would read every row of the kind
         and sort them).
+
+        A row whose time isn't a date is passed over (#101): it can't be
+        placed, and as text it would sort after every later event.
         """
         actions = list(actions)
         cond = (
             f"action IN ({', '.join('?' * len(actions))})"
             f" AND result != 'forbidden' {extra}"
+            " AND logged_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
+            " AND logged_at < '9999-'"  # '9999' would compare as a number
             " ORDER BY logged_at DESC, id DESC LIMIT 1"
         )
         cols = "SELECT action, result, logged_at, details, id FROM audit_log"

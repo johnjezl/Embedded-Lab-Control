@@ -214,12 +214,16 @@ class TestUnreadableActivityTime:
         assert _custody(manager, "me")["activity_since_your_release"] is True
 
     def test_release_survives(self, manager):  # noqa: F811
-        """The state observed at release reads the latest power action."""
-        _claim(manager)
-        _act(manager, "pi-1", MCP_A, "power_off")
+        """The state observed at release is from the latest action whose
+        time can be read, not from a damaged row before it."""
+        for bad in ("x", "9999-12-31T23:59:59-05:00", "2026-13-45 00:00:00"):
+            _claim(manager)
+            _act(manager, "pi-1", MCP_A, "power_off")
+            manager.db.execute_modify("UPDATE audit_log SET logged_at = ?", (bad,))
+            manager.update_power_observation(manager.get_sbc_by_name("pi-1").id, "on")
+            power = _release(manager).release_observed["power"]
+            assert (power["state"], power["source"]) == ("on", "monitor")
         manager.db.execute_modify("UPDATE audit_log SET logged_at = 'x'")
-        power = {"state": "off", "at": None, "source": "action"}
-        assert _release(manager).release_observed["power"] == power
-        manager.update_power_observation(manager.get_sbc_by_name("pi-1").id, "on")
-        sbc = manager.get_sbc_by_name("pi-1")
-        assert manager.observed_state(sbc)["power"]["source"] == "monitor"
+        _act(manager, "pi-1", MCP_A, "power_on")
+        power = manager._observed_power(manager.get_sbc_by_name("pi-1"))
+        assert power["state"] == "on" and power["at"] is not None

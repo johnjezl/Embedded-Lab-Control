@@ -968,7 +968,8 @@ and actions on it (or on hardware it shares) outside their claims.
   (the retention horizon, without a baseline). An action whose recorded
   time can't be read (a damaged activity row) counts too, whoever made
   it, since labctl can't tell when it was: it is in one more period,
-  last, from the start to now with `time_unknown: true`. (A damaged time
+  last, from the start to now with `time_unknown: true`; the web page
+  shows it as "Outside any claim". (A damaged time
   that sorts, as text, before the start is taken as older.) Summed over
   the periods, the counts are `actions_since`'s. The web dashboard's custody card
   (#87) shows the same full block for nobody's custody
