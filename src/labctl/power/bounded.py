@@ -53,6 +53,7 @@ class _Attempt:
         # (result, None) or (None, error), set on the loop, before it closes.
         self.outcome: Optional[tuple[Any, Optional[BaseException]]] = None
         self._lock = threading.Lock()
+        self._wake = threading.Event()  # ended, or cancelled
         self._cancelled = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._task: Optional[asyncio.Task] = None
@@ -64,6 +65,17 @@ class _Attempt:
         except BaseException as e:  # noqa: BLE001 - raised in the caller
             if self.outcome is None:
                 self.outcome = (None, e)
+        finally:
+            self._wake.set()
+
+    def wait(self, thread: threading.Thread) -> None:
+        """Wait for the thread to end: until GRACE_SECONDS past the limit,
+        or past cancel()."""
+        end = time.monotonic() + self.seconds + GRACE_SECONDS
+        self._wake.wait(self.seconds + GRACE_SECONDS)
+        if self._cancelled:
+            end = min(end, time.monotonic() + GRACE_SECONDS)
+        thread.join(max(0.0, end - time.monotonic()))
 
     async def _bounded(self) -> None:
         with self._lock:
@@ -91,6 +103,7 @@ class _Attempt:
     def cancel(self) -> None:
         with self._lock:
             self._cancelled = True
+            self._wake.set()
             if self._loop is None or self._task is None:
                 return
             try:
@@ -139,8 +152,9 @@ def run_bounded(
     if on_start is not None:
         on_start(attempt.cancel)
     try:
+        started = time.monotonic()
         thread.start()
-        thread.join(seconds + GRACE_SECONDS)
+        attempt.wait(thread)
     except BaseException:  # Ctrl-C: let the coroutine clean up, then go
         attempt.cancel()
         if thread.ident is not None:
@@ -153,13 +167,14 @@ def run_bounded(
         with _stuck_lock:
             _stuck.setdefault(key, []).append(thread)
         logger.warning(
-            "A call to %s is stuck past its %.1f s limit; leaving its thread "
-            "behind until it ends",
+            "A call to %s is stuck past its limit or cancellation, after "
+            "%.1f s; leaving its thread behind until it ends",
             key,
-            seconds,
+            time.monotonic() - started,
         )
-    if outcome is None:
-        raise AttemptTimeout(seconds, stuck=True)
+    if outcome is None:  # (less than ``seconds``: cancelled early)
+        waited = time.monotonic() - started
+        raise AttemptTimeout(min(seconds, waited), stuck=True)
     # (When only closing the loop is stuck, the outcome is known: use it.)
     result, error = outcome
     if isinstance(error, asyncio.CancelledError):

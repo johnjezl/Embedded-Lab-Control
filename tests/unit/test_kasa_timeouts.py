@@ -521,6 +521,33 @@ class TestCleanup:
         assert state == PowerState.ON  # the result isn't lost
         assert took < 0.15 + MARGIN
 
+    @both_paths
+    @pytest.mark.parametrize("action", ["get_state", "power_on"])
+    def test_an_answer_stands_when_time_runs_out_disconnecting(
+        self, controller, monkeypatch, action, call
+    ):
+        monkeypatch.setattr(kasa_module, "KASA_DISCONNECT_SECONDS", 5.0)
+        strip = Strip(on=True)
+        strip.disconnect_takes = 20
+        result, took = timed(call, getattr(controller(strip), action))
+        assert result == (PowerState.ON if action == "get_state" else True)
+        assert strip.discovered == 1  # neither retried nor read back
+        assert took < ATTEMPT + MARGIN
+
+    def test_importing_python_kasa_is_not_timed(self, controller, monkeypatch):
+        """It may take seconds in a fresh process on a loaded host."""
+        slow = []
+
+        def preload():
+            time.sleep(ATTEMPT + GRACE + 0.1)
+            slow.append(1)
+
+        monkeypatch.setattr(kasa_module, "_preload_kasa", preload)
+        monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", ATTEMPT + GRACE)
+        strip = Strip(on=True)
+        assert controller(strip).get_state() == PowerState.ON
+        assert slow == [1]
+
     def test_a_failing_disconnect_does_not_hide_the_timeout(self, controller):
         strip = Strip(updates=[20])
         strip.disconnect = AsyncMock(side_effect=OSError("already closed"))
@@ -667,24 +694,47 @@ class TestRunBounded:
             finally:
                 cleaned.set()
 
-        real_join = threading.Thread.join
-        calls = []
-
-        def join(thread, timeout=None):
-            calls.append(timeout)
-            if len(calls) == 1:
-                running.wait(2)
-                raise KeyboardInterrupt
-            real_join(thread, timeout)
+        def wait(attempt, thread):
+            running.wait(2)
+            raise KeyboardInterrupt
 
         started = time.monotonic()
         with (
-            patch.object(threading.Thread, "join", join),
+            patch.object(bounded._Attempt, "wait", wait),
             pytest.raises(KeyboardInterrupt),
         ):
             run_bounded(slow, 10, key="k")
         assert cleaned.is_set()
         assert time.monotonic() - started < 1
+
+    def test_cancelling_a_stuck_attempt_frees_the_caller(self):
+        """A switch is waiting: not the time limit but the grace counts."""
+        release = threading.Event()
+
+        async def stuck():
+            release.wait(10)
+
+        def cancel_soon(cancel):
+            threading.Timer(0.1, cancel).start()
+
+        started = time.monotonic()
+        try:
+            with pytest.raises(AttemptTimeout) as exc:
+                run_bounded(stuck, 8, key="k", on_start=cancel_soon)
+            assert time.monotonic() - started < 0.1 + GRACE + MARGIN
+            assert exc.value.stuck and exc.value.seconds < 8
+        finally:
+            release.set()
+
+    def test_cancelled_before_it_starts(self):
+        ran = []
+
+        async def call():
+            ran.append(1)
+
+        with pytest.raises(ConnectionError):
+            run_bounded(call, 8, key="k", on_start=lambda cancel: cancel())
+        assert ran == []
 
 
 def test_the_documented_limits():
