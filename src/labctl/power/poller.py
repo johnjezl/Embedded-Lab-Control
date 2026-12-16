@@ -228,6 +228,9 @@ class DeviceWorker:
         self.outlet_state: dict[int, tuple[str, Optional[str]]] = {}
         self.last_sample_at: dict[int, str] = {}
         self.strikes: dict[int, int] = {}  # reads in a row that lost the session
+        # Outlets the device last answered for without a reading (one it
+        # doesn't have, say). Kept through a lost session.
+        self.refused: set[int] = set()
         self.gave_reading = False  # this session, so far
 
     # -- the plan and the poller's view ------------------------------------
@@ -235,6 +238,7 @@ class DeviceWorker:
     def update(self, device: Device) -> None:
         self.device = device
         self.scheduler.forget(set(device.outlets))
+        self.refused &= set(device.outlets)
         for per_outlet in (self.outlet_state, self.strikes):
             for index in [i for i in per_outlet if i not in device.outlets]:
                 del per_outlet[index]
@@ -329,9 +333,11 @@ class DeviceWorker:
     def _strike(self, index: int, started: float, error: Exception) -> None:
         """A read of ``index`` lost the session. The other outlets go before
         it next time; after OUTLET_STRIKES in a row it waits, longer each
-        time. When every outlet has struck out the device is at fault, not
-        they: none waits, and the reopening backoff paces the retries."""
+        time. When every outlet that can be read has struck out the device
+        is at fault, not they: none waits, and the reopening backoff paces
+        the retries."""
         self.scheduler.done(index, started)
+        self.refused.discard(index)
         self.strikes[index] = self.strikes.get(index, 0) + 1
         over = self.strikes[index] - OUTLET_STRIKES
         if over < 0:
@@ -341,6 +347,7 @@ class DeviceWorker:
         self.scheduler.pause(index, time.monotonic() + wait)
         if all(
             self.strikes.get(i, 0) >= OUTLET_STRIKES
+            or i in self.refused
             or self.outlet_state.get(i, ("",))[0] == "not_metering"
             for i in self.device.outlets
         ):
@@ -512,6 +519,8 @@ class DeviceWorker:
                     self.strikes[index] = self.strikes.get(index, 0) + 1
                     if self.strikes[index] < OUTLET_STRIKES:
                         wait = GENERIC_RETRY_SECONDS  # it may be a hiccup
+                else:
+                    self.refused.add(index)
                 if wait == OUTLET_BACKOFF_SECONDS:
                     cause = e.__cause__ if isinstance(e, _OutletFailed) else e
                     self.outlet_state[index] = ("error", str(cause or e))
@@ -525,6 +534,7 @@ class DeviceWorker:
                 self.scheduler.done(index, started)
                 self.outlet_state.pop(index, None)
                 self.strikes.pop(index, None)
+                self.refused.discard(index)
                 self.gave_reading = True
                 outlet = self.device.outlets.get(index)
                 if outlet is not None:

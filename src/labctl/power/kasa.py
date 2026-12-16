@@ -394,7 +394,11 @@ def _missing_zone_message(action: str, address: str, error: Exception) -> str:
 
 
 class _AttemptsFailed(RuntimeError):
-    """Every attempt failed; ``__cause__`` is the last error."""
+    """Every attempt failed; ``__cause__`` is the last error.
+    ``no_answer``: one that had its full time limit timed out (a shortened
+    one says little: a slow device may need longer)."""
+
+    no_answer = False
 
 
 class _Preempted(Exception):
@@ -650,6 +654,7 @@ class KasaController(PowerController, PowerMeter):
         reserve = _READ_BACK_SECONDS if switch is not None else 0.0
         last_error: Exception | None = None
         timeouts: list[str] = []
+        no_answer = False
         total_attempts = 1 + retries
         made = 0
         while made < total_attempts:
@@ -695,6 +700,8 @@ class KasaController(PowerController, PowerMeter):
                 timed_out = _is_timeout(e)
                 stuck = isinstance(e, AttemptTimeout) and e.stuck
                 if timed_out:
+                    if seconds >= self.timeout + KASA_CONNECT_SECONDS:
+                        no_answer = True
                     took = (
                         e.seconds
                         if isinstance(e, AttemptTimeout)
@@ -750,7 +757,9 @@ class KasaController(PowerController, PowerMeter):
                 raise _AttemptsFailed(msg) from last_error
             msg += "; the switch command was not sent"
         logger.error(msg)
-        raise _AttemptsFailed(msg) from last_error
+        failed = _AttemptsFailed(msg)
+        failed.no_answer = no_answer
+        raise failed from last_error
 
     def _run(self, coro_func, action: str, retries: int = 2, **limits):
         """Per-outlet flow used by writes — discovers, runs, disconnects."""
@@ -937,7 +946,7 @@ class KasaController(PowerController, PowerMeter):
             try:
                 states = self._fetch_all_outlet_states(deadline)
             except _AttemptsFailed as e:
-                if _is_timeout(e.__cause__):
+                if e.no_answer and _is_timeout(e.__cause__):
                     with _kasa_cache_meta_lock:
                         _kasa_read_timeouts[self.address] = (time.monotonic(), str(e))
                 raise
