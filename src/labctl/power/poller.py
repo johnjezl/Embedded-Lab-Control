@@ -83,6 +83,9 @@ MAX_BACKOFF_SECONDS = 60.0
 MAX_BUFFERED = 20_000
 #: The fastest a device read with read_power() (a connection each) is read.
 GENERIC_MAX_HZ = 1.0
+#: Its outlet's first failed read is repeated after this long; after another
+#: in a row it waits OUTLET_BACKOFF_SECONDS.
+GENERIC_RETRY_SECONDS = 2.0
 #: Threads for reads by read_power() (other devices than Kasa IOT).
 READ_THREADS = 4
 #: An outlet drawing at least this much is taken to be drawing; crossing
@@ -504,9 +507,15 @@ class DeviceWorker:
             except (RuntimeError, _OutletFailed) as e:
                 # The device answered, but not with a reading (an outlet
                 # out of range, a refusal): this outlet waits.
-                cause = e.__cause__ if isinstance(e, _OutletFailed) else e
-                self.outlet_state[index] = ("error", str(cause or e))
-                self.scheduler.pause(index, time.monotonic() + OUTLET_BACKOFF_SECONDS)
+                wait = OUTLET_BACKOFF_SECONDS
+                if isinstance(e, _OutletFailed):
+                    self.strikes[index] = self.strikes.get(index, 0) + 1
+                    if self.strikes[index] < OUTLET_STRIKES:
+                        wait = GENERIC_RETRY_SECONDS  # it may be a hiccup
+                if wait == OUTLET_BACKOFF_SECONDS:
+                    cause = e.__cause__ if isinstance(e, _OutletFailed) else e
+                    self.outlet_state[index] = ("error", str(cause or e))
+                self.scheduler.pause(index, time.monotonic() + wait)
             except Exception as e:  # noqa: BLE001 - transport: reopen
                 self._strike(index, started, e)
                 raise _SessionLost() from e

@@ -321,6 +321,8 @@ agents.
     attempts that timed out, after how long, and say when the command was
     never sent.
   - A failed power cycle (or recovery) says how far it got.
+  - A switch goes before reads of the same strip: a slow one under way is
+    cancelled, and starts again after the switch.
   - `POST /api/sbcs/<name>/power` no longer fails when the switch worked
     and only reading the state afterwards failed (`"state": "unknown"`).
   - A state read that timed out is remembered for 30 s, so the dashboard

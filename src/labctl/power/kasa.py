@@ -41,6 +41,7 @@ import zoneinfo
 from contextlib import contextmanager
 from datetime import timezone
 from functools import lru_cache, partial, wraps
+from typing import Callable
 
 from labctl.core import timeutil
 from labctl.core.config import load_config
@@ -90,8 +91,57 @@ KASA_TIMEOUT_MEMORY_SECONDS = 30.0
 # daemon and within long-running web requests.
 KASA_STATE_TTL_SECONDS = 5.0
 
+
+class _HostLock:
+    """The per-host lock. A switch goes before reads: while it waits, it
+    cancels the attempt of the read that holds the lock, so a slow read
+    can't use up the time of, say, the "on" of a power cycle."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._held = False
+        self._switches = 0  # waiting
+        self._cancel: Callable[[], None] | None = None
+
+    def acquire(self, timeout: float, switch: bool = False) -> bool:
+        with self._cond:
+            if switch:
+                self._switches += 1
+                if self._cancel is not None:
+                    self._cancel()
+            try:
+                free = self._cond.wait_for(
+                    lambda: not self._held and (switch or not self._switches),
+                    timeout,
+                )
+                if free:
+                    self._held = True
+                return free
+            finally:
+                if switch:
+                    self._switches -= 1
+                    self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self._held = False
+            self._cond.notify_all()
+
+    @property
+    def switch_waiting(self) -> bool:
+        with self._cond:
+            return self._switches > 0
+
+    def set_cancel(self, cancel: Callable[[], None] | None) -> None:
+        """What cancels the holder's attempt, if a switch may do so."""
+        with self._cond:
+            self._cancel = cancel
+            if cancel is not None and self._switches:
+                cancel()
+
+
 _kasa_state_cache: dict[str, tuple[float, dict[int, bool]]] = {}
-_kasa_host_locks: dict[str, threading.Lock] = {}
+_kasa_host_locks: dict[str, _HostLock] = {}
 _kasa_cache_meta_lock = threading.Lock()
 # host -> (when, message) of a state read that timed out, so a page or a
 # health check asking for each outlet of a strip that doesn't answer waits
@@ -99,12 +149,12 @@ _kasa_cache_meta_lock = threading.Lock()
 _kasa_read_timeouts: dict[str, tuple[float, str]] = {}
 
 
-def _get_host_lock(host: str) -> threading.Lock:
+def _get_host_lock(host: str) -> _HostLock:
     """Return (lazily creating) the per-host serialization lock."""
     with _kasa_cache_meta_lock:
         lock = _kasa_host_locks.get(host)
         if lock is None:
-            lock = threading.Lock()
+            lock = _HostLock()
             _kasa_host_locks[host] = lock
         return lock
 
@@ -347,6 +397,10 @@ class _AttemptsFailed(RuntimeError):
     """Every attempt failed; ``__cause__`` is the last error."""
 
 
+class _Preempted(Exception):
+    """A read stopped because a switch is waiting for the host lock."""
+
+
 class _SwitchLog:
     """Whether a switch call's command may have reached the device, shared
     by its attempts. Locked: an attempt left behind on a stuck thread must
@@ -513,13 +567,14 @@ class KasaController(PowerController, PowerMeter):
         return min(self.timeout + KASA_CONNECT_SECONDS, left)
 
     @contextmanager
-    def _host_lock(self, action: str, deadline: float, reserve: float = 0.0):
-        """Hold the per-host lock, waiting for it only as long as leaves
-        time for an attempt before ``deadline``."""
+    def _host_lock(
+        self, action: str, deadline: float, need: float, switch: bool = False
+    ):
+        """Hold the per-host lock, waiting for it until ``need`` seconds
+        before ``deadline``."""
         started = time.monotonic()
-        need = KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS + reserve
         lock = _get_host_lock(self.address)
-        if not lock.acquire(timeout=max(0.0, deadline - started - need)):
+        if not lock.acquire(max(0.0, deadline - started - need), switch):
             msg = (
                 f"Kasa {action} failed for {self.address} [{self.plug_index}]: "
                 "other labctl calls to the device had not finished after "
@@ -532,6 +587,21 @@ class KasaController(PowerController, PowerMeter):
         finally:
             lock.release()
 
+    def _read_locked(self, action: str, deadline: float, need: float, read):
+        """``read()`` under the host lock; if it stopped for a switch, again
+        once that is done."""
+        while True:
+            with self._host_lock(action, deadline, need):
+                try:
+                    return read()
+                except _Preempted:
+                    logger.debug(
+                        "Kasa %s for %s[%d]: stopped to let a switch go first",
+                        action,
+                        self.address,
+                        self.plug_index,
+                    )
+
     def _run_async(
         self,
         coro_factory,
@@ -540,6 +610,7 @@ class KasaController(PowerController, PowerMeter):
         *,
         deadline: float | None = None,
         switch: _SwitchLog | None = None,
+        lock: _HostLock | None = None,
     ):
         """
         Execute an async coro factory with a time limit, retry and logging.
@@ -561,6 +632,9 @@ class KasaController(PowerController, PowerMeter):
         anything was sent; an attempt whose thread is stuck (the next
         would be too); and, for a switch call (``switch``), a timeout once
         the command was sent: the device may still be working on it.
+
+        ``lock``, for a read: the host lock its caller holds. _Preempted is
+        raised when a switch is waiting for it.
 
         Logging policy:
           - Retry attempts log at WARNING so they show in default
@@ -585,7 +659,12 @@ class KasaController(PowerController, PowerMeter):
             made += 1
             started = time.monotonic()
             try:
-                result = run_bounded(coro_factory, seconds, key=self.address)
+                result = run_bounded(
+                    coro_factory,
+                    seconds,
+                    key=self.address,
+                    on_start=lock.set_cancel if lock is not None else None,
+                )
                 if made > 1:
                     logger.info(
                         "Kasa %s for %s[%d] succeeded on attempt %d/%d",
@@ -607,6 +686,8 @@ class KasaController(PowerController, PowerMeter):
                 logger.error(msg)
                 raise RuntimeError(msg) from e
             except Exception as e:
+                if lock is not None and lock.switch_waiting:
+                    raise _Preempted() from e
                 sent = switch is not None and switch.sent
                 if isinstance(e, RuntimeError) and not sent:
                     raise
@@ -642,6 +723,11 @@ class KasaController(PowerController, PowerMeter):
                     KASA_RETRY_DELAY_SECONDS,
                 )
                 time.sleep(KASA_RETRY_DELAY_SECONDS)
+                if lock is not None and lock.switch_waiting:
+                    raise _Preempted() from e
+            finally:
+                if lock is not None:
+                    lock.set_cancel(None)
 
         if last_error is None:
             raise RuntimeError(
@@ -707,7 +793,13 @@ class KasaController(PowerController, PowerMeter):
 
             return go()
 
-        return self._run_async(factory, "get_state", retries=2, deadline=deadline)
+        return self._run_async(
+            factory,
+            "get_state",
+            retries=2,
+            deadline=deadline,
+            lock=_get_host_lock(self.address),
+        )
 
     def power_on(self) -> bool:
         """Turn power on (see _switch)."""
@@ -751,9 +843,10 @@ class KasaController(PowerController, PowerMeter):
             logger.debug("%s sent to %s[%d]", action, self.address, self.plug_index)
             return True
 
-        # Serialize with concurrent reads on the same host and invalidate
-        # so the next get_state() reflects the change.
-        with self._host_lock(action, deadline, _READ_BACK_SECONDS):
+        # Serialize with concurrent reads on the same host (which stop for
+        # it) and invalidate so the next get_state() reflects the change.
+        need = KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS + _READ_BACK_SECONDS
+        with self._host_lock(action, deadline, need, switch=True):
             try:
                 return self._run(switch, action, deadline=deadline, switch=log)
             except RuntimeError as e:
@@ -832,12 +925,13 @@ class KasaController(PowerController, PowerMeter):
         _raise_recent_timeout(self.address)
 
         deadline = time.monotonic() + KASA_CALL_SECONDS
-        with self._host_lock("get_state", deadline):
+
+        def read() -> dict[int, bool]:
             # Double-check after acquiring the lock — another caller may
             # have just populated the cache while we were waiting.
             cached = _read_cached_state(self.address, self.plug_index)
             if cached is not None:
-                return PowerState.ON if cached else PowerState.OFF
+                return {self.plug_index: cached}
             _raise_recent_timeout(self.address)
 
             try:
@@ -848,7 +942,11 @@ class KasaController(PowerController, PowerMeter):
                         _kasa_read_timeouts[self.address] = (time.monotonic(), str(e))
                 raise
             _store_host_state(self.address, states)
+            return states
 
+        # Wait to the end, though no attempt would fit by then: the call
+        # ahead usually fills the cache.
+        states = self._read_locked("get_state", deadline, 0.0, read)
         is_on = states.get(self.plug_index)
         if is_on is None:
             return PowerState.UNKNOWN
@@ -909,12 +1007,20 @@ class KasaController(PowerController, PowerMeter):
         # (The lock is per process: another labctl process can still switch
         # the strip meanwhile, as two processes' switches can.)
         deadline = time.monotonic() + KASA_CALL_SECONDS
-        with self._host_lock("read_power", deadline):
+
+        def read() -> PowerReading:
             # One retry, not two (read_retries): a read holds this lock
             # while it retries, and a reading is cheap to ask for again.
-            reading = self._run_async(
-                factory, "read_power", retries=self.read_retries, deadline=deadline
+            return self._run_async(
+                factory,
+                "read_power",
+                retries=self.read_retries,
+                deadline=deadline,
+                lock=_get_host_lock(self.address),
             )
+
+        need = KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS
+        reading = self._read_locked("read_power", deadline, need, read)
         with _kasa_cache_meta_lock:  # the device answers again
             _kasa_read_timeouts.pop(self.address, None)
         return reading
