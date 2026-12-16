@@ -4587,7 +4587,8 @@ class TestBusyLab:
             searches = [p for p in plan if p.startswith("SEARCH audit_log")]
             assert len(searches) >= 2, text  # by id, by name
             assert all(
-                "idx_audit_log_entity_time (entity_type=? AND entity_id=?" in p
+                "idx_audit_log_entity (entity_type=? AND entity_id=?" in p
+                or "idx_audit_log_entity_time (entity_type=? AND entity_id=?" in p
                 or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=?"
                 in p
                 for p in searches

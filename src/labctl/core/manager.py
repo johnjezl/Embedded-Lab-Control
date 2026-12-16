@@ -3485,21 +3485,19 @@ class ResourceManager:
         or by name for a row recorded without one), with ``extra`` SQL
         conditions.
 
-        Each half reads idx_audit_log_entity_time newest first and stops at
-        the first match (an OR of the two would read every row of the kind
-        and sort them).
+        Latest by row id, the order things were recorded in: a row whose
+        time can't be read (#101) keeps its place, so it neither hides a
+        later event nor leaves an older one to pass for the latest.
 
-        A row whose time can't be read is passed over (#101): it can't be
-        placed, and as text it would sort after every later event.
+        Each half reads idx_audit_log_entity (which ends in the row id)
+        newest first and stops at the first match (an OR of the two would
+        read every row of the kind and sort them).
         """
         actions = list(actions)
         cond = (
             f"action IN ({', '.join('?' * len(actions))})"
             f" AND result != 'forbidden' {extra}"
-            " AND logged_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'"
-            " AND logged_at < '9999-'"  # '9999' would compare as a number
-            " AND julianday(logged_at) IS NOT NULL"
-            " ORDER BY logged_at DESC, id DESC LIMIT 1"
+            " ORDER BY id DESC LIMIT 1"
         )
         cols = "SELECT action, result, logged_at, details, id FROM audit_log"
         return self.db.execute_one(
@@ -3507,9 +3505,21 @@ class ResourceManager:
             f" AND {cond}) UNION ALL SELECT * FROM ({cols}"
             " WHERE entity_type = 'sbc' AND entity_id IS NULL"
             f" AND entity_name = ? AND {cond})"
-            " ORDER BY logged_at DESC, id DESC LIMIT 1",
+            " ORDER BY id DESC LIMIT 1",
             (sbc_id, *actions, *extra_params, sbc_name, *actions, *extra_params),
         )
+
+    def _recorded_after(self, row_id: int) -> datetime:
+        """The last readable time in the activity log before this row: no
+        later than when the row, whose own time can't be read, was made."""
+        for row in self.db.execute(
+            "SELECT logged_at FROM audit_log WHERE id < ? ORDER BY id DESC LIMIT 100",
+            (row_id,),
+        ):
+            at = timeutil.from_db(row["logged_at"])
+            if at is not None:
+                return at
+        return _EARLIEST
 
     def _observed_power(self, sbc: SBC) -> Optional[dict]:
         row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)
@@ -3540,10 +3550,14 @@ class ResourceManager:
             return None
         # On a tie (the monitor's time is to the second) the action wins:
         # it is what someone did, the observation may predate it.
-        # An action whose stored time can't be read (#101) comes last.
+        # An action whose stored time can't be read (#101) is placed by the
+        # activity recorded before it.
         newest = max(
             candidates,
-            key=lambda c: (c["at"] or _EARLIEST, c["source"] == "action"),
+            key=lambda c: (
+                c["at"] or self._recorded_after(row["id"]),
+                c["source"] == "action",
+            ),
         )
         return {**newest, "at": timeutil.iso(newest["at"])}
 
@@ -3608,20 +3622,24 @@ class ResourceManager:
             " ORDER BY id DESC",
             tuple(sorted(names)),
         )
-        given_at = 0
+        oldest, repeat = 0, False
         for row in rows:
             details = json_object(row["details"]) or {}
             if details.get("sbc_id", sbc_id) != sbc_id:
                 continue
             if row["action"] != "assign" or row["entity_id"] != device_id:
-                break
+                # The assignment itself may be missing (recording is best
+                # effort): the oldest row naming the device is the first
+                # sign of it, and what came before may be another card's.
+                return oldest or row["id"]
+            oldest = row["id"]
             if "previous_device_id" not in details:
-                given_at = row["id"]
+                repeat = False
             elif details["previous_device_id"] != device_id:
                 return row["id"]
             else:
-                given_at = 0  # a repeat: the assignment is further back
-        return given_at
+                repeat = True  # the assignment is further back
+        return 0 if repeat else oldest
 
     def _latest_card_event(
         self,
@@ -3659,7 +3677,7 @@ class ResourceManager:
             for board in boards
         ]
         rows = [r for r in rows if r is not None]
-        return max(rows, key=lambda r: (r["logged_at"], r["id"]), default=None)
+        return max(rows, key=lambda r: r["id"], default=None)
 
     def _observed_sdwire(self, sbc: SBC) -> Optional[dict]:
         if sbc.sdwire is None:
@@ -3675,7 +3693,7 @@ class ResourceManager:
         return {
             "device": sbc.sdwire.name,
             "position": _SDWIRE_AFTER[row["action"]] if row["result"] == "ok" else None,
-            "at": timeutil.db_iso(row["logged_at"]),
+            "at": timeutil.iso(timeutil.from_db(row["logged_at"])),
         }
 
     def _observed_flash(self, sbc: SBC, since: Optional[datetime]) -> Optional[dict]:
@@ -3693,7 +3711,7 @@ class ResourceManager:
             "image": image,
             "sha256": details.get("sha256")
             or self._uploaded_sha256(image, details.get("file_id")),
-            "at": timeutil.db_iso(row["logged_at"]),
+            "at": timeutil.iso(timeutil.from_db(row["logged_at"])),
         }
 
     def _uploaded_sha256(self, image: object, flashed_id: object) -> Optional[str]:
