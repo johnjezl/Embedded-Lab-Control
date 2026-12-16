@@ -305,11 +305,13 @@ class TestHostLock:
         cancelled = []
         assert lock.acquire(0)
         lock.set_cancel(lambda: cancelled.append(1))
-        assert not lock.acquire(0.05, switch=True)
+        assert not lock.acquire(0.05, kasa_module._SWITCH)
         assert cancelled == [1] and not lock.switch_waiting
 
         got = []
-        switch = threading.Thread(target=lambda: got.append(lock.acquire(5, True)))
+        switch = threading.Thread(
+            target=lambda: got.append(lock.acquire(5, kasa_module._SWITCH))
+        )
         switch.start()
         while not lock.switch_waiting:
             time.sleep(0.005)
@@ -491,6 +493,39 @@ class TestCycle:
         with pytest.raises(RuntimeError, match="was switched off") as exc:
             controller(strip).power_cycle(delay=0)
         assert not isinstance(exc.value, PowerOutcomeUnknownError)
+
+    def test_on_waits_for_another_switch_of_the_strip(self, controller, monkeypatch):
+        """However long that one takes, and ahead of others: giving up
+        would leave the board off."""
+        monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", 3.0)
+        monkeypatch.setattr(kasa_module, "KASA_MIN_ATTEMPT_SECONDS", 1.0)
+        strip = Strip(on=True)
+        ctl = controller(strip, timeout=2)
+        lock = kasa_module._get_host_lock(HOST)
+        order = []
+
+        def off():
+            assert lock.acquire(0)  # another outlet's switch, from now on
+            threading.Timer(1.5, lock.release).start()
+            return True
+
+        def other():
+            if lock.acquire(5, kasa_module._SWITCH):
+                order.append(list(strip.sent))
+                lock.release()
+
+        waiting = threading.Timer(0.2, other)
+        waiting.start()
+        with patch.object(ctl, "power_off", off):
+            assert ctl.power_cycle(delay=0) is True
+        waiting.join()
+        assert order == [[True]]  # the "on" went first
+
+        assert lock.acquire(0)  # a plain switch gives up sooner
+        error, took = timed(direct, ctl.power_on)
+        lock.release()
+        assert "nothing was sent" in str(error)
+        assert took < 1.05 + MARGIN
 
 
 class TestCleanup:

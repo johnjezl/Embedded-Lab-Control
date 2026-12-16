@@ -231,6 +231,7 @@ class DeviceWorker:
         # Outlets the device last answered for without a reading (one it
         # doesn't have, say). Kept through a lost session.
         self.refused: set[int] = set()
+        self.was_watched: set[int] = set()
         self.gave_reading = False  # this session, so far
 
     # -- the plan and the poller's view ------------------------------------
@@ -489,6 +490,12 @@ class DeviceWorker:
                 continue
             outlets = sorted(self.device.outlets)
             watched = self.watched()
+            for i in watched - self.was_watched:
+                # A new watch: the outlet may have recovered, so try it now
+                # rather than when its wait (10 min at most) is over.
+                if i in self.strikes:
+                    self.scheduler.paused_until.pop(i, None)
+            self.was_watched = watched
             index = self.scheduler.pick(
                 started, outlets, watched, self.strikes, self.gave_reading
             )

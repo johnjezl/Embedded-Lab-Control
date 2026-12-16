@@ -359,6 +359,55 @@ class TestPoll:
         worker.update(device(1))
         assert worker.refused == set()
 
+    def test_a_new_watch_tries_a_waiting_outlet_at_once(self):
+        """It may have recovered, and the watch may be over before its
+        wait is."""
+        poller = fake_poller(interval=0.05, watch_hz=50.0)
+        worker = self.worker(poller, 1, 2)
+        for _ in range(8):
+            worker._strike(1, time.monotonic() - 60, TimeoutError())
+        calls = []
+
+        async def read(index):
+            calls.append(index)
+            return reading()
+
+        def poll():
+            run_for(worker._poll(read, AsyncMock(), lambda: False, 0.005), 0.2)
+
+        poll()
+        assert set(calls) == {2}
+        poller.watched = {10}
+        poll()
+        assert calls.count(1) > 2
+        assert worker.strikes == {}
+
+    def test_a_new_watch_gives_a_failing_outlet_one_try(self):
+        poller = fake_poller(interval=0.05, watch_hz=50.0)
+        worker = self.worker(poller, 1, 2)
+        for _ in range(8):
+            worker._strike(1, time.monotonic() - 60, TimeoutError())
+        poller.watched = {10}
+        calls = []
+
+        async def read(index):
+            calls.append(index)
+            if index == 1:
+                raise TimeoutError()
+            return reading()
+
+        async def session():
+            await worker._poll(read, AsyncMock(), lambda: False, 0.005)
+
+        worker._session = session
+
+        async def sleep(seconds):
+            await _fast_sleep(seconds)
+
+        with patch("labctl.power.poller.asyncio.sleep", new=sleep):
+            run_for(worker.run(), 0.3)
+        assert calls.count(1) == 1
+
     def test_a_healthy_watched_outlet_goes_before_failing_ones(self):
         """Three outlets stop answering at once: the watched one keeps
         being read between their retries."""
