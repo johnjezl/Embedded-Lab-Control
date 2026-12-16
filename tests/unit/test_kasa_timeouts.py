@@ -220,6 +220,20 @@ class TestReads:
         with patch.object(kasa_module.time, "monotonic", lambda: real() + 35):
             assert ctl.get_state() == PowerState.ON
 
+    def test_a_shortened_attempts_timeout_is_not_remembered(
+        self, controller, monkeypatch
+    ):
+        """After a long wait for the lock an attempt may get less time than
+        a slow strip needs; the next call has the full time."""
+        strip = Strip(on=True, updates=[0.6])
+        ctl = controller(strip, timeout=2)
+        monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", GRACE + 0.3)
+        error, _ = timed(direct, ctl.get_state)
+        assert "timed out after 0.3 s" in str(error)
+
+        monkeypatch.setattr(kasa_module, "KASA_CALL_SECONDS", 6.0)
+        assert ctl.get_state() == PowerState.ON
+
     def test_a_power_reading_forgets_the_timeout(self, controller):
         strip = Strip(on=True, updates=[20, 20, 20, 0])
         ctl = controller(strip)

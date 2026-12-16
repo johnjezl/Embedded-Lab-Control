@@ -339,6 +339,26 @@ class TestPoll:
         assert worker.strikes == {}
         assert set(worker.outlet_state) == {3}
 
+    def test_nor_when_a_board_is_on_an_outlet_it_does_not_have(self):
+        """That outlet can't be read anyway: the others failing means that
+        the device is at fault."""
+        worker = self.worker(fake_poller(), 1, 7)
+
+        async def read(index):
+            if index == 7:
+                raise RuntimeError("outlet 7 out of range")
+            return reading()
+
+        run_for(worker._poll(read, AsyncMock(), lambda: False, 0.001), 0.2)
+        assert worker.refused == {7}
+        for _ in range(2):  # the strip stops answering
+            worker._strike(1, time.monotonic(), TimeoutError())
+            worker._set_all("error", "lost")  # as run() does
+        assert set(worker.scheduler.paused_until) == {7}
+
+        worker.update(device(1))
+        assert worker.refused == set()
+
     def test_a_healthy_watched_outlet_goes_before_failing_ones(self):
         """Three outlets stop answering at once: the watched one keeps
         being read between their retries."""
