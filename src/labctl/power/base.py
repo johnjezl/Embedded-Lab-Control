@@ -6,6 +6,7 @@ Defines abstract interface and factory for smart plug implementations.
 
 from abc import ABC, abstractmethod
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -48,11 +49,21 @@ class PowerOutcomeUnknownError(RuntimeError):
         self.state = state
 
 
+_finishing_cycle: ContextVar[bool] = ContextVar("labctl_finishing_cycle", default=False)
+
+
+def finishing_cycle() -> bool:
+    """Whether this is the "on" step of a cycle: giving up on it leaves
+    the board off."""
+    return _finishing_cycle.get()
+
+
 @contextmanager
 def cycle_step(what: str, step: str) -> Iterator[None]:
     """Around the ``"off"`` and ``"on"`` steps of a power cycle (``what``,
     e.g. "power cycle of 'pi-5'"): a step's error says how far the cycle
     got. Cycles aren't repeated: the second could interrupt a boot."""
+    token = _finishing_cycle.set(step == "on")
     try:
         yield
     except RuntimeError as e:
@@ -69,6 +80,8 @@ def cycle_step(what: str, step: str) -> Iterator[None]:
         if unknown:
             raise PowerOutcomeUnknownError(msg, e.state) from e
         raise RuntimeError(msg) from e
+    finally:
+        _finishing_cycle.reset(token)
 
 
 @dataclass(frozen=True)

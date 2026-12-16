@@ -25,7 +25,9 @@ Time limits (#104, D024)
 Every call (power_on, power_off, get_state, read_power) returns within
 ``KASA_CALL_SECONDS``, the wait for the per-host lock, every attempt and
 the pauses between them included (a process's first call also imports
-python-kasa, before that time starts). An attempt (connect, read the device,
+python-kasa, before that time starts). The exception is the "on" of a
+power cycle, which may wait that long for another switch of the strip
+first: giving up would leave the board off. An attempt (connect, read the device,
 act) gets ``timeout + KASA_CONNECT_SECONDS`` at most. Reads are retried. A
 switch command that may have reached the device is never repeated blindly:
 the outlet is read first, and if that doesn't settle it the call raises
@@ -54,6 +56,7 @@ from labctl.power.base import (
     PowerOutcomeUnknownError,
     PowerReading,
     PowerState,
+    finishing_cycle,
 )
 from labctl.power.bounded import GRACE_SECONDS, AttemptTimeout, run_bounded
 
@@ -62,7 +65,8 @@ logger = logging.getLogger(__name__)
 #: The longest any one call takes, in seconds (see "Time limits" above). A
 #: power cycle is two calls and its delay: 39 s at the default 3 s, and REST
 #: reads the state after it (57 s), both within the 60 s that MCP clients
-#: and HTTP proxies commonly allow.
+#: and HTTP proxies commonly allow. A cycle's "on" may first wait as long
+#: again for another switch of the strip (_switch).
 KASA_CALL_SECONDS = 18.0
 #: An attempt's time limit is the controller's ``timeout`` plus this.
 KASA_CONNECT_SECONDS = 3.0
@@ -93,35 +97,38 @@ KASA_TIMEOUT_MEMORY_SECONDS = 30.0
 KASA_STATE_TTL_SECONDS = 5.0
 
 
+# Who gets the per-host lock first: a higher one.
+_READ, _SWITCH, _CYCLE_ON = range(3)
+
+
 class _HostLock:
     """The per-host lock. A switch goes before reads: while it waits, it
-    cancels the attempt of the read that holds the lock, so a slow read
-    can't use up the time of, say, the "on" of a power cycle."""
+    cancels the attempt of the read that holds the lock. The "on" of a
+    power cycle goes before other switches: without it the board stays
+    off."""
 
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._held = False
-        self._switches = 0  # waiting
+        self._waiting = [0, 0, 0]  # by rank
         self._cancel: Callable[[], None] | None = None
 
-    def acquire(self, timeout: float, switch: bool = False) -> bool:
+    def acquire(self, timeout: float, rank: int = _READ) -> bool:
         with self._cond:
-            if switch:
-                self._switches += 1
-                if self._cancel is not None:
-                    self._cancel()
+            self._waiting[rank] += 1
+            if rank > _READ and self._cancel is not None:
+                self._cancel()
             try:
                 free = self._cond.wait_for(
-                    lambda: not self._held and (switch or not self._switches),
+                    lambda: not self._held and not any(self._waiting[rank + 1 :]),
                     timeout,
                 )
                 if free:
                     self._held = True
                 return free
             finally:
-                if switch:
-                    self._switches -= 1
-                    self._cond.notify_all()
+                self._waiting[rank] -= 1
+                self._cond.notify_all()
 
     def release(self) -> None:
         with self._cond:
@@ -131,13 +138,13 @@ class _HostLock:
     @property
     def switch_waiting(self) -> bool:
         with self._cond:
-            return self._switches > 0
+            return any(self._waiting[_SWITCH:])
 
     def set_cancel(self, cancel: Callable[[], None] | None) -> None:
         """What cancels the holder's attempt, if a switch may do so."""
         with self._cond:
             self._cancel = cancel
-            if cancel is not None and self._switches:
+            if cancel is not None and any(self._waiting[_SWITCH:]):
                 cancel()
 
 
@@ -572,14 +579,12 @@ class KasaController(PowerController, PowerMeter):
         return min(self.timeout + KASA_CONNECT_SECONDS, left)
 
     @contextmanager
-    def _host_lock(
-        self, action: str, deadline: float, need: float, switch: bool = False
-    ):
+    def _host_lock(self, action: str, deadline: float, need: float, rank: int = _READ):
         """Hold the per-host lock, waiting for it until ``need`` seconds
         before ``deadline``."""
         started = time.monotonic()
         lock = _get_host_lock(self.address)
-        if not lock.acquire(max(0.0, deadline - started - need), switch):
+        if not lock.acquire(max(0.0, deadline - started - need), rank):
             msg = (
                 f"Kasa {action} failed for {self.address} [{self.plug_index}]: "
                 "other labctl calls to the device had not finished after "
@@ -857,7 +862,14 @@ class KasaController(PowerController, PowerMeter):
         # Serialize with concurrent reads on the same host (which stop for
         # it) and invalidate so the next get_state() reflects the change.
         need = KASA_MIN_ATTEMPT_SECONDS + GRACE_SECONDS + _READ_BACK_SECONDS
-        with self._host_lock(action, deadline, need, switch=True):
+        rank = _SWITCH
+        if on and finishing_cycle():
+            # Giving up would leave the board off: wait as long as the call
+            # ahead may take, and have the full time after it.
+            rank, need = _CYCLE_ON, 0.0
+        with self._host_lock(action, deadline, need, rank):
+            if rank == _CYCLE_ON:
+                deadline = time.monotonic() + KASA_CALL_SECONDS
             try:
                 return self._run(switch, action, deadline=deadline, switch=log)
             except RuntimeError as e:

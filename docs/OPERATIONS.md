@@ -445,7 +445,8 @@ within 18 s, waiting for other labctl calls in the same process to the
 same strip included (an attempt gets 8 s); a switch doesn't wait for a
 read, which is stopped and started again after it. A `cycle` takes at most two of
 those plus its delay (39 s at the default 3 s), and REST reads the state
-afterwards (57 s). Reads are retried. A switch whose answer timed out is
+afterwards (57 s); up to 18 s more if another outlet of a slow strip is
+being switched when the board is to come back on. Reads are retried. A switch whose answer timed out is
 not sent again: the outlet is read, and unless it is in the wanted state
 the error says the outcome is unknown, with the state read. A cycle is
 never repeated; its error says how far it got.
