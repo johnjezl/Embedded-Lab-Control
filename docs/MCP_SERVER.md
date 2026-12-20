@@ -339,7 +339,7 @@ Tools perform mutations — the AI assistant calls these to take action.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `power_on` | `sbc_name` | Turn on power to an SBC, after setting its `pre_power` relay bindings |
+| `power_on` | `sbc_name`, `no_wait` (bool, default false), `reason` (required with `no_wait`) | Turn on power to an SBC, after setting its `pre_power` relay bindings. If labctl switched the outlet off less than its cycle delay ago (the delay `power_cycle` uses), it first waits for the rest, and the result says how long. `no_wait` skips that; it is refused without a `reason`, which goes in the activity stream with how much of the delay was left (#141) |
 | `power_off` | `sbc_name` | Turn off power to an SBC |
 | `power_cycle` | `sbc_name`, `delay` (seconds, 0-86400; default the board's minimum, see below) | Power cycle (off, wait, set `pre_power` bindings, on); refuses before power-off if a relay can't be opened. Each board's minimum is its stored cycle delay, or 3.0 without one; boards sharing the outlet are cycled too, so the largest of their minimums is the default and the minimum: a smaller `delay` is raised to it, and the result names the board it came from |
 
@@ -350,7 +350,11 @@ call. `power_on` and `power_cycle` also check and set those boards'
 
 On a Kasa plug, `power_on` and `power_off` take at most 18 s and
 `power_cycle` two of those plus its delay (39 s at the default 3 s), once
-any other hardware tool call has finished (D024). An error that says the
+any other hardware tool call has finished (D024). A `power_on` soon after
+a power-off adds what is left of the cycle delay (D027), so with long
+stored delays (say 45 s) either call can run past the 60 s that MCP
+clients commonly allow; the board still comes on, and the activity stream
+has the outcome. An error that says the
 outcome is unknown means the switch command was sent but not confirmed:
 it gives the state the outlet read afterwards, which may still change.
 Read `lab://power/{sbc_name}` before switching again.

@@ -987,6 +987,12 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   a thread of its own that can't hold the caller; a timed-out switch is
   read, not repeated, and reported as unknown unless it worked; one
   unresponsive outlet no longer stalls the poller's others
+- ✅ #141 A power-on waits out the outlet's cycle delay since its last
+  power-off (schema v19, D027): every power-on path waits and says how
+  long; every power-off path records the off (failed ones too) in
+  `outlet_switches`, so it survives a restart; `--no-wait` (CLI, reason
+  optional) and `no_wait` with a required `reason` (MCP, REST), recorded
+  in the activity stream with what was left
 - Device custody (spec #84):
   - ✅ #85 Phase 1 (schema v16, D016): `claim_sbc` / `labctl claim` /
     `POST /api/claims/<sbc>` report `custody` (activity since your last

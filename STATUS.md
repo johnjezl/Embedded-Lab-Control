@@ -3,8 +3,10 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #137 items 1, 2 and 5 plus docs (serial capture, boot test
-  files), on branch `fix/137-serial-boot-test` (PR for review). #98 and
+- **Sub-task**: #141 (D027, schema v19): a power-on waits out the
+  outlet's cycle delay since its last power-off, on branch
+  `feat/141-power-on-wait` (PR for review). #137 items 1, 2 and 5 plus
+  docs merged 2026-12-20 (PR #139). #98 and
   #101 (D025, PR #136) merged 2026-12-16, deployed 2026-12-17. #104
   (D024, PR #135) merged 2026-12-15. #114, #115, #116 (D023) and #117
   merged 2026-12-15. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87,
@@ -19,6 +21,26 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-20
+- **Branch**: `feat/141-power-on-wait` (#141), PR for review
+- **Completed**:
+  - Every power-on path waits out what is left of the outlet's cycle
+    delay since its last power-off, and says how long (CLI, MCP, REST,
+    web, `power-all on`, MCP `flash_image`); the activity stream records
+    the wait, failed power-ons included
+  - Every power-off path records the off per outlet (schema v19,
+    `outlet_switches`), failed and unconfirmed ones too; a confirmed on
+    clears it
+  - Override: `--no-wait` (CLI, `--reason` optional), `no_wait` with a
+    required `reason` (MCP, REST)
+  - D027; docs in README, OPERATIONS, MCP_SERVER
+- **Next**: review and merge (the user merges); deploy (schema v19: back
+  up the DB, upgrade and restart every labctl service together). Open:
+  whether `power-all on` should get `--no-wait`, and whether `power
+  cycle` should get a way below the floor (both out of #141's scope)
+
+## Previous Session (#137)
 
 - **Date**: 2026-12-19
 - **Branch**: `fix/137-serial-boot-test` (part of #137), PR for review
@@ -312,12 +334,13 @@
 
 - **All Milestones Complete!** (M1–M7 plus the features below)
 - 2038 tests collected (2026-10-29); CI runs Python 3.10–3.13
-- Database schema v18 (v8: actuators/bindings, v9: claim owners,
+- Database schema v19 (v8: actuators/bindings, v9: claim owners,
   v10/v11: uploaded images, v12: status history index, v13: activity
   agent name, v14: claim and activity times converted to UTC, v15: claim
   hold for session claims, v16: custody columns and release statements,
   v17: power samples, watches and the poller heartbeat, v18: declared
-  changes (custody_changes) and the per-board acknowledgement setting)
+  changes (custody_changes) and the per-board acknowledgement setting,
+  v19: when each plug outlet was last switched off and on)
 - Schema migration is automatic and preserves existing data
 - Two config files may need to be kept in sync (user + labctl system user)
   - Recommendation: use /etc/labctl/config.yaml as single source of truth
