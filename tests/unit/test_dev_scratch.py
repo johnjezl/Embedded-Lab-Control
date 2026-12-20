@@ -117,6 +117,7 @@ def test_resolved_config_stays_in_the_scratch_dir(tmp_path):
     assert env["LABCTL_CONFIG"] == str(scratch.resolve() / "config.yaml")
     assert env["LABCTL_CONFIG_EXCLUSIVE"] == "1"
     assert inside(env["LABCTL_DATABASE_PATH"], scratch)
+    assert inside(env["LABCTL_RUNTIME_DIR"], scratch)  # #138
 
     # The hook saw the config being read (so the checks below aren't
     # vacuous), and nothing under /etc/labctl or the production database.

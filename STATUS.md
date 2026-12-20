@@ -3,8 +3,9 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #98 and #101 (D025): custody robustness, on branch
-  `fix/98-101-custody-robustness` (PR for review). #104 (D024, PR #135)
+- **Sub-task**: #138 (D026): MCP servers on an old build after a deploy,
+  on branch `feat/138-stale-mcp-servers` (PR for review). #98 and #101
+  (D025, PR #136) merged 2026-12-16, deployed 2026-12-17. #104 (D024, PR #135)
   merged 2026-12-15, not deployed. #114, #115, #116 (D023) and
   #117 merged 2026-12-15. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14, not deployed
 - **Status**: `main` has everything merged through PR #110 (power
@@ -17,6 +18,17 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-19
+- **Branch**: `feat/138-stale-mcp-servers` (#138), PR for review
+- **Completed**:
+  - Servers notice a reinstall and say so in every tool result (D026)
+  - `labctl mcp ps`, `--stop-stale`; `update.sh` reports old servers
+- **Next**: review and merge (the user merges); deploy (no schema change);
+  then reconnect every stdio session once: servers started before it have
+  no build record
+
+## Previous Session (#98, #101)
 
 - **Date**: 2026-12-15
 - **Branch**: `fix/98-101-custody-robustness` (#98, #101), PR for review

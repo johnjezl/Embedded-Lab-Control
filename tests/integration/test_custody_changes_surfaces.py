@@ -1295,32 +1295,37 @@ class TestThroughTheSdk:
 
     def test_schema(self):
         """The published schema, exactly: category and description
-        required, category an enum, revert_hint optional (blank default)."""
+        required, category an enum, revert_hint optional (blank default).
+        Titles aside: SDK 2.4 stopped generating them."""
         import anyio
 
         from labctl.mcp_server import mcp
 
+        def untitled(schema):
+            rest = {k: v for k, v in schema.items() if k != "title"}
+            if "properties" in rest:
+                rest["properties"] = {
+                    k: untitled(v) for k, v in rest["properties"].items()
+                }
+            return rest
+
         tool = {t.name: t for t in anyio.run(mcp.list_tools)}["record_change"]
-        assert tool.input_schema == {
+        assert untitled(tool.input_schema) == {
             "type": "object",
-            "title": "record_changeArguments",
             "required": ["sbc_name", "category", "description"],
             "properties": {
-                "sbc_name": {"title": "Sbc Name", "type": "string"},
+                "sbc_name": {"type": "string"},
                 "category": {
-                    "title": "Category",
                     "type": "string",
                     "enum": CATEGORIES,
                     "description": "One of: software, boot, storage, firmware,"
                     " config, hardware, other",
                 },
                 "description": {
-                    "title": "Description",
                     "type": "string",
                     "description": "What you changed (at most 1024 bytes as UTF-8)",
                 },
                 "revert_hint": {
-                    "title": "Revert Hint",
                     "type": "string",
                     "default": "",
                     "description": "How to undo it (optional; blank means none;"

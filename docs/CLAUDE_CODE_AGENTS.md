@@ -42,7 +42,9 @@ server runs with your own permissions and database access, and it only
 works on the lab host. There is no image upload route over stdio: agents
 pass host paths inside `mcp.allowed_read_paths` instead, or, when
 `mcp.upload_dir` is inside that list, copy images into it and pass the
-bare name (`list_images` explains). This guide covers the
+bare name (`list_images` explains). After a labctl update each session
+keeps its old server until it reconnects; `labctl mcp ps` lists them
+([MCP_SERVER.md](MCP_SERVER.md#after-an-update)). This guide covers the
 HTTP service.)
 
 What keys do *not* do:
@@ -393,6 +395,10 @@ agent's `CLAUDE.md`:
   `claims.session_timeout_minutes` (30) without one. Act on
   `claim_warnings` (in a tool result's second content block): a lapsed
   claim must be claimed again.
+- If a result has `server_outdated`, labctl was updated and your server
+  still runs the old code. Over stdio: finish the step, release your
+  claims, reconnect labctl (`/mcp`) or ask me to, and claim again before
+  more hardware work. Over HTTP: tell me; the service needs a restart.
 - Never call `force_release_sbc` unless I ask.
 - Destructive tools return `confirmation_required` first: check the plan,
   then call again with the same arguments plus `confirm_token`. Never

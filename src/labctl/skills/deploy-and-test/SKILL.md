@@ -4,7 +4,7 @@ description: Build, deploy to hardware via SDWire, boot, capture serial output, 
 argument-hint: "[sbc-name] [--runs N]"
 ---
 
-<!-- labctl-bundled-skill: deploy-and-test rev=2 sha256=82bcf378cc9f44cacf62b5f9c3ea3f21feec168f717e5832619fa862df0ff02d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
+<!-- labctl-bundled-skill: deploy-and-test rev=3 sha256=3e40de3712c7681875e5919c8eae305268c8b4e1b006010c3f8227f02a57751d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
 
 # Deploy and Test Skill
 
@@ -84,6 +84,8 @@ Call `claim_sbc(sbc_name=<sbc>, hold="session", reason="deploy-and-test: <what y
 Tool results about a board you claimed have a second content block, a JSON object with `claim_status` and, when a claim of yours is about to expire or has lapsed, `claim_warnings`. A lapse warning means your claim ended (it expired, was force-released, or your session was lost) and nobody has claimed the board since: the board was unprotected from then on. Report it, and claim it again before going on.
 
 If a long call stops because of a claim (`boot_test` starts with `Stopped: <reason>` and reports `Result: INCOMPLETE` or `STOPPED before the first run`; `sdwire_update`/`flash_image` say `Not power cycled: ...`/`Not powered on: ...` when your claim was lost, or `<board> is left off ... because '<board>' is now claimed by '<agent>'`), your claim was released or someone else claimed the board or one sharing its hardware: report it, and that the board may be left off, and stop. Don't claim it again to carry on.
+
+**If that block has `server_outdated`**, labctl was updated and the MCP server you are using still runs the old code. Do what it says before more hardware work. Over stdio: finish the step you are in, release the claim, have labctl reconnected (`/mcp` in Claude Code; ask the user if you can't) or start a new session, then claim the board again. Over HTTP reconnecting doesn't help: tell the user the service needs a restart.
 
 **Read the custody block.** The claim result's `custody` says what labctl recorded about the board since your last claim with that custody_id ended: other holders (with their release statements and the changes they declared), actions outside any claim, the last release's `last_fingerprint`, and a `warning` when the last holder left the board not functional or ended without a statement. Custody reports only recorded activity: changes over SSH to the board's OS, direct ser2net connections and work at the bench are not recorded, so "no activity" means none on record. Compare the last fingerprint with the board before relying on what you remember, and tell the user about a warning. `get_custody(sbc_name=<sbc>)` has the full record.
 

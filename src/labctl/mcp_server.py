@@ -33,7 +33,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, StrictBool
 
-from labctl import __version__
+from labctl import __version__, build_id, mcp_processes
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
@@ -94,7 +94,10 @@ mcp = _LabctlMCPServer(
         "refused with nonfunctional_unacknowledged (the board was last "
         "released as not functional and requires an acknowledgement) "
         "succeeds with acknowledge_nonfunctional=true, once you have read "
-        "the custody block it returned."
+        "the custody block it returned. "
+        "Updates: a server_outdated entry in that second content block means "
+        "this server still runs the labctl from before an update: do what it "
+        "says before more hardware work."
     ),
 )
 
@@ -1277,9 +1280,42 @@ def _claim_notices(boards: list) -> dict:
     return notices
 
 
+# Whether labctl was reinstalled since this process started (#138, D026).
+_BUILD_WATCH = build_id.BuildWatch(build_id.LOADED)
+
+
+def _outdated_notice() -> str | None:
+    """What to tell the agent when this server runs an older build than
+    the one installed (#138, D026). Over stdio the client can fix it, by
+    starting a new server; over HTTP only a restart of the service can."""
+    newer = _BUILD_WATCH.newer_build()
+    if newer is None:
+        return None
+    builds = f"(running {_BUILD_WATCH.loaded}, installed {newer})"
+    if _SESSION_KIND == "mcp-http":
+        return (
+            "labctl was updated, but this MCP HTTP server still runs the "
+            f"previous build {builds}. An update normally restarts it within "
+            "a minute or so. If this notice stays, reconnecting does not "
+            "help: ask the operator to restart it (sudo systemctl restart "
+            "labctl-mcp), before more hardware work."
+        )
+    return (
+        "labctl was updated since this MCP server started, and it still runs "
+        f"the previous build {builds}: fixes since then are missing here. "
+        "Finish the step you are in, then release your claims (release_sbc; "
+        "they don't carry over to a new server), reconnect labctl (/mcp in "
+        "Claude Code) or start a new session, and claim again before more "
+        "hardware work."
+    )
+
+
 def _with_claim_notices(fn, structured: bool = True):
     """Register ``fn`` as a tool whose result carries this call's claim
-    notices (see above). With notices, the result is the tool's own text
+    notices (see above), and ``server_outdated`` when labctl was updated
+    under this server (_outdated_notice).
+
+    With notices, the result is the tool's own text
     as the first content block (and the structured ``result``) and the
     notices, a JSON object, as the second, and also in the structured
     result as ``claim_notices`` for clients that read only that (the
@@ -1305,7 +1341,10 @@ def _with_claim_notices(fn, structured: bool = True):
             notices = _claim_notices(boards)
         except Exception:
             logger.debug("Claim notices failed", exc_info=True)
-            return result
+            notices = {}
+        outdated = _outdated_notice()
+        if outdated:
+            notices["server_outdated"] = outdated
         if not notices:
             return result
         return CallToolResult(
@@ -7153,6 +7192,11 @@ def run_server(
     snapshot_config(config)
 
     atexit.register(_release_session_claims)
+    # For `labctl mcp ps` (#138). Killed, the server leaves it behind; the
+    # next one to start removes it.
+    record = mcp_processes.write_record(transport, _SESSION_ID)
+    if record:
+        atexit.register(mcp_processes.remove_record, record)
     _start_expiry_thread(interval=30)
 
     if transport == "stdio":

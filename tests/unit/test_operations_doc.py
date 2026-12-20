@@ -62,6 +62,8 @@ def _cli_commands(group, prefix=""):
             continue
         full = f"{prefix} {name}".strip()
         if isinstance(cmd, click.Group):
+            if cmd.invoke_without_command:  # `mcp` is a command too
+                yield full, cmd
             yield from _cli_commands(cmd, full)
         else:
             yield full, cmd

@@ -511,6 +511,8 @@ people do not silently bypass the shared session.
 | `labctl mcp --http 8080 --host 0.0.0.0` | Listen on other interfaces (requires `auth.enabled` with API keys) |
 | `labctl mcp --http 8080 --cert C --key K` | HTTP transport over TLS |
 | `labctl mcp [--http 8080 ...] --check` | Run the startup checks and exit: whether clients need API keys, or why the server would refuse to start |
+| `labctl mcp ps [--json]` | List the running MCP servers: PID, start time, transport, whether each runs the installed build, and the claims it holds |
+| `labctl mcp ps --stop-stale [--yes]` | Stop your own stdio servers left on an old build after an update |
 
 ### Shell Completion
 

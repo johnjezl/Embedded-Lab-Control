@@ -7,6 +7,7 @@
 #   1. Reinstalls labctl into the production venv with all extras
 #   2. Restarts all labctl services
 #   3. Verifies services started successfully
+#   4. Reports agents' MCP servers still running an older build
 
 set -e
 
@@ -272,6 +273,19 @@ VERSION=$("$LABCTL_VENV/bin/labctl" --version 2>&1 || true)
 echo "[ok] $VERSION"
 
 # 5. Restart services
+# Agents' stdio servers (`labctl mcp`) belong to their client sessions and
+# aren't restarted here: say how many still run an older build (#138).
+# Reads /proc and the servers' records only: no config, no database. Never
+# fails the update.
+report_old_mcp_servers() {
+    local report
+    if ! report=$(timeout 30 "$LABCTL_VENV/bin/python" -I -m labctl.mcp_processes 2>/dev/null); then
+        echo "[--] Could not check for MCP servers on an older build (labctl mcp ps)"
+    elif [ -n "$report" ]; then
+        sed 's/^/[!!] /' <<<"$report"
+    fi
+    return 0
+}
 SERVICES=""
 for svc in labctl-web labctl-monitor labctl-mcp; do
     if systemctl is-enabled "$svc" &>/dev/null; then
@@ -438,6 +452,7 @@ if [ -n "$SERVICES" ]; then
     done
 
     if [ -n "$FAILED" ]; then
+        report_old_mcp_servers
         echo ""
         echo "WARNING: Some services failed to start:$FAILED"
         echo "Check logs with: journalctl -u <service> --since '1 min ago'"
@@ -446,6 +461,9 @@ if [ -n "$SERVICES" ]; then
 else
     echo "[ok] No enabled services to restart"
 fi
+
+# 7. Servers this script can't restart
+report_old_mcp_servers
 
 echo ""
 echo "=== Update Complete ==="

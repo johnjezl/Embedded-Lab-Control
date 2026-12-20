@@ -21,6 +21,21 @@ agents.
 
 ### Added
 
+- MCP servers left on an old build after an update are noticed, listed and
+  reported (#138, D026; no schema change):
+  - A running `labctl mcp` server notices when labctl is reinstalled, and
+    every tool result then carries `server_outdated` with the claim
+    notices: reconnect (stdio) or have the service restarted (HTTP). It
+    refuses nothing. Servers run from a source tree never show it.
+  - `labctl mcp ps [--json]` lists the running servers with their build
+    (`current`, `old`, `source`, `unknown`), session and claims.
+    `--stop-stale` stops the caller's own old stdio servers with SIGTERM,
+    after confirmation.
+  - `scripts/update.sh` ends with a count of servers on an older build.
+    The `labctl-mcp` unit gets `RuntimeDirectory=labctl-mcp`, where the
+    service records its build; update.sh installs it.
+  - Servers already running at the upgrade have no record and don't show
+    the notice: reconnect those sessions once by hand.
 - Development code doesn't migrate a database unless allowed (#112, D020):
   labctl run from a source tree (`PYTHONPATH=src`, an editable install)
   refuses to upgrade an existing database's schema (or create it in an
