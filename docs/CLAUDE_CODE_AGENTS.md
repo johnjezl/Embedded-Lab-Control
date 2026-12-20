@@ -391,8 +391,10 @@ agent's `CLAUDE.md`:
   `fingerprint` the next holder can check against the board. Over HTTP
   a session claim lasts while you make tool calls; it expires after
   `claims.session_timeout_minutes` (30) without one. Act on
-  `claim_warnings` (in a tool result's second content block): a lapsed
-  claim must be claimed again.
+  `claim_warnings`: a lapsed claim must be claimed again. They and
+  `claim_status` come with a tool result, under `claim_notices` next to
+  `result` (a string: the tool's own text), or, for `sdwire_cat`, in a
+  second text block.
 - Never call `force_release_sbc` unless I ask.
 - Destructive tools return `confirmation_required` first: check the plan,
   then call again with the same arguments plus `confirm_token`. Never
@@ -400,8 +402,28 @@ agent's `CLAUDE.md`:
   first call acts.
 - To put a build on a board, upload it as `list_images` describes (curl
   with `sha256=`), then pass its bare name to `flash_image`,
-  `sdwire_update` or `boot_test`.
+  `sdwire_update` or `boot_test`. `delete_image` the ones you uploaded
+  once they are no longer needed.
+- `boot_test` returns when all its runs are done, which can be longer
+  than one call may take here: the call then goes on in the background
+  and its result comes later. To get each result promptly, call it with
+  `runs=1` per boot, with `image` in the first call only and a different
+  `output_dir` each time. A result that starts with `Stopped:` (its
+  `Result:` line says `INCOMPLETE` or `STOPPED`) is not a pass rate:
+  report why it stopped.
 ```
+
+Options agents tend to miss; [MCP_SERVER.md](MCP_SERVER.md#tools-actions)
+has the details:
+
+| Tool | Option | What it does |
+|------|--------|--------------|
+| `claim_sbc` | `acknowledge_nonfunctional` | `true` claims a board that requires an acknowledgement after a release that said `functional: no`. Ignored on other boards |
+| `update_sbc` | `custody_ack_required` | `true` makes a board require that acknowledgement, `false` (the default for a new board) doesn't. Meant for the board's owner to set |
+| `sdwire_update`, `flash_image` | `no_plug_ok` | `true` writes the card of a board that has no power plug, which is refused otherwise. Only once you've made sure the board is off. It never skips switching off a board that has a plug |
+| `flash_image` | `timeout`, `stall_timeout` | Seconds before the write is stopped: in all (default by image size, at least 1800), and without the card taking any data (default 90) |
+| `sdwire_cat` | `offset`, `length` | Read part of a file: `truncated` in the result says there is more |
+| `sdwire_cat` | `encoding` | `text` (default), `base64` or `hex`. Binary files, and parts of a text file that cut a UTF-8 character, need one of the last two |
 
 ### The `/deploy-and-test` skill
 

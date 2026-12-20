@@ -644,21 +644,65 @@ mcp:
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `list_images` | | Images in `mcp.upload_dir` (size, uploader, SHA-256) and how to upload one |
-| `delete_image` | `name` | Delete an uploaded image (its uploader or an operator) |
+| `list_images` | | The images in `mcp.upload_dir` (`images`: `name`, `path`, `size`, `modified`, and `uploaded_by` and `sha256`, null for a file put there or changed another way), `max_upload_mb`, and in `upload` how to upload one (over stdio: the alternatives). An error when uploads are off |
+| `delete_image` | `name` (the bare name `list_images` shows) | Delete an image from `mcp.upload_dir`: only its uploader or an operator may, and only an operator when it has no known uploader. A tool already reading it goes on reading it |
+
+See [Uploading images](#uploading-images).
 
 ### Serial I/O
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `serial_capture` | `port_name`, `timeout`, `until_pattern`, `tail` | Capture serial output until timeout or pattern match. A long capture keeps the caller's claim on the board alive ([below](#claims-exclusive-access-coordination)) |
-| `serial_send` | `port_name`, `data`, `newline`, `capture_timeout`, `capture_until`, `keys`, `data_hex` | Send data to serial port, optionally capture response. Control characters can't travel in `data` (clients drop them), so name keys in `keys` (`["F11"]`, `["Down", "Enter"]`, `["Ctrl-C"]`; xterm encodings, not yet checked on real firmware; a short pause between keys; function keys differ by terminal type, so firmware that ignores one needs its own sequence as `data_hex`) or give raw bytes as `data_hex`; `newline` defaults to off with either. The confirmation shows the exact bytes (`will_do.bytes_hex`) |
+| `serial_send` | `port_name`, `data`, `newline`, `capture_timeout`, `capture_until`, `keys`, `data_hex` | Send data to serial port, optionally capture response. Control characters can't travel in `data` (clients drop them), so name keys in `keys` (`["F11"]`, `["Down", "Enter"]`, `["Ctrl-C"]`; xterm encodings, not yet checked on real firmware; a short pause between keys; function keys differ by terminal type, so firmware that ignores one needs its own sequence as `data_hex`) or give raw bytes as `data_hex`; `newline` defaults to off with either. The confirmation shows the exact bytes (`will_do.bytes_hex`). `capture_until` applies only with `capture_timeout` |
+
+Both stop at the first match of their pattern (`until_pattern`,
+`capture_until`), which the result's first line names (`[Captured 12
+lines in 3.4s, pattern 'login:' matched]`, or `timeout`). A match can
+come in the middle of a line that is still being printed: the capture
+then goes on to the end of the line, for at most 0.3 s (so a prompt,
+which has no newline, returns promptly) and never past the timeout. The
+time in the first line is the time to the match.
 
 ### Boot Testing
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `boot_test` | `sbc_name`, `expect_pattern`, `runs`, `timeout`, `image`, `dest`, `partition`, `output_dir` | Automated boot reliability testing with deploy and serial capture. `image` is an uploaded image's name or a path in `allowed_read_paths`; `output_dir` must be in `allowed_write_paths`. Keeps the caller's claim alive while it runs and stops between runs once the claim is lost or someone else claims the board ([below](#claims-exclusive-access-coordination)) |
+
+**Reading the result.** It is text: a line per run (`PASS`/`FAIL`, the
+time to the pattern, why it failed) and a `Result:` line with the pass
+rate. If it starts with `Stopped: <reason>`, the test ended before all
+its runs, and the `Result:` line says `INCOMPLETE, ... in N of M runs`,
+or `STOPPED before the first run`: report it as incomplete, not as a pass
+rate. [Claims](#claims-exclusive-access-coordination) has the reasons it
+stops. If you hold the claim and another agent has asked for the board
+(`request_sbc_release`), the text ends with `[claim advisory] Pending
+release request(s)`. Your claim's status comes beside the text
+([Result shapes](#result-shapes)).
+
+**Output files.** With `output_dir`, each run made writes one file,
+`run_01.txt`, `run_02.txt`, ..., replacing one of that name. It holds the
+run's console output. A run with none (nothing, or only blank lines) gets
+a note instead, starting `[labctl boot_test: NO CONSOLE OUTPUT in run N
+of M]`, that says whether the run timed out or how else it ended. Files
+that couldn't be written are listed at the end of the result (`WARNING:
+... NOT saved`).
+
+**Long tests.** The call returns only when all its runs are done. Each
+run takes the cycle delay (3 s or more), about a second, and up to
+`timeout`, so the default 10 runs of 30 s can take 6 minutes, plus the
+deploy. That can be longer than the client waits for one call (Claude
+Code then moves the call to the background, 120 s in our case); the test
+still runs to its end and the client gets the result then. An agent that
+needs each result promptly should make one call per run, with `runs=1`:
+
+- pass `image` and `dest` in the first call only, or every call deploys
+  again;
+- give each call its own `output_dir`: every call's first file is
+  `run_01.txt`;
+- add up the passes yourself, and hold the claim across the calls
+  (`hold="session"`).
 
 ### Actuators and Bindings
 
@@ -1023,9 +1067,28 @@ the board before relying on what you remember.
 
 All tools return strings. Success messages are plain text, structured data is
 returned as formatted JSON. Errors are prefixed with "Error:" or returned as
-structured JSON with an `"error"` field (claim conflicts). A second
-content block may carry the caller's claim status and warnings
-([above](#claim-status-and-warnings-in-results)).
+structured JSON with an `"error"` field (claim conflicts).
+
+#### Result shapes
+
+The same result can reach an agent in two forms, depending on the client:
+
+- **Text blocks**: the first is the tool's own text. A second, when there
+  is something to say about the caller's claims, is a JSON object with
+  `claim_status` and `claim_warnings`
+  ([above](#claim-status-and-warnings-in-results)).
+- **A structured copy** of the same data, which some clients (Claude
+  Code) show in place of the text blocks:
+  `{"result": "<the tool's text>", "claim_notices": {"claim_status": ...}}`.
+  `claim_notices` is there only when the second block is. `result` is a
+  string, also when the text is JSON: parse it again.
+
+`sdwire_cat` is the one tool without a structured copy, so that a read of
+up to 4 MiB isn't sent twice
+([Large files on the card](#large-files-on-the-card)). Its JSON is always
+the first text block, and its claim status only in the second. So look
+for `claim_status` and `claim_warnings` in whichever you get: under
+`claim_notices`, or in the second text block.
 
 ### Argument types
 

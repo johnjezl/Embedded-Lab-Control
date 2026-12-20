@@ -189,8 +189,16 @@ class TestSendResult:
             elapsed_seconds=1.0,
         )
         result = SendResult(sent=True, bytes_sent=5, capture=capture)
-        s = result.to_mcp_string()
+        s = result.to_mcp_string(pattern="resp")
         assert "response" in s
+        assert "pattern 'resp' matched" in s
+
+    def test_to_mcp_string_without_the_pattern(self):
+        """A caller that doesn't give the pattern never reports 'None'."""
+        capture = CaptureResult(output="x", lines=1, pattern_matched=True)
+        s = SendResult(sent=True, bytes_sent=5, capture=capture).to_mcp_string()
+        assert "pattern matched]" in s
+        assert "None" not in s
 
 
 class TestResolvePort:
