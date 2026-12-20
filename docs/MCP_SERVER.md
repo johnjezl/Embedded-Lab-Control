@@ -662,7 +662,9 @@ lines in 3.4s, pattern 'login:' matched]`, or `timeout`). A match can
 come in the middle of a line that is still being printed: the capture
 then goes on to the end of the line, for at most 0.3 s (so a prompt,
 which has no newline, returns promptly) and never past the timeout. The
-time in the first line is the time to the match.
+time in the first line is the time to the match. With `tail`, the matched
+line is always in the output, also when that takes more than `tail` lines
+(others can arrive together with it).
 
 ### Boot Testing
 
@@ -684,10 +686,12 @@ release request(s)`. Your claim's status comes beside the text
 **Output files.** With `output_dir`, each run made writes one file,
 `run_01.txt`, `run_02.txt`, ..., replacing one of that name. It holds the
 run's console output. A run with none (nothing, or only blank lines) gets
-a note instead, starting `[labctl boot_test: NO CONSOLE OUTPUT in run N
-of M]`, that says whether the run timed out or how else it ended. Files
-that couldn't be written are listed at the end of the result (`WARNING:
-... NOT saved`).
+a note instead, starting `[labctl boot_test: NO CONSOLE OUTPUT CAPTURED in
+run N of M]`, that says whether the run timed out or how else it ended. If
+the run failed with an error, such as a lost console connection, the board
+may have printed something: what had been read is lost, and the note says
+so. Files that couldn't be written are listed at the end of the result
+(`WARNING: ... NOT saved`).
 
 **Long tests.** The call returns only when all its runs are done. Each
 run takes the cycle delay (as for `power_cycle`: 3 s unless another is

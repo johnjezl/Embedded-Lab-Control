@@ -317,11 +317,13 @@ agents.
   covers `serial_capture`, `serial_send` with a capture, `labctl serial
   capture`/`send` and boot tests. The reported time is the time to the
   match, so boot times don't change. Lines that arrived together with the
-  match are now counted one by one.
+  match are now counted one by one, and `tail` always keeps the matched
+  line, even if that makes the output longer than `tail`.
 - A boot test with an output directory writes a file for every run
   (#137): a run with no console output gets a note that says so and
   whether it timed out, where it had no file before (or kept one from an
-  earlier test).
+  earlier test). For a run that failed with an error (a lost console
+  connection), it says that anything the board printed was lost.
 - Docs (#137): the two shapes of an MCP tool result and where the claim
   status is in each, `boot_test` results, output files and long tests,
   and the options agents missed.

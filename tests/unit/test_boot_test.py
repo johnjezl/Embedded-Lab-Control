@@ -505,8 +505,8 @@ class TestEveryRunHasAFile:
         assert texts[0] == "boot\nslmos>"  # console output, as it was
         assert texts[2] == "stuck here"
         for i in (2, 4, 5):
-            assert f"NO CONSOLE OUTPUT in run {i} of 5" in texts[i - 1]
-            assert "written by labctl" in texts[i - 1]
+            assert f"NO CONSOLE OUTPUT CAPTURED in run {i} of 5" in texts[i - 1]
+            assert "written by labctl; no text came from the board" in texts[i - 1]
         assert "Timed out: yes, after 30s." in texts[1]
         assert "Timed out: yes" in texts[3]
         assert "Timed out: no. The console connection closed after 2.0s" in texts[4]
@@ -530,6 +530,15 @@ class TestEveryRunHasAFile:
         text = (tmp_path / "run_01.txt").read_text()
         assert "NO CONSOLE OUTPUT" in text
         assert "Timed out: no. The run failed: power_on failed on 's'" in text
+
+    def test_connection_lost_mid_capture_does_not_blame_the_board(self, tmp_path):
+        """The lines read before the error are gone, so the note can't say
+        that the board printed nothing."""
+        self._run(tmp_path, [RuntimeError("Connection reset by peer")])
+        text = (tmp_path / "run_01.txt").read_text()
+        assert "no text came from the board" not in text
+        assert "if the board printed anything, it was lost" in text
+        assert "The run failed: Connection reset by peer" in text
 
     def test_silent_run_replaces_an_earlier_series_file(self, tmp_path):
         (tmp_path / "run_01.txt").write_text("slmos> from last week")

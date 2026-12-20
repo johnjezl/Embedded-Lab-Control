@@ -71,7 +71,10 @@ def _run_file_text(result: BootRunResult, total_runs: int, timeout: float) -> st
     not read as something the board printed."""
     if result.output.strip():
         return result.output
+    source = "no text came from the board"
     if result.error:
+        # E.g. the connection dropped mid-capture: the lines read are gone
+        source = "if the board printed anything, it was lost"
         end = f"Timed out: no. The run failed: {result.error}"
     elif result.pattern_matched:
         end = f"Timed out: no. The pattern matched after {result.elapsed_seconds:.1f}s."
@@ -83,9 +86,9 @@ def _run_file_text(result: BootRunResult, total_runs: int, timeout: float) -> st
             f"{result.elapsed_seconds:.1f}s."
         )
     return (
-        f"[labctl boot_test: NO CONSOLE OUTPUT in run {result.run_number} "
+        f"[labctl boot_test: NO CONSOLE OUTPUT CAPTURED in run {result.run_number} "
         f"of {total_runs}]\n"
-        "[This note was written by labctl; no text came from the board.]\n"
+        f"[This note was written by labctl; {source}.]\n"
         f"[{end}]\n"
     )
 

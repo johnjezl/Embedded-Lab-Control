@@ -4138,7 +4138,8 @@ def serial_capture(
         port_name: Port alias or SBC name (SBC defaults to console port)
         timeout: Max seconds to capture (default: 15)
         until_pattern: Regex to stop on when matched (per line)
-        tail: Return only last N lines (None = all)
+        tail: Return only last N lines (None = all); always includes the
+            line that matched until_pattern
     """
     from labctl.serial.capture import (
         capture_serial_output,
