@@ -134,6 +134,35 @@ def test_lines_received_with_the_match_are_kept_whole(run, long_grace):
     assert result.lines == 3
 
 
+@pytest.mark.parametrize(
+    "tail, expected",
+    [
+        (1, "match\na\nb\nc"),
+        (2, "match\na\nb\nc"),
+        (5, "old\nmatch\na\nb\nc"),
+        (9, "older\nold\nmatch\na\nb\nc"),
+    ],
+)
+@pytest.mark.parametrize("end", [b"c\r\n", b"c"])
+def test_tail_keeps_the_matched_line(tail, expected, end):
+    """Lines that arrived with the match don't push it out of the tail."""
+    with ScriptedServer([b"older\r\nold\r\nmatch\r\na\r\nb\r\n" + end]) as server:
+        result = capture_serial_output(
+            "localhost", server.port, timeout=5.0, until_pattern="match", tail=tail
+        )
+    assert result.pattern_matched
+    assert result.output == expected
+    assert result.lines == len(expected.splitlines())
+
+
+def test_tail_with_a_match_on_the_last_line():
+    with ScriptedServer([b"one\r\ntwo\r\nslmos> "]) as server:
+        result = capture_serial_output(
+            "localhost", server.port, timeout=5.0, until_pattern="slmos>", tail=1
+        )
+    assert result.output == "slmos>"
+
+
 def test_finishing_the_line_stays_within_the_timeout(run, monkeypatch):
     """The line goes on for longer than the timeout."""
     monkeypatch.setattr(capture, "LINE_GRACE_SECONDS", 30.0)
