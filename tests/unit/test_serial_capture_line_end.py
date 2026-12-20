@@ -27,6 +27,7 @@ class ScriptedServer:
     def __init__(self, steps, wait_for_data=False, greeting=b"", close=False):
         self.steps, self.close = steps, close
         self.wait_for_data, self.greeting = wait_for_data, greeting
+        self.greeted = threading.Event()
         self.sock = socket.create_server(("localhost", 0))
         self.port = self.sock.getsockname()[1]
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -47,6 +48,7 @@ class ScriptedServer:
                 client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 if self.greeting:
                     client.sendall(self.greeting)
+                    self.greeted.set()
                 if self.wait_for_data:
                     client.recv(4096)
                 for step in self.steps:
@@ -184,10 +186,19 @@ def test_timeout_without_a_match_keeps_the_partial_line(run):
     assert 0.4 < wall < 2.5
 
 
-def test_send_still_drains_stale_output_first():
+def test_send_still_drains_stale_output_first(monkeypatch):
     with ScriptedServer(
         [b"fresh ok\r\n"], wait_for_data=True, greeting=b"stale ok\r\n"
     ) as server:
+
+        class ConnectedOnceGreeted(socket.socket):
+            """The stale output is there before the (short) drain starts."""
+
+            def connect(self, address):
+                super().connect(address)
+                assert server.greeted.wait(5)
+
+        monkeypatch.setattr(capture.socket, "socket", ConnectedOnceGreeted)
         result = send_serial_data(
             "localhost", server.port, "cmd", capture_timeout=5.0, capture_until="ok"
         )

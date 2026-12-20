@@ -692,10 +692,11 @@ that couldn't be written are listed at the end of the result (`WARNING:
 **Long tests.** The call returns only when all its runs are done. Each
 run takes the cycle delay (as for `power_cycle`: 3 s unless another is
 stored), about a second, and up to `timeout`, so the default 10 runs of
-30 s can take 6 minutes, plus the deploy. That can be longer than the client waits for one call (Claude
-Code then moves the call to the background, 120 s in our case); the test
-still runs to its end and the client gets the result then. An agent that
-needs each result promptly should make one call per run, with `runs=1`:
+30 s can take 6 minutes, plus the deploy. That can be longer than the
+client waits for one call (Claude Code then moves the call to the
+background, 120 s in our case); the test still runs to its end and the
+client gets the result then. An agent that needs each result promptly
+should make one call per run, with `runs=1`:
 
 - pass `image` and `dest` in the first call only, or every call deploys
   again;
