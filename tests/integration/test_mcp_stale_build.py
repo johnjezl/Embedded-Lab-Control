@@ -291,6 +291,7 @@ class TestCli:
 
         servers = []
         monkeypatch.setattr(mcp_processes, "list_servers", lambda: servers)
+        monkeypatch.setattr(mcp_processes, "others_hidden", lambda: False)
         stopped = []
         monkeypatch.setattr(
             mcp_processes, "stop_server", lambda s: stopped.append(s.pid) or "stopped"
@@ -316,6 +317,15 @@ class TestCli:
         result = ps()
         assert result.exit_code == 0
         assert "No labctl mcp servers are running." in result.output
+
+    def test_says_when_other_users_are_hidden(self, ps, monkeypatch):
+        assert "hidden" not in ps().output
+        monkeypatch.setattr("labctl.mcp_processes.others_hidden", lambda: True)
+        result = ps()
+        assert "sudo labctl mcp ps" in result.output
+        assert "No labctl mcp servers of yours are running." in result.output
+        assert "sudo labctl mcp ps" in ps("--stop-stale").output
+        assert json.loads(ps("--json").output)["other_users_hidden"] is True
 
     def test_stops_only_own_old_stdio(self, ps):
         ps.servers += [

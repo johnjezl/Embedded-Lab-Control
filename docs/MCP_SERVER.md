@@ -245,7 +245,7 @@ A build is one install, so reinstalling the same code counts as an update.
 A server run from a source tree (`PYTHONPATH=src`, an editable install)
 has no build and never shows the notice.
 
-**The list.** `labctl mcp ps [--json]` shows every `labctl mcp` process on
+**The list.** `labctl mcp ps [--json]` shows the `labctl mcp` processes on
 the host: PID, user, start time, transport, session ID, the claims it
 holds, and whether it runs the installed build:
 
@@ -260,6 +260,11 @@ Each server records its build at start in `/run/user/<uid>/labctl-mcp/`,
 or `/run/labctl-mcp/` for the service; `LABCTL_RUNTIME_DIR` replaces both,
 for the servers and for `ps`. Only root sees the builds of other users'
 stdio servers.
+
+Where `/proc` is mounted with `hidepid`, you see only your own processes:
+the list then leaves out other users' servers, the HTTP service among them,
+and says so (`other_users_hidden` in `--json`). `sudo labctl mcp ps` lists
+all of them.
 
 **Stopping old ones.** `labctl mcp ps --stop-stale` stops your own stdio
 servers on an old build (SIGTERM), after showing them with their claims and

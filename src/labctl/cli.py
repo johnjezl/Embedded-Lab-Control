@@ -8371,6 +8371,9 @@ def mcp_ps_cmd(
     session, or restart the HTTP service), "source" (runs from a source
     tree) or "unknown" (no record of its build, e.g. started before labctl
     kept one, or another user's).
+
+    Where /proc hides other users' processes (hidepid), only your own
+    servers are listed, without the HTTP service; run it with sudo for all.
     """
     from labctl import mcp_processes
 
@@ -8382,12 +8385,14 @@ def mcp_ps_cmd(
         raise click.ClickException("labctl mcp ps needs /proc (Linux)")
     servers = mcp_processes.list_servers()
     unread = _claims_by_server(ctx, servers)
+    hidden = mcp_processes.others_hidden()
     if json_output:
         click.echo(
             json.dumps(
                 {
                     "installed_build": build_id.installed_build(),
                     "claims_unavailable": unread,
+                    "other_users_hidden": hidden,
                     "servers": [
                         {
                             "pid": s.pid,
@@ -8413,13 +8418,19 @@ def mcp_ps_cmd(
             )
         )
         return
+    if hidden:
+        click.echo(
+            "Other users' servers, the labctl-mcp service among them, are hidden "
+            "on this host and not listed; to see all: sudo labctl mcp ps"
+        )
     if stop_stale:
         _stop_stale_servers(mcp_processes, servers, unread, yes)
         return
     installed = build_id.installed_build()
     click.echo(f"Installed build: {installed or 'none (running from a source tree)'}")
     if not servers:
-        click.echo("No labctl mcp servers are running.")
+        whose = " of yours" if hidden else ""
+        click.echo(f"No labctl mcp servers{whose} are running.")
         return
     click.echo(
         f"{'PID':<9} {'USER':<10} {'STARTED':<20} {'TRANSPORT':<11} "

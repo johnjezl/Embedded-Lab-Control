@@ -343,10 +343,27 @@ def read_server(pid: int) -> Optional[McpServer]:
     boot = _boot_time()
     started = boot + ticks / os.sysconf("SC_CLK_TCK") if boot is not None else None
     server = McpServer(pid, uid, ticks, started, command[0], command[1])
-    record, server.note = _read_record(server)
-    if record is not None:
-        _apply_record(server, record)
+    # Another user may have written the record: whatever is in it, it must
+    # not keep the other servers from being listed.
+    try:
+        record, server.note = _read_record(server)
+        if record is not None:
+            _apply_record(server, record)
+    except Exception:
+        logger.debug("Reading the record of %d failed", pid, exc_info=True)
+        server.status, server.note = UNKNOWN, "unreadable build record"
     return server
+
+
+def others_hidden() -> bool:
+    """Whether this user can't see other users' processes (/proc mounted
+    with ``hidepid``): their servers, the HTTP service among them, are then
+    missing from the list. Judged by PID 1, which anyone can read
+    otherwise."""
+    try:
+        return not _read_proc("1", "cmdline")
+    except OSError:
+        return True
 
 
 def list_servers() -> list[McpServer]:
@@ -412,7 +429,7 @@ def update_warning(servers: list[McpServer]) -> str:
     stdio = [s for s in servers if s.transport == "stdio"]
     old = sum(s.status == OLD for s in stdio)
     unknown = sum(s.status == UNKNOWN for s in stdio)
-    http = [s for s in servers if s.transport == "http" and s.status == OLD]
+    http = [s for s in servers if s.transport == "http"]
     lines = []
     if old:
         lines.append(
@@ -421,14 +438,22 @@ def update_warning(servers: list[McpServer]) -> str:
         )
     if unknown:
         lines.append(
-            f"{count(unknown)} with no build record, probably older than this "
-            "build; their sessions should reconnect (labctl mcp ps)"
+            f"{count(unknown)} whose build isn't known; those started before "
+            "labctl recorded it are older, and their sessions should reconnect "
+            "(labctl mcp ps)"
         )
     for server in http:
-        lines.append(
-            f"The MCP HTTP server on port {server.port} (pid {server.pid}) runs an "
-            "older build; restart it (systemctl restart labctl-mcp)"
-        )
+        name = f"The MCP HTTP server on port {server.port} (pid {server.pid})"
+        if server.status == OLD:
+            lines.append(
+                f"{name} runs an older build; restart it "
+                "(systemctl restart labctl-mcp)"
+            )
+        elif server.status == UNKNOWN:
+            lines.append(
+                f"{name}: its build isn't known; restart it if this update "
+                "didn't (systemctl restart labctl-mcp)"
+            )
     return "\n".join(lines)
 
 

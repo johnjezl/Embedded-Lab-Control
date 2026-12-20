@@ -129,7 +129,9 @@ servers (`labctl mcp`, one per Claude Code session) keep the old code until
 their sessions reconnect (#138, D026). The script ends with a warning that
 counts them; it never fails the update.
 
-1. `labctl mcp ps` lists the servers and the build each runs.
+1. `labctl mcp ps` lists the servers and the build each runs. If it says
+   that other users' servers are hidden (`/proc` mounted with `hidepid`),
+   use `sudo labctl mcp ps` to see the HTTP service too.
 2. Ask the sessions with an `old` server to reconnect (`/mcp` in Claude
    Code), or start new ones. Their agents also see a `server_outdated`
    notice in every tool result.

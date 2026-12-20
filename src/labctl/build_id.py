@@ -65,21 +65,24 @@ def installed_build(package_dir: str = PACKAGE_DIR) -> Optional[str]:
     newest = None
     try:
         names = [n for n in os.listdir(site) if _DIST_INFO.fullmatch(n)]
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a path no file can have
         return None
     for name in names:  # one, unless an install was cut short
         try:
             data, st = read_regular_file(
                 os.path.join(site, name, "RECORD"), _MAX_RECORD_BYTES
             )
-        except OSError:
+        except (OSError, ValueError):
             continue
         if newest is None or st.st_mtime_ns > newest[0]:
             newest = (st.st_mtime_ns, data)
     if newest is None:
         return None
     mtime_ns, data = newest
-    when = datetime.fromtimestamp(mtime_ns // 10**9, timezone.utc)
+    try:
+        when = datetime.fromtimestamp(mtime_ns // 10**9, timezone.utc)
+    except (ValueError, OverflowError, OSError):  # e.g. the year 10000
+        return None
     return (
         f"{when:%Y%m%dT%H%M%S}.{mtime_ns // 10**6 % 1000:03d}Z-"
         f"{hashlib.sha256(data).hexdigest()[:12]}"

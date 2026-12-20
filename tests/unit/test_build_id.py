@@ -49,6 +49,7 @@ def test_no_install_no_build(site, tmp_path):
     (tmp_path / "click-8.0.dist-info" / "RECORD").write_text("x")
     assert build_id.installed_build(site.package) is None
     assert build_id.installed_build("/nonexistent/labctl") is None
+    assert build_id.installed_build("/a\ud800/labctl") is None
 
 
 def test_this_source_tree_has_no_build():
@@ -67,7 +68,7 @@ def test_newest_install_wins(site, tmp_path):
     assert not build_id.installed_build(site.package).startswith("1970")
 
 
-@pytest.mark.parametrize("kind", ["fifo", "symlink", "directory", "huge"])
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "directory", "huge", "future"])
 def test_odd_record_is_no_build(site, kind, tmp_path, monkeypatch):
     site.install()
     record = site.info / "RECORD"
@@ -79,6 +80,13 @@ def test_odd_record_is_no_build(site, kind, tmp_path, monkeypatch):
         record.symlink_to(tmp_path / "target")
     elif kind == "directory":
         record.mkdir()
+    elif kind == "future":
+        monkeypatch.undo()
+        record.write_text("x")
+        far = 270_000_000_000  # past the year 9999
+        os.utime(record, (far, far))
+        if record.stat().st_mtime != far:
+            pytest.skip("this filesystem can't store the time")
     else:
         monkeypatch.setattr(build_id, "_MAX_RECORD_BYTES", 10)
         record.write_text("x" * 11)

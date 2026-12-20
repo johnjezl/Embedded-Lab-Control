@@ -175,6 +175,31 @@ class TestList:
         host.record(11).write_text(text)
         assert only().status == "unknown"
 
+    def test_one_bad_record_does_not_hide_the_others(self, host, monkeypatch):
+        host.process(11)
+        host.process(12)
+        host.record(11, package_dir="/bad")
+        host.record(12)
+
+        def installed(d=None):
+            if d == "/bad":
+                raise RuntimeError("anything")
+            return NEW
+
+        monkeypatch.setattr(build_id, "installed_build", installed)
+        bad, good = mcp_processes.list_servers()
+        assert (bad.status, bad.note) == ("unknown", "unreadable build record")
+        assert good.status == "current"
+
+    def test_others_hidden(self, host):
+        """hidepid: PID 1 is missing (invisible) or unreadable (noaccess)."""
+        assert mcp_processes.others_hidden()
+        host.process(1, "/sbin/init")
+        assert not mcp_processes.others_hidden()
+        if ME != 0:
+            (host.proc / "1" / "cmdline").chmod(0)
+            assert mcp_processes.others_hidden()
+
     def test_bad_session_id_not_shown(self, host):
         host.process(11)
         host.record(11, session_id="mcp-stdio:1-1\x1b[2J")
@@ -326,7 +351,7 @@ class TestUpdateWarning:
 
     def test_nothing_to_say(self):
         fine = [self.server("current"), self.server("source")]
-        fine.append(self.server("unknown", "http"))
+        fine.append(self.server("current", "http"))
         assert mcp_processes.update_warning(fine) == ""
 
     def test_counts(self):
@@ -335,9 +360,11 @@ class TestUpdateWarning:
         )
         old, unknown = text.splitlines()
         assert old.startswith("2 labctl mcp servers running an older build")
-        assert unknown.startswith("1 labctl mcp server with no build record")
+        assert unknown.startswith("1 labctl mcp server whose build isn't known")
         assert all("labctl mcp ps" in line for line in (old, unknown))
 
     def test_http(self):
         text = mcp_processes.update_warning([self.server("old", "http")])
-        assert "systemctl restart labctl-mcp" in text
+        assert "older build" in text and "systemctl restart labctl-mcp" in text
+        text = mcp_processes.update_warning([self.server("unknown", "http")])
+        assert "isn't known" in text and "systemctl restart labctl-mcp" in text
