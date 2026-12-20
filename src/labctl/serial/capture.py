@@ -304,7 +304,14 @@ def capture_serial_output(
 
     Returns:
         CaptureResult with captured output and metadata.
+
+    Raises:
+        ValueError: If ``tail`` is negative
+        RuntimeError: If the connection fails
     """
+    if tail is not None and tail < 0:
+        raise ValueError(f"tail can't be negative (got {tail})")
+
     compiled_pattern = None
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)

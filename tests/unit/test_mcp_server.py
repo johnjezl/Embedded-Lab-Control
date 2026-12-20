@@ -1945,6 +1945,14 @@ class TestMcpSerialTools:
         assert "hello" in result
         assert "timeout" in result
 
+    def test_serial_capture_refuses_a_negative_tail(self, mock_manager):
+        from labctl.mcp_server import serial_capture
+
+        with patch("labctl.serial.capture.socket.socket") as sock:
+            result = serial_capture(port_name="sbc1-console", tail=-20)
+        assert result == "Error: tail can't be negative (got -20)"
+        sock.assert_not_called()
+
     def test_serial_capture_connection_error(self, mock_manager):
         """Test capture handles connection errors."""
         from labctl.mcp_server import serial_capture
