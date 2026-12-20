@@ -456,6 +456,103 @@ class TestUnsavedOutputIsReported:
         assert "NOT saved" not in result.format_summary()
 
 
+@pytest.mark.usefixtures("no_sleep")
+class TestEveryRunHasAFile:
+    """#137: a run without console output gets a file that says so."""
+
+    def _run(self, out, captures, timeout=30.0, power=None):
+        with patch(
+            "labctl.serial.boot_test.capture_serial_output", side_effect=captures
+        ):
+            return run_boot_test(
+                sbc_name="s",
+                expect_pattern="slmos>",
+                tcp_host="localhost",
+                tcp_port=4000,
+                power_cycle_fn=power or MagicMock(),
+                runs=len(captures),
+                timeout=timeout,
+                output_dir=str(out),
+            )
+
+    @staticmethod
+    def _capture(output="", matched=False, elapsed=30.0):
+        from labctl.serial.capture import CaptureResult
+
+        return CaptureResult(
+            output=output,
+            lines=len(output.splitlines()),
+            pattern_matched=matched,
+            elapsed_seconds=elapsed,
+        )
+
+    def test_series_with_normal_silent_and_timed_out_runs(self, tmp_path):
+        out = tmp_path / "out"
+        result = self._run(
+            out,
+            [
+                self._capture("boot\nslmos>", matched=True, elapsed=9.0),
+                self._capture(),  # silent until the timeout
+                self._capture("stuck here"),  # timed out with output
+                self._capture("\n\n"),  # nothing but blank lines
+                self._capture(elapsed=2.0),  # connection closed
+            ],
+        )
+        assert sorted(p.name for p in out.iterdir()) == [
+            f"run_{i:02d}.txt" for i in range(1, 6)
+        ]
+        texts = [(out / f"run_{i:02d}.txt").read_text() for i in range(1, 6)]
+        assert texts[0] == "boot\nslmos>"  # console output, as it was
+        assert texts[2] == "stuck here"
+        for i in (2, 4, 5):
+            assert f"NO CONSOLE OUTPUT CAPTURED in run {i} of 5" in texts[i - 1]
+            assert "written by labctl; no text came from the board" in texts[i - 1]
+        assert "Timed out: yes, after 30s." in texts[1]
+        assert "Timed out: yes" in texts[3]
+        assert "Timed out: no. The console connection closed after 2.0s" in texts[4]
+        assert result.output_errors == []
+        assert result.runs[1].output == ""  # the note is only in the file
+        assert "timeout, no output" in result.format_summary()
+
+    def test_timeout_shorter_than_the_rounding(self, tmp_path):
+        self._run(tmp_path, [self._capture(elapsed=0.2)], timeout=0.25)
+        assert "Timed out: yes" in (tmp_path / "run_01.txt").read_text()
+
+    def test_silent_run_that_passed(self, tmp_path):
+        """A pattern can match an empty line."""
+        self._run(tmp_path, [self._capture(matched=True, elapsed=1.0)])
+        text = (tmp_path / "run_01.txt").read_text()
+        assert "Timed out: no. The pattern matched after 1.0s." in text
+
+    def test_failed_run_has_a_file_with_the_error(self, tmp_path):
+        power = MagicMock(side_effect=RuntimeError("power_on failed on 's'"))
+        self._run(tmp_path, [self._capture()], power=power)
+        text = (tmp_path / "run_01.txt").read_text()
+        assert "NO CONSOLE OUTPUT" in text
+        assert "Timed out: no. The run failed: power_on failed on 's'" in text
+
+    def test_connection_lost_mid_capture_does_not_blame_the_board(self, tmp_path):
+        """The lines read before the error are gone, so the note can't say
+        that the board printed nothing."""
+        self._run(tmp_path, [RuntimeError("Connection reset by peer")])
+        text = (tmp_path / "run_01.txt").read_text()
+        assert "no text came from the board" not in text
+        assert "if the board printed anything, it was lost" in text
+        assert "The run failed: Connection reset by peer" in text
+
+    def test_silent_run_replaces_an_earlier_series_file(self, tmp_path):
+        (tmp_path / "run_01.txt").write_text("slmos> from last week")
+        self._run(tmp_path, [self._capture()])
+        assert "last week" not in (tmp_path / "run_01.txt").read_text()
+
+    def test_unsaved_file_of_a_silent_run_is_reported(self, tmp_path):
+        (tmp_path / "run_01.txt").symlink_to(tmp_path / "elsewhere")
+        result = self._run(tmp_path, [self._capture(), self._capture()])
+        assert [e.split(":")[0] for e in result.output_errors] == ["run_01.txt"]
+        assert "1 run output file(s) were NOT saved" in result.format_summary()
+        assert (tmp_path / "run_02.txt").exists()
+
+
 class TestBeforeRunCheck:
     """before_run_fn (issue #2): checked before each run's power cycle;
     a reason stops the test there."""

@@ -18,7 +18,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class CaptureResult:
-    """Result of a serial capture operation."""
+    """Result of a serial capture operation.
+
+    ``elapsed_seconds`` runs to the pattern match when there was one; the
+    moment spent finishing the matched line after it isn't counted (a boot
+    test reports it as the boot time).
+    """
 
     output: str = ""
     lines: int = 0
@@ -27,7 +32,12 @@ class CaptureResult:
 
     def to_mcp_string(self, pattern: Optional[str] = None) -> str:
         """Format as MCP tool return string."""
-        status = f"pattern '{pattern}' matched" if self.pattern_matched else "timeout"
+        if not self.pattern_matched:
+            status = "timeout"
+        elif pattern:
+            status = f"pattern '{pattern}' matched"
+        else:  # the caller didn't say which
+            status = "pattern matched"
         header = (
             f"[Captured {self.lines} lines in {self.elapsed_seconds:.1f}s, "
             f"{status}]"
@@ -43,10 +53,11 @@ class SendResult:
     bytes_sent: int = 0
     capture: Optional[CaptureResult] = None
 
-    def to_mcp_string(self) -> str:
-        """Format as MCP tool return string."""
+    def to_mcp_string(self, pattern: Optional[str] = None) -> str:
+        """Format as MCP tool return string (``pattern``: the regex the
+        capture was to stop on)."""
         if self.capture:
-            return self.capture.to_mcp_string()
+            return self.capture.to_mcp_string(pattern=pattern)
         return f"Sent {self.bytes_sent} bytes"
 
 
@@ -167,6 +178,108 @@ def port_target(manager, port):
     )
 
 
+# How long a capture goes on after its pattern matched on a line that hasn't
+# ended yet, to get the rest of the line. The rest of a line being printed
+# follows at once (0.3 s is over 3000 characters at 115200 baud, 288 at
+# 9600), also when USB or ser2net delivers it in pieces; a prompt never gets
+# its newline, so this is also what a match on a prompt costs.
+LINE_GRACE_SECONDS = 0.3
+
+
+def _recv_within(sock: socket.socket, seconds: float) -> Optional[bytes]:
+    """Data from the non-blocking ``sock`` within ``seconds``: None if
+    there was none, ``b""`` if the connection was closed."""
+    readable, _, _ = select.select([sock], [], [], seconds)
+    if not readable:
+        return None
+    try:
+        return sock.recv(4096)
+    except BlockingIOError:
+        return None
+
+
+def _finish_line(sock: socket.socket, buffer: bytes, deadline: float) -> bytes:
+    """``buffer``, the start of a line, with the rest of the line: up to
+    its newline, or what came by ``deadline``. Anything after the newline
+    is dropped, as if it hadn't been read."""
+    while b"\n" not in buffer:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            data = _recv_within(sock, remaining)
+        except OSError:
+            break  # the match stands: don't lose it to a dropped connection
+        if data is None:
+            continue
+        if not data:
+            break
+        buffer += data
+    return buffer.split(b"\n", 1)[0]
+
+
+def _read_lines(
+    sock: socket.socket,
+    start_time: float,
+    timeout: float,
+    until_pattern: Optional[re.Pattern] = None,
+) -> tuple[list[str], Optional[int], float]:
+    """Read lines from the non-blocking ``sock`` until ``until_pattern``
+    matches one, ``timeout`` seconds after ``start_time`` (a
+    ``time.monotonic()``), or the connection closes.
+
+    The pattern is also tried on a line that hasn't ended yet, since a
+    prompt has no newline. The output then still ends with a whole line:
+    reading goes on to the newline, for LINE_GRACE_SECONDS at most and
+    never past the timeout. What arrived together with the match is kept.
+
+    Returns the lines, the index of the first one that matched (None
+    without a match), and the seconds from ``start_time`` to the match (or
+    to the end, without one).
+    """
+    lines: list[str] = []
+    matched: Optional[int] = None
+    buffer = b""
+    deadline = start_time + timeout
+
+    while matched is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        data = _recv_within(sock, min(remaining, 0.5))
+        if data is None:
+            continue
+        if not data:
+            break  # Connection closed
+
+        buffer += data
+        *complete, buffer = buffer.split(b"\n")
+        for raw in complete:
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            lines.append(line)
+            if matched is None and until_pattern and until_pattern.search(line):
+                matched = len(lines) - 1
+
+        # Check partial buffer for pattern (e.g. prompts without newline)
+        if until_pattern and buffer and matched is None:
+            partial = buffer.decode("utf-8", errors="replace")
+            if until_pattern.search(partial):
+                matched = len(lines)  # it is added below
+
+    now = time.monotonic()
+    if matched is not None and buffer:
+        buffer = _finish_line(sock, buffer, min(deadline, now + LINE_GRACE_SECONDS))
+
+    # The last line, when it has no newline
+    last = buffer.decode("utf-8", errors="replace").rstrip()
+    if last:
+        lines.append(last)
+        if matched is None and until_pattern and until_pattern.search(last):
+            matched = len(lines) - 1
+
+    return lines, matched, now - start_time
+
+
 def capture_serial_output(
     tcp_host: str,
     tcp_port: int,
@@ -183,20 +296,27 @@ def capture_serial_output(
         tcp_host: Host where ser2net is running (usually "localhost")
         tcp_port: TCP port for the serial connection
         timeout: Maximum seconds to capture
-        until_pattern: Regex pattern to stop on (matched per line)
-        tail: Return only last N lines (None = all)
+        until_pattern: Regex pattern to stop on (matched per line). A
+            match on a line still being printed waits briefly for the rest
+            of it (LINE_GRACE_SECONDS, within the timeout)
+        tail: Return only last N lines (None = all); more if needed to
+            include the line that matched, when others arrived with it
 
     Returns:
         CaptureResult with captured output and metadata.
+
+    Raises:
+        ValueError: If ``tail`` is negative
+        RuntimeError: If the connection fails
     """
+    if tail is not None and tail < 0:
+        raise ValueError(f"tail can't be negative (got {tail})")
+
     compiled_pattern = None
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)
 
-    captured_lines: list[str] = []
-    pattern_matched = False
     start_time = time.monotonic()
-    buffer = b""
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(5.0)  # Connection timeout
@@ -204,54 +324,9 @@ def capture_serial_output(
     try:
         sock.connect((tcp_host, tcp_port))
         sock.setblocking(False)
-
-        while True:
-            elapsed = time.monotonic() - start_time
-            remaining = timeout - elapsed
-            if remaining <= 0:
-                break
-
-            wait = min(remaining, 0.5)
-            readable, _, _ = select.select([sock], [], [], wait)
-
-            if readable:
-                try:
-                    data = sock.recv(4096)
-                    if not data:
-                        break  # Connection closed
-
-                    buffer += data
-
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
-                        line_str = line.decode("utf-8", errors="replace").rstrip()
-                        captured_lines.append(line_str)
-
-                        if compiled_pattern and compiled_pattern.search(line_str):
-                            pattern_matched = True
-                            break
-
-                    # Check partial buffer for pattern (e.g. prompts without newline)
-                    if not pattern_matched and compiled_pattern and buffer:
-                        partial = buffer.decode("utf-8", errors="replace")
-                        if compiled_pattern.search(partial):
-                            captured_lines.append(partial.rstrip())
-                            buffer = b""
-                            pattern_matched = True
-
-                    if pattern_matched:
-                        break
-
-                except BlockingIOError:
-                    pass
-
-        # Handle any remaining data in buffer (no trailing newline)
-        if buffer:
-            line_str = buffer.decode("utf-8", errors="replace").rstrip()
-            if line_str:
-                captured_lines.append(line_str)
-                if compiled_pattern and compiled_pattern.search(line_str):
-                    pattern_matched = True
+        captured_lines, matched, elapsed = _read_lines(
+            sock, start_time, timeout, compiled_pattern
+        )
 
     except (ConnectionRefusedError, OSError) as e:
         raise RuntimeError(
@@ -263,17 +338,18 @@ def capture_serial_output(
         except Exception:
             pass
 
-    elapsed = time.monotonic() - start_time
-
     if tail and len(captured_lines) > tail:
-        output_lines = captured_lines[-tail:]
+        first = len(captured_lines) - tail
+        if matched is not None:
+            first = min(first, matched)
+        output_lines = captured_lines[first:]
     else:
         output_lines = captured_lines
 
     return CaptureResult(
         output="\n".join(output_lines),
         lines=len(output_lines),
-        pattern_matched=pattern_matched,
+        pattern_matched=matched is not None,
         elapsed_seconds=round(elapsed, 1),
     )
 
@@ -400,10 +476,6 @@ def _send_and_capture(
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)
 
-    captured_lines: list[str] = []
-    pattern_matched = False
-    buffer = b""
-
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(5.0)
 
@@ -431,62 +503,14 @@ def _send_and_capture(
 
         # Capture response
         sock.setblocking(False)
-        start_time = time.monotonic()
-
-        while True:
-            elapsed = time.monotonic() - start_time
-            remaining = timeout - elapsed
-            if remaining <= 0:
-                break
-
-            wait = min(remaining, 0.5)
-            readable, _, _ = select.select([sock], [], [], wait)
-
-            if readable:
-                try:
-                    data = sock.recv(4096)
-                    if not data:
-                        break
-
-                    buffer += data
-
-                    while b"\n" in buffer:
-                        line, buffer = buffer.split(b"\n", 1)
-                        line_str = line.decode("utf-8", errors="replace").rstrip()
-                        captured_lines.append(line_str)
-
-                        if compiled_pattern and compiled_pattern.search(line_str):
-                            pattern_matched = True
-                            break
-
-                    # Check partial buffer for pattern (e.g. prompts without newline)
-                    if not pattern_matched and compiled_pattern and buffer:
-                        partial = buffer.decode("utf-8", errors="replace")
-                        if compiled_pattern.search(partial):
-                            captured_lines.append(partial.rstrip())
-                            buffer = b""
-                            pattern_matched = True
-
-                    if pattern_matched:
-                        break
-
-                except BlockingIOError:
-                    pass
-
-        # Remaining buffer
-        if buffer:
-            line_str = buffer.decode("utf-8", errors="replace").rstrip()
-            if line_str:
-                captured_lines.append(line_str)
-                if compiled_pattern and compiled_pattern.search(line_str):
-                    pattern_matched = True
-
-        elapsed = time.monotonic() - start_time
+        captured_lines, matched, elapsed = _read_lines(
+            sock, time.monotonic(), timeout, compiled_pattern
+        )
 
         capture = CaptureResult(
             output="\n".join(captured_lines),
             lines=len(captured_lines),
-            pattern_matched=pattern_matched,
+            pattern_matched=matched is not None,
             elapsed_seconds=round(elapsed, 1),
         )
 
