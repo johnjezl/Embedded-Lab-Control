@@ -1172,6 +1172,52 @@ class ResourceManager:
         )
         return [b for b in boards if b is not None]
 
+    def record_outlet_switch(
+        self, plug, state: str, at: Optional[datetime] = None
+    ) -> None:
+        """Record that labctl switched ``plug``'s outlet ``state`` (``"off"``
+        or ``"on"``) at ``at`` (default now), for the cycle delay between a
+        separate power-off and power-on (#141, D027). Boards sharing the
+        outlet share the row (:func:`outlet_key`)."""
+        if state not in ("off", "on"):
+            raise ValueError(f"state must be 'off' or 'on', not {state!r}")
+        plug_type, address, index = plug_outlet_key(plug)
+        when = timeutil.to_db(at or timeutil.now())
+        column = "off_at" if state == "off" else "on_at"
+        self.db.execute_modify(
+            f"INSERT INTO outlet_switches (plug_type, address, plug_index, {column})"
+            f" VALUES (?, ?, ?, ?) ON CONFLICT (plug_type, address, plug_index)"
+            f" DO UPDATE SET {column} = excluded.{column}",
+            (plug_type, address, index, when),
+        )
+
+    def outlet_off_pending(self, plug) -> Optional[datetime]:
+        """When ``plug``'s outlet was last switched off, if no power-on of
+        it has been confirmed since; else None (#141, D027).
+
+        An off counts if it switched this outlet (:func:`outlets_overlap`:
+        an index below 1 is the whole device). An on counts if it switched
+        this outlet on: one of this outlet, or of the whole device (an on of
+        one outlet doesn't switch on the whole device)."""
+        wanted = plug_outlet_key(plug)
+        rows = self.db.execute(
+            "SELECT plug_index, off_at, on_at FROM outlet_switches"
+            " WHERE plug_type = ? AND address = ?",
+            wanted[:2],
+        )
+        last_off = last_on = None
+        for r in rows:
+            key = (*wanted[:2], r["plug_index"])
+            off = timeutil.from_db(r["off_at"])
+            if off is not None and outlets_overlap(wanted, key):
+                last_off = off if last_off is None else max(last_off, off)
+            on = timeutil.from_db(r["on_at"])
+            if on is not None and (r["plug_index"] == wanted[2] or r["plug_index"] < 1):
+                last_on = on if last_on is None else max(last_on, on)
+        if last_off is None or (last_on is not None and last_on >= last_off):
+            return None
+        return last_off
+
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
         serial devices or relay channels: acting on one acts on the other,

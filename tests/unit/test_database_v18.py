@@ -122,7 +122,7 @@ class TestMigrationV18:
         assert "idx_custody_changes_claim" in indexes
         with db.connect() as conn:
             version = conn.execute("SELECT MAX(version) FROM schema_version")
-            assert version.fetchone()[0] == SCHEMA_VERSION == 18
+            assert version.fetchone()[0] == SCHEMA_VERSION == 19
 
     def test_upgraded_matches_a_fresh_database(self, tmp_path):
         """The upgrade gives the same sbcs columns and custody_changes table
