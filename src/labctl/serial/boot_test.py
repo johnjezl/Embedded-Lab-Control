@@ -63,6 +63,33 @@ class BootRunResult:
     error: str = ""
 
 
+def _run_file_text(result: BootRunResult, total_runs: int, timeout: float) -> str:
+    """What a run's output file holds: its console output, or for a run
+    without any (nothing, or only blank lines) a note saying so and how the
+    run ended, so that every run has a file and a silent boot can't be
+    taken for a missing one. The note names labctl as its author: it must
+    not read as something the board printed."""
+    if result.output.strip():
+        return result.output
+    if result.error:
+        end = f"Timed out: no. The run failed: {result.error}"
+    elif result.pattern_matched:
+        end = f"Timed out: no. The pattern matched after {result.elapsed_seconds:.1f}s."
+    elif result.elapsed_seconds >= round(timeout, 1):  # elapsed is rounded too
+        end = f"Timed out: yes, after {timeout:g}s."
+    else:
+        end = (
+            "Timed out: no. The console connection closed after "
+            f"{result.elapsed_seconds:.1f}s."
+        )
+    return (
+        f"[labctl boot_test: NO CONSOLE OUTPUT in run {result.run_number} "
+        f"of {total_runs}]\n"
+        "[This note was written by labctl; no text came from the board.]\n"
+        f"[{end}]\n"
+    )
+
+
 @dataclass
 class BootTestResult:
     """Result of a complete boot test."""
@@ -325,7 +352,8 @@ def _run_boot_test(
         image: Image filename (for reporting)
         dest: Destination filename (for reporting)
         partition: Partition number (for reporting)
-        output_dir: Save per-run output to files here
+        output_dir: Save per-run output here, one ``run_NN.txt`` per run
+            made (a run without console output gets a note saying so)
         output_dir_fd: Optional open handle for ``output_dir`` (already
             checked and created by the caller); files are created
             relative to it and ``output_dir`` is only used for messages
@@ -375,15 +403,16 @@ def _run_boot_test(
 
         result.runs.append(run_result)
 
-        # Save per-run output
-        if output_dir and run_result.output:
+        # Save per-run output, one file per run
+        if output_dir:
+            text = _run_file_text(run_result, runs, timeout)
             name = f"run_{i:02d}.txt"
             run_file = Path(output_dir) / name
             try:
                 if output_dir_fd is not None:
-                    _write_run_file(name, run_result.output, dir_fd=output_dir_fd)
+                    _write_run_file(name, text, dir_fd=output_dir_fd)
                 else:
-                    _write_run_file(run_file, run_result.output)
+                    _write_run_file(run_file, text)
             except OSError as e:
                 logger.warning("Not writing %s: %s", run_file, e)
                 result.output_errors.append(f"{name}: {e.strerror or e}")

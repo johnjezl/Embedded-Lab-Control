@@ -2006,9 +2006,11 @@ class TestMcpSerialTools:
                 port_name="sbc1-console",
                 data="cmd",
                 capture_timeout=5.0,
+                capture_until="resp.*",
             )
 
         assert "response" in result
+        assert "pattern 'resp.*' matched" in result  # not 'None' (#137)
 
     @pytest.mark.parametrize(
         "kwargs,expected",

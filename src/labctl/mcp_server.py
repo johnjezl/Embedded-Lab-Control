@@ -4376,7 +4376,7 @@ def serial_send(
             capture_until=capture_until or None,
             target=port_target(manager, port),
         )
-        result_str = result.to_mcp_string()
+        result_str = result.to_mcp_string(pattern=capture_until)
         if sbc:
             advisory = _claim_advisory(manager, sbc.name)
             return f"{result_str}\n\n{advisory}" if advisory else result_str
@@ -4429,8 +4429,9 @@ def boot_test(
             mcp.allowed_read_paths
         dest: Destination filename on SD card (required with image)
         partition: Partition number for deploy (default: 1)
-        output_dir: Save per-run output to files here; must be inside
-            mcp.allowed_write_paths
+        output_dir: Save per-run output to files here (run_01.txt, ...; a
+            run with no console output gets a note saying so); must be
+            inside mcp.allowed_write_paths
     """
     if runs < 1:
         return "Error: runs must be at least 1"
