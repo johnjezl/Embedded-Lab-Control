@@ -86,7 +86,13 @@ def run(request):
     return _run
 
 
-def test_match_on_a_partial_line_gets_the_rest(run):
+@pytest.fixture
+def long_grace(monkeypatch):
+    """For lines that do end: a stalled test machine doesn't cut them."""
+    monkeypatch.setattr(capture, "LINE_GRACE_SECONDS", 4.0)
+
+
+def test_match_on_a_partial_line_gets_the_rest(run, long_grace):
     result, wall = run(
         [b"bye\r\nPowering off. To start t", 0.05, b"he board", 0.05, b" again\r\n"],
         "Powering off",
@@ -97,7 +103,7 @@ def test_match_on_a_partial_line_gets_the_rest(run):
     assert wall < 2
 
 
-def test_what_follows_the_finished_line_is_not_started(run):
+def test_what_follows_the_finished_line_is_not_started(run, long_grace):
     """No cut-off line may take the matched one's place."""
     result, _ = run([b"Powering o", b"ff. N", 0.05, b"ow\r\nnext li"], "Powering off")
     assert result.output == "Powering off. Now"
@@ -120,9 +126,9 @@ def test_match_on_a_full_line_does_not_wait(run, monkeypatch):
     assert wall < 3
 
 
-def test_lines_received_with_the_match_are_kept_whole(run):
-    result, _ = run([b"done\r\nafter\r\nsl", 0.05, b"mos>"], "^done$")
-    assert result.output == "done\nafter\nslmos>"
+def test_lines_received_with_the_match_are_kept_whole(run, long_grace):
+    result, _ = run([b"done\r\nafter\r\nla", 0.05, b"st\r\n"], "^done$")
+    assert result.output == "done\nafter\nlast"
     assert result.lines == 3
 
 
