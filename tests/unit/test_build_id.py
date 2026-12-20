@@ -58,6 +58,29 @@ def test_this_source_tree_has_no_build():
     assert build_id.BuildWatch(None).newer_build() is None
 
 
+@pytest.mark.parametrize("name", ["site-packages", "dist-packages"])
+def test_started_in_the_middle_of_an_install(tmp_path, name):
+    """The code is there, RECORD isn't yet: not a source tree, which would
+    never be told about any later update."""
+    package = tmp_path / name / "labctl"
+    info = tmp_path / name / "embedded_lab_control-0.3.0.dist-info"
+    info.mkdir(parents=True)
+    package.mkdir()
+    loaded = build_id.build_to_load(str(package))
+    assert loaded == build_id.MID_INSTALL
+    assert build_id.BUILD_ID.fullmatch(loaded)  # `mcp ps` believes it
+    watch = build_id.BuildWatch(loaded, str(package), interval=0)
+    assert watch.newer_build() is None  # still under way
+    (info / "RECORD").write_text("x")
+    done = build_id.installed_build(str(package))
+    assert watch.newer_build() == done
+    assert build_id.build_to_load(str(package)) == done
+
+
+def test_source_tree_is_not_an_install_under_way(site):
+    assert build_id.build_to_load(site.package) is None
+
+
 def test_newest_install_wins(site, tmp_path):
     """An install cut short can leave two .dist-info directories."""
     site.install()

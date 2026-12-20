@@ -145,6 +145,13 @@ class TestList:
         host.record(11, build=None)
         assert only().status == "source" and not only().stoppable
 
+    def test_started_in_the_middle_of_an_install(self, host):
+        host.process(11)
+        host.record(11, build=build_id.MID_INSTALL)
+        assert only().status == "old" and only().stoppable
+        host.installed = None  # still under way
+        assert only().status == "unknown" and not only().stoppable
+
     def test_no_record_is_unknown_not_old(self, host):
         """Started before labctl kept records, however long ago."""
         host.process(11, ticks=1)

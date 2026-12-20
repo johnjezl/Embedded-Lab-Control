@@ -89,10 +89,30 @@ def installed_build(package_dir: str = PACKAGE_DIR) -> Optional[str]:
     )
 
 
+# The build of a process that started in the middle of an install, when its
+# code was there but pip had not written RECORD yet. Not the ID of any
+# install, so the process counts as outdated once the install is done: it
+# may have loaded a mix of files.
+MID_INSTALL = "00000000T000000.000Z-000000000000"
+
+
+def build_to_load(package_dir: str = PACKAGE_DIR) -> Optional[str]:
+    """The build of a process importing ``package_dir`` now; None only for
+    a source tree. Code in a site-packages directory was installed, so
+    when there is no build to read there, an install is under way."""
+    build = installed_build(package_dir)
+    if build is None and os.path.basename(os.path.dirname(package_dir)) in (
+        "site-packages",
+        "dist-packages",
+    ):
+        return MID_INSTALL
+    return build
+
+
 # The build this process runs. Read when labctl.cli or labctl.mcp_server
 # starts importing labctl: an install that lands while the rest is being
 # imported then counts as newer, never as the one that was loaded.
-LOADED: Optional[str] = installed_build()
+LOADED: Optional[str] = build_to_load()
 
 
 class BuildWatch:
