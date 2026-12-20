@@ -266,7 +266,9 @@ stdio servers.
 Where `/proc` is mounted with `hidepid`, you see only your own processes:
 the list then leaves out other users' servers, the HTTP service among them,
 and says so (`other_users_hidden` in `--json`). `sudo labctl mcp ps` lists
-all of them.
+all of them. `ps` only reads the database for the claims, as root too: it
+never migrates or writes it, and leaves the claims out if its schema isn't
+the one this labctl reads.
 
 **Stopping old ones.** `labctl mcp ps --stop-stale` stops your own stdio
 servers on an old build (SIGTERM), after showing them with their claims and

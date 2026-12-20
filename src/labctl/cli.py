@@ -8321,16 +8321,52 @@ def mcp_cmd(
         run_server(transport="stdio")
 
 
+def _read_only_manager(config: Config) -> ResourceManager:
+    from labctl.core.database import ReadOnlyDatabase
+
+    db = ReadOnlyDatabase(
+        config.database_path, timeout_seconds=config.database.timeout_seconds
+    )
+    return ResourceManager(db, base_tcp_port=config.serial.base_tcp_port)
+
+
+@contextmanager
+def _as_owner_of(path: Path):
+    """As root, act as the owner of ``path`` meanwhile: even a read-only
+    SQLite connection may create a WAL database's -wal and -shm files, and
+    ones owned by root would lock the labctl services out of it."""
+    if os.geteuid() != 0:
+        yield
+        return
+    st = os.stat(path)
+    gid = os.getegid()
+    os.setegid(st.st_gid)
+    try:
+        os.seteuid(st.st_uid)
+        try:
+            yield
+        finally:
+            os.seteuid(0)
+    finally:
+        os.setegid(gid)
+
+
 def _claims_by_server(ctx: click.Context, servers: list) -> str | None:
     """Fill in the claims each server's sessions hold. Returns why they
-    aren't known, if they can't be read: the list is still useful."""
+    aren't known, if they can't be read: the list is still useful. Only
+    reads the database: as root (``sudo labctl mcp ps``) too, never
+    migrates or writes it."""
+    from labctl.core.database import DatabaseRefusedError
+
     try:
         config: Config = ctx.obj["config"]
         if not config.database_path.exists():  # don't create one
             return f"no database at {config.database_path}"
-        manager = _get_manager(ctx)
-        claims = manager.list_active_claims()
-    except (click.ClickException, sqlite3.Error, OSError) as e:
+        manager = _read_only_manager(config)
+        with _as_owner_of(config.database_path):
+            manager.db.initialize()
+            claims = manager.list_active_claims()
+    except (click.ClickException, DatabaseRefusedError, sqlite3.Error, OSError) as e:
         return e.message if isinstance(e, click.ClickException) else str(e)
     by_pid = {s.pid: s for s in servers}
     for claim in claims:

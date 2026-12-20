@@ -398,6 +398,79 @@ class TestCli:
         result = ps(config=config)
         assert result.exit_code == 0 and "Claims not shown" in result.output
 
+    @staticmethod
+    def files(directory):
+        """What the files hold, but a read-only connection's WAL side files
+        (with the database's owner and mode: SQLite makes them so)."""
+        db = os.stat(directory / "lab.db")
+        files = {}
+        for p in directory.iterdir():
+            if p.name in ("lab.db-wal", "lab.db-shm"):
+                st = p.stat()
+                assert (st.st_uid, st.st_mode) == (db.st_uid, db.st_mode)
+                continue
+            files[p.name] = p.read_bytes()
+        return files
+
+    def test_only_reads_the_database(self, ps, lab, tmp_path):
+        """`sudo labctl mcp ps` must not migrate or write the lab's
+        database: one on an older schema is left as it was."""
+        manager, _ = lab
+        manager.db.execute_modify("UPDATE schema_version SET version = version - 1")
+        before = self.files(tmp_path)
+        ps.servers.append(self.server(1))
+        result = ps()
+        assert result.exit_code == 0, result.output
+        assert "Claims not shown" in result.output and "schema v" in result.output
+        assert self.files(tmp_path) == before
+
+    def test_reads_claims_read_only(self, ps, lab, tmp_path):
+        manager, _ = lab
+        pid = os.getpid()
+        manager.claim_sbc(
+            "pi-1",
+            agent_name="t",
+            session_id=f"mcp-stdio:{pid}-{int(time.time())}",
+            session_kind="mcp-stdio",
+            duration_seconds=3600,
+            reason="r",
+        )
+        before = self.files(tmp_path)
+        ps.servers.append(self.server(pid))
+        assert "holds pi-1" in ps().output
+        assert self.files(tmp_path) == before
+
+    def test_as_root_reads_as_the_database_owner(self, ps, lab, monkeypatch):
+        """A -wal or -shm file made by root would lock the services out."""
+        from labctl.core.manager import ResourceManager
+
+        ids = {"uid": 0, "gid": 0}
+        calls = []
+
+        def set_id(kind):
+            def set_(value):
+                calls.append((kind, value))
+                ids[kind] = value
+
+            return set_
+
+        monkeypatch.setattr(os, "geteuid", lambda: ids["uid"])
+        monkeypatch.setattr(os, "getegid", lambda: ids["gid"])
+        monkeypatch.setattr(os, "seteuid", set_id("uid"))
+        monkeypatch.setattr(os, "setegid", set_id("gid"))
+        real = ResourceManager.list_active_claims
+        seen = []
+        monkeypatch.setattr(
+            ResourceManager,
+            "list_active_claims",
+            lambda self: seen.append(dict(ids)) or real(self),
+        )
+        ps.servers.append(self.server(1))
+        assert ps().exit_code == 0
+        st = os.stat(lab[0].db.db_path)
+        assert seen == [{"uid": st.st_uid, "gid": st.st_gid}]
+        assert calls[-2:] == [("uid", 0), ("gid", 0)]
+
     @pytest.mark.parametrize("args", [("--yes",), ("--json", "--stop-stale")])
     def test_usage(self, ps, args):
         assert ps(*args).exit_code == 2
