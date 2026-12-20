@@ -8513,8 +8513,9 @@ def _stop_stale_servers(mcp_processes, servers: list, unread, yes: bool) -> None
         click.echo(f"Claims not known: {unread}")
     click.echo(
         "Stopping one cuts its session off from labctl until it reconnects, and "
-        "cuts off a tool call in progress (a card being written is left "
-        "incomplete)."
+        "cuts off a tool call in progress: a power cycle can leave the board "
+        "off, a relay can stay switched, and a card being written is left "
+        "incomplete. If one may be running, check that board afterwards."
     )
     if unread or any(s.claims for s in stale):
         click.echo(

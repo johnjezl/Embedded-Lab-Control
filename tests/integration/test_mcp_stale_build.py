@@ -345,7 +345,9 @@ class TestCli:
     def test_asks_first(self, ps, monkeypatch):
         monkeypatch.setattr("labctl.cli._stdin_is_tty", lambda: True)
         ps.servers.append(self.server(1))
-        assert ps("--stop-stale", input="n\n").exit_code == 1
+        declined = ps("--stop-stale", input="n\n")
+        assert declined.exit_code == 1
+        assert "can leave the board off" in declined.output
         assert ps.stopped == []
         assert ps("--stop-stale", input="y\n").exit_code == 0
         assert ps.stopped == [1]

@@ -5,9 +5,11 @@ ones the test started."""
 
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -290,6 +292,52 @@ class TestWriteRecord:
         (tmp_path / "file").write_text("")
         monkeypatch.setenv("LABCTL_RUNTIME_DIR", str(tmp_path / "file" / "x"))
         assert mcp_processes.write_record("stdio", "mcp-stdio:1-1") is None
+
+    def test_written_again_after_the_last_logout(self, host):
+        """logind removes /run/user/<uid>, and makes it at the next login."""
+        self.me(host)
+        run = host.users / str(ME)
+        run.mkdir(parents=True)
+        record = mcp_processes.ServerRecord("stdio", "mcp-stdio:1-1")
+        before = os.stat(record.path).st_ino
+        record.refresh()
+        assert os.stat(record.path).st_ino == before  # there: left alone
+        shutil.rmtree(run)
+        record.refresh()
+        assert not run.exists() and only().status == "unknown"
+        run.mkdir()
+        record.refresh()
+        assert only().session_id == "mcp-stdio:1-1"
+        record.remove()
+        record.refresh()  # the sweep thread, still running at exit
+        assert only().status == "unknown"
+
+    def test_deleted_scratch_directory_stays_deleted(self, host, monkeypatch, tmp_path):
+        self.me(host)
+        monkeypatch.setenv("LABCTL_RUNTIME_DIR", str(tmp_path / "scratch" / "run"))
+        record = mcp_processes.ServerRecord("stdio", "mcp-stdio:1-1")
+        assert os.path.exists(record.path)
+        shutil.rmtree(tmp_path / "scratch")
+        record.refresh()
+        assert not (tmp_path / "scratch").exists()
+
+    def test_sweep_thread_keeps_the_record(self, monkeypatch):
+        from labctl import mcp_server
+
+        refreshed, hold = threading.Event(), threading.Event()
+
+        class Record:
+            def refresh(self):
+                refreshed.set()
+                hold.wait()  # one pass; the daemon thread stays here
+
+        def fails():
+            raise RuntimeError("database locked")
+
+        monkeypatch.setattr(mcp_server, "_heartbeat_process_session", fails)
+        monkeypatch.setattr(mcp_server, "_sweep_claims_once", fails)
+        mcp_server._start_expiry_thread(interval=0.01, record=Record())
+        assert refreshed.wait(10)
 
     def test_drops_dead_records_only(self, host):
         self.me(host)

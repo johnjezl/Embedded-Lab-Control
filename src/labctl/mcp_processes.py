@@ -239,14 +239,19 @@ def _drop_dead_records(directory: str) -> None:
                 pass
 
 
-def write_record(transport: str, session_id: str) -> Optional[str]:
+def write_record(
+    transport: str, session_id: str, *, level: int = logging.WARNING
+) -> Optional[str]:
     """Record this server process, for ``labctl mcp ps``. Returns the
     file's path, or None when there is nowhere to put it: the server runs
-    without one, and is listed as unknown."""
+    without one, and is listed as unknown. ``level``: to log a failure at."""
     try:
         directory = _writable_record_dir()
         if directory is None:
-            logger.info("No runtime directory for the MCP server's record")
+            logger.log(
+                min(level, logging.INFO),
+                "No runtime directory for the MCP server's record",
+            )
             return None
         _drop_dead_records(directory)
         pid = os.getpid()
@@ -266,7 +271,7 @@ def write_record(transport: str, session_id: str) -> Optional[str]:
         os.replace(tmp, path)
         return path
     except (OSError, ValueError, IndexError) as e:
-        logger.warning("Could not record this MCP server for `labctl mcp ps`: %s", e)
+        logger.log(level, "Could not record this MCP server for `labctl mcp ps`: %s", e)
         return None
 
 
@@ -275,6 +280,31 @@ def remove_record(path: str) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+class ServerRecord:
+    """This server's record, kept in place while it runs: logind removes
+    ``/run/user/<uid>`` when the user's last login session ends (without
+    lingering), and a server in a detached tmux outlives that."""
+
+    def __init__(self, transport: str, session_id: str):
+        self._args = (transport, session_id)
+        self._removed = False
+        self.path = write_record(*self._args)
+
+    def refresh(self) -> None:
+        """Write the record again if it is gone. Called every 30 s."""
+        if self._removed or (self.path and os.path.exists(self.path)):
+            return
+        override = os.environ.get(RUNTIME_DIR_ENV)
+        if override and not os.path.isdir(os.path.dirname(os.path.abspath(override))):
+            return  # a deleted scratch directory: don't bring it back
+        self.path = write_record(*self._args, level=logging.DEBUG)
+
+    def remove(self) -> None:
+        self._removed = True
+        if self.path:
+            remove_record(self.path)
 
 
 def _read_record(server: McpServer) -> tuple[Optional[dict], str]:

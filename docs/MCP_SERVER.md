@@ -258,7 +258,9 @@ holds, and whether it runs the installed build:
 
 Each server records its build at start in `/run/user/<uid>/labctl-mcp/`,
 or `/run/labctl-mcp/` for the service; `LABCTL_RUNTIME_DIR` replaces both,
-for the servers and for `ps`. Only root sees the builds of other users'
+for the servers and for `ps`. A server writes its record again within 30 s
+if it disappears (logind removes `/run/user/<uid>` at the last logout,
+unless lingering is on); until you log in again there is none. Only root sees the builds of other users'
 stdio servers.
 
 Where `/proc` is mounted with `hidepid`, you see only your own processes:
@@ -270,7 +272,9 @@ all of them.
 servers on an old build (SIGTERM), after showing them with their claims and
 asking (`--yes` to skip; required without a terminal). It never stops an
 HTTP server, an `unknown` one or another user's. The session loses labctl
-until it reconnects, and a call in progress is cut off. The server's claims
+until it reconnects, and a call in progress is cut off where it is:
+a power cycle can leave the board off, a relay can stay switched, and a card
+being written is left incomplete, so check the board. The server's claims
 are not released at once: each stands until its deadline (a session claim:
 `claims.session_timeout_minutes` after its last heartbeat), unless you run
 `labctl force-release`.

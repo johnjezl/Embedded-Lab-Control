@@ -6729,8 +6729,9 @@ def _sweep_claims_once() -> None:
             )
 
 
-def _start_expiry_thread(interval: int = 30):
-    """Start a daemon thread that periodically sweeps expired/dead claims."""
+def _start_expiry_thread(interval: float = 30, record=None):
+    """Start a daemon thread that periodically sweeps expired/dead claims,
+    and keeps this server's ``record`` (mcp_processes.ServerRecord) there."""
     import threading
 
     def _sweep_loop():
@@ -6746,6 +6747,11 @@ def _start_expiry_thread(interval: int = 30):
                 _sweep_claims_once()
             except Exception:
                 logger.debug("Claim sweep error", exc_info=True)
+            try:
+                if record is not None:
+                    record.refresh()
+            except Exception:
+                logger.debug("Server record error", exc_info=True)
 
     t = threading.Thread(target=_sweep_loop, daemon=True, name="claim-expiry")
     t.start()
@@ -7194,10 +7200,9 @@ def run_server(
     atexit.register(_release_session_claims)
     # For `labctl mcp ps` (#138). Killed, the server leaves it behind; the
     # next one to start removes it.
-    record = mcp_processes.write_record(transport, _SESSION_ID)
-    if record:
-        atexit.register(mcp_processes.remove_record, record)
-    _start_expiry_thread(interval=30)
+    record = mcp_processes.ServerRecord(transport, _SESSION_ID)
+    atexit.register(record.remove)
+    _start_expiry_thread(interval=30, record=record)
 
     if transport == "stdio":
         mcp.run(transport="stdio")

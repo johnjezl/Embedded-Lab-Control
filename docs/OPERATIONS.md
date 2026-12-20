@@ -138,7 +138,8 @@ counts them; it never fails the update.
 3. For sessions nobody uses any more: `labctl mcp ps --stop-stale` stops
    your own old stdio servers, after showing the claims each holds. Those
    claims last until their deadline; `labctl force-release` frees a board
-   sooner.
+   sooner. A tool call in progress is cut off where it is: if one may have
+   been running, check that the board isn't left off or a relay switched.
 4. An `old` HTTP server means its restart failed or was skipped:
    `sudo systemctl restart labctl-mcp`.
 
