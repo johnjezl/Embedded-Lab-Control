@@ -50,6 +50,13 @@ SOURCE = "source"  # runs from a source tree: no build to compare
 UNKNOWN = "unknown"  # can't tell; `note` says why
 
 
+# An HTTP server may also be one somebody started by hand.
+RESTART_HTTP = (
+    "(the service: sudo systemctl restart labctl-mcp; one started by hand: "
+    "where it was started)"
+)
+
+
 @dataclass
 class McpServer:
     """One running ``labctl mcp`` process."""
@@ -117,7 +124,7 @@ def _boot_time() -> Optional[int]:
 
 # Python's and labctl's options that take a separate value.
 _PYTHON_VALUE_OPTIONS = {"-W", "-X", "--check-hash-based-pycs"}
-_MAIN_VALUE_OPTIONS = {"-c", "--config", "-d", "--delay"}
+_MAIN_VALUE_OPTIONS = {"--config", "--delay"}  # and -c, -d
 _MCP_VALUE_OPTIONS = {"--host", "--cert", "--key"}
 
 
@@ -136,7 +143,7 @@ def _labctl_args(argv: list[str]) -> Optional[tuple[str, list[str]]]:
     i = 1
     while i < len(argv):
         arg = argv[i]
-        if arg == "-m":
+        if re.fullmatch(r"-[A-Za-z]*m", arg):  # also grouped: -Im
             module = argv[i + 1] if i + 1 < len(argv) else ""
             rest = argv[i + 2 :]
             if module == "labctl.mcp_server":
@@ -164,7 +171,8 @@ def parse_server_command(argv: list[str]) -> Optional[tuple[str, Optional[str]]]
         return "stdio", None
     i = 0
     while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in _MAIN_VALUE_OPTIONS else 1
+        grouped = re.fullmatch(r"-[qv]*[cd]", args[i])  # also -vc FILE
+        i += 2 if grouped or args[i] in _MAIN_VALUE_OPTIONS else 1
     if i >= len(args) or args[i] != "mcp":
         return None
     port = None
@@ -445,14 +453,11 @@ def update_warning(servers: list[McpServer]) -> str:
     for server in http:
         name = f"The MCP HTTP server on port {server.port} (pid {server.pid})"
         if server.status == OLD:
-            lines.append(
-                f"{name} runs an older build; restart it "
-                "(systemctl restart labctl-mcp)"
-            )
+            lines.append(f"{name} runs an older build; restart it " f"{RESTART_HTTP}")
         elif server.status == UNKNOWN:
             lines.append(
                 f"{name}: its build isn't known; restart it if this update "
-                "didn't (systemctl restart labctl-mcp)"
+                f"didn't {RESTART_HTTP}"
             )
     return "\n".join(lines)
 

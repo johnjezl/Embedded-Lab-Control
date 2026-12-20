@@ -34,6 +34,9 @@ ME = os.geteuid()
         ([PY, LAB, "mcp", "--http", "\x1b[2J"], ("http", "?")),
         (["python3.12", "-I", "-X", "dev", "-m", "labctl.cli", "mcp"], ("stdio", None)),
         (["python", "-m", "labctl.mcp_server"], ("stdio", None)),
+        (["python3", "-Im", "labctl.cli", "mcp"], ("stdio", None)),
+        (["python3", "-um", "labctl.mcp_server"], ("stdio", None)),
+        ([LAB, "-vc", "/etc/x.yaml", "mcp"], ("stdio", None)),
         # Not servers
         ([PY, LAB, "mcp", "ps"], None),
         ([PY, LAB, "mcp", "ps", "--stop-stale"], None),

@@ -1297,8 +1297,8 @@ def _outdated_notice() -> str | None:
             "labctl was updated, but this MCP HTTP server still runs the "
             f"previous build {builds}. An update normally restarts it within "
             "a minute or so. If this notice stays, reconnecting does not "
-            "help: ask the operator to restart it (sudo systemctl restart "
-            "labctl-mcp), before more hardware work."
+            "help: ask the operator to restart it, before more hardware work "
+            f"{mcp_processes.RESTART_HTTP}."
         )
     return (
         "labctl was updated since this MCP server started, and it still runs "

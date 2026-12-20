@@ -142,7 +142,9 @@ counts them; it never fails the update.
 4. An `old` HTTP server means its restart failed or was skipped:
    `sudo systemctl restart labctl-mcp`.
 
-`unknown` servers have no record of their build. After the first deploy
+`unknown` servers have no record of their build that `ps` can find. That
+includes servers with `LABCTL_RUNTIME_DIR` set, such as those started in a
+`scripts/dev-scratch.sh` environment, which need nothing. After the first deploy
 with this feature, that is every stdio server started before it: they don't
 show the notice, and `--stop-stale` leaves them alone, so reconnect or end
 those sessions by hand, once.

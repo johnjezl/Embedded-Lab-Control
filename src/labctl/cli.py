@@ -8481,7 +8481,7 @@ def _print_old_http(mcp_processes, servers: list) -> None:
         if s.status == mcp_processes.OLD and s.transport == "http":
             click.echo(
                 f"HTTP server {s.pid} (port {s.port}) runs an old build: restart "
-                "it (sudo systemctl restart labctl-mcp)."
+                f"it {mcp_processes.RESTART_HTTP}."
             )
 
 
