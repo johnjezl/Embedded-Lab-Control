@@ -4176,7 +4176,7 @@ def serial_capture(
                 tail=tail,
             )
         return result.to_mcp_string(pattern=until_pattern)
-    except RuntimeError as e:
+    except (RuntimeError, ValueError) as e:
         return f"Error: {e}"
 
 

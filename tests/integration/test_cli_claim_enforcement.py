@@ -588,7 +588,9 @@ class TestRoundOneFixes:
             "labctl.serial.capture.capture_serial_output", return_value=captured
         ) as capture:
             result = run("serial", "capture", "pi-a", "-t", "0.1")
+            refused = run("serial", "capture", "pi-a", "--tail", "-20")
         assert result.exit_code == 0, result.output
+        assert refused.exit_code == 2  # a negative tail
         capture.assert_called_once()
 
 

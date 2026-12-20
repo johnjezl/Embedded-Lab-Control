@@ -318,7 +318,8 @@ agents.
   capture`/`send` and boot tests. The reported time is the time to the
   match, so boot times don't change. Lines that arrived together with the
   match are now counted one by one, and `tail` always keeps the matched
-  line, even if that makes the output longer than `tail`.
+  line, even if that makes the output longer than `tail`. A
+  negative `tail` is refused.
 - A boot test with an output directory writes a file for every run
   (#137): a run with no console output gets a note that says so and
   whether it timed out, where it had no file before (or kept one from an

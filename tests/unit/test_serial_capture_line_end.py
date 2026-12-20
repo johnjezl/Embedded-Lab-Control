@@ -155,6 +155,18 @@ def test_tail_keeps_the_matched_line(tail, expected, end):
     assert result.lines == len(expected.splitlines())
 
 
+@pytest.mark.parametrize("tail, expected", [(0, "a\nb\nc"), (2, "b\nc")])
+def test_tail_without_a_match(tail, expected):
+    with ScriptedServer([b"a\r\nb\r\nc\r\n"], close=True) as server:
+        result = capture_serial_output("localhost", server.port, tail=tail)
+    assert result.output == expected
+
+
+def test_negative_tail_is_refused():
+    with pytest.raises(ValueError, match="negative"):
+        capture_serial_output("localhost", 1, tail=-20)
+
+
 def test_tail_with_a_match_on_the_last_line():
     with ScriptedServer([b"one\r\ntwo\r\nslmos> "]) as server:
         result = capture_serial_output(

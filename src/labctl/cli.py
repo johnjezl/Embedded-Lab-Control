@@ -3445,7 +3445,7 @@ def serial_udev_cmd(ctx: click.Context, install: bool, reload: bool) -> None:
 @click.option(
     "--tail",
     "-n",
-    type=int,
+    type=click.IntRange(min=0),
     help="Return only the last N lines",
 )
 @click.pass_context
