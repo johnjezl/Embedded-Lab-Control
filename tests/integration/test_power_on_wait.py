@@ -272,39 +272,67 @@ class TestCli:
         # 45 s, then the rest of the second off's delay (22.5 s had passed).
         assert calls == [45.0, 22.5]
 
-    def test_bad_stored_delay_refuses_a_pending_power_on(self, lab):
+    def test_a_cycle_started_during_the_wait_holds_it_for_its_delay(
+        self, lab, monkeypatch
+    ):
+        """The review's case: a power-on waits, and a cycle with a 120 s
+        delay switches the outlet off meanwhile. The power-on must not
+        switch on partway through the cycle's off-time."""
+        _switch_off(lab)
+        calls = []
+
+        def sleep(seconds):
+            calls.append(round(seconds, 6))
+            lab.advance(seconds / 2)
+            if len(calls) == 1:
+                lab.manager.record_outlet_switch(
+                    lab.board().power_plug, "off", off_for=120.0
+                )
+            lab.advance(seconds / 2)
+
+        monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+        assert lab.run("power", "on", "board").exit_code == 0
+        # 45 s, then the rest of the cycle's 120 s (22.5 s had passed).
+        assert calls == [45.0, 97.5]
+
+    def test_bad_stored_delay_is_left_out_not_refused(self, lab):
+        """An out-of-range stored delay can't block power-on: the web page,
+        power-all and flash_image's power-on have no no_wait to get past
+        it. The wait uses the delays it can read and says why."""
         _switch_off(lab)
         with sqlite3.connect(lab.db_path) as db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
         result = lab.run("power", "on", "board")
-        assert result.exit_code == 1
-        assert "can't tell how long 'board''s outlet must stay off" in result.output
-        assert "labctl edit board --cycle-delay -1" in result.output
-        lab.controller.power_on.assert_not_called()
-
-    def test_bad_stored_delay_doesnt_stop_an_off_older_than_any_delay(self, lab):
-        _switch_off(lab)
-        lab.advance(86400)
-        with sqlite3.connect(lab.db_path) as db:
-            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
-        assert lab.run("power", "on", "board").exit_code == 0
-        assert lab.slept == []
-
-    def test_no_wait_gets_past_a_bad_stored_delay(self, lab):
-        _switch_off(lab)
-        with sqlite3.connect(lab.db_path) as db:
-            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
-        result = lab.run("power", "on", "board", "--no-wait", "-r", "delay broken")
         assert result.exit_code == 0, result.output
-        assert lab.slept == []
+        assert lab.slept == [3.0]  # the default, in place of the bad value
         assert len(_ons(lab)) == 1
-        assert "skipped the cycle delay" in result.output
-        assert "can't be read" in result.output
-        assert "(reason: delay broken)" in result.output
+        assert "a stored delay was left out" in result.output
+        assert "labctl edit board --cycle-delay -1" in result.output
         ((_, _, details),) = lab.power_on_events()
-        assert details["no_wait"] is True
-        assert details["no_wait_reason"] == "delay broken"
+        assert details["delay_seconds"] == 3.0
         assert "labctl edit board --cycle-delay -1" in details["delay_unreadable"]
+
+    def test_bad_stored_delay_of_a_sharer_is_left_out(self, lab):
+        other = lab.manager.create_sbc(name="other", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        with sqlite3.connect(lab.db_path) as db:
+            db.execute(
+                "UPDATE sbcs SET power_cycle_delay_seconds = -5 WHERE name = 'other'"
+            )
+        _switch_off(lab)
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 0, result.output
+        assert lab.slept == [45.0]  # board's own delay still holds
+        assert "'other' shares 'board''s power outlet" in result.output
+
+    def test_power_all_on_gets_past_a_bad_stored_delay(self, lab):
+        _switch_off(lab)
+        with sqlite3.connect(lab.db_path) as db:
+            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
+        result = lab.run("power-all", "on", "--yes")
+        assert result.exit_code == 0, result.output
+        assert "board: ON OK" in result.output
+        assert len(_ons(lab)) == 1
 
     def test_bad_stored_delay_doesnt_stop_a_power_on_with_nothing_pending(self, lab):
         with sqlite3.connect(lab.db_path) as db:
@@ -332,6 +360,35 @@ class TestOffPathsAndOutlets:
         lab.slept.clear()
         assert lab.run("power", "on", "board").exit_code == 0
         assert lab.slept == []
+
+    def test_a_power_on_during_a_longer_cycle_waits_for_the_cycle(self, lab):
+        """A cycle records its off-time with its off: a separate power-on
+        meanwhile (another request or process) waits for all of it, not
+        just the outlet's cycle delay."""
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        lab.controller.power_on.side_effect = lambda: False  # cycle's on lost
+        assert not power_cycle_with_bindings(
+            lab.manager, lab.board(), lab.controller, 120, sleep_fn=lambda s: None
+        )
+        lab.controller.power_on.side_effect = lambda: True
+        lab.advance(30)
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 0, result.output
+        assert lab.slept == [90.0]
+        assert "the power cycle that switched it off" in result.output
+        assert lab.manager.outlet_pending_off(lab.board().power_plug) is None
+
+    def test_a_plain_off_clears_a_cycles_off_time(self, lab):
+        plug = lab.board().power_plug
+        lab.manager.record_outlet_switch(plug, "off", off_for=120.0)
+        assert lab.manager.outlet_pending_off(plug) == (START, 120.0)
+        lab.advance(1)
+        _switch_off(lab)
+        assert lab.manager.outlet_pending_off(plug) == (
+            START + timedelta(seconds=1),
+            None,
+        )
 
     def test_a_cycle_whose_on_failed_leaves_its_off_pending(self, lab):
         from labctl.actuators.runtime import power_cycle_with_bindings

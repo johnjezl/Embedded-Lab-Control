@@ -1173,27 +1173,50 @@ class ResourceManager:
         return [b for b in boards if b is not None]
 
     def record_outlet_switch(
-        self, plug, state: str, at: Optional[datetime] = None
+        self,
+        plug,
+        state: str,
+        at: Optional[datetime] = None,
+        off_for: Optional[float] = None,
     ) -> None:
         """Record that labctl switched ``plug``'s outlet ``state`` (``"off"``
         or ``"on"``) at ``at`` (default now), for the cycle delay between a
         separate power-off and power-on (#141, D027). Boards sharing the
-        outlet share the row (:func:`outlet_key`)."""
+        outlet share the row (:func:`outlet_key`). ``off_for`` is the
+        seconds an off asked the outlet to stay off (a cycle's delay; None
+        for a plain power-off): a power-on in between waits for it too."""
         if state not in ("off", "on"):
             raise ValueError(f"state must be 'off' or 'on', not {state!r}")
         plug_type, address, index = plug_outlet_key(plug)
         when = timeutil.to_db(at or timeutil.now())
-        column = "off_at" if state == "off" else "on_at"
+        if state == "off":
+            self.db.execute_modify(
+                "INSERT INTO outlet_switches"
+                " (plug_type, address, plug_index, off_at, off_for)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT (plug_type, address, plug_index)"
+                " DO UPDATE SET off_at = excluded.off_at, off_for = excluded.off_for",
+                (plug_type, address, index, when, off_for),
+            )
+            return
         self.db.execute_modify(
-            f"INSERT INTO outlet_switches (plug_type, address, plug_index, {column})"
-            f" VALUES (?, ?, ?, ?) ON CONFLICT (plug_type, address, plug_index)"
-            f" DO UPDATE SET {column} = excluded.{column}",
+            "INSERT INTO outlet_switches (plug_type, address, plug_index, on_at)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT (plug_type, address, plug_index)"
+            " DO UPDATE SET on_at = excluded.on_at",
             (plug_type, address, index, when),
         )
 
     def outlet_off_pending(self, plug) -> Optional[datetime]:
         """When ``plug``'s outlet was last switched off, if no power-on of
-        it has been confirmed since; else None (#141, D027).
+        it has been confirmed since; else None (#141, D027). See
+        :meth:`outlet_pending_off`."""
+        pending = self.outlet_pending_off(plug)
+        return pending[0] if pending else None
+
+    def outlet_pending_off(self, plug) -> Optional[tuple[datetime, Optional[float]]]:
+        """``(off_at, off_for)`` of ``plug``'s outlet's last power-off, if no
+        power-on of it has been confirmed since; else None (#141, D027).
+        ``off_for`` is the seconds that off asked the outlet to stay off
+        (None: a plain power-off).
 
         An off counts if it switched this outlet (:func:`outlets_overlap`:
         an index below 1 is the whole device). An on counts if it switched
@@ -1201,22 +1224,24 @@ class ResourceManager:
         one outlet doesn't switch on the whole device)."""
         wanted = plug_outlet_key(plug)
         rows = self.db.execute(
-            "SELECT plug_index, off_at, on_at FROM outlet_switches"
+            "SELECT plug_index, off_at, off_for, on_at FROM outlet_switches"
             " WHERE plug_type = ? AND address = ?",
             wanted[:2],
         )
         last_off = last_on = None
+        off_for = None
         for r in rows:
             key = (*wanted[:2], r["plug_index"])
             off = timeutil.from_db(r["off_at"])
             if off is not None and outlets_overlap(wanted, key):
-                last_off = off if last_off is None else max(last_off, off)
+                if last_off is None or off > last_off:
+                    last_off, off_for = off, r["off_for"]
             on = timeutil.from_db(r["on_at"])
             if on is not None and (r["plug_index"] == wanted[2] or r["plug_index"] < 1):
                 last_on = on if last_on is None else max(last_on, on)
         if last_off is None or (last_on is not None and last_on >= last_off):
             return None
-        return last_off
+        return last_off, off_for
 
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,

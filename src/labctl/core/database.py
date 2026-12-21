@@ -214,6 +214,8 @@ OUTLET_SWITCHES_DDL = (
     address TEXT NOT NULL,  -- outlet_key form: trimmed, case-folded
     plug_index INTEGER NOT NULL,
     off_at TIMESTAMP,  -- UTC: the last power-off sent (switched or may have)
+    off_for REAL,  -- seconds that off asked the outlet to stay off (a cycle's
+                   -- delay); NULL for a plain power-off
     on_at TIMESTAMP,  -- UTC: the last power-on confirmed
     PRIMARY KEY (plug_type, address, plug_index)
 )""",

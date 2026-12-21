@@ -32,7 +32,9 @@ agents.
   `power-all`, the one before an SD card switch, and one that failed or
   timed out, since it may have switched) is stored per outlet in the
   database (schema v19, `outlet_switches`), so the wait survives a
-  restart and holds across processes. To skip it: `labctl power on
+  restart and holds across processes; a cycle's off also stores its
+  delay, so a power-on meanwhile waits for the cycle's whole off-time. To
+  skip it: `labctl power on
   --no-wait [--reason TEXT]`, MCP `power_on(no_wait=true, reason=...)`
   and REST `{"action": "on", "no_wait": true, "reason": ...}`; MCP and
   REST refuse `no_wait` without a reason. The event records

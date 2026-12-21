@@ -488,7 +488,10 @@ survives a restart and holds across processes; every off counts (`power
 off`, cycles, recovery, `power-all`, the power-off before an SD card
 switch), including one that failed or timed out, since it may have
 switched; an on that wasn't confirmed leaves the off pending. A power-off
-sent while a power-on waits starts the wait again. Switches made outside
+sent while a power-on waits starts the wait again, and an off sent by a
+power cycle holds the power-on for the cycle's own delay if that is
+longer. A stored delay that is out of range is left out of the wait (the
+result says so) rather than refusing the power-on. Switches made outside
 labctl (the plug's app, its button) aren't seen. To skip the wait:
 `--no-wait` (CLI, `--reason` optional), `no_wait` with a required
 `reason` (MCP, REST); the event then has `no_wait`,
