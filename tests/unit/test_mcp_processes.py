@@ -69,7 +69,7 @@ def host(tmp_path, monkeypatch):
         proc = tmp_path / "proc"
         users = tmp_path / "run-user"
         service = tmp_path / "run" / "labctl-mcp"
-        package = tmp_path / "site" / "labctl"
+        package = tmp_path / "site-packages" / "labctl"
         installed = NEW
 
         def process(self, pid, *argv, ticks=1000):
@@ -171,6 +171,9 @@ class TestList:
             {"build": 5},
             {"package_dir": "relative"},
             {"package_dir": "/a\0b"},
+            {"package_dir": "/mnt/hung"},  # root would list it
+            {"package_dir": "/srv/site-packages/other"},
+            {"package_dir": "/x/site-packages/../labctl"},
             {"transport": "http"},
         ],
     )
@@ -190,11 +193,11 @@ class TestList:
     def test_one_bad_record_does_not_hide_the_others(self, host, monkeypatch):
         host.process(11)
         host.process(12)
-        host.record(11, package_dir="/bad")
+        host.record(11, package_dir="/bad/site-packages/labctl")
         host.record(12)
 
         def installed(d=None):
-            if d == "/bad":
+            if d == "/bad/site-packages/labctl":
                 raise RuntimeError("anything")
             return NEW
 
@@ -269,6 +272,7 @@ class TestWriteRecord:
         self.me(host)
         (host.users / str(ME)).mkdir(parents=True)
         monkeypatch.setattr(build_id, "LOADED", OLD)
+        monkeypatch.setattr(build_id, "PACKAGE_DIR", str(host.package))
         pid = os.getpid()
         path = mcp_processes.write_record("stdio", f"mcp-stdio:{pid}-7")
         s = only()

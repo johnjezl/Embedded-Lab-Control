@@ -71,7 +71,7 @@ class Site:
 
 @pytest.fixture
 def site(tmp_path):
-    return Site(tmp_path / "site")
+    return Site(tmp_path / "site-packages")
 
 
 @pytest.fixture

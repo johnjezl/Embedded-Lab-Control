@@ -332,6 +332,21 @@ def _read_record(server: McpServer) -> tuple[Optional[dict], str]:
     return None, "no build record"
 
 
+def _installed_package_dir(path: str) -> bool:
+    """Whether ``path`` looks like where pip installs labctl, which a
+    record with a build must name: root reads that directory, and its
+    writer is any user, who could otherwise point it anywhere (a hung
+    mount, a huge directory)."""
+    return (
+        os.path.isabs(path)
+        and "\0" not in path
+        and os.path.normpath(path) == path
+        and os.path.basename(path) == "labctl"
+        and os.path.basename(os.path.dirname(path))
+        in ("site-packages", "dist-packages")
+    )
+
+
 def _apply_record(server: McpServer, record: dict) -> None:
     """Fill in what the record says. Its writer is the server's user, so
     the values are checked before they are shown or used."""
@@ -349,8 +364,7 @@ def _apply_record(server: McpServer, record: dict) -> None:
         not isinstance(build, str)
         or not build_id.BUILD_ID.fullmatch(build)
         or not isinstance(package_dir, str)
-        or not os.path.isabs(package_dir)
-        or "\0" in package_dir
+        or not _installed_package_dir(package_dir)
     ):
         server.note = "unreadable build record"
         return
