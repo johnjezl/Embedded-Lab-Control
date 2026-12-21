@@ -66,6 +66,9 @@ def _no_real_config(_isolated_home, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("LABCTL_SYSTEM_CONFIG", str(system))
     monkeypatch.setattr(config_mod, "SYSTEM_CONFIG_FILE", system)
     monkeypatch.setattr(config_mod, "_snapshot", None)
+    # MCP servers record their build here (labctl.mcp_processes), never in
+    # the real /run/user/<uid>.
+    monkeypatch.setenv("LABCTL_RUNTIME_DIR", str(_isolated_home / "run"))
     monkeypatch.setenv("HOME", str(_isolated_home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(_isolated_home / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(_isolated_home / ".local" / "share"))

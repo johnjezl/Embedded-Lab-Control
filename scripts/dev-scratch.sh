@@ -32,6 +32,8 @@
 #                                   upgrade the schema of a database in DIR
 #                                   (only there: it replaces any inherited
 #                                   value; #112)
+#   LABCTL_RUNTIME_DIR=DIR/run      where MCP servers record their build for
+#                                   `labctl mcp ps`, instead of /run (#138)
 #   LABCTL_SCRATCH_DIR, LABCTL_SCRATCH_WEB_PORT, LABCTL_SCRATCH_MCP_PORT
 #                                   for `labctl web --port` / `labctl mcp
 #                                   --http`, which take ports as options
@@ -141,7 +143,7 @@ fi
 # migrate, production), and the database files must be plain files with no
 # other hard link.
 db="$dir/labctl.db"
-for f in "$db" "$db-wal" "$db-shm" "$db-journal" "$dir/logs" "$dir/dev" \
+for f in "$db" "$db-wal" "$db-shm" "$db-journal" "$dir/logs" "$dir/dev" "$dir/run" \
     "$dir/ser2net.yaml" "$dir/alerts.log"; do
     if [ -L "$f" ]; then
         die "refusing $f: it is a symlink"
@@ -296,6 +298,9 @@ emit LABCTL_DATABASE_PATH "$dir/labctl.db"
 # Development code upgrades a database's schema only inside the listed
 # directories (#112): this DIR, and nothing inherited from the caller.
 emit LABCTL_ALLOW_DEV_MIGRATION "$dir"
+# Where MCP servers record their build (labctl mcp ps, #138): scratch
+# servers don't appear among the real ones, nor the other way round.
+emit LABCTL_RUNTIME_DIR "$dir/run"
 emit LABCTL_SCRATCH_DIR "$dir"
 emit LABCTL_SCRATCH_WEB_PORT "$web_port"
 emit LABCTL_SCRATCH_MCP_PORT "$mcp_port"

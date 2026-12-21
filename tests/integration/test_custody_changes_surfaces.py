@@ -1296,19 +1296,21 @@ class TestThroughTheSdk:
     def test_schema(self):
         """The published schema, exactly: category and description
         required, category an enum, revert_hint optional (blank default).
-        Apart from the titles made from the names, which the SDK includes
-        up to 2.3 and leaves out from 2.4."""
+        Titles aside: SDK 2.4 stopped generating them."""
         import anyio
 
         from labctl.mcp_server import mcp
 
+        def untitled(schema):
+            rest = {k: v for k, v in schema.items() if k != "title"}
+            if "properties" in rest:
+                rest["properties"] = {
+                    k: untitled(v) for k, v in rest["properties"].items()
+                }
+            return rest
+
         tool = {t.name: t for t in anyio.run(mcp.list_tools)}["record_change"]
-        schema = {k: v for k, v in tool.input_schema.items() if k != "title"}
-        schema["properties"] = {
-            name: {k: v for k, v in prop.items() if k != "title"}
-            for name, prop in schema["properties"].items()
-        }
-        assert schema == {
+        assert untitled(tool.input_schema) == {
             "type": "object",
             "required": ["sbc_name", "category", "description"],
             "properties": {

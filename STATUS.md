@@ -3,12 +3,13 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #137 items 1, 2 and 5 plus docs (serial capture, boot test
-  files), on branch `fix/137-serial-boot-test` (PR for review). #98 and
-  #101 (D025, PR #136) merged 2026-12-16, deployed 2026-12-17. #104
-  (D024, PR #135) merged 2026-12-15. #114, #115, #116 (D023) and #117
-  merged 2026-12-15. #71 (D022) merged 2026-12-15. Custody Phase 3 (#87,
-  PR #120) merged 2026-12-14
+- **Sub-task**: #138 (D026): MCP servers on an old build after a deploy,
+  on branch `feat/138-stale-mcp-servers` (PR for review). #137 items 1, 2
+  and 5 merged 2026-12-20, not deployed. #98 and #101 (D025, PR #136)
+  merged 2026-12-16, deployed 2026-12-17. #104 (D024, PR #135) merged
+  2026-12-15. #114, #115, #116 (D023) and #117 merged 2026-12-15. #71
+  (D022) merged 2026-12-15. Custody Phase 3 (#87, PR #120) merged
+  2026-12-14
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -21,16 +22,13 @@
 ## Last Session
 
 - **Date**: 2026-12-19
-- **Branch**: `fix/137-serial-boot-test` (part of #137), PR for review
+- **Branch**: `feat/138-stale-mcp-servers` (#138), PR for review
 - **Completed**:
-  - `serial_send` names the pattern that matched
-  - A capture finishes the line its pattern matched (0.3 s at most)
-  - A boot test writes a file for every run, silent ones included
-  - Docs: MCP result shapes, `boot_test` results and long tests, options
-    agents missed
-- **Next**: review and merge (the user merges); deploy (no schema
-  change). Open from #137: results of long calls (#128, #133, #134);
-  stale MCP servers are #138
+  - Servers notice a reinstall and say so in every tool result (D026)
+  - `labctl mcp ps`, `--stop-stale`; `update.sh` reports old servers
+- **Next**: review and merge (the user merges); deploy (no schema change);
+  then reconnect every stdio session once: servers started before it have
+  no build record
 
 ## Previous Session (#98, #101)
 

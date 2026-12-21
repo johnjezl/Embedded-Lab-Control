@@ -604,3 +604,78 @@ class TestNoDevelopmentCodeOnTheDatabase:
         ).read_text()
         assert "sqlite3" not in config_py
         assert "labctl.core.database" not in config_py
+
+
+class TestOldMcpServersReport:
+    """After the restart, update.sh says which MCP servers still run an
+    older build (#138): a warning that never changes its exit status."""
+
+    @pytest.fixture
+    def venv(self, tmp_path):
+        """LABCTL_VENV with a stand-in python printing a report."""
+
+        def make(script):
+            python = tmp_path / "venv" / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            python.write_text(f'#!/bin/sh\necho "$@" > {tmp_path}/args\n{script}\n')
+            python.chmod(0o755)
+            return {"LABCTL_VENV": str(tmp_path / "venv")}
+
+        return make
+
+    LOGS = {"labctl-mcp": "MCP HTTP: API keys required"}
+
+    def test_each_line_is_a_warning(self, run_restart, venv, tmp_path):
+        env = venv("echo '2 labctl mcp servers old'; echo '1 unknown'")
+        result, _ = run_restart(ALL_UP, self.LOGS, extra_env=env)
+        assert result.returncode == 0, result.stderr
+        assert "[!!] 2 labctl mcp servers old\n[!!] 1 unknown\n" in result.stdout
+        assert "=== Update Complete ===" in result.stdout
+        # Isolated, and the module alone: no config, no database as root.
+        args = (tmp_path / "args").read_text()
+        assert args == "-I -m labctl.mcp_processes\n"
+
+    def test_nothing_to_report(self, run_restart, venv):
+        result, _ = run_restart(ALL_UP, self.LOGS, extra_env=venv("exit 0"))
+        assert result.returncode == 0
+        assert "[!!]" not in result.stdout.replace(
+            "[!!] auth.enabled is on", ""
+        ), result.stdout
+        assert "older build" not in result.stdout
+
+    def test_a_failed_check_does_not_fail_the_update(self, run_restart, venv):
+        env = venv("echo half; exit 1")
+        result, _ = run_restart(ALL_UP, self.LOGS, extra_env=env)
+        assert result.returncode == 0, result.stderr
+        assert "[--] Could not check for MCP servers" in result.stdout
+        assert "half" not in result.stdout
+
+    def test_reported_also_when_a_service_failed(self, run_restart, venv):
+        env = venv("echo '1 old'")
+        result, _ = run_restart(
+            {**ALL_UP, "labctl-web": False}, self.LOGS, extra_env=env
+        )
+        assert result.returncode == 1
+        assert result.stdout.count("[!!] 1 old") == 1
+
+    def test_module_needs_no_config_or_database(self):
+        code = (
+            "import sys, labctl.mcp_processes;"
+            "print([m for m in sys.modules if m.startswith('labctl')"
+            " or m in ('sqlite3', 'yaml')])"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60
+        )
+        assert sorted(eval(out.stdout)) == [
+            "labctl",
+            "labctl.build_id",
+            "labctl.mcp_processes",
+        ]
+
+    def test_service_unit_has_the_record_directory(self):
+        from labctl import mcp_processes
+
+        unit = UPDATE_SH.parents[1] / "config" / "systemd" / "labctl-mcp.service"
+        name = mcp_processes.SERVICE_RUNTIME.removeprefix("/run/")
+        assert f"\nRuntimeDirectory={name}\n" in unit.read_text()

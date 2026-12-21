@@ -74,3 +74,4 @@ s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl web --port "$LABCTL_
 - `src/labctl/actuators/` - USB relay drivers (LCUS-1, mock) and binding runtime (pre_power straps, recovery composites)
 - `src/labctl/services.py` - systemd service checks (`labctl services`)
 - `src/labctl/mcp_server.py` - MCP server (resources, tools, prompts)
+- `src/labctl/build_id.py`, `src/labctl/mcp_processes.py` - which build is installed and loaded, and the running MCP servers (`labctl mcp ps`, #138)

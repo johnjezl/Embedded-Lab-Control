@@ -14,6 +14,8 @@ RestartSec=10
 # Environment and paths
 Environment="HOME=/var/lib/labctl"
 WorkingDirectory=/var/lib/labctl
+# /run/labctl-mcp: where the server records its build for `labctl mcp ps`
+RuntimeDirectory=labctl-mcp
 
 # Logging
 StandardOutput=journal

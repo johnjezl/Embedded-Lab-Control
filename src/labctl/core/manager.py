@@ -1957,7 +1957,7 @@ class ResourceManager:
         return started <= epoch + self._SESSION_START_SLACK_SECONDS
 
     @staticmethod
-    def _session_process(session_id: str) -> Optional[tuple[int, Optional[int]]]:
+    def session_process(session_id: str) -> Optional[tuple[int, Optional[int]]]:
         """The (pid, epoch) in an MCP session ID,
         ``mcp-<transport>:<pid>-<epoch>`` (over authenticated HTTP followed
         by ``:<username>``); epoch None for old IDs without one, and None
@@ -1977,7 +1977,7 @@ class ResourceManager:
         """True if the MCP server process of ``session_id`` has exited, as
         far as this host can see (a process in another PID namespace looks
         gone); False for a session ID that names no process."""
-        process = self._session_process(session_id)
+        process = self.session_process(session_id)
         return process is not None and not self._is_session_alive(*process)
 
     def release_dead_sessions(self, grace_seconds: int = 60) -> int:
@@ -2006,7 +2006,7 @@ class ResourceManager:
         cutoff = timeutil.now() - timedelta(seconds=grace_seconds)
         for row in rows:
             claim = Claim.from_row(row)
-            process = self._session_process(claim.session_id)
+            process = self.session_process(claim.session_id)
             if process is None or self._is_session_alive(*process):
                 continue
             pid = process[0]
