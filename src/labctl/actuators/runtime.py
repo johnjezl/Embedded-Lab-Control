@@ -1103,7 +1103,9 @@ class OutletWait:
     is the seconds slept; ``delay`` the delay that applied (None: none was
     pending); ``no_wait`` whether the caller asked to skip the wait, and
     ``reason`` why; ``skipped`` the seconds of the delay that were left
-    when it was skipped (None: nothing was skipped).
+    when it was skipped (None: nothing was skipped); ``unreadable`` why the
+    stored delay couldn't be read, when ``no_wait`` skipped a wait of
+    unknown length.
     """
 
     waited: float = 0.0
@@ -1111,6 +1113,7 @@ class OutletWait:
     delay: Optional[CycleDelay] = None
     no_wait: bool = False
     reason: Optional[str] = None
+    unreadable: Optional[str] = None
 
     def details(self) -> dict:
         """The activity-stream details: the wait when a delay was pending,
@@ -1126,10 +1129,18 @@ class OutletWait:
             out["wait_skipped_seconds"] = round(self.skipped or 0.0, 3)
             if self.reason:
                 out["no_wait_reason"] = self.reason
+        if self.unreadable:
+            out["delay_unreadable"] = self.unreadable
         return out
 
     def note(self) -> Optional[str]:
         """A sentence for the caller, or None when no delay was pending."""
+        if self.unreadable:
+            text = (
+                "skipped the cycle delay since the outlet was switched off, "
+                f"which can't be read: {self.unreadable}"
+            )
+            return f"{text} (reason: {self.reason})" if self.reason else text
         if self.delay is None:
             return None
         delay = f"the {self.delay.seconds}s cycle delay ({self.delay.source})"
@@ -1194,7 +1205,9 @@ def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait)
 
     After each sleep it looks again: another power-off sent meanwhile (by
     another process) starts the delay again. Raises ActuationError, before
-    anything is switched, for an out-of-range stored delay."""
+    anything is switched, for an out-of-range stored delay, unless the off
+    was longer ago than any stored delay can be or ``no_wait`` skips the
+    wait."""
     pending = getattr(manager, "outlet_off_pending", None)
     plug = getattr(sbc, "power_plug", None)
     if pending is None or plug is None:
@@ -1205,13 +1218,18 @@ def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait)
         if not isinstance(off_at, datetime) or off_at == seen:
             return  # none pending (or a stand-in manager without the table)
         seen = off_at
+        elapsed = (timeutil.now() - off_at).total_seconds()
+        if elapsed >= MAX_CYCLE_DELAY_SECONDS:
+            return  # longer ago than any delay: no need to read the delay
         try:
             floor = cycle_delay_floor(manager, sbc)
         except StoredCycleDelayError as e:
+            if no_wait:
+                wait.unreadable = str(e)
+                return
             raise ActuationError(
                 f"can't tell how long {sbc.name!r}'s outlet must stay off: {e}"
             ) from e
-        elapsed = (timeutil.now() - off_at).total_seconds()
         # A clock set back makes elapsed negative: wait the whole delay.
         remaining = floor.seconds - max(elapsed, 0.0)
         if remaining <= 0:

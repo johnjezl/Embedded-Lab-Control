@@ -282,6 +282,30 @@ class TestCli:
         assert "labctl edit board --cycle-delay -1" in result.output
         lab.controller.power_on.assert_not_called()
 
+    def test_bad_stored_delay_doesnt_stop_an_off_older_than_any_delay(self, lab):
+        _switch_off(lab)
+        lab.advance(86400)
+        with sqlite3.connect(lab.db_path) as db:
+            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
+        assert lab.run("power", "on", "board").exit_code == 0
+        assert lab.slept == []
+
+    def test_no_wait_gets_past_a_bad_stored_delay(self, lab):
+        _switch_off(lab)
+        with sqlite3.connect(lab.db_path) as db:
+            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
+        result = lab.run("power", "on", "board", "--no-wait", "-r", "delay broken")
+        assert result.exit_code == 0, result.output
+        assert lab.slept == []
+        assert len(_ons(lab)) == 1
+        assert "skipped the cycle delay" in result.output
+        assert "can't be read" in result.output
+        assert "(reason: delay broken)" in result.output
+        ((_, _, details),) = lab.power_on_events()
+        assert details["no_wait"] is True
+        assert details["no_wait_reason"] == "delay broken"
+        assert "labctl edit board --cycle-delay -1" in details["delay_unreadable"]
+
     def test_bad_stored_delay_doesnt_stop_a_power_on_with_nothing_pending(self, lab):
         with sqlite3.connect(lab.db_path) as db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
