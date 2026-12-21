@@ -488,16 +488,16 @@ survives a restart and holds across processes; every off counts (`power
 off`, cycles, recovery, `power-all`, the power-off before an SD card
 switch), including one that failed or timed out, since it may have
 switched; an on that wasn't confirmed leaves the off pending. A power-off
-sent while a power-on waits starts the wait again, and an off sent by a
-power cycle holds the power-on for the cycle's own delay if that is
-longer. A stored delay that is out of range is left out of the wait (the
+sent while a power-on waits ends the power-on with an error, the board
+left off (the off was asked for later); a power cycle sent meanwhile
+starts the wait again, for the cycle's own delay if that is longer. A stored delay that is out of range is left out of the wait (the
 result says so) rather than refusing the power-on. Switches made outside
 labctl (the plug's app, its button) aren't seen. To skip the wait:
 `--no-wait` (CLI, `--reason` optional), `no_wait` with a required
 `reason` (MCP, REST); the event then has `no_wait`,
 `wait_skipped_seconds` and `no_wait_reason`. The wait runs inside the
-call: an MCP `power_on` holds the server's hardware lock while it waits,
-as a cycle does for its delay.
+call; an MCP `power_on` releases the server's hardware lock while it
+sleeps, so other boards' tools don't queue behind it.
 
 The web UI's power buttons follow the same
 outlet rules as REST (a cycle in progress refuses another cycle and

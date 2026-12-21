@@ -1629,9 +1629,34 @@ def _with_mcp_activity(func):
     @wraps(func)
     def locked(*args, **kwargs):
         with _HARDWARE_LOCK:
-            return func(*args, **kwargs)
+            token = _HOLDS_HARDWARE_LOCK.set(True)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _HOLDS_HARDWARE_LOCK.reset(token)
 
     return _attributed(func, _with_confirmation(locked))
+
+
+# True while this call holds _HARDWARE_LOCK (set by _with_mcp_activity).
+_HOLDS_HARDWARE_LOCK: ContextVar[bool] = ContextVar(
+    "labctl_mcp_holds_hardware_lock", default=False
+)
+
+
+def _sleep_unlocked(seconds: float) -> None:
+    """Sleep with _HARDWARE_LOCK released when this call holds it, so a
+    power_on waiting out its outlet's cycle delay (#141, D027) doesn't
+    stall every other board's tools. The wait re-reads the outlet's
+    record after it, so a switch sent meanwhile is seen."""
+    if not _HOLDS_HARDWARE_LOCK.get():
+        _time_mod.sleep(seconds)
+        return
+    _HARDWARE_LOCK.release()
+    try:
+        _time_mod.sleep(seconds)
+    finally:
+        _HARDWARE_LOCK.acquire()
 
 
 # Read-only tools whose hardware access has its own, narrower lock, so
@@ -2159,6 +2184,7 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
             no_wait=no_wait,
             reason=reason.strip() or None,
             wait=wait,
+            sleep_fn=_sleep_unlocked,
         ):
             note = wait.note()
             result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")

@@ -255,22 +255,47 @@ class TestCli:
         assert lab.run("power", "on", "board").exit_code == 0
         assert lab.slept == [45.0]
 
-    def test_an_off_during_the_wait_starts_it_again(self, lab, monkeypatch):
-        """Another process switches the outlet off while this one waits."""
+    def test_an_off_during_the_wait_ends_the_power_on(self, lab, monkeypatch):
+        """Someone switches the outlet off while this power-on waits: that
+        off was asked for later, so the board stays off."""
         _switch_off(lab)
         calls = []
 
         def sleep(seconds):
             calls.append(round(seconds, 6))
             lab.advance(seconds / 2)
-            if len(calls) == 1:  # halfway through, another off
-                lab.manager.record_outlet_switch(lab.board().power_plug, "off")
+            lab.manager.record_outlet_switch(lab.board().power_plug, "off")
             lab.advance(seconds / 2)
 
         monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
-        assert lab.run("power", "on", "board").exit_code == 0
-        # 45 s, then the rest of the second off's delay (22.5 s had passed).
-        assert calls == [45.0, 22.5]
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 1
+        assert "switched off again while this power-on waited" in result.output
+        assert calls == [45.0]
+        assert _ons(lab) == []
+        ((_, outcome, details),) = lab.power_on_events()
+        assert outcome == "error"
+        assert details["wait_seconds"] == 45.0
+
+    def test_cycles_during_the_wait_end_it_after_a_while(self, lab, monkeypatch):
+        from labctl.actuators import runtime
+
+        _switch_off(lab)
+
+        def sleep(seconds):
+            lab.advance(seconds)
+            lab.manager.record_outlet_switch(
+                lab.board().power_plug, "off", off_for=45.0
+            )
+
+        monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 1
+        assert (
+            f"kept being power-cycled while this power-on waited "
+            f"({runtime._MAX_OUTLET_WAITS} times)"
+        ) in result.output
+        assert _ons(lab) == []
 
     def test_a_cycle_started_during_the_wait_holds_it_for_its_delay(
         self, lab, monkeypatch
@@ -493,6 +518,30 @@ class TestMcp:
             "minimum) since the outlet was switched off)"
         ), result
         assert lab.slept == [25.0]
+
+    def test_the_hardware_lock_is_free_while_it_waits(self, lab, monkeypatch):
+        """Other boards' tools needn't queue behind a power-on's wait."""
+        from labctl import mcp_server
+
+        held = []
+
+        def sleep(seconds):
+            held.append(mcp_server._HARDWARE_LOCK.locked())
+            lab.advance(seconds)
+
+        monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+        _switch_off(lab)
+        result = mcp_server.power_on(sbc_name="board")
+        assert result.startswith("Power ON: board (waited 45.0s"), result
+        assert held == [False]
+        assert not mcp_server._HARDWARE_LOCK.locked()
+
+    def test_sleep_unlocked_outside_a_tool_call_just_sleeps(self, lab):
+        from labctl import mcp_server
+
+        mcp_server._sleep_unlocked(2)
+        assert lab.slept == [2]
+        assert not mcp_server._HARDWARE_LOCK.locked()
 
     def test_no_wait_needs_a_reason(self, lab):
         from labctl.mcp_server import power_on

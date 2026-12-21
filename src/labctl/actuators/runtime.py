@@ -1206,6 +1206,11 @@ def _switch_on(manager, sbc, controller) -> bool:
     return ok
 
 
+#: How many power-offs a power-on waits out before giving up: each is a
+#: cycle sent while it waited (a plain power-off ends the wait at once).
+_MAX_OUTLET_WAITS = 10
+
+
 def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait):
     """Wait out the rest of ``sbc``'s outlet cycle delay since its last
     power-off (#141, D027), filling in ``wait``; with ``no_wait``, record
@@ -1213,8 +1218,10 @@ def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait)
 
     The wait is the outlet's cycle delay, or the delay of the power cycle
     that sent the off if longer (a cycle in progress elsewhere). After each
-    sleep it looks again: another power-off sent meanwhile (a cycle, or
-    another process) starts the wait again. A stored delay out of range is
+    sleep it looks again. A power cycle sent meanwhile starts the wait
+    again (up to :data:`_MAX_OUTLET_WAITS` times); a plain power-off sent
+    meanwhile raises ActuationError, nothing switched: it was asked for
+    after this power-on, and switching on would undo it. A stored delay out of range is
     left out (as if the board had none), and ``wait.unreadable`` says why:
     an error here would leave the board off, with no way past it on the
     surfaces without ``no_wait``."""
@@ -1223,13 +1230,19 @@ def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait)
     if pending is None or plug is None:
         return
     seen = None
-    while True:
+    for _ in range(_MAX_OUTLET_WAITS):
         off = pending(plug)
         if not isinstance(off, tuple) or not isinstance(off[0], datetime):
             return  # none pending (or a stand-in manager without the table)
         off_at, off_for = off
         if off_at == seen:
             return
+        if seen is not None and off_for is None:
+            # Asked for after this power-on: switching on would undo it.
+            raise ActuationError(
+                f"{sbc.name!r}'s outlet was switched off again while this "
+                "power-on waited out its cycle delay; it was left off"
+            )
         seen = off_at
         unreadable: list = []
         floor = cycle_delay_floor(manager, sbc, unreadable)
@@ -1250,6 +1263,10 @@ def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait)
             on_wait(remaining, floor)
         (sleep_fn or time.sleep)(remaining)
         wait.waited += remaining
+    raise ActuationError(
+        f"{sbc.name!r}'s outlet kept being power-cycled while this power-on "
+        f"waited ({_MAX_OUTLET_WAITS} times); it was not switched on"
+    )
 
 
 def check_power_on(manager, sbc) -> list:
