@@ -16,6 +16,7 @@ server) is refused by ser2net meanwhile, as during any capture.
 """
 
 import logging
+import re
 import select
 import socket
 import threading
@@ -32,11 +33,18 @@ CONNECT_TIMEOUT_SECONDS = 5.0
 #: ser2net accepts a connection to a port in use, says so and hangs up. A
 #: connection that is closed within this time is a refusal, not a console.
 REFUSAL_WINDOW_SECONDS = 0.3
+#: What it says then ("Port already in use", "Device open failure: ...").
+#: Other text is the console's, whatever happens next.
+_REFUSAL_TEXT = re.compile(rb"in use|fail", re.IGNORECASE)
 RECONNECT_SECONDS = 0.5
 
 
 class ConsoleError(RuntimeError):
     """The console can't be opened or written to."""
+
+
+class ConsoleInUseError(ConsoleError):
+    """The server hung up on a new connection: the port is in use."""
 
 
 class Subscription:
@@ -47,6 +55,7 @@ class Subscription:
     def __init__(self, reader: "ConsoleReader"):
         self.reader = reader
         self.gaps = 0
+        self._away = False
         self._chunks: deque[bytes] = deque()
         self._ready = threading.Condition()
 
@@ -55,14 +64,23 @@ class Subscription:
             self._chunks.append(data)
             self._ready.notify_all()
 
-    def gap(self, lost_at: datetime, back_at: datetime) -> None:
+    def lost(self, at: datetime) -> None:
         self.gaps += 1
+        self._away = True
+
+    def back(self, at: datetime) -> None:
+        self._away = False
 
     def restart(self) -> None:
-        """Forget what came so far."""
+        """Forget what came so far (not that the console is away now)."""
         with self._ready:
             self._chunks.clear()
-            self.gaps = 0
+            self.gaps = int(self._away)
+
+    @property
+    def pending(self) -> bool:
+        """Something has come that wasn't read yet."""
+        return bool(self._chunks)
 
     def recv_within(self, seconds: float) -> Optional[bytes]:
         """What has come, waiting up to ``seconds``; None if nothing did."""
@@ -89,13 +107,24 @@ def _connect(host: str, port: int) -> socket.socket:
         refusal = str(e)
     if refusal is not None:
         sock.close()
-        raise ConsoleError(
+        raise ConsoleInUseError(
             f"The serial port at {host}:{port} closed the connection"
             + (f": {refusal}" if refusal else "")
             + ". Another program may be using it (a console or a capture in "
             "another labctl process)."
         )
     return sock
+
+
+def connect(host: str, port: int) -> socket.socket:
+    """:func:`_connect`, tried once more if the port is in use: ser2net
+    takes a moment to free one that was just closed (by the call before
+    this one, say)."""
+    try:
+        return _connect(host, port)
+    except ConsoleInUseError:
+        time.sleep(RECONNECT_SECONDS)
+        return _connect(host, port)
 
 
 def _refusal(sock: socket.socket) -> Optional[str]:
@@ -109,8 +138,9 @@ def _refusal(sock: socket.socket) -> Optional[str]:
         said = sock.recv(4096, socket.MSG_PEEK)
         if not said:
             return ""
-        # Something to read: a console talking, or "port in use". Look for
-        # the hang-up behind it.
+        if not _REFUSAL_TEXT.search(said):
+            return None
+        # A refusal, if the server hangs up behind it.
         poller = select.poll()
         poller.register(sock, select.POLLRDHUP)
         if poller.poll(max(0, end - time.monotonic()) * 1000):
@@ -134,6 +164,8 @@ class ConsoleReader:
         self._stop = threading.Event()
         self._connected = threading.Event()
         self.last_error = ""
+        # Since when the connection is down (under _lock), while reading.
+        self._lost_at: Optional[datetime] = None
         self._thread: Optional[threading.Thread] = None
 
     # -- lifecycle (under _CONSOLES_LOCK) ------------------------------------
@@ -142,14 +174,13 @@ class ConsoleReader:
         """Connect and read. With ``must_connect`` a refusal raises
         ConsoleError; without, the reader keeps trying."""
         try:
-            self._attach(_connect(self.host, self.port))
+            first = connect if must_connect else _connect
+            self._attach(first(self.host, self.port))
         except ConsoleError as e:
             self.last_error = str(e)
             if must_connect:
-                # Once more: ser2net takes a moment to free a port that was
-                # just closed (the call before this one, say).
-                time.sleep(RECONNECT_SECONDS)
-                self._attach(_connect(self.host, self.port))
+                raise
+            self._lost_at = timeutil.now()
         self._thread = threading.Thread(
             target=self._run, daemon=True, name=f"console-{self.host}:{self.port}"
         )
@@ -177,9 +208,12 @@ class ConsoleReader:
 
     def add(self, subscriber) -> None:
         """Hand every byte from now on to ``subscriber.feed(data)``, and
-        each outage to ``subscriber.gap(lost_at, back_at)``."""
+        each outage to ``subscriber.lost(at)`` when it starts (or now, if
+        there is one) and ``subscriber.back(at)`` when it ends."""
         with self._lock:
             self._subscribers.append(subscriber)
+            if self._lost_at is not None:
+                subscriber.lost(timeutil.now())
 
     def remove(self, subscriber) -> None:
         """After this returns, ``subscriber`` is not called again."""
@@ -212,24 +246,27 @@ class ConsoleReader:
             sock.close()
 
     def _run(self) -> None:
-        lost_at = None
         while not self._stop.is_set():
             if self._sock is None:
                 if not self._reconnect():
                     continue
-                if lost_at is not None:
-                    self._tell_gap(lost_at, timeutil.now())
-                    lost_at = None
+                with self._lock:
+                    self._lost_at = None
+                    for subscriber in self._subscribers:
+                        subscriber.back(timeutil.now())
             data = self._read()
             if data is None:
                 continue
             if not data:
-                lost_at = timeutil.now()
                 self.last_error = (
                     f"The console connection to {self.host}:{self.port} was lost"
                 )
                 logger.warning("%s; reconnecting", self.last_error)
                 self._detach()
+                with self._lock:
+                    self._lost_at = timeutil.now()
+                    for subscriber in self._subscribers:
+                        subscriber.lost(self._lost_at)
                 continue
             with self._lock:
                 for subscriber in self._subscribers:
@@ -254,11 +291,6 @@ class ConsoleReader:
             self.last_error = str(e)
             self._stop.wait(RECONNECT_SECONDS)
             return False
-
-    def _tell_gap(self, lost_at: datetime, back_at: datetime) -> None:
-        with self._lock:
-            for subscriber in self._subscribers:
-                subscriber.gap(lost_at, back_at)
 
 
 _CONSOLES: dict[tuple[str, int], ConsoleReader] = {}

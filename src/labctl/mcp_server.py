@@ -1084,7 +1084,7 @@ def _check_claim(
     return None
 
 
-def _claim_keepalive(manager, sbc_name: str):
+def _claim_keepalive(manager, sbc_name: str, **options):
     """A :class:`ClaimKeepalive` for this caller's claim on ``sbc_name``
     (issue #2): heartbeats it while a long call runs, and its checkpoint
     stops a multi-step call once the claim is lost or someone else claims
@@ -1099,6 +1099,7 @@ def _claim_keepalive(manager, sbc_name: str):
         _caller_actor(),
         enabled=config.claims.enabled,
         require_claim=config.claims.require_claim,
+        **options,
     )
 
 
@@ -4485,10 +4486,41 @@ def _open_capture_file(path: str, append: bool):
     return fd, resolved, undo, None
 
 
-def _end_unclaimed_captures(sbc_name: str) -> list[str]:
-    """End the captures on ``sbc_name`` whose claim was just released, so
-    the next holder finds the console free. Returns their IDs."""
-    return [c.id for c in _CAPTURES.all() if c.sbc_name == sbc_name and c.recheck()]
+def _end_released_captures(sbc_id: int) -> list[str]:
+    """The caller has released this board: end the captures they run on it,
+    so the next holder finds the console free. Returns their IDs."""
+    keys = _caller_actor().keys()
+    ended = []
+    for capture in _CAPTURES.all():
+        if (
+            capture.running
+            and capture.sbc_id == sbc_id
+            and not keys.isdisjoint(capture.owner.keys())
+        ):
+            capture.stop("the board was released")
+            ended.append(capture.id)
+    return ended
+
+
+def _capture_check(manager, port, keepalive):
+    """What a running capture asks now and then: why it must end, or None.
+    Its port may be removed or given to another board meanwhile, and its
+    TCP number with it, and a capture mustn't record another board."""
+
+    def check() -> str | None:
+        try:
+            now = manager.get_serial_port(port.sbc_id, port.port_type)
+        except Exception:  # a busy database: ask again next time
+            logger.debug("Reading serial port %s failed", port.id, exc_info=True)
+            now = port
+        if now is None or (now.tcp_port, now.device_path) != (
+            port.tcp_port,
+            port.device_path,
+        ):
+            return "the serial port was removed or reassigned"
+        return keepalive.checkpoint() if keepalive is not None else None
+
+    return check
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["serial_capture_start"])
@@ -4513,8 +4545,9 @@ def serial_capture_start(
     connects again and lists the outage in ``gaps``.
 
     It also ends at max_minutes, when your claim on the board is lost or
-    released, on a write error, when under 1 GiB of disk is free, and when
-    this server exits. A claim you hold is kept alive while it runs.
+    released, when the port is removed or reassigned, on a write error,
+    when under 1 GiB of disk is free, and when this server exits. A claim
+    you hold is kept alive while it runs.
 
     Args:
         port_name: Port alias or SBC name (SBC defaults to console port)
@@ -4566,7 +4599,9 @@ def serial_capture_start(
 
     target = port_target(manager, port)
     context = copy_context()  # the caller, for the event at the end
-    keepalive = _claim_keepalive(manager, sbc.name) if sbc else None
+    keepalive = (
+        _claim_keepalive(manager, sbc.name, adopt=True, sbc_id=sbc.id) if sbc else None
+    )
 
     def record_end() -> None:
         target.record(
@@ -4585,13 +4620,14 @@ def serial_capture_start(
     capture = FileCapture(
         port_name=port_name,
         sbc_name=sbc.name if sbc else None,
+        sbc_id=sbc.id if sbc else None,
         path=resolved,
         fd=fd,
         host="localhost",
         tcp_port=port.tcp_port,
         max_seconds=max_minutes * 60,
         owner=_caller_actor(),
-        check=keepalive.checkpoint if keepalive is not None else lambda: None,
+        check=_capture_check(manager, port, keepalive),
         on_end=on_end,
     )
     if keepalive is not None:
@@ -6039,7 +6075,7 @@ def release_sbc(
         "statement": released.statement_dict(),
         "observed": released.release_observed,
     }
-    ended = _end_unclaimed_captures(sbc_name)
+    ended = _end_released_captures(released.sbc_id)
     if ended:
         result["captures_ended"] = ended
     return json.dumps(result)

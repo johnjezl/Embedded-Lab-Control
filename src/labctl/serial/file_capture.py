@@ -40,6 +40,7 @@ class FileCapture:
         *,
         port_name: str,
         sbc_name: Optional[str],
+        sbc_id: Optional[int] = None,
         path: str,
         fd: int,
         host: str,
@@ -52,6 +53,7 @@ class FileCapture:
         self.id = f"cap-{secrets.token_hex(4)}"
         self.port_name = port_name
         self.sbc_name = sbc_name
+        self.sbc_id = sbc_id
         self.path = path
         self.host = host
         self.tcp_port = tcp_port
@@ -88,14 +90,18 @@ class FileCapture:
         except OSError as e:
             self._end(f"writing the file failed: {e.strerror or e}")
 
-    def gap(self, lost_at: datetime, back_at: datetime) -> None:
+    def lost(self, at: datetime) -> None:
         self.gaps.append(
             {
                 "at_byte": self.bytes_written,
-                "lost_at": timeutil.iso(lost_at),
-                "back_at": timeutil.iso(back_at),
+                "lost_at": timeutil.iso(at),
+                "back_at": None,  # still away, or until the capture's end
             }
         )
+
+    def back(self, at: datetime) -> None:
+        if self.gaps:
+            self.gaps[-1]["back_at"] = timeutil.iso(at)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -120,14 +126,6 @@ class FileCapture:
         ended keeps its own reason."""
         self._end(reason)
         self._done.wait()
-
-    def recheck(self) -> bool:
-        """Check now whether it may go on (its board was just released);
-        True if that ended it."""
-        reason = self._check() if self.running else None
-        if reason:
-            self.stop(str(reason))
-        return bool(reason)
 
     def _end(self, reason: str) -> None:
         if self._reason is None:
@@ -196,7 +194,7 @@ class FileCapture:
             "ended_at": timeutil.iso(self.ended_at),
             "end_reason": self.end_reason,
             "max_minutes": self.max_seconds / 60,
-            "gaps": list(self.gaps),
+            "gaps": [dict(g) for g in self.gaps],
         }
 
 

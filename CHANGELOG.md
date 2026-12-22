@@ -36,7 +36,10 @@ agents.
     times keep their zero point, 1 s after power-on.
   - Run files are written as output arrives. A lost console connection is
     made again and reported on the run's line; it used to end the run.
-  - A console another program holds now fails the run with that reason.
+- A serial port another program holds is an error (#133), for a boot test's
+  run, `serial_capture`, `serial_send` and `labctl serial capture`/`send`.
+  ser2net's "Port already in use" was taken for the board's output, and
+  `serial_send` reported bytes as sent that were dropped.
 - Long MCP calls are no longer dropped as idle, and idle timeouts can be
   set and are documented (#134, D028; no schema change):
   - Every tool call reports progress each 15 s to a client that asks for

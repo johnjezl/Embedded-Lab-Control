@@ -138,13 +138,22 @@ class TestFileCapture:
         board.say(b"one ")
         _until(lambda: capture.bytes_written == 4)
         board.drop()
-        _until(lambda: capture.gaps)
+        _until(lambda: capture.gaps and capture.gaps[0]["back_at"])
         board.say(b"two")
         _until(lambda: capture.bytes_written == 7)
         capture.stop()
         assert out.read_bytes() == b"one two"
         (gap,) = capture.to_dict()["gaps"]
         assert gap["at_byte"] == 4 and gap["lost_at"] < gap["back_at"]
+
+    def test_an_outage_that_never_ends_is_a_gap(self, board, tmp_path):
+        capture = _capture(board, tmp_path / "out").start()
+        board.close()
+        _until(lambda: capture.gaps)
+        assert capture.to_dict()["connected"] is False
+        capture.stop()
+        (gap,) = capture.to_dict()["gaps"]
+        assert gap["back_at"] is None
 
     def test_time_limit(self, board, tmp_path):
         capture = _capture(board, tmp_path / "out", max_seconds=0.2).start()
@@ -207,6 +216,14 @@ class TestFileCapture:
         capture.stop()
         assert board.refused == 1 and board.accepted == 2
 
+    def test_output_is_not_held_back_by_the_check(self, board):
+        threading.Thread(target=board.say, args=(b"no problem",)).start()
+        start = time.monotonic()
+        sock = console._connect(HOST, board.port)
+        assert time.monotonic() - start < console.REFUSAL_WINDOW_SECONDS + 0.2
+        assert sock.recv(100) == b"no problem"
+        sock.close()
+
     def test_a_talking_console_is_not_a_refusal(self, board, tmp_path):
         """Output right after connecting stays in the stream."""
         out = tmp_path / "out"
@@ -245,6 +262,18 @@ class TestSharing:
         )
         assert result.capture.pattern_matched
         _until(lambda: capture.bytes_written == 8)
+
+    def test_a_port_in_use_elsewhere_is_an_error(self, board):
+        """Not "sent", nor the refusal as the board's output."""
+        with socket.create_connection((HOST, board.port)):
+            _until(lambda: board.client is not None)
+            with pytest.raises(RuntimeError, match="in use"):
+                send_serial_data(HOST, board.port, "reboot")
+            with pytest.raises(RuntimeError, match="in use"):
+                send_serial_data(HOST, board.port, "x", capture_timeout=1)
+            with pytest.raises(RuntimeError, match="in use"):
+                capture_serial_output(HOST, board.port, 1)
+        assert board.received == b""
 
     def test_send_records_only_a_write(self, board, capture):
         touching = MagicMock()
@@ -327,6 +356,34 @@ class TestBootTest:
         assert _result.passed_count == 1
         assert _result.runs[0].console_gaps == 1
         assert "console connection lost 1 time(s)" in _result.format_summary()
+
+    def test_output_before_the_console_is_lost_counts(self, board, tmp_path):
+        off_time = OffTime()
+
+        def cycle():
+            off_time(0)
+            board.say(b"first line\r\nlogin: ")
+            _until(lambda: _buffered(board))
+            board.close()
+            _until(lambda: not console._CONSOLES[(HOST, board.port)].connected)
+
+        result = self._run(board, cycle, off_time, output_dir=str(tmp_path))
+        assert result.passed_count == 1
+        assert (tmp_path / "run_01.txt").read_text() == "first line\nlogin:"
+
+    def test_console_lost_for_good_is_said(self, board):
+        off_time = OffTime()
+
+        def cycle():
+            off_time(0)
+            board.say(b"half a boot\r\n")
+            _until(lambda: _buffered(board))
+            board.close()
+
+        result = self._run(board, cycle, off_time, timeout=0.5)
+        assert result.failed_count == 1
+        assert result.runs[0].output == "half a boot"
+        assert "console connection lost 1 time(s)" in result.format_summary()
 
     def test_console_that_cannot_be_opened_fails_the_run(self, monkeypatch):
         from labctl.serial import capture
@@ -504,7 +561,46 @@ class TestTools:
         assert released["captures_ended"] == [capture_id]
         state = json.loads(serial_capture_status(capture_id=capture_id))
         assert state["status"] == "ended"
-        assert "no longer held" in state["end_reason"]
+        assert "released" in state["end_reason"]
+
+    def test_a_claim_taken_later_is_kept_too(self, lab):
+        from labctl.mcp_server import _CAPTURES, release_sbc
+
+        capture = _CAPTURES.get(_start(lab.out / "log")["capture_id"])
+        _claim_as_caller()
+        claim = lab.manager.get_active_claim("test-sbc-1")
+        before = claim.expires_at
+        _until(lambda: lab.manager.get_active_claim("test-sbc-1").expires_at > before)
+        release_sbc(sbc_name="test-sbc-1")
+        assert not capture.running
+
+    def test_goes_on_when_the_board_is_renamed(self, lab, board):
+        from labctl.mcp_server import _CAPTURES
+
+        _claim_as_caller()
+        capture = _CAPTURES.get(_start(lab.out / "log")["capture_id"])
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        lab.manager.update_sbc(sbc.id, name="renamed")
+        time.sleep(0.5)  # ten checks
+        assert capture.running, capture.end_reason
+        board.say(b"x")
+        _until(lambda: capture.bytes_written == 1)
+
+    @pytest.mark.parametrize("how", ["removed", "moved"])
+    def test_ends_when_its_port_is_no_longer_the_boards(self, lab, how):
+        from labctl.core.models import PortType
+        from labctl.mcp_server import _CAPTURES
+
+        capture = _CAPTURES.get(_start(lab.out / "log")["capture_id"])
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        if how == "removed":
+            lab.manager.remove_serial_port(sbc.id, PortType.CONSOLE)
+        else:
+            lab.manager.db.execute_modify(
+                "UPDATE serial_ports SET tcp_port = 4999 WHERE sbc_id = ?", (sbc.id,)
+            )
+        _until(lambda: not capture.running)
+        assert "removed or reassigned" in capture.end_reason
 
     def test_a_claim_taken_by_someone_else_ends_it(self, lab):
         from labctl.mcp_server import _CAPTURES

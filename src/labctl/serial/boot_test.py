@@ -78,8 +78,10 @@ class _LiveRunFile:
         except OSError as e:  # the write at the end of the run reports it
             logger.debug("Writing a run file failed: %s", e)
 
-    def gap(self, lost_at: Any, back_at: Any) -> None:
+    def lost(self, at: Any) -> None:
         pass
+
+    back = lost
 
     def close(self) -> None:
         os.close(self._fd)

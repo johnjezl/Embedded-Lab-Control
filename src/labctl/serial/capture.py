@@ -18,6 +18,7 @@ from labctl.serial.console import (
     ConsoleReader,
     Subscription,
     close_console,
+    connect,
     shared_console,
 )
 
@@ -350,7 +351,8 @@ def capture_serial_output(
 
     if console is not None:
         try:
-            _await_console(console.reader, min(timeout, CONSOLE_WAIT_SECONDS))
+            if not console.pending:  # else read that, console or not
+                _await_console(console.reader, min(timeout, CONSOLE_WAIT_SECONDS))
             captured_lines, matched, elapsed = _read_lines(
                 console, start_time, timeout, compiled_pattern
             )
@@ -394,11 +396,8 @@ def _capture_directly(
     pattern: Optional[re.Pattern],
 ) -> tuple[list[str], Optional[int], float]:
     """:func:`_read_lines` on a connection of its own."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)  # Connection timeout
-
+    sock = connect(tcp_host, tcp_port)
     try:
-        sock.connect((tcp_host, tcp_port))
         sock.setblocking(False)
         return _read_lines(sock, start_time, timeout, pattern)
     except (ConnectionRefusedError, OSError) as e:
@@ -508,11 +507,8 @@ def _send_serial_data(
         )
 
     # Send only
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)
-
+    sock = connect(tcp_host, tcp_port)
     try:
-        sock.connect((tcp_host, tcp_port))
         if touching is not None:
             touching()
         _write_payload(sock, raw, pacing)
@@ -584,12 +580,8 @@ def _send_and_capture(
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)
-
+    sock = connect(tcp_host, tcp_port)
     try:
-        sock.connect((tcp_host, tcp_port))
-
         # Drain stale data (100ms)
         sock.setblocking(False)
         drain_end = time.monotonic() + 0.1

@@ -751,14 +751,15 @@ open while the board is off, so nothing is lost at the boundary.
   ser2net allows one connection per port.
 - **Gaps.** If the connection drops (a USB adapter powered by the board, a
   ser2net restart), the capture connects again and lists the outage in
-  `gaps`: `lost_at`, `back_at`, and `at_byte`, the place in this capture's
+  `gaps`: `lost_at`, `back_at` (null if it never came back), and `at_byte`, the place in this capture's
   output. What the board printed meanwhile isn't in the file.
 - **It ends** at `serial_capture_stop`; after `max_minutes` (default 120,
   at most `claims.max_duration_minutes`); when your claim is lost or you
   release the board (`release_sbc` then lists it in `captures_ended`); when
-  someone else claims the board or one sharing its hardware; on a write
+  someone else claims the board or one sharing its hardware; when the
+  port is removed or reassigned; on a write
   error; with less than 1 GiB of disk free; and when the server exits.
-  `end_reason` says which. A claim you hold is kept alive while it runs.
+  `end_reason` says which. A claim you hold, or take later, is kept alive while it runs.
 - Captures are known to the server that runs them, and forgotten when it
   restarts; their files stay.
 
