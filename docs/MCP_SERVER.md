@@ -970,7 +970,8 @@ configured), else `idle_timeout_out_of_bounds`. Over HTTP use it when you
 will be off labctl's tools for longer than the default; over stdio a live
 session's claim never idles out, so it only sets how long the claim
 outlasts a server that was killed. Claiming the board again with
-`hold="session"` keeps it unless you give another. A fixed claim's idle
+`hold="session"` keeps a timeout longer than the lab's default (within
+the current maximum) unless you give another. A fixed claim's idle
 timeout is its `duration_minutes` (`idle_timeout_needs_session`).
 
 #### Idle timeouts

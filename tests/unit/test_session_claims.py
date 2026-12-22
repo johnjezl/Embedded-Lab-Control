@@ -541,6 +541,18 @@ class TestIdleTimeout:
         assert result["status"] == "already_claimed"
         assert manager.get_active_claim("pi-1").duration_seconds == 60 * 60
 
+    def test_reclaiming_follows_a_changed_lab_setting(self, mcp, manager, config):
+        self._claim(mcp, hold="session")
+        config.claims.session_timeout_minutes = 120
+        self._claim(mcp, hold="session")
+        assert manager.get_active_claim("pi-1").duration_seconds == 120 * 60
+
+    def test_reclaiming_keeps_to_a_lowered_maximum(self, mcp, manager, config):
+        self._claim(mcp, hold="session", idle_timeout_minutes=600)
+        config.claims.max_duration_minutes = 60
+        self._claim(mcp, hold="session")
+        assert manager.get_active_claim("pi-1").duration_seconds == 60 * 60
+
     def test_switching_from_fixed_uses_the_labs_default(self, mcp, manager):
         self._claim(mcp, duration_minutes=300)
         self._claim(mcp, hold="session")

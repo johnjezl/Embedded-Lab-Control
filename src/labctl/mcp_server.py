@@ -5317,9 +5317,9 @@ def claim_sbc(
             when you will be off labctl's tools for hours over HTTP
             (default: claims.session_timeout_minutes, 30 unless configured;
             within claims.min_duration_minutes..max_duration_minutes).
-            Claiming a board you hold with hold="session" again keeps its
-            timeout unless you give another. A fixed claim's idle timeout
-            is its duration_minutes.
+            Claiming a board you hold with hold="session" again keeps a
+            timeout longer than the default unless you give another. A
+            fixed claim's idle timeout is its duration_minutes.
 
     A reason or agent_name with a lone surrogate, which has no UTF-8 form,
     is refused (invalid_claim_text, naming the field) and nothing is
@@ -5582,13 +5582,15 @@ def claim_sbc(
         # Already yours (e.g. from your previous session or a server
         # restart): renew it for the duration asked, so a claim adopted
         # with minutes left doesn't lapse mid-task. A session claim keeps
-        # the idle timeout it was made with unless another is given (#134).
+        # a longer idle timeout than the lab's default unless another is
+        # given (#134), within today's maximum: the lab's settings may have
+        # changed since it was made.
         if (
             hold == "session"
             and idle_timeout_minutes is None
             and exc.claim.session_held
         ):
-            duration_s = exc.claim.duration_seconds
+            duration_s = min(max(exc.claim.duration_seconds, duration_s), max_s)
         try:
             renewed = manager.renew_claim(
                 sbc_name,
