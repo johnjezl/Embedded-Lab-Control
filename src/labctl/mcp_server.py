@@ -4586,18 +4586,16 @@ def serial_capture_start(
             "no_tcp_port", f"Port '{port_name}' has no TCP port configured"
         )
     running = _CAPTURES.running_on("localhost", port.tcp_port)
-    if running is not None and not _own_capture(running):
-        running.recheck()  # its starter may just have lost the board
-        if running.running:
-            return _capture_error(
-                "already_capturing",
-                f"Port '{port_name}' is already being captured by someone else",
-            )
-    elif running is not None:
+    if running is not None:
+        running.recheck()  # the claim it began with may just have been lost
+    if running is not None and running.running:
+        by = (
+            f"to {running.path} ({running.id})"
+            if _own_capture(running)
+            else "by someone else"
+        )
         return _capture_error(
-            "already_capturing",
-            f"Port '{port_name}' is already being captured to {running.path} "
-            f"({running.id})",
+            "already_capturing", f"Port '{port_name}' is already being captured {by}"
         )
 
     fd, resolved, undo, err = _open_capture_file(path, append)

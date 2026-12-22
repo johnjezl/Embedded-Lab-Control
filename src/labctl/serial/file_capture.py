@@ -28,6 +28,8 @@ FREE_SPACE_RESERVE_BYTES = 1 << 30
 CHECK_SECONDS = 5.0
 #: Finished captures kept for serial_capture_status, per process.
 KEPT_FINISHED = 100
+#: Gaps listed per capture; more are only counted.
+LISTED_GAPS = 100
 
 
 class FileCapture:
@@ -63,7 +65,9 @@ class FileCapture:
         self.started_at: Optional[datetime] = None
         self.ended_at: Optional[datetime] = None
         self.end_reason: Optional[str] = None
-        self.gaps: list[dict] = []
+        self.gaps: list[dict] = []  # the first LISTED_GAPS
+        self.gap_count = 0
+        self._open_gap: dict = {}
         self._fd = fd
         self._check = check
         self._on_end = on_end
@@ -91,17 +95,17 @@ class FileCapture:
             self._end(f"writing the file failed: {e.strerror or e}")
 
     def lost(self, at: datetime) -> None:
-        self.gaps.append(
-            {
-                "at_byte": self.bytes_written,
-                "lost_at": timeutil.iso(at),
-                "back_at": None,  # still away, or until the capture's end
-            }
-        )
+        self._open_gap = {
+            "at_byte": self.bytes_written,
+            "lost_at": timeutil.iso(at),
+            "back_at": None,  # still away, or until the capture's end
+        }
+        self.gap_count += 1
+        if len(self.gaps) < LISTED_GAPS:
+            self.gaps.append(self._open_gap)
 
     def back(self, at: datetime) -> None:
-        if self.gaps:
-            self.gaps[-1]["back_at"] = timeutil.iso(at)
+        self._open_gap["back_at"] = timeutil.iso(at)
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -200,6 +204,7 @@ class FileCapture:
             "ended_at": timeutil.iso(self.ended_at),
             "end_reason": self.end_reason,
             "max_minutes": self.max_seconds / 60,
+            "gap_count": self.gap_count,
             "gaps": [dict(g) for g in self.gaps],
         }
 

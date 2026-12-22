@@ -37,6 +37,9 @@ REFUSAL_WINDOW_SECONDS = 0.3
 #: Other text is the console's, whatever happens next.
 _REFUSAL_TEXT = re.compile(rb"in use|fail", re.IGNORECASE)
 RECONNECT_SECONDS = 0.5
+#: A connection lost sooner than this is made again only after
+#: RECONNECT_SECONDS: a server that hangs up on each one isn't hammered.
+SHORT_LIVED_SECONDS = 5.0
 
 
 class ConsoleError(RuntimeError):
@@ -162,6 +165,7 @@ class ConsoleReader:
         self._lock = threading.Lock()  # subscribers and the socket
         self._write_lock = threading.Lock()  # one writer at a time
         self._sock: Optional[socket.socket] = None
+        self._attached_at = 0.0
         self._stop = threading.Event()
         self._connected = threading.Event()
         self.last_error = ""
@@ -244,6 +248,7 @@ class ConsoleReader:
         self.in_use = False
         sock.settimeout(CONNECT_TIMEOUT_SECONDS)  # for writers
         self._sock = sock
+        self._attached_at = time.monotonic()
         self._connected.set()
 
     def _detach(self) -> None:
@@ -274,6 +279,8 @@ class ConsoleReader:
                     self._lost_at = timeutil.now()
                     for subscriber in self._subscribers:
                         subscriber.lost(self._lost_at)
+                if time.monotonic() - self._attached_at < SHORT_LIVED_SECONDS:
+                    self._stop.wait(RECONNECT_SECONDS)
                 continue
             with self._lock:
                 for subscriber in self._subscribers:

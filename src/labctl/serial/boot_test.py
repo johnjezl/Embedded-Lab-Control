@@ -124,6 +124,8 @@ class BootRunResult:
     # The power cycle itself failed (``error`` says how): the board may be
     # off, unlike after a boot that didn't reach the pattern.
     cycle_failed: bool = False
+    # Refused before its power cycle (the console is in use elsewhere).
+    not_cycled: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -277,11 +279,11 @@ class BootTestResult:
                 f"STOPPED after {len(self.runs)} of {self.total_runs} runs: "
                 f"{self.stopped_reason}"
             )
-            if not self.runs and self.deployed:
-                lines.append(
-                    f"{self.sbc_name} was powered off for the deploy and is "
-                    "left off."
-                )
+
+        if self.deployed and all(r.not_cycled for r in self.runs):
+            lines.append(
+                f"{self.sbc_name} was powered off for the deploy and is left off."
+            )
 
         if self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
@@ -451,11 +453,11 @@ def run_boot_test(
         off_time=off_time,
     )
     if target is None:
-        return _run_boot_test(**kwargs)
+        return _run_with_console(**kwargs)
 
     def run(touching: Callable[[], None]) -> BootTestResult:
         touched.append(touching)
-        return _run_boot_test(**kwargs)
+        return _run_with_console(**kwargs)
 
     return target.run_shared(
         "boot_test",
@@ -471,6 +473,20 @@ def run_boot_test(
         runs=runs,
         image=os.path.basename(image) if image else None,
     )
+
+
+def _run_with_console(**kwargs: Any) -> BootTestResult:
+    """:func:`_run_boot_test`, holding the console from before the deploy
+    to the end, so no other program can take it in between. A deploy
+    switches the board off, so it isn't started when one has it already:
+    the runs would be refused, and the board left off."""
+    reader = open_console(kwargs["tcp_host"], kwargs["tcp_port"], must_connect=False)
+    try:
+        if kwargs["deploy_fn"] and reader.in_use and not reader.connected:
+            raise ConsoleInUseError(f"{reader.last_error} Nothing was deployed.")
+        return _run_boot_test(**kwargs)
+    finally:
+        close_console(reader)
 
 
 def _run_boot_test(
@@ -691,6 +707,7 @@ def _run_single_boot(
             last_line=output.split("\n")[-1][:80],
             error=str(e),
             cycle_failed=cycling and not cycled,
+            not_cycled=not cycling,
             console_gaps=console.gaps if booting else 0,
         )
     finally:

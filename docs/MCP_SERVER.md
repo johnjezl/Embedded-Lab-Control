@@ -752,7 +752,8 @@ open while the board is off, so nothing is lost at the boundary.
 - **Gaps.** If the connection drops (a USB adapter powered by the board, a
   ser2net restart), the capture connects again and lists the outage in
   `gaps`: `lost_at`, `back_at` (null if it never came back), and `at_byte`, the place in this capture's
-  output. What the board printed meanwhile isn't in the file.
+  output. What the board printed meanwhile isn't in the file. The first 100
+  are listed; `gap_count` has them all.
 - **It ends** at `serial_capture_stop`; after `max_minutes` (default 120,
   at most `claims.max_duration_minutes`); when your claim is lost or you
   release the board (`release_sbc` then lists it in `captures_ended`); when

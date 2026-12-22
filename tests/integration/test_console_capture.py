@@ -155,6 +155,34 @@ class TestFileCapture:
         (gap,) = capture.to_dict()["gaps"]
         assert gap["back_at"] is None
 
+    def test_a_server_that_keeps_hanging_up_is_not_hammered(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(console, "RECONNECT_SECONDS", 0.2)
+        monkeypatch.setattr(file_capture, "LISTED_GAPS", 2)
+        accepted = []
+        with socket.create_server((HOST, 0)) as listener:
+
+            def serve():
+                while True:
+                    try:
+                        sock, _ = listener.accept()
+                    except OSError:
+                        return
+                    accepted.append(1)
+                    sock.sendall(b"banner\r\n")
+                    sock.close()
+
+            threading.Thread(target=serve, daemon=True).start()
+            port = listener.getsockname()[1]
+            capture = _capture(SimpleNamespace(port=port), tmp_path / "out").start()
+            time.sleep(1.1)
+            capture.stop()
+            listener.shutdown(socket.SHUT_RDWR)
+        assert 3 <= len(accepted) <= 7
+        info = capture.to_dict()
+        assert len(info["gaps"]) == 2 and info["gap_count"] >= 3
+
     def test_time_limit(self, board, tmp_path):
         capture = _capture(board, tmp_path / "out", max_seconds=0.2).start()
         _until(lambda: not capture.running)
@@ -414,6 +442,43 @@ class TestBootTest:
         assert "in use" in result.runs[0].error
         assert not result.runs[0].cycle_failed
         assert "was not power-cycled" in result.format_summary()
+
+    def test_no_deploy_while_the_console_is_in_use(self, board):
+        """The deploy switches the board off, and no run would switch it
+        on again."""
+        deploy, cycle = MagicMock(), MagicMock()
+        with socket.create_connection((HOST, board.port)):
+            _until(lambda: board.client is not None)
+            with pytest.raises(console.ConsoleInUseError, match="Nothing was deployed"):
+                self._run(board, cycle, deploy_fn=deploy)
+        deploy.assert_not_called()
+        cycle.assert_not_called()
+
+    def test_board_left_off_by_the_deploy_is_said(self, board):
+        """The console is lost to another program during the deploy."""
+        others = []
+
+        def deploy():
+            board.close()
+            reader = console._CONSOLES[(HOST, board.port)]
+            _until(lambda: not reader.connected)
+            others.append(
+                patch.object(
+                    console,
+                    "_connect",
+                    side_effect=console.ConsoleInUseError("Port already in use."),
+                )
+            )
+            others[0].start()
+            _until(lambda: reader.in_use)
+
+        cycle = MagicMock()
+        try:
+            result = self._run(board, cycle, deploy_fn=deploy)
+        finally:
+            others[0].stop()
+        cycle.assert_not_called()
+        assert "powered off for the deploy and is left off" in result.format_summary()
 
     def test_console_that_comes_up_late(self, board, monkeypatch):
         """Within the run's timeout is soon enough."""
@@ -685,6 +750,17 @@ class TestTools:
             assert "log" not in refused["message"]
             _claim_as_other(lab.manager)
             assert _start(lab.out / "log2")["status"] == "running"
+        assert not old.running
+
+    def test_a_capture_whose_claim_was_lost_is_not_in_the_way(self, lab, monkeypatch):
+        from labctl.mcp_server import _CAPTURES
+
+        monkeypatch.setattr(file_capture, "CHECK_SECONDS", 60)
+        _claim_as_caller()
+        old = _CAPTURES.get(_start(lab.out / "log")["capture_id"])
+        lab.manager.force_release_claim("test-sbc-1", "operator", "needed")
+        _claim_as_caller()
+        assert _start(lab.out / "log2")["status"] == "running"
         assert not old.running
 
     def test_refused_on_another_holders_board(self, lab):
