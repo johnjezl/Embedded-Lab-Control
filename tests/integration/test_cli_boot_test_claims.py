@@ -220,3 +220,21 @@ def test_stop_on_failure(lab, hardware):
     assert cycle.call_count == 2
     assert "stopped_early: true" in result.output
     assert "2 of 3 runs attempted" in result.output
+
+
+def test_stop_on_failure_exits_1_when_the_last_run_fails(lab, hardware):
+    from labctl.serial.capture import CaptureResult
+
+    run, _ = lab
+    cycle, capture = hardware
+    ok = capture.return_value
+    capture.side_effect = [ok, ok, CaptureResult(output="panic", lines=1)]
+    result = run(*ARGS, "--stop-on-failure")
+    assert result.exit_code == 1, result.output
+    assert cycle.call_count == 3
+    assert "stopped_early: false" in result.output
+
+
+def test_stop_on_failure_exits_0_when_all_pass(lab, hardware):
+    run, _ = lab
+    assert run(*ARGS, "--stop-on-failure").exit_code == 0

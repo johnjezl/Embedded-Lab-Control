@@ -750,12 +750,14 @@ release request(s)`. Your claim's status comes beside the text
 the test: no further run starts and the board's power isn't touched again.
 Use it when a failed boot can fall back to another OS (Linux on the SD
 card, say), which the next run's power cycle would cut off without a
-shutdown. When runs were left, the result has a line `stopped_early: true`,
-how many runs were attempted, how the board was left and the end of the
-failed run's console output (at most 40 lines), and the `Result:` line says
-`INCOMPLETE`. If the power cycle itself failed, it says so: the board may
-then be off. A failure in the last run skips nothing, so it is an ordinary
-result. `Stopped:` at the start still means only the claim reasons above.
+shutdown. The result then has a line `stopped_early: true` (the `Result:`
+line says `INCOMPLETE`), or `stopped_early: false` if the failed run was
+the last one, and says how many runs were attempted, how the board was left
+and what the failed run printed last (at most 40 lines, without terminal
+control sequences). If the power cycle itself failed, it says so: the board
+may then be off. A `WARNING:` line says when your claim turned out to be
+lost: the failure may then be someone else's doing. `Stopped:` at the start
+still means only the claim reasons above.
 
 **Output files.** With `output_dir`, each run made writes one file,
 `run_01.txt`, `run_02.txt`, ..., replacing one of that name. It holds the
@@ -780,6 +782,8 @@ should make one call per run, with `runs=1`:
   again;
 - give each call its own `output_dir`: every call's first file is
   `run_01.txt`;
+- stop yourself after a `FAIL` if the next power cycle could cut off an OS
+  the board fell back to: `stop_on_failure` can't hold back your next call;
 - add up the passes yourself, and hold the claim across the calls
   (`hold="session"`).
 

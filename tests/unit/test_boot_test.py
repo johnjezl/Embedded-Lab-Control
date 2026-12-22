@@ -683,7 +683,7 @@ class TestStopOnFailure:
         summary = result.format_summary()
         assert "stopped_early: true" in summary.splitlines()
         assert "2 of 3 runs attempted, run 2 failed" in summary
-        assert "pi was left powered and as it is" in summary
+        assert "pi was left as it is: this test took no power action" in summary
         assert "Result: INCOMPLETE, 1/2 boots successful (50%) in 2 of 3 runs" in (
             summary
         )
@@ -703,7 +703,14 @@ class TestStopOnFailure:
         result, _ = self._run([True, True, False])
         assert len(result.runs) == 3
         assert not result.stopped_early
-        assert "INCOMPLETE" not in result.format_summary()
+        summary = result.format_summary()
+        assert "INCOMPLETE" not in summary
+        assert "stopped_early: false" in summary.splitlines()
+
+    def test_one_run_per_call_still_shows_the_failure(self):
+        summary = self._run([False], runs=1, output="grub>")[0].format_summary()
+        assert "stopped_early: false" in summary.splitlines()
+        assert "Last console output of run 1:\ngrub>" in summary
 
     def test_console_tail_is_the_end_of_the_failed_run(self):
         output = "\n".join(f"line {n}" for n in range(100))
@@ -731,12 +738,21 @@ class TestStopOnFailure:
         assert result.stopped_early
         summary = result.format_summary()
         assert "the board may be off: strap failed; the board was left off" in summary
-        assert "left powered" not in summary
+        assert "was left as it is" not in summary
 
-    def test_lost_console_leaves_the_board_powered(self):
+    def test_lost_console_leaves_the_board_as_it_is(self):
         result, calls = self._run([RuntimeError("console gone")])
         assert calls == ["cycle", "capture"]
-        assert "left powered" in result.format_summary()
+        assert "was left as it is" in result.format_summary()
+
+    def test_console_tail_has_no_terminal_controls(self):
+        output = (
+            "\x1b[2J\x1b[01;01HBoot\tmenu\r\n\x1b]0;title\x07"
+            "\x1b[0;37;40m1. Linux\x1b(B\x08\x9b\x1b=\r"
+        )
+        result, _ = self._run([False], output=output)
+        assert result.runs[-1].output_tail() == "Boot\tmenu\n1. Linux"
+        assert result.runs[-1].output == output  # the run file keeps them
 
     def test_the_failed_run_still_gets_its_file(self, tmp_path):
         self._run([True, False, True], output_dir=str(tmp_path))
@@ -745,12 +761,17 @@ class TestStopOnFailure:
             "run_02.txt",
         ]
 
-    def test_the_claim_is_not_checked_after_the_failure(self):
-        """The stop is reported as the failure, not as a lost claim."""
+    def test_a_claim_lost_during_the_failed_run_is_reported(self):
+        """The failure ends the test, but may be someone else's doing."""
         answers = iter([None, "claim lost"])
         result, _ = self._run([False, True], before_run_fn=lambda: next(answers))
         assert result.stopped_early
         assert result.stopped_reason is None
+        assert "WARNING: claim lost." in result.format_summary()
+
+    def test_no_warning_while_the_claim_holds(self):
+        result, _ = self._run([False, True], before_run_fn=lambda: None)
+        assert "WARNING" not in result.format_summary()
 
 
 class TestSharedBootTestEchoes:

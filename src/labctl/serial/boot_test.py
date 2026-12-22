@@ -7,6 +7,7 @@ boot output to determine success rate.
 
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,11 +68,22 @@ class BootRunResult:
 
     def output_tail(self) -> str:
         """The end of the console output: at most TAIL_LINES lines and
-        TAIL_CHARS characters."""
-        tail = "\n".join(self.output.rstrip().splitlines()[-TAIL_LINES:])
+        TAIL_CHARS characters, without terminal control sequences (a
+        firmware menu's clear-screen would wipe the result it is quoted
+        in). The run's output file keeps them."""
+        text = _CONTROLS.sub("", self.output.replace("\r\n", "\n"))
+        tail = "\n".join(text.rstrip().split("\n")[-TAIL_LINES:])
         return tail[-TAIL_CHARS:]
 
 
+# Terminal sequences: CSI (ESC [ ...), OSC (ESC ] ... BEL or ESC \\), other
+# ESC sequences; then any control character left but newline and tab.
+_CONTROLS = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07\x1b\n]*(?:\x07|\x1b\\)"
+    r"|\x1b[ -/]*[0-Z\\^-~]"
+    r"|[\x00-\x08\x0b-\x1f\x7f-\x9f]"
+)
 # How much of a failed run's console output the result of a test stopped by
 # stop_on_failure quotes.
 TAIL_LINES = 40
@@ -129,6 +141,11 @@ class BootTestResult:
     # stop_on_failure ended the test at a failed run, with runs left to make
     # (#128). An outcome the caller asked for, unlike stopped_reason.
     stopped_early: bool = False
+    stop_on_failure: bool = False
+    # Found right after the failed run that stop_on_failure ended the test
+    # at: why the test would have had to stop anyway (the claim was lost).
+    # The failure may then be someone else's doing.
+    claim_problem: Optional[str] = None
     # The deploy ran (it leaves the board powered off until the first run).
     deployed: bool = False
 
@@ -197,8 +214,8 @@ class BootTestResult:
                     "left off."
                 )
 
-        if self.stopped_early:
-            lines.extend(self._stopped_early_lines())
+        if self.stop_on_failure and self.runs and not self.runs[-1].passed:
+            lines.extend(self._failed_run_lines())
 
         lines.append("")
         if self.stopped_reason and not self.runs:
@@ -245,12 +262,14 @@ class BootTestResult:
 
         return "\n".join(lines)
 
-    def _stopped_early_lines(self) -> list[str]:
-        """What a test ended by stop_on_failure says about it: how far it
-        got, how the board was left, and the failed run's last output."""
+    def _failed_run_lines(self) -> list[str]:
+        """What a test with stop_on_failure says about the run that failed:
+        whether it cut the test short, how the board was left, and the
+        run's last output. Also when that was the last run (or the only
+        one), so a caller making one call per boot gets it too."""
         failed = self.runs[-1]
         lines = [
-            "stopped_early: true",
+            f"stopped_early: {'true' if self.stopped_early else 'false'}",
             f"STOPPED at the first failure (stop_on_failure): "
             f"{len(self.runs)} of {self.total_runs} runs attempted, run "
             f"{failed.run_number} failed.",
@@ -262,8 +281,13 @@ class BootTestResult:
             )
         else:
             lines.append(
-                f"{self.sbc_name} was left powered and as it is: no power "
+                f"{self.sbc_name} was left as it is: this test took no power "
                 "action after the failed run."
+            )
+        if self.claim_problem:
+            lines.append(
+                f"WARNING: {self.claim_problem}. The failure, and the "
+                "board's state, may be someone else's doing."
             )
         tail = failed.output_tail()
         if tail:
@@ -431,6 +455,7 @@ def _run_boot_test(
         image=image,
         dest=dest,
         partition=partition,
+        stop_on_failure=stop_on_failure,
     )
 
     # Create output dir if needed (a caller-provided handle already exists).
@@ -480,9 +505,11 @@ def _run_boot_test(
         if progress_fn:
             progress_fn(i, runs, run_result)
 
-        if stop_on_failure and not run_result.passed and i < runs:
+        if stop_on_failure and not run_result.passed:
             logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
-            result.stopped_early = True
+            result.stopped_early = i < runs
+            if before_run_fn:
+                result.claim_problem = before_run_fn()
             break
 
     return result

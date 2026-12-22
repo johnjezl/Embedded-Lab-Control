@@ -8940,7 +8940,8 @@ def boot_test_cmd(
     the test stops (exit 1) before a run once that claim is lost or
     another user claims the SBC or a board sharing its hardware (claims
     overridden with --override-claim at the start don't count). With
-    --stop-on-failure it also stops (exit 1) after a run that fails, and
+    --stop-on-failure it also stops after a run that fails (exit 1, also
+    when that was the last run), and
     doesn't touch the SBC's power again, so an OS it fell back to keeps
     running.
 
@@ -9100,7 +9101,7 @@ def boot_test_cmd(
 
         click.echo("")
         click.echo(result.format_summary())
-        if result.stopped_reason or result.stopped_early:
+        if result.stopped_reason or (stop_on_failure and result.failed_count):
             sys.exit(1)
 
     except RuntimeError as e:
