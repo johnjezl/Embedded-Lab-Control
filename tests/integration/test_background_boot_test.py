@@ -245,6 +245,23 @@ class TestStop:
         done = _ended(test_id)
         assert done["status"] == "stopped" and "shutting down" in done["stopped_reason"]
 
+    @pytest.mark.parametrize("why", ["stop", "claim"])
+    def test_waiting_for_another_boards_call_can_be_ended(self, lab, monkeypatch, why):
+        monkeypatch.setattr(mcp_server, "_LOCK_WAIT_CHECK_SECONDS", 0.05)
+        _claim_as_caller()
+        test_id = _start()["test_id"]
+        _until(lambda: lab.cycles == 1)
+        with mcp_server._HARDWARE_LOCK:  # e.g. a long flash of another board
+            lab.boots.release()
+            _status(test_id, wait_seconds=10)
+            if why == "stop":
+                _stop(test_id)
+            else:
+                lab.manager.force_release_claim(BOARD, "operator", "needed")
+            done = _ended(test_id)
+        assert done["status"] == "stopped" and done["runs_attempted"] == 1
+        assert lab.cycles == 1
+
     def test_a_waiting_status_call_does_not_hold_up_the_exit(self, lab):
         test_id = _start()["test_id"]
         timer = threading.Timer(0.3, mcp_server._stop_boot_tests)

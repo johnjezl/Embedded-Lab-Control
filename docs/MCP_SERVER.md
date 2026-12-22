@@ -842,7 +842,8 @@ made, since it switches the board on again). A test ends with its server:
 over stdio that is when the session ends, over HTTP when the service is
 stopped or restarted. The server first lets a deploy or power cycle in
 progress switch the board back on. It can't when it is killed (SIGKILL,
-which systemd sends 90 s after asking it to stop). Tests are
+which systemd sends 10 min after asking it to stop; calls that have no
+board switched off get 80 s). Tests are
 forgotten when the server restarts; `results.jsonl` stays.
 
 Without `background` the call returns when all runs are done. Each run

@@ -517,6 +517,11 @@ def run_boot_test(
     )
 
 
+class HardwareWaitEnded(RuntimeError):
+    """Raised by ``hardware()`` instead of waiting on: why the test must
+    stop."""
+
+
 def _run_with_console(**kwargs: Any) -> BootTestResult:
     """:func:`_run_boot_test`, holding the console from before the deploy
     to the end, so no other program can take it in between. A deploy
@@ -621,9 +626,20 @@ def _run_boot_test(
     # the first run has switched it on: another board's long call must not
     # come in between.
     deploying = ExitStack()
+
+    def take_hardware(held: ExitStack) -> bool:
+        try:
+            held.enter_context(hardware())
+        except HardwareWaitEnded as e:
+            logger.warning("Boot test of %s stopped: %s", sbc_name, e)
+            result.stopped_reason = str(e)
+            return False
+        return True
+
     if deploy_fn:
         with deploying:
-            deploying.enter_context(hardware())
+            if not take_hardware(deploying):
+                return result
             if must_stop():  # e.g. claimed while this waited for its turn
                 return result
             deploy_fn()
@@ -634,8 +650,8 @@ def _run_boot_test(
         name = f"run_{i:02d}.txt"
         live = None
         with deploying.pop_all() as held:  # held.close() lets go of it early
-            if i > 1 or not result.deployed:
-                held.enter_context(hardware())
+            if (i > 1 or not result.deployed) and not take_hardware(held):
+                break
             if must_stop():
                 break
             started_at = timeutil.now()

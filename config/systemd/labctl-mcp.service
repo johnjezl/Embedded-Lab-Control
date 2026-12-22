@@ -14,6 +14,9 @@ RestartSec=10
 # power cycle finish (#137, D030), and the umount or sync it runs for that
 # must not be told to stop. What is left once it has exited is killed.
 KillMode=mixed
+# Time for that card write (its umount and sync may take over 2 min each)
+# and the power cycle. The server itself gives other calls only 80 s.
+TimeoutStopSec=10min
 
 # Environment and paths
 Environment="HOME=/var/lib/labctl"

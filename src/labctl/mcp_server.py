@@ -1852,10 +1852,34 @@ def _with_mcp_activity(func):
     return _attributed(func, _with_confirmation(locked))
 
 
+class _LockUnless:
+    """Holds ``lock``, unless ``give_up()`` returns a reason while it is
+    waited for: raises HardwareWaitEnded then."""
+
+    def __init__(self, lock, give_up):
+        self._lock = lock
+        self._give_up = give_up
+
+    def __enter__(self):
+        from labctl.serial.boot_test import HardwareWaitEnded
+
+        while not self._lock.acquire(timeout=_LOCK_WAIT_CHECK_SECONDS):
+            reason = self._give_up()
+            if reason:
+                raise HardwareWaitEnded(str(reason))
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+
+_LOCK_WAIT_CHECK_SECONDS = 1.0
+
+
 @contextmanager
-def _hardware():
-    """Hold _HARDWARE_LOCK, as this call."""
-    with _noting_the_wait(_HARDWARE_LOCK):
+def _hardware(give_up=None):
+    """Hold _HARDWARE_LOCK, as this call. ``give_up``: see _LockUnless."""
+    lock = _LockUnless(_HARDWARE_LOCK, give_up) if give_up else _HARDWARE_LOCK
+    with _noting_the_wait(lock):
         token = _HOLDS_HARDWARE_LOCK.set(True)
         try:
             yield
@@ -5333,7 +5357,9 @@ def _checked_boot_test(
             claim_check_fn=keepalive.checkpoint,
             stop_on_failure=stop_on_failure,
             off_time=off_time,
-            hardware=_hardware,
+            hardware=lambda: _hardware(
+                lambda: test.stop_reason() or keepalive.checkpoint()
+            ),
             test_id=test.id,
             target=Target(manager.db, sbc),
         )
@@ -5453,6 +5479,19 @@ def boot_test_stop(test_id: str) -> str:
 
 
 _SERVER_EXITING = "the MCP server is shutting down"
+
+# How long a stopping HTTP server waits for the calls still running. The
+# unit's TimeoutStopSec is longer, for a board that is switched off.
+_EXIT_GRACE_SECONDS = 80
+
+
+def _exit_after_grace() -> None:
+    """End the process if the calls still running outlast the grace, but
+    not while a boot test has its board switched off."""
+    _time_mod.sleep(_EXIT_GRACE_SECONDS)
+    _BOOT_TESTS.wait_safe()
+    logger.warning("Exiting with calls still running")
+    os._exit(1)
 
 
 def _stop_boot_tests() -> None:
@@ -8211,7 +8250,11 @@ def _http_server(host: str, port: int, security, tls):
         # Before it waits for the open requests. A flash would keep it
         # waiting past systemd's patience: it is stopped, and says so.
         _stop_boot_tests()
-        writer.stopping = _SERVER_EXITING
+        if writer.stopping is None:
+            writer.stopping = _SERVER_EXITING
+            threading.Thread(
+                target=_exit_after_grace, daemon=True, name="exit-grace"
+            ).start()
         handle_exit(sig, frame)
 
     server.handle_exit = on_signal

@@ -156,6 +156,36 @@ def test_http_server_told_to_stop_in_the_off_time(board, servers, sig):  # noqa:
     assert board.switched == ["OFF", "ON"]
 
 
+def test_running_calls_get_a_limited_grace(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from labctl import mcp_server
+    from labctl.serial.boot_tests import BootTest, BootTests
+
+    test = BootTest(
+        sbc_name="pi",
+        sbc_id=1,
+        boards=(),
+        runs=1,
+        owner=None,
+        output_dir=None,
+        background=True,
+    )
+    tests, left = BootTests(), MagicMock()
+    tests.add(test)
+    test.safe.clear()  # its board is switched off
+    monkeypatch.setattr(mcp_server, "_BOOT_TESTS", tests)
+    monkeypatch.setattr(mcp_server, "_EXIT_GRACE_SECONDS", 0)
+    monkeypatch.setattr(mcp_server.os, "_exit", left)
+    thread = threading.Thread(target=mcp_server._exit_after_grace)
+    thread.start()
+    time.sleep(0.2)
+    left.assert_not_called()
+    test.cycle_over()
+    thread.join(10)
+    left.assert_called_once()
+
+
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
 def test_stdio_server_told_to_stop_in_the_off_time(board, stdio, sig):
     stdio.boot_test(background=True, **TEST)
