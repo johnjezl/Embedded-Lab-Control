@@ -1162,18 +1162,20 @@ class OutletWait:
         )
 
 
-def _note_switch(manager, sbc, state: str, off_for: Optional[float] = None) -> None:
-    """Record the switch of ``sbc``'s outlet for :func:`_wait_for_outlet`.
-    A failure to record is logged, never raised: the switch happened."""
+def _note_switch(manager, sbc, state: str, hold=None) -> None:
+    """Record the switch of ``sbc``'s outlet for :func:`_wait_for_outlet`
+    (an off with ``hold``'s delay and time, for a cycle). A failure to
+    record is logged, never raised: the switch happened."""
     plug = getattr(sbc, "power_plug", None)
     record = getattr(manager, "record_outlet_switch", None)
     if plug is None or record is None:
         return
     try:
-        if off_for is None:
+        if hold is None:
             record(plug, state)
         else:
-            record(plug, state, off_for=off_for)
+            hold.at = timeutil.now()
+            record(plug, state, at=hold.at, off_for=hold.seconds)
     except Exception:  # noqa: BLE001 - never fail a done switch
         logger.warning(
             "recording the power-%s of %r's outlet failed; the cycle delay "
@@ -1184,34 +1186,44 @@ def _note_switch(manager, sbc, state: str, off_for: Optional[float] = None) -> N
         )
 
 
-def _switch_off(manager, sbc, controller, off_for: Optional[float] = None) -> bool:
+def _switch_off(manager, sbc, controller, hold=None) -> bool:
     """``controller.power_off()``, recorded as the outlet's last power-off
     whatever the outcome: a failed or unconfirmed off may still have
     switched (Tasmota and Shelly report a timeout as False, Kasa raises
     PowerOutcomeUnknownError), and the cost of a wrong record is only a
-    wait on the next power-on. ``off_for`` is a cycle's delay: a separate
-    power-on meanwhile waits for it too."""
+    wait on the next power-on. ``hold`` (from :func:`_cycle_hold`) stores
+    a cycle's delay with it: a separate power-on meanwhile waits for it
+    too."""
     try:
         return controller.power_off()
     finally:
-        _note_switch(manager, sbc, "off", off_for)
+        _note_switch(manager, sbc, "off", hold)
+
+
+@dataclass
+class _Hold:
+    seconds: float
+    at: Optional[datetime] = None
 
 
 @contextmanager
-def _cycle_hold(manager, sbc):
-    """Around a cycle's off and its delay: the off is stored with the
-    delay (``off_for``), which holds a separate power-on meanwhile; once
-    the delay is over, or the cycle failed or was interrupted before it
-    was, the hold ends, so a later power-on waits only the outlet's cycle
-    delay. A failure to end it is logged, never raised."""
+def _cycle_hold(manager, sbc, seconds: float):
+    """Around a whole cycle, its off to its on: the off is stored with the
+    cycle's delay (``off_for``), which holds a separate power-on meanwhile.
+    When the cycle is over (its on recorded, or it failed or was
+    interrupted), the hold ends, so a later power-on waits only the
+    outlet's cycle delay. It ends only the hold of this cycle's own off: a
+    newer off (another cycle) keeps its own. A failure to end it is
+    logged, never raised."""
+    hold = _Hold(float(seconds))
     try:
-        yield
+        yield hold
     finally:
         plug = getattr(sbc, "power_plug", None)
         end = getattr(manager, "end_outlet_hold", None)
-        if plug is not None and end is not None:
+        if plug is not None and end is not None and hold.at is not None:
             try:
-                end(plug)
+                end(plug, hold.at)
             except Exception:  # noqa: BLE001 - never fail the cycle here
                 logger.warning(
                     "ending the off-time hold on %r's outlet failed",
@@ -1488,14 +1500,14 @@ def power_cycle_with_bindings(
     def run(switching):
         boards = check_power_on(manager, sbc)
         switching()
-        with _cycle_hold(manager, sbc):
+        with _cycle_hold(manager, sbc, delay_s) as hold:
             with cycle_step(what, "off"):
-                if not _switch_off(manager, sbc, controller, float(delay_s)):
+                if not _switch_off(manager, sbc, controller, hold):
                     raise RuntimeError(f"power_off failed on {sbc.name!r}")
             (sleep_fn or time.sleep)(delay_s)
-        _apply_after_power_off(manager, sbc, boards)
-        with cycle_step(what, "on"):
-            return _switch_on(manager, sbc, controller)
+            _apply_after_power_off(manager, sbc, boards)
+            with cycle_step(what, "on"):
+                return _switch_on(manager, sbc, controller)
 
     return _run_on_outlet(
         manager, sbc, "power_cycle", run, delay_seconds=float(delay_s)
@@ -1530,19 +1542,19 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
 
         # 1. Power off.
         switching()
-        with _cycle_hold(manager, sbc):
+        with _cycle_hold(manager, sbc, delay_s) as hold:
             with cycle_step(what, "off"):
-                switched = _switch_off(manager, sbc, controller, float(delay_s))
+                switched = _switch_off(manager, sbc, controller, hold)
             if not switched:
                 raise ActuationError(f"power_off failed on {sbc.name!r}")
             # 2. Settling delay.
             (sleep_fn or time.sleep)(delay_s)
-        # 3. Engage or release the recovery strap.
-        set_strap(manager, binding)
-        # 4. Power on (re-applies the strap via apply_pre_power_bindings).
-        _apply_after_power_off(manager, sbc, boards)
-        with cycle_step(what, "on"):
-            switched = _switch_on(manager, sbc, controller)
+            # 3. Engage or release the recovery strap.
+            set_strap(manager, binding)
+            # 4. Power on (re-applies the strap via apply_pre_power_bindings).
+            _apply_after_power_off(manager, sbc, boards)
+            with cycle_step(what, "on"):
+                switched = _switch_on(manager, sbc, controller)
         if not switched:
             raise ActuationError(f"power_on failed on {sbc.name!r}")
 

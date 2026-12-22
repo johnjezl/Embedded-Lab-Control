@@ -430,6 +430,42 @@ class TestOffPathsAndOutlets:
         )
         assert seen == [(START, 120.0)]
 
+    def test_a_cycle_holds_through_its_on(self, lab):
+        """The hold ends only after the cycle's on is recorded: a waiter
+        reading in between must not take the cycle's off for a plain one."""
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        plug = lab.board().power_plug
+        seen = []
+        lab.controller.power_on.side_effect = lambda: (
+            seen.append(lab.manager.outlet_pending_off(plug)) or True
+        )
+        assert power_cycle_with_bindings(
+            lab.manager, lab.board(), lab.controller, 120, sleep_fn=lambda s: None
+        )
+        assert seen == [(START, 120.0)]
+        assert lab.manager.outlet_pending_off(plug) is None
+
+    def test_a_cycle_ends_only_its_own_hold(self, lab):
+        """A newer cycle's off (another process) keeps its hold when an
+        older cycle ends."""
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        plug = lab.board().power_plug
+
+        def newer_cycle_meanwhile(seconds):
+            lab.advance(5)
+            lab.manager.record_outlet_switch(plug, "off", off_for=60.0)
+
+        lab.controller.power_on.side_effect = lambda: False  # older cycle's on lost
+        power_cycle_with_bindings(
+            lab.manager, lab.board(), lab.controller, 3, sleep_fn=newer_cycle_meanwhile
+        )
+        assert lab.manager.outlet_pending_off(plug) == (
+            START + timedelta(seconds=5),
+            60.0,
+        )
+
     def test_an_unreadable_switch_record_refuses_cleanly(self, lab, monkeypatch):
         def locked(plug):
             raise sqlite3.OperationalError("database is locked")
@@ -597,6 +633,30 @@ class TestMcp:
             result = mcp_server.power_on(sbc_name="board")
         assert result == refusal
         assert _ons(lab) == []
+
+    def test_a_plug_changed_during_the_wait_stops_the_power_on(self, lab, monkeypatch):
+        from labctl import mcp_server
+
+        def sleep(seconds):
+            lab.advance(seconds)
+            board = lab.board()
+            lab.manager.assign_power_plug(board.id, PlugType.TASMOTA, "10.0.0.9", 1)
+
+        monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+        _switch_off(lab)
+        result = mcp_server.power_on(sbc_name="board")
+        assert "power plug changed while this power-on waited" in result
+        assert _ons(lab) == []
+
+    def test_the_claim_is_kept_alive_through_the_wait(self, lab):
+        from labctl import mcp_server
+
+        keepalive = MagicMock()
+        _switch_off(lab)
+        with patch.object(mcp_server, "_claim_keepalive", return_value=keepalive):
+            assert mcp_server.power_on(sbc_name="board").startswith("Power ON")
+        keepalive.__enter__.assert_called_once()
+        keepalive.__exit__.assert_called_once()
 
     def test_no_claim_check_again_without_a_wait(self, lab):
         from labctl import mcp_server

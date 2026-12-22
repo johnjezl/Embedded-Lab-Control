@@ -2212,30 +2212,45 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
         OutletWait,
         power_on_with_bindings,
     )
+    from labctl.core.manager import plug_outlet_key
 
     class ClaimLost(ActuationError):
         """The caller lost the board while the power-on waited."""
 
     def claim_still_held():
         # The lock was released while it waited (_sleep_unlocked): the
-        # claim may have lapsed or been taken meanwhile (#143).
+        # claim may have been taken meanwhile (#143), or the board's plug
+        # changed (the controller would switch the old outlet).
         err = _check_claim(manager, sbc_name, mutating=True)
         if err:
             raise ClaimLost(err)
+        fresh = manager.get_sbc_by_name(sbc_name)
+        if (
+            fresh is None
+            or fresh.power_plug is None
+            or plug_outlet_key(fresh.power_plug) != plug_outlet_key(sbc.power_plug)
+        ):
+            raise ActuationError(
+                f"{sbc_name!r}'s power plug changed while this power-on "
+                "waited out its cycle delay; nothing was switched"
+            )
 
     wait = OutletWait()
     try:
         controller = PowerController.from_plug(sbc.power_plug)
-        if power_on_with_bindings(
-            manager,
-            sbc,
-            controller,
-            no_wait=no_wait,
-            reason=reason.strip() or None,
-            wait=wait,
-            sleep_fn=_sleep_unlocked,
-            after_wait=claim_still_held,
-        ):
+        # Renews the caller's claim through a long wait.
+        with _claim_keepalive(manager, sbc_name):
+            switched = power_on_with_bindings(
+                manager,
+                sbc,
+                controller,
+                no_wait=no_wait,
+                reason=reason.strip() or None,
+                wait=wait,
+                sleep_fn=_sleep_unlocked,
+                after_wait=claim_still_held,
+            )
+        if switched:
             note = wait.note()
             result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")
             advisory = _claim_advisory(manager, sbc_name)

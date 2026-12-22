@@ -1205,13 +1205,15 @@ class ResourceManager:
             (plug_type, address, index, when),
         )
 
-    def end_outlet_hold(self, plug) -> None:
-        """Clear the ``off_for`` of ``plug``'s outlet's last power-off: the
-        cycle that sent it is over (#141, D027)."""
+    def end_outlet_hold(self, plug, off_at: datetime) -> None:
+        """Clear the ``off_for`` of ``plug``'s outlet's power-off at
+        ``off_at``: the cycle that sent it is over (#141, D027). A newer
+        off (another cycle) keeps its own."""
         self.db.execute_modify(
             "UPDATE outlet_switches SET off_for = NULL"
-            " WHERE plug_type = ? AND address = ? AND plug_index = ?",
-            plug_outlet_key(plug),
+            " WHERE plug_type = ? AND address = ? AND plug_index = ?"
+            " AND off_at = ?",
+            (*plug_outlet_key(plug), timeutil.to_db(off_at)),
         )
 
     def outlet_off_pending(self, plug) -> Optional[datetime]:
