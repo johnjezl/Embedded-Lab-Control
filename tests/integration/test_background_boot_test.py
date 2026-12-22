@@ -57,7 +57,9 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         outcomes=[],
         cycles=0,
         attempts=0,
-        plug_errors=0,  # so many power cycles fail
+        plug_errors=0,  # so many power cycles fail, after the power-off
+        plug_error=RuntimeError("power-on failed"),
+        fail_before_off=False,
         off=False,
         hold_off=threading.Event(),
         problems=[],
@@ -69,7 +71,10 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         lab.attempts += 1
         if lab.plug_errors:
             lab.plug_errors -= 1
-            raise RuntimeError("power-on failed")
+            if lab.fail_before_off:
+                raise RuntimeError("the relay is busy; power was not switched")
+            sleep_fn(0)
+            raise lab.plug_error
         lab.off = True
         while lab.hold_off.is_set():
             time.sleep(0.01)
@@ -332,6 +337,90 @@ class TestStop:
         assert done["status"] == "stopped"
         assert (lab.attempts, lab.cycles) == ((2, 1) if errors == 1 else (3, 0))
         assert ("may be switched off" in done["summary"]) == (errors == 10)
+
+    def test_a_stop_does_not_cycle_a_board_that_was_not_switched_off(self, lab):
+        lab.plug_errors, lab.fail_before_off = 1, True
+        real = mcp_server._note_boot_run
+
+        def first_run_over(number, total, run):
+            real(number, total, run)
+            for test in mcp_server._BOOT_TESTS.all():
+                test.request_stop("enough")
+
+        with patch("labctl.mcp_server._note_boot_run", first_run_over):
+            done = _ended(_start()["test_id"])
+        assert done["status"] == "stopped" and lab.attempts == 1
+        assert done["runs"][0]["cycle_failed"]
+        assert not done["runs"][0]["board_may_be_off"]
+        assert "may be switched off" not in done["summary"]
+
+    def test_an_unexpected_error_in_a_power_cycle_is_a_failed_run(self, lab):
+        import sqlite3
+
+        lab.plug_errors = 1
+        lab.plug_error = sqlite3.OperationalError("database is locked")
+        test_id = _start(runs=2)["test_id"]
+        lab.boots.release()
+        done = _ended(test_id)
+        assert done["status"] == "finished" and lab.cycles == 1
+        assert [r["passed"] for r in done["runs"]] == [False, True]
+        assert "database is locked" in done["runs"][0]["error"]
+
+    def test_the_hardware_is_kept_until_a_failed_power_on_is_made_up_for(self, lab):
+        order = []
+
+        def other_board():
+            with mcp_server._HARDWARE_LOCK:
+                order.append(lab.cycles)
+
+        other = threading.Thread(target=other_board)
+        real = mcp_server._note_boot_run
+
+        def run_over(number, total, run):
+            real(number, total, run)
+            if number == 1:
+                other.start()
+                time.sleep(0.2)
+
+        lab.plug_errors = 1
+        with patch("labctl.mcp_server._note_boot_run", run_over):
+            test_id = _start(runs=2)["test_id"]
+            _until(lambda: order)
+            lab.boots.release()
+            _ended(test_id)
+        assert order == [1]
+
+    def test_a_plug_that_keeps_failing_lets_go_of_the_hardware(self, lab):
+        lab.plug_errors = 10
+        done = _ended(_start(runs=5)["test_id"])
+        assert lab.attempts == 5 and "may be switched off" in done["summary"]
+        assert not mcp_server._HARDWARE_LOCK.locked()
+
+    def test_the_tests_that_ended_last_are_kept(self, monkeypatch):
+        from labctl.serial import boot_tests
+
+        monkeypatch.setattr(boot_tests, "KEPT_ENDED", 2)
+        tests, made = BootTests(), []
+        for n in range(5):
+            made.append(
+                boot_tests.BootTest(
+                    sbc_name=str(n),
+                    sbc_id=n,
+                    boards=(),
+                    runs=1,
+                    owner=None,
+                    output_dir=None,
+                    background=True,
+                )
+            )
+        for test in made[:4]:
+            tests.add(test)
+        for test in (*made[1:4], made[0]):  # the first one started ends last
+            test.end(summary="", error="x")
+            time.sleep(0.002)
+        tests.add(made[4])
+        assert tests.get(made[0].id) and tests.get(made[3].id)
+        assert not tests.get(made[1].id)
 
     @pytest.mark.parametrize("how", ["stop", "exit"])
     def test_during_the_deploy_the_board_is_switched_on_again(self, lab, tmp_path, how):

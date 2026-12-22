@@ -116,11 +116,24 @@ class OffTime:
 
     def __init__(self) -> None:
         self._then: Optional[Callable[[], None]] = None
+        self._switched_off = False
 
     def arm(self, then: Callable[[], None]) -> None:
         self._then = then
+        self._switched_off = False
+
+    def may_be_off(self, error: BaseException) -> bool:
+        """Whether the power cycle that failed with ``error`` may have left
+        the board off: the power-off was done, or its outcome is unknown.
+        Not if a relay check or the power-off itself was refused."""
+        from labctl.power.base import PowerOutcomeUnknownError
+
+        return self._switched_off or any(
+            isinstance(e, PowerOutcomeUnknownError) for e in (error, error.__cause__)
+        )
 
     def __call__(self, seconds: float) -> None:
+        self._switched_off = True
         time.sleep(seconds)
         self.over()
 
@@ -145,6 +158,8 @@ class BootRunResult:
     # The power cycle itself failed (``error`` says how): the board may be
     # off, unlike after a boot that didn't reach the pattern.
     cycle_failed: bool = False
+    # It failed with the board switched off, or possibly so.
+    board_may_be_off: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -163,6 +178,7 @@ class BootRunResult:
             "last_line": _CONTROLS.sub("", self.last_line),
             "error": self.error,
             "cycle_failed": self.cycle_failed,
+            "board_may_be_off": self.board_may_be_off,
             "console_gaps": self.console_gaps,
         }
 
@@ -323,7 +339,7 @@ class BootTestResult:
 
         if self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
-        elif self.runs and self.runs[-1].cycle_failed:
+        elif self.runs and self.runs[-1].board_may_be_off:
             lines.append(
                 f"The last power cycle failed: {self.sbc_name} may be switched off."
             )
@@ -521,6 +537,11 @@ def run_boot_test(
     )
 
 
+#: The hardware is kept, and a stop or the server's exit waits, for at most
+#: this many failed power cycles in a row; then the board is left off.
+FAILED_CYCLES = 3
+
+
 class HardwareWaitEnded(RuntimeError):
     """Raised by ``hardware()`` instead of waiting on: why the test must
     stop."""
@@ -629,7 +650,10 @@ def _run_boot_test(
     # Holds the hardware from the deploy, which switches the board off, until
     # the first run has switched it on: another board's long call must not
     # come in between.
+    # Also from a power cycle that failed until the next one.
     deploying = ExitStack()
+    board_off = False
+    failed_cycles = 0  # in a row
 
     def take_hardware(held: ExitStack) -> bool:
         try:
@@ -648,81 +672,97 @@ def _run_boot_test(
                 return result
             deploy_fn()
             deploying = deploying.pop_all()
-        result.deployed = True
+        result.deployed = board_off = True
 
-    for i in range(1, runs + 1):
-        name = f"run_{i:02d}.txt"
-        live = None
-        with deploying.pop_all() as held:  # held.close() lets go of it early
-            if (i > 1 or not result.deployed) and not take_hardware(held):
-                break
-            if must_stop():
-                break
-            started_at = timeutil.now()
+    carried = result.deployed
+    try:
+        for i in range(1, runs + 1):
+            name = f"run_{i:02d}.txt"
+            live = None
+            with deploying.pop_all() as held:  # held.close() lets go of it early
+                if not carried and not take_hardware(held):
+                    break
+                carried = False
+                if must_stop():
+                    break
+                started_at = timeutil.now()
+                if output_dir:
+                    try:
+                        if output_dir_fd is not None:
+                            live = _LiveRunFile(name, output_dir_fd)
+                        else:
+                            live = _LiveRunFile(Path(output_dir) / name)
+                    except OSError as e:  # reported by the write after the run
+                        logger.debug("No live run file %s: %s", name, e)
+                try:
+                    run_result = _run_single_boot(
+                        run_number=i,
+                        tcp_host=tcp_host,
+                        tcp_port=tcp_port,
+                        power_cycle_fn=power_cycle_fn,
+                        expect_pattern=expect_pattern,
+                        timeout=timeout,
+                        off_time=off_time,
+                        live=live,
+                        cycle_done=held.close,
+                        board_off=board_off,
+                    )
+                finally:
+                    if live is not None:
+                        live.close()
+                board_off = run_result.board_may_be_off
+                failed_cycles = failed_cycles + 1 if run_result.cycle_failed else 0
+                if (
+                    board_off
+                    and failed_cycles < FAILED_CYCLES
+                    and i < runs
+                    and not stop_on_failure
+                ):
+                    deploying, carried = held.pop_all(), True
+            run_result.started_at, run_result.ended_at = started_at, timeutil.now()
+
+            result.runs.append(run_result)
+
+            # Save per-run output, one file per run
             if output_dir:
+                text = _run_file_text(run_result, runs, timeout)
+                run_file = Path(output_dir) / name
                 try:
                     if output_dir_fd is not None:
-                        live = _LiveRunFile(name, output_dir_fd)
+                        _write_run_file(name, text, dir_fd=output_dir_fd)
                     else:
-                        live = _LiveRunFile(Path(output_dir) / name)
-                except OSError as e:  # reported by the write after the run
-                    logger.debug("No live run file %s: %s", name, e)
-            try:
-                run_result = _run_single_boot(
-                    run_number=i,
-                    tcp_host=tcp_host,
-                    tcp_port=tcp_port,
-                    power_cycle_fn=power_cycle_fn,
-                    expect_pattern=expect_pattern,
-                    timeout=timeout,
-                    off_time=off_time,
-                    live=live,
-                    cycle_done=held.close,
-                    board_off=(
-                        result.runs[-1].cycle_failed if result.runs else result.deployed
-                    ),
-                )
-            finally:
-                if live is not None:
-                    live.close()
-        run_result.started_at, run_result.ended_at = started_at, timeutil.now()
+                        _write_run_file(run_file, text)
+                except OSError as e:
+                    logger.warning("Not writing %s: %s", run_file, e)
+                    result.output_errors.append(f"{name}: {e.strerror or e}")
+                line = {
+                    "test_id": test_id,
+                    "sbc_name": sbc_name,
+                    **run_result.to_dict(),
+                }
+                try:
+                    if output_dir_fd is not None:
+                        _append_result(RESULTS_FILE, line, output_dir_fd)
+                    else:
+                        _append_result(Path(output_dir) / RESULTS_FILE, line, None)
+                except OSError as e:
+                    logger.warning("Not adding to %s: %s", RESULTS_FILE, e)
+                    result.output_errors.append(
+                        f"{RESULTS_FILE} (run {i}): {e.strerror or e}"
+                    )
 
-        result.runs.append(run_result)
+            if progress_fn:
+                progress_fn(i, runs, run_result)
 
-        # Save per-run output, one file per run
-        if output_dir:
-            text = _run_file_text(run_result, runs, timeout)
-            run_file = Path(output_dir) / name
-            try:
-                if output_dir_fd is not None:
-                    _write_run_file(name, text, dir_fd=output_dir_fd)
-                else:
-                    _write_run_file(run_file, text)
-            except OSError as e:
-                logger.warning("Not writing %s: %s", run_file, e)
-                result.output_errors.append(f"{name}: {e.strerror or e}")
-            line = {"test_id": test_id, "sbc_name": sbc_name, **run_result.to_dict()}
-            try:
-                if output_dir_fd is not None:
-                    _append_result(RESULTS_FILE, line, output_dir_fd)
-                else:
-                    _append_result(Path(output_dir) / RESULTS_FILE, line, None)
-            except OSError as e:
-                logger.warning("Not adding to %s: %s", RESULTS_FILE, e)
-                result.output_errors.append(
-                    f"{RESULTS_FILE} (run {i}): {e.strerror or e}"
-                )
-
-        if progress_fn:
-            progress_fn(i, runs, run_result)
-
-        if stop_on_failure and not run_result.passed:
-            logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
-            result.stopped_early = i < runs
-            check = claim_check_fn or before_run_fn
-            if check:
-                result.claim_problem = check()
-            break
+            if stop_on_failure and not run_result.passed:
+                logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
+                result.stopped_early = i < runs
+                check = claim_check_fn or before_run_fn
+                if check:
+                    result.claim_problem = check()
+                break
+    finally:
+        deploying.close()
 
     return result
 
@@ -770,7 +810,13 @@ def _run_single_boot(
         # Power cycle: off, wait, on
         cycling = True
         off_time.arm(boot_starts)
-        power_cycle_fn()
+        try:
+            power_cycle_fn()
+        except RuntimeError:
+            raise
+        except Exception as e:  # e.g. the database, between off and on
+            logger.exception("Power cycle of run %d failed", run_number)
+            raise RuntimeError(f"{type(e).__name__}: {e}") from e
         cycled = True
         off_time.over()
         cycle_done()
@@ -818,6 +864,9 @@ def _run_single_boot(
             last_line=output.split("\n")[-1][:80],
             error=str(e),
             cycle_failed=cycling and not cycled,
+            board_may_be_off=(
+                cycling and not cycled and (board_off or off_time.may_be_off(e))
+            ),
             console_gaps=console.gaps if booting else 0,
         )
     finally:

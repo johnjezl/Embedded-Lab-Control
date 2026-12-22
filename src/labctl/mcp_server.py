@@ -5329,8 +5329,8 @@ def _checked_boot_test(
     def cycle() -> None:
         try:
             power_cycle_fn()
-        except BaseException:
-            test.cycle_failed()
+        except BaseException as e:
+            test.cycle_failed(off_time.may_be_off(e))
             raise
         test.cycle_over()
 

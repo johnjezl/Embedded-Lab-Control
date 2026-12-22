@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, Callable, Iterable, Optional
 
 from labctl.core import timeutil
+from labctl.serial.boot_test import FAILED_CYCLES
 
 #: Ended tests kept for boot_test_status, per process.
 KEPT_ENDED = 50
@@ -24,11 +25,6 @@ RUNNING = "running"
 FINISHED = "finished"  # every run made, or stop_on_failure ended it
 STOPPED = "stopped"  # before all its runs: the claim was lost, or asked to
 FAILED = "failed"  # an error outside the runs, e.g. the deploy
-
-
-#: A stop, or the server's exit, waits for this many failed power cycles in
-#: a row before it gives up on switching the board on.
-FAILED_CYCLES = 3
 
 
 class BoardBusyError(RuntimeError):
@@ -134,11 +130,14 @@ class BootTest:
         self._failed_cycles = 0
         self.safe.set()
 
-    def cycle_failed(self) -> None:
-        """The board may be off. After FAILED_CYCLES in a row nothing waits
+    def cycle_failed(self, may_be_off: bool) -> None:
+        """``may_be_off``: this one may have switched the board off (it may
+        have been off before). After FAILED_CYCLES in a row nothing waits
         for it any longer."""
         self._failed_cycles += 1
-        self._owes_power_on = self._failed_cycles < FAILED_CYCLES
+        self._owes_power_on = (
+            self._owes_power_on or may_be_off
+        ) and self._failed_cycles < FAILED_CYCLES
         if not self._owes_power_on:
             self.safe.set()
 
@@ -147,6 +146,7 @@ class BootTest:
         ``error`` says what kept it from having one."""
         self.safe.set()
         with self._changed:
+            self.ended_at = timeutil.now()  # first: BootTests.add sorts by it
             if result is not None:
                 self.stopped_early = result.stopped_early
                 self.stopped_reason = result.stopped_reason
@@ -155,7 +155,6 @@ class BootTest:
                 self.error = error
                 self.status = FAILED
             self.summary = summary
-            self.ended_at = timeutil.now()
             self._changed.notify_all()
 
     # -- everyone else's -----------------------------------------------------
@@ -231,9 +230,10 @@ class BootTests:
                     )
             test._tests = self
             self._all[test.id] = test
-            ended = [i for i, t in self._all.items() if not t.running]
+            ended = [t for t in self._all.values() if not t.running]
+            ended.sort(key=lambda t: t.ended_at)
             for old in ended[: max(0, len(ended) - KEPT_ENDED)]:
-                del self._all[old]
+                del self._all[old.id]
 
     def get(self, test_id: str) -> Optional[BootTest]:
         with self._lock:
