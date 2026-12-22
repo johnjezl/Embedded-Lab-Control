@@ -141,7 +141,8 @@ def stdio(board, tmp_path):
 TEST = {"sbc_name": "pi", "expect_pattern": "never", "runs": 5, "timeout": 2}
 
 
-def test_http_server_told_to_stop_in_the_off_time(board, servers):  # noqa: F811
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_http_server_told_to_stop_in_the_off_time(board, servers, sig):  # noqa: F811
     server = servers(board.config)
     session = server.session()
     arguments = {"background": True, **TEST}
@@ -151,15 +152,26 @@ def test_http_server_told_to_stop_in_the_off_time(board, servers):  # noqa: F811
     )
     assert result["status"] == "running", result
     _until(lambda: board.switched == ["OFF"])
-    assert server.signal_and_wait(signal.SIGTERM) == -signal.SIGTERM
+    assert server.signal_and_wait(sig) == -sig
     assert board.switched == ["OFF", "ON"]
 
 
-def test_stdio_server_told_to_stop_in_the_off_time(board, stdio):
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_stdio_server_told_to_stop_in_the_off_time(board, stdio, sig):
     stdio.boot_test(background=True, **TEST)
     _until(lambda: board.switched == ["OFF"])
-    stdio.proc.send_signal(signal.SIGTERM)
-    assert stdio.proc.wait(timeout=_STOP_TIMEOUT) == -signal.SIGTERM
+    stdio.proc.send_signal(sig)
+    assert stdio.proc.wait(timeout=_STOP_TIMEOUT) == -sig
+    assert board.switched == ["OFF", "ON"]
+
+
+def test_ctrl_c_in_the_off_time(board, stdio):
+    stdio.boot_test(**TEST)
+    _until(lambda: board.switched == ["OFF"])
+    stdio.proc.send_signal(signal.SIGINT)
+    time.sleep(0.5)
+    stdio.proc.stdin.close()
+    stdio.proc.wait(timeout=_STOP_TIMEOUT)
     assert board.switched == ["OFF", "ON"]
 
 

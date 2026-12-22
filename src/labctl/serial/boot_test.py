@@ -145,8 +145,6 @@ class BootRunResult:
     # The power cycle itself failed (``error`` says how): the board may be
     # off, unlike after a boot that didn't reach the pattern.
     cycle_failed: bool = False
-    # Refused before its power cycle (the console is in use elsewhere).
-    not_cycled: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -318,7 +316,7 @@ class BootTestResult:
                 f"{self.stopped_reason}"
             )
 
-        if self.deployed and all(r.not_cycled for r in self.runs):
+        if self.deployed and not self.runs:
             lines.append(
                 f"{self.sbc_name} was powered off for the deploy and is left off."
             )
@@ -653,6 +651,7 @@ def _run_boot_test(
                     off_time=off_time,
                     live=live,
                     cycle_done=held.close,
+                    board_off=result.deployed and i == 1,
                 )
             finally:
                 if live is not None:
@@ -709,6 +708,7 @@ def _run_single_boot(
     off_time: Optional[OffTime] = None,
     live: Optional[_LiveRunFile] = None,
     cycle_done: Callable[[], None] = lambda: None,
+    board_off: bool = False,
 ) -> BootRunResult:
     """Execute a single boot cycle and capture output.
 
@@ -716,7 +716,8 @@ def _run_single_boot(
     is missed (#133), and what came before the end of the off-time is
     dropped. A console that can't be opened yet isn't an error until the
     board is on: a USB one may come up with it. One that another program
-    has open is: the board is then not power-cycled.
+    has open is: the board is then not power-cycled, unless the deploy left
+    it off (``board_off``): then it is switched on all the same.
 
     ``cycle_done`` is called once the board has been switched on."""
     cycling = cycled = booting = False
@@ -732,7 +733,7 @@ def _run_single_boot(
         console.restart()
 
     try:
-        if reader.in_use and not reader.connected:
+        if reader.in_use and not reader.connected and not board_off:
             raise ConsoleInUseError(
                 f"{reader.last_error} The board was not power-cycled."
             )
@@ -787,7 +788,6 @@ def _run_single_boot(
             last_line=output.split("\n")[-1][:80],
             error=str(e),
             cycle_failed=cycling and not cycled,
-            not_cycled=not cycling,
             console_gaps=console.gaps if booting else 0,
         )
     finally:

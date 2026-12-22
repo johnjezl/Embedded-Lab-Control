@@ -33,6 +33,10 @@ class BoardBusyError(RuntimeError):
         self.test = test
 
 
+class OutputDirBusyError(RuntimeError):
+    """Another running test writes its results to the same directory."""
+
+
 class BootTest:
     """One test. ``boards`` are the IDs of the board under test and of
     those sharing its hardware (names can change meanwhile).
@@ -50,6 +54,7 @@ class BootTest:
         runs: int,
         owner: Any,
         output_dir: Optional[str] = None,
+        output_key: Optional[tuple] = None,  # its device and inode
         background: bool = False,
     ):
         self.id = f"bt-{secrets.token_hex(4)}"
@@ -59,6 +64,7 @@ class BootTest:
         self.runs_requested = runs
         self.owner = owner
         self.output_dir = output_dir
+        self.output_key = output_key
         self.background = background
         self.started_at: datetime = timeutil.now()
         self.ended_at: Optional[datetime] = None
@@ -183,11 +189,19 @@ class BootTests:
         self._all: OrderedDict[str, BootTest] = OrderedDict()
 
     def add(self, test: BootTest) -> None:
-        """Raises BoardBusyError if a running test has one of its boards."""
+        """Raises BoardBusyError if a running test is on this board or one
+        sharing its hardware (a third board that shares some with each of
+        the two is in neither's way), and OutputDirBusyError."""
         with self._lock:
             for other in self._all.values():
-                if other.running and other.boards & test.boards:
+                if not other.running:
+                    continue
+                if test.sbc_id in other.boards or other.sbc_id in test.boards:
                     raise BoardBusyError(other)
+                if test.output_key and test.output_key == other.output_key:
+                    raise OutputDirBusyError(
+                        "another running boot test writes to this output_dir"
+                    )
             test._tests = self
             self._all[test.id] = test
             ended = [i for i, t in self._all.items() if not t.running]

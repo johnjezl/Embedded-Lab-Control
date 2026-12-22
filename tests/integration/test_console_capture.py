@@ -454,7 +454,7 @@ class TestBootTest:
         deploy.assert_not_called()
         cycle.assert_not_called()
 
-    def test_board_left_off_by_the_deploy_is_said(self, board):
+    def test_board_is_switched_on_after_the_deploy_all_the_same(self, board):
         """The console is lost to another program during the deploy."""
         others = []
 
@@ -474,11 +474,12 @@ class TestBootTest:
 
         cycle = MagicMock()
         try:
-            result = self._run(board, cycle, deploy_fn=deploy)
+            result = self._run(board, cycle, deploy_fn=deploy, runs=2, timeout=0.5)
         finally:
             others[0].stop()
-        cycle.assert_not_called()
-        assert "powered off for the deploy and is left off" in result.format_summary()
+        cycle.assert_called_once()  # the second run leaves the board alone
+        assert [r.passed for r in result.runs] == [False, False]
+        assert "was not power-cycled" in result.runs[1].error
 
     def test_console_that_comes_up_late(self, board, monkeypatch):
         """Within the run's timeout is soon enough."""

@@ -10,6 +10,10 @@ Group=labctl
 ExecStart=/opt/labctl/venv/bin/labctl -c /etc/labctl/config.yaml mcp --http 8080
 Restart=on-failure
 RestartSec=10
+# On a stop, signal only the server: it lets a boot test's card write and
+# power cycle finish (#137, D030), and the umount or sync it runs for that
+# must not be told to stop. What is left once it has exited is killed.
+KillMode=mixed
 
 # Environment and paths
 Environment="HOME=/var/lib/labctl"

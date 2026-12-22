@@ -324,6 +324,40 @@ class TestMeanwhile:
         refused = json.loads(mcp_server.serial_send(port_name="test-sbc-2", data="x"))
         assert refused["error"] == "board_busy"
 
+    def test_two_tests_cannot_share_an_output_directory(self, lab):
+        _start(output_dir=str(lab.out))
+        other = lab.manager.get_sbc_by_name("test-sbc-2")
+        from labctl.core.models import PlugType, PortType
+
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "192.168.1.77")
+        lab.manager.assign_serial_port(
+            other.id, PortType.CONSOLE, "/dev/lab/other", tcp_port=4055
+        )
+        arguments = dict(sbc_name="test-sbc-2", expect_pattern="ok", background=True)
+        result = mcp_server.boot_test(output_dir=str(lab.out), **arguments)
+        assert "writes to this output_dir" in result
+        assert json.loads(mcp_server.boot_test(**arguments))["status"] == "running"
+
+    def test_a_third_board_shared_with_each_is_in_neithers_way(self):
+        from labctl.serial.boot_tests import BoardBusyError, BootTest
+
+        def test(sbc_id, *boards):
+            return BootTest(
+                sbc_name=str(sbc_id),
+                sbc_id=sbc_id,
+                boards=boards,
+                runs=1,
+                owner=None,
+                output_dir=None,
+                background=True,
+            )
+
+        tests = BootTests()
+        tests.add(test(1, 2))
+        tests.add(test(3, 2))
+        with pytest.raises(BoardBusyError):
+            tests.add(test(2, 1, 3))
+
     def test_after_a_rename(self, lab):
         _start()
         sbc = lab.manager.get_sbc_by_name(BOARD)

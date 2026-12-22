@@ -38,7 +38,7 @@ from labctl import __version__, build_id, mcp_processes
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
-from labctl.serial.boot_tests import BoardBusyError, BootTests
+from labctl.serial.boot_tests import BoardBusyError, BootTests, OutputDirBusyError
 from labctl.serial.file_capture import Captures
 
 if TYPE_CHECKING:
@@ -55,7 +55,8 @@ logger = logging.getLogger(__name__)
 
 
 class _StreamWithEnd:
-    """A receive stream that calls ``on_end`` when the other side closes."""
+    """A receive stream that calls ``on_end`` when the other side closes,
+    or when the wait is cancelled (Ctrl-C: the server is ending)."""
 
     def __init__(self, stream, on_end):
         self._stream = stream
@@ -67,7 +68,7 @@ class _StreamWithEnd:
     async def receive(self):
         try:
             return await self._stream.receive()
-        except anyio.EndOfStream:
+        except (anyio.EndOfStream, anyio.get_cancelled_exc_class()):
             self._on_end()
             raise
 
@@ -5254,6 +5255,10 @@ def _checked_boot_test(
     # console, or a shared relay switched, would spoil a boot too.
     names = set().union(*manager.hardware_sharers(sbc_name).values())
     sharers = [manager.get_sbc_by_name(n) for n in names]
+    output_key = None
+    if output_dir_fd is not None:
+        st = os.fstat(output_dir_fd)
+        output_key = (st.st_dev, st.st_ino)
     test = BootTest(
         sbc_name=sbc_name,
         sbc_id=sbc.id,
@@ -5261,6 +5266,7 @@ def _checked_boot_test(
         runs=runs,
         owner=_caller_actor(),
         output_dir=output_dir or None,
+        output_key=output_key,
         background=background,
     )
     try:
@@ -5268,6 +5274,9 @@ def _checked_boot_test(
     except BoardBusyError as e:  # it has a board sharing this one's hardware
         close_files()
         return _board_busy(e.test, sbc_name)
+    except OutputDirBusyError as e:
+        close_files()
+        return f"Error: {e}: its files would be overwritten. Nothing changed."
 
     # The run can outlast the claim: keep the caller's claim alive, and
     # stop between runs once it is lost or someone else claims the board.
@@ -5452,22 +5461,45 @@ def _end_boot_tests() -> None:
     _BOOT_TESTS.wait_safe()
 
 
-def _on_sigterm(signum, frame) -> None:
-    """SIGTERM to a stdio server: as without a handler, but not while a
-    boot test has its board switched off. A second one isn't delayed."""
+def _on_exit_signal(signum, frame) -> None:
+    """A signal that ends the server: as without a handler, but not while
+    a boot test has its board switched off. A second one isn't delayed."""
     import signal
 
     _stop_boot_tests()
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.signal(signum, signal.SIG_DFL)
 
     def leave() -> None:
         _BOOT_TESTS.wait_safe()
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signum)
 
     if _BOOT_TESTS.unsafe():
-        threading.Thread(target=leave, daemon=True, name="sigterm").start()
+        threading.Thread(target=leave, daemon=True, name="exit-signal").start()
     else:
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), signum)
+
+
+@contextmanager
+def _exit_signals(transport: str):
+    """Handle the signals that would end the server at once: SIGHUP (the
+    terminal or SSH session closed), unless it is ignored (nohup), and
+    SIGTERM over stdio. uvicorn handles SIGTERM itself (_http_server), and
+    SIGINT cancels the stdio loop (_StreamWithEnd)."""
+    import signal
+
+    old = {}
+    if threading.current_thread() is threading.main_thread():
+        signals = [signal.SIGHUP]
+        if transport == "stdio":
+            signals.append(signal.SIGTERM)
+        for sig in signals:
+            if signal.getsignal(sig) != signal.SIG_IGN:
+                old[sig] = signal.signal(sig, _on_exit_signal)
+    try:
+        yield
+    finally:
+        for sig, handler in old.items():
+            signal.signal(sig, handler)
 
 
 # ---------------------------------------------------------------------------
@@ -8113,24 +8145,18 @@ def run_server(
     # next one to start removes it.
     record = mcp_processes.ServerRecord(transport, _SESSION_ID)
     atexit.register(record.remove)
-    import signal
-
-    old_sigterm = None
-    if transport == "stdio" and threading.current_thread() is threading.main_thread():
-        old_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     _start_expiry_thread(interval=30, record=record)
 
-    try:
-        if transport == "stdio":
-            mcp.run(transport="stdio")
-        else:
-            _serve_http(host, http_port, security, tls)
-    finally:
-        # Not at atexit, when a cycle in progress couldn't start threads. An
-        # HTTP server stopped by a signal never gets here: _http_server.
-        _end_boot_tests()
-        if old_sigterm is not None:
-            signal.signal(signal.SIGTERM, old_sigterm)
+    with _exit_signals(transport):
+        try:
+            if transport == "stdio":
+                mcp.run(transport="stdio")
+            else:
+                _serve_http(host, http_port, security, tls)
+        finally:
+            # Not at atexit, when a cycle in progress couldn't start threads. An
+            # HTTP server stopped by a signal never gets here: _http_server.
+            _end_boot_tests()
 
 
 def _http_server(host: str, port: int, security, tls):
