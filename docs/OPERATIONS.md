@@ -122,6 +122,34 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `lab://serial-devices` | read | Database only |
 | `lab://status` | read | Queries hardware (power plug / health checks); takes the hardware lock |
 
+## After a deploy
+
+`scripts/update.sh` restarts labctl's systemd services. Agents' stdio
+servers (`labctl mcp`, one per Claude Code session) keep the old code until
+their sessions reconnect (#138, D026). The script ends with a warning that
+counts them; it never fails the update.
+
+1. `labctl mcp ps` lists the servers and the build each runs. If it says
+   that other users' servers are hidden (`/proc` mounted with `hidepid`),
+   use `sudo labctl mcp ps` to see the HTTP service too.
+2. Ask the sessions with an `old` server to reconnect (`/mcp` in Claude
+   Code), or start new ones. Their agents also see a `server_outdated`
+   notice in every tool result.
+3. For sessions nobody uses any more: `labctl mcp ps --stop-stale` stops
+   your own old stdio servers, after showing the claims each holds. Those
+   claims last until their deadline; `labctl force-release` frees a board
+   sooner. A tool call in progress is cut off where it is: if one may have
+   been running, check that the board isn't left off or a relay switched.
+4. An `old` HTTP server means its restart failed or was skipped:
+   `sudo systemctl restart labctl-mcp`.
+
+`unknown` servers have no record of their build that `ps` can find. That
+includes servers with `LABCTL_RUNTIME_DIR` set, such as those started in a
+`scripts/dev-scratch.sh` environment, which need nothing. After the first deploy
+with this feature, that is every stdio server started before it: they don't
+show the notice, and `--stop-stale` leaves them alone, so reconnect or end
+those sessions by hand, once.
+
 ## CLI commands
 
 "Prompts" means the command asks for confirmation before acting (skip with
@@ -130,7 +158,8 @@ terminal**, i.e. when stdin is a terminal. Callers without one (cron, CI,
 systemd, pipes, agents' tool calls) are not asked. A shell script started
 from an interactive terminal inherits it and **is** asked, so add `--yes` to
 scripted destructive commands. The exceptions are `remove`, `sdwire
-remove`, `serial remove`, `actuator remove` and `power-all`: without a
+remove`, `serial remove`, `actuator remove`, `power-all` and `mcp ps
+--stop-stale`: without a
 terminal they don't go ahead unasked, but refuse (exit 1) unless given
 `--yes`.
 `power cycle`, `sdwire flash` and `sdwire update` also take `--dry-run`.
@@ -242,6 +271,7 @@ exactly like the commands they stand for.
 | `list` | read |  |  |
 | `log` | shared-resource |  | Holds the console session; appends to a host file (default `./<sbc>-<ts>.log`) |
 | `mcp` | server |  | Long-running; see the MCP tables |
+| `mcp ps` | destructive | yes | Read, unless `--stop-stale`: that stops the caller's own stdio MCP servers on an old build (SIGTERM), and is all that prompts |
 | `monitor` | shared-resource |  | Long-running; writes status, power-cache, alert and audit rows; opens ser2net ports each cycle; its power poller keeps a session open to each metering strip and writes power samples and a heartbeat (`--no-power-sampling` to skip) |
 | `network remove` | destructive | yes | Deletes a record |
 | `network set` | db-write |  |  |

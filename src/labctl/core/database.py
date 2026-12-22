@@ -1306,6 +1306,51 @@ class Database:
             return cursor.rowcount
 
 
+class ReadOnlyDatabase(Database):
+    """An existing database, only read: never created, written, migrated
+    or switched to WAL, for a reader that may be root (``sudo labctl mcp
+    ps``, #138). Its schema must be the one this labctl reads."""
+
+    def initialize(self) -> None:
+        with self._init_lock:
+            if self._initialized:
+                return
+            with self.connect() as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                    "AND name = 'schema_version'"
+                ).fetchone()
+                version = (
+                    conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[
+                        0
+                    ]
+                    if row
+                    else None
+                )
+            if version != SCHEMA_VERSION:
+                raise DatabaseRefusedError(
+                    f"database {self.db_path} is schema v{version}, and this "
+                    f"labctl reads v{SCHEMA_VERSION} only"
+                )
+            self._initialized = True
+
+    @contextmanager
+    def connect(self) -> Generator[sqlite3.Connection, None, None]:
+        pinned = self._snapshot.get()
+        if pinned is not None:
+            yield pinned
+            return
+        uri = self.db_path.absolute().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=self.timeout_seconds)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout = {int(self.timeout_seconds * 1000)}")
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        finally:
+            conn.close()
+
+
 def get_database(
     db_path: Path, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
 ) -> Database:

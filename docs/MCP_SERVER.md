@@ -222,6 +222,65 @@ set to a reachable address), sending their API key when auth is enabled:
 }
 ```
 
+### After an update
+
+A server keeps running the labctl it started with. `scripts/update.sh`
+restarts the HTTP service, but a stdio server belongs to its client session
+and stays on the old code until that session reconnects (#138, D026).
+
+**The notice.** A server checks, at most every 5 seconds, whether the
+installed build is still the one it loaded. If not, every tool result has
+`server_outdated` in its second content block (and in `claim_notices` in
+the structured result; `sdwire_cat`, which has none, only in the block),
+whether or not the caller has claims. Nothing is refused. What to do:
+
+- **stdio**: finish the step you are in, release your claims (they don't
+  carry over to a new server), reconnect labctl (`/mcp` in Claude Code) or
+  start a new session, and claim again.
+- **HTTP**: the service wasn't restarted, or its restart failed (during an
+  update the notice can show for a moment). Reconnecting doesn't help; the
+  operator runs `sudo systemctl restart labctl-mcp`.
+
+A build is one install, so reinstalling the same code counts as an update.
+A server run from a source tree (`PYTHONPATH=src`, an editable install)
+has no build and never shows the notice.
+
+**The list.** `labctl mcp ps [--json]` shows the `labctl mcp` processes on
+the host: PID, user, start time, transport, session ID, the claims it
+holds, and whether it runs the installed build:
+
+| BUILD | Meaning |
+|---|---|
+| `current` | Runs the installed build |
+| `old` | Runs a build that has been replaced |
+| `source` | Runs from a source tree: nothing to compare |
+| `unknown` | Its build can't be told, and the line below says why: no record (it was started by a labctl from before #138, or had nowhere to write one), or another user's |
+
+Each server records its build at start in `/run/user/<uid>/labctl-mcp/`,
+or `/run/labctl-mcp/` for the service; `LABCTL_RUNTIME_DIR` replaces both,
+for the servers and for `ps`. A server writes its record again within 30 s
+if it disappears (logind removes `/run/user/<uid>` at the last logout,
+unless lingering is on); until you log in again there is none. Only root sees the builds of other users'
+stdio servers.
+
+Where `/proc` is mounted with `hidepid`, you see only your own processes:
+the list then leaves out other users' servers, the HTTP service among them,
+and says so (`other_users_hidden` in `--json`). `sudo labctl mcp ps` lists
+all of them. `ps` only reads the database for the claims, as root too: it
+never migrates or writes it, and leaves the claims out if its schema isn't
+the one this labctl reads.
+
+**Stopping old ones.** `labctl mcp ps --stop-stale` stops your own stdio
+servers on an old build (SIGTERM), after showing them with their claims and
+asking (`--yes` to skip; required without a terminal). It never stops an
+HTTP server, an `unknown` one or another user's. The session loses labctl
+until it reconnects, and a call in progress is cut off where it is:
+a power cycle can leave the board off, a relay can stay switched, and a card
+being written is left incomplete, so check the board. The server's claims
+are not released at once: each stands until its deadline (a session claim:
+`claims.session_timeout_minutes` after its last heartbeat), unless you run
+`labctl force-release`.
+
 ### Direct Python invocation
 
 ```bash
@@ -916,6 +975,9 @@ released, or while `claims.enabled` is off. (Calling a tool function
 directly from Python returns its own result only.) A call on the board renews
 the caller's fixed claim (as above), so its own result never warns about
 that claim's expiry.
+
+The same block carries `server_outdated` when labctl was updated under the
+server; see [After an update](#after-an-update).
 
 With `claims.require_claim: true` (default `false`), the tools that name
 a board (all of the above except `actuator_set`/`actuator_remove`) also

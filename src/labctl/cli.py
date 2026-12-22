@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -21,7 +22,7 @@ from typing import NoReturn
 
 import click
 
-from labctl import __version__
+from labctl import __version__, build_id
 from labctl.actuators.runtime import DEFAULT_CYCLE_DELAY_SECONDS
 from labctl.core import audit, timeutil
 from labctl.core.config import Config, load_config
@@ -8284,7 +8285,7 @@ def sessions_cmd(ctx: click.Context, sbc_name: str | None) -> None:
 # --- MCP Server ---
 
 
-@main.command("mcp")
+@main.group("mcp", invoke_without_command=True)
 @click.option(
     "--http",
     "http_port",
@@ -8330,7 +8331,15 @@ def mcp_cmd(
     By default uses stdio transport for local AI tool integration
     (Claude Desktop, Claude Code, etc.). Use --http for HTTP; it binds
     127.0.0.1 unless --host is given.
+
+    `labctl mcp ps` lists the servers running on this host.
     """
+    if ctx.invoked_subcommand is not None:
+        if http_port is not None or host != "127.0.0.1" or cert or key or check:
+            raise click.UsageError(
+                f"the server's options don't apply to '{ctx.invoked_subcommand}'"
+            )
+        return
     if (
         not http_port
         and ctx.get_parameter_source("host") is not click.core.ParameterSource.DEFAULT
@@ -8370,6 +8379,263 @@ def mcp_cmd(
     else:
         # stdio mode — no output to stdout (it's the JSON-RPC channel)
         run_server(transport="stdio")
+
+
+def _read_only_manager(config: Config) -> ResourceManager:
+    from labctl.core.database import ReadOnlyDatabase
+
+    db = ReadOnlyDatabase(
+        config.database_path, timeout_seconds=config.database.timeout_seconds
+    )
+    return ResourceManager(db, base_tcp_port=config.serial.base_tcp_port)
+
+
+@contextmanager
+def _as_owner_of(path: Path):
+    """As root, act as the owner of ``path`` meanwhile: even a read-only
+    SQLite connection may create a WAL database's -wal and -shm files, and
+    ones owned by root would lock the labctl services out of it."""
+    if os.geteuid() != 0:
+        yield
+        return
+    st = os.stat(path)
+    gid = os.getegid()
+    os.setegid(st.st_gid)
+    try:
+        os.seteuid(st.st_uid)
+        try:
+            yield
+        finally:
+            os.seteuid(0)
+    finally:
+        os.setegid(gid)
+
+
+def _claims_by_server(ctx: click.Context, servers: list) -> str | None:
+    """Fill in the claims each server's sessions hold. Returns why they
+    aren't known, if they can't be read: the list is still useful. Only
+    reads the database: as root (``sudo labctl mcp ps``) too, never
+    migrates or writes it."""
+    from labctl.core.database import DatabaseRefusedError
+
+    try:
+        config: Config = ctx.obj["config"]
+        if not config.database_path.exists():  # don't create one
+            return f"no database at {config.database_path}"
+        manager = _read_only_manager(config)
+        with _as_owner_of(config.database_path):
+            manager.db.initialize()
+            claims = manager.list_active_claims()
+    except (click.ClickException, DatabaseRefusedError, sqlite3.Error, OSError) as e:
+        return e.message if isinstance(e, click.ClickException) else str(e)
+    by_pid = {s.pid: s for s in servers}
+    for claim in claims:
+        if claim.session_kind not in ("mcp-stdio", "mcp-http"):
+            continue
+        # The session ID names the server's PID and start: this process's,
+        # unless that server is gone and the PID was reused.
+        process = manager.session_process(claim.session_id)
+        server = by_pid.get(process[0]) if process else None
+        if server is not None and not manager.session_server_gone(claim.session_id):
+            server.claims.append(claim)
+    return None
+
+
+def _server_claim_text(claim: Claim) -> str:
+    until = timeutil.local(claim.expires_at, "%Y-%m-%d %H:%M %Z")
+    held = "held for its session, now until" if claim.session_held else "until"
+    return f"{claim.sbc_name} (by {claim.agent_name}, {held} {until})"
+
+
+@mcp_cmd.command("ps")
+@click.option("--json", "json_output", is_flag=True, help="Output as JSON")
+@click.option(
+    "--stop-stale",
+    is_flag=True,
+    help="Stop your own stdio servers that run an older build (SIGTERM). "
+    "Never an HTTP server, nor one whose build isn't known.",
+)
+@click.option("--yes", "-y", is_flag=True, help=_YES_REQUIRED_HELP)
+@click.pass_context
+def mcp_ps_cmd(
+    ctx: click.Context, json_output: bool, stop_stale: bool, yes: bool
+) -> None:
+    """List the running `labctl mcp` servers and the build each runs.
+
+    A server keeps running the labctl it started with after an update.
+    BUILD says "current" (runs the installed build), "old" (reconnect its
+    session, or restart the HTTP service), "source" (runs from a source
+    tree) or "unknown" (no record of its build, e.g. started before labctl
+    kept one, or another user's).
+
+    Where /proc hides other users' processes (hidepid), only your own
+    servers are listed, without the HTTP service; run it with sudo for all.
+    """
+    from labctl import mcp_processes
+
+    if yes and not stop_stale:
+        raise click.UsageError("--yes only applies with --stop-stale")
+    if stop_stale and json_output:
+        raise click.UsageError("--json doesn't apply with --stop-stale")
+    if not os.path.isdir(os.path.join(mcp_processes.PROC, "self")):
+        raise click.ClickException("labctl mcp ps needs /proc (Linux)")
+    servers = mcp_processes.list_servers()
+    unread = _claims_by_server(ctx, servers)
+    hidden = mcp_processes.others_hidden()
+    if json_output:
+        click.echo(
+            json.dumps(
+                {
+                    "installed_build": build_id.installed_build(),
+                    "claims_unavailable": unread,
+                    "other_users_hidden": hidden,
+                    "servers": [
+                        {
+                            "pid": s.pid,
+                            "user": s.user,
+                            "started_at": (
+                                timeutil.iso(_from_epoch(s.started_at))
+                                if s.started_at is not None
+                                else None
+                            ),
+                            "transport": s.transport,
+                            "port": s.port,
+                            "status": s.status,
+                            "build": s.build,
+                            "installed_build": s.installed,
+                            "note": s.note,
+                            "session_id": s.session_id,
+                            "claims": [c.to_dict() for c in s.claims],
+                        }
+                        for s in servers
+                    ],
+                },
+                indent=2,
+            )
+        )
+        return
+    if hidden:
+        click.echo(
+            "Other users' servers, the labctl-mcp service among them, are hidden "
+            "on this host and not listed; to see all: sudo labctl mcp ps"
+        )
+    if stop_stale:
+        _stop_stale_servers(mcp_processes, servers, unread, yes)
+        return
+    installed = build_id.installed_build()
+    click.echo(f"Installed build: {installed or 'none (running from a source tree)'}")
+    if not servers:
+        whose = " of yours" if hidden else ""
+        click.echo(f"No labctl mcp servers{whose} are running.")
+        return
+    click.echo(
+        f"{'PID':<9} {'USER':<10} {'STARTED':<20} {'TRANSPORT':<11} "
+        f"{'BUILD':<8} SESSION"
+    )
+    for s in servers:
+        _print_server(s)
+    if unread:
+        click.echo(f"Claims not shown: {unread}")
+    if any(s.status == mcp_processes.OLD and s.transport == "stdio" for s in servers):
+        click.echo(
+            "Old stdio servers: reconnect their sessions (/mcp in Claude Code), "
+            "or stop yours with 'labctl mcp ps --stop-stale'."
+        )
+    _print_old_http(mcp_processes, servers)
+
+
+def _from_epoch(seconds: float):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(seconds, timezone.utc)
+
+
+def _server_transport(server) -> str:
+    return f"http:{server.port}" if server.transport == "http" else "stdio"
+
+
+def _print_server(s) -> None:
+    started = (
+        timeutil.local(_from_epoch(s.started_at), "%Y-%m-%d %H:%M:%S")
+        if s.started_at is not None
+        else "?"
+    )
+    click.echo(
+        f"{s.pid:<9} {s.user:<10} {started:<20} {_server_transport(s):<11} "
+        f"{s.status:<8} {s.session_id or '-'}"
+    )
+    if s.status == "old":
+        click.echo(f"    runs {s.build}; installed {s.installed}")
+    elif s.note:
+        click.echo(f"    {s.note}")
+    for claim in s.claims:
+        click.echo(f"    holds {_server_claim_text(claim)}")
+
+
+def _print_old_http(mcp_processes, servers: list) -> None:
+    for s in servers:
+        if s.status == mcp_processes.OLD and s.transport == "http":
+            click.echo(
+                f"HTTP server {s.pid} (port {s.port}) runs an old build: restart "
+                f"it {mcp_processes.RESTART_HTTP}."
+            )
+
+
+def _stop_stale_servers(mcp_processes, servers: list, unread, yes: bool) -> None:
+    """``labctl mcp ps --stop-stale``."""
+    stale = [s for s in servers if s.stoppable]
+    _print_old_http(mcp_processes, servers)
+    others = sum(
+        s.status == mcp_processes.OLD and s.transport == "stdio" and not s.stoppable
+        for s in servers
+    )
+    if others:
+        click.echo(f"{others} old stdio server(s) of other users: left alone.")
+    unknown = sum(
+        s.status == mcp_processes.UNKNOWN and s.transport == "stdio" for s in servers
+    )
+    if unknown:
+        click.echo(
+            f"{unknown} stdio server(s) whose build isn't known: left alone "
+            "(see labctl mcp ps)."
+        )
+    if not stale:
+        click.echo("No stdio servers of yours are known to run an old build.")
+        return
+    click.echo(f"{len(stale)} stdio server(s) of yours run an old build:")
+    for s in stale:
+        _print_server(s)
+    if unread:
+        click.echo(f"Claims not known: {unread}")
+    click.echo(
+        "Stopping one cuts its session off from labctl until it reconnects, and "
+        "cuts off a tool call in progress: a power cycle can leave the board "
+        "off, a relay can stay switched, and a card being written is left "
+        "incomplete. If one may be running, check that board afterwards."
+    )
+    if unread or any(s.claims for s in stale):
+        click.echo(
+            "Its claims are not released at once: each lasts until the time "
+            "shown, and the reconnected session is a new claimant. To free a "
+            "board sooner: labctl force-release <sbc> -r REASON."
+        )
+    _confirm_or_require_yes(
+        yes, f"Stop {len(stale)} server(s)?", "stops labctl MCP servers"
+    )
+    failed = False
+    for s in stale:
+        outcome = mcp_processes.stop_server(s)
+        boards = ", ".join(c.sbc_name for c in s.claims)
+        held = f" (claims left to expire: {boards})" if boards else ""
+        if outcome == "stopped":
+            click.echo(f"Stopped {s.pid}{held}")
+        elif outcome == "gone":
+            click.echo(f"{s.pid} had already exited")
+        else:
+            failed = True
+            click.echo(f"Not stopped: {s.pid}: {outcome}", err=True)
+    if failed:
+        sys.exit(1)
 
 
 def _mcp_check(
