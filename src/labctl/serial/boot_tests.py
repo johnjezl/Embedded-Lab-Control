@@ -10,6 +10,7 @@ while it runs. Tests aren't stored: with an output directory their
 
 import secrets
 import threading
+import time
 from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Callable, Iterable, Optional
@@ -145,11 +146,15 @@ class BootTest:
 
     def wait(self, after_run: int, seconds: float) -> None:
         """Until a run after ``after_run`` has ended, or the test has, for
-        at most ``seconds``."""
+        at most ``seconds``. A server about to exit isn't held up: its
+        signal handler can't notify, so that is looked at every 0.25 s."""
+        end = time.monotonic() + seconds
         with self._changed:
-            self._changed.wait_for(
-                lambda: not self.running or len(self._runs) > after_run, seconds
-            )
+            while self.running and len(self._runs) <= after_run:
+                left = end - time.monotonic()
+                if left <= 0 or (self._tests and self._tests.stopping):
+                    return
+                self._changed.wait(min(left, 0.25))
 
     def to_dict(self, after_run: int = 0) -> dict:
         with self._changed:

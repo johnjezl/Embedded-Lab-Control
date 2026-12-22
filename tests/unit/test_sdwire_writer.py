@@ -415,6 +415,21 @@ def test_exception_between_spawn_and_loop_still_reaps(fakes, monkeypatch):
     assert "OSError: boom" in str(err)
 
 
+def test_process_about_to_exit_stops_the_write(fakes, monkeypatch):
+    fakes.configure(dd={"delay": 0.05})
+    timer = threading.Timer(0.5, setattr, (writer, "stopping", "shutting down"))
+    timer.start()
+    err, _ = _fail(fakes, "img", timeout=30, stall=20, data=bytes(4 << 20))
+    timer.join()
+    assert err.kind == writer.INTERRUPTED and err.writer_stopped
+    assert "interrupted (shutting down)" in str(err)
+    spawned = len(fakes.started("sudo"))
+    with pytest.raises(writer.CardWriteError, match="nothing was written"):
+        _write(fakes, "img")
+    assert len(fakes.started("sudo")) == spawned
+    assert writer.busy_reason("sdw-1", str(fakes.card)) is None
+
+
 def test_signal_refused_falls_back_to_end_of_input(fakes, monkeypatch):
     """When sudo ran dd directly (as root), labctl may not signal it:
     closing dd's input still ends it."""

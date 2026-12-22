@@ -5359,10 +5359,12 @@ def _checked_boot_test(
             if not handed_over:
                 keepalive.stop()
             close_files()
-            test.end(result, summary=text, error=error)
-        if result is not None:
-            advisory = _claim_advisory(manager, sbc_name)
-            text = f"{text}\n\n{advisory}" if advisory else text
+            try:
+                if result is not None:
+                    advisory = _claim_advisory(manager, sbc_name)
+                    text = f"{text}\n\n{advisory}" if advisory else text
+            finally:
+                test.end(result, summary=text, error=error)
         return text
 
     return execute, json.dumps(test.to_dict()), abandon
@@ -8196,10 +8198,15 @@ def _http_server(host: str, port: int, security, tls):
             **ssl,
         )
     )
+    from labctl.sdwire import writer
+
     handle_exit = server.handle_exit
 
     def on_signal(sig, frame) -> None:
-        _stop_boot_tests()  # before it waits for the open requests
+        # Before it waits for the open requests. A flash would keep it
+        # waiting past systemd's patience: it is stopped, and says so.
+        _stop_boot_tests()
+        writer.stopping = _SERVER_EXITING
         handle_exit(sig, frame)
 
     server.handle_exit = on_signal

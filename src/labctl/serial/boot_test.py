@@ -617,18 +617,25 @@ def _run_boot_test(
             result.stopped_reason = reason
         return bool(reason)
 
+    # Holds the hardware from the deploy, which switches the board off, until
+    # the first run has switched it on: another board's long call must not
+    # come in between.
+    deploying = ExitStack()
     if deploy_fn:
-        with hardware():
+        with deploying:
+            deploying.enter_context(hardware())
             if must_stop():  # e.g. claimed while this waited for its turn
                 return result
             deploy_fn()
+            deploying = deploying.pop_all()
         result.deployed = True
 
     for i in range(1, runs + 1):
         name = f"run_{i:02d}.txt"
         live = None
-        with ExitStack() as held:  # held.close() lets go of it early
-            held.enter_context(hardware())
+        with deploying.pop_all() as held:  # held.close() lets go of it early
+            if i > 1 or not result.deployed:
+                held.enter_context(hardware())
             if must_stop():
                 break
             started_at = timeutil.now()

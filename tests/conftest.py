@@ -201,6 +201,9 @@ def _no_server_exiting():
     server = sys.modules.get("labctl.mcp_server")
     if server is not None:
         server._BOOT_TESTS.stopping = None
+    writer = sys.modules.get("labctl.sdwire.writer")
+    if writer is not None:
+        writer.stopping = None
 
 
 def _words(text: str) -> list:

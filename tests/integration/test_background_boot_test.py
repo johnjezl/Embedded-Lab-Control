@@ -245,6 +245,44 @@ class TestStop:
         done = _ended(test_id)
         assert done["status"] == "stopped" and "shutting down" in done["stopped_reason"]
 
+    def test_a_waiting_status_call_does_not_hold_up_the_exit(self, lab):
+        test_id = _start()["test_id"]
+        timer = threading.Timer(0.3, mcp_server._stop_boot_tests)
+        timer.start()
+        began = time.monotonic()
+        assert _status(test_id, wait_seconds=60)["status"] == "running"
+        assert time.monotonic() - began < 10
+
+    def test_the_hardware_is_kept_from_the_deploy_to_the_power_on(self, lab, tmp_path):
+        """A board switched off by its deploy doesn't wait for another
+        board's flash."""
+        order = []
+
+        def other_board():
+            with mcp_server._HARDWARE_LOCK:
+                order.append(("other board", lab.cycles))
+
+        other = threading.Thread(target=other_board)
+
+        def deploy(*args):
+            other.start()
+            time.sleep(0.2)
+            order.append(("deployed", lab.cycles))
+
+        with patch("labctl.sdwire.power_guard.deploy_to_card", deploy):
+            test_id = _start(runs=1, image=str(tmp_path / "test.img"), dest="k")
+            other_done = lambda: len(order) == 2  # noqa: E731
+            _until(other_done)
+            lab.boots.release()
+            assert _ended(test_id["test_id"])["status"] == "finished"
+        assert order == [("deployed", 0), ("other board", 1)]
+
+    def test_summary_has_the_release_requests(self, lab):
+        with patch("labctl.mcp_server._claim_advisory", return_value="[advisory] x"):
+            test_id = _start(runs=1)["test_id"]
+            lab.boots.release()
+            assert _ended(test_id)["summary"].endswith("[advisory] x")
+
     @pytest.mark.parametrize("how", ["stop", "exit"])
     def test_during_the_deploy_the_board_is_switched_on_again(self, lab, tmp_path, how):
         deploying, go_on = threading.Event(), threading.Event()
