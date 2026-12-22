@@ -520,7 +520,9 @@ switch), including one that failed or timed out, since it may have
 switched; an on that wasn't confirmed leaves the off pending. A power-off
 sent while a power-on waits ends the power-on with an error, the board
 left off (the off was asked for later); a power cycle sent meanwhile
-starts the wait again, for the cycle's own delay if that is longer. A stored delay that is out of range is left out of the wait (the
+starts the wait again, for the cycle's own delay if that is longer (only
+while the cycle runs: one that failed or was interrupted holds no
+longer). After a wait, MCP `power_on` checks the caller's claim again. A stored delay that is out of range is left out of the wait (the
 result says so) rather than refusing the power-on. Switches made outside
 labctl (the plug's app, its button) aren't seen. To skip the wait:
 `--no-wait` (CLI, `--reason` optional), `no_wait` with a required

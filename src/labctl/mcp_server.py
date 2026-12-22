@@ -2213,6 +2213,16 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
         power_on_with_bindings,
     )
 
+    class ClaimLost(ActuationError):
+        """The caller lost the board while the power-on waited."""
+
+    def claim_still_held():
+        # The lock was released while it waited (_sleep_unlocked): the
+        # claim may have lapsed or been taken meanwhile (#143).
+        err = _check_claim(manager, sbc_name, mutating=True)
+        if err:
+            raise ClaimLost(err)
+
     wait = OutletWait()
     try:
         controller = PowerController.from_plug(sbc.power_plug)
@@ -2224,12 +2234,15 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
             reason=reason.strip() or None,
             wait=wait,
             sleep_fn=_sleep_unlocked,
+            after_wait=claim_still_held,
         ):
             note = wait.note()
             result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")
             advisory = _claim_advisory(manager, sbc_name)
             return f"{result}\n\n{advisory}" if advisory else result
         return f"Failed to power on {sbc_name}"
+    except ClaimLost as e:
+        return str(e)
     except (RuntimeError, ActuationError) as e:
         return f"Error: {e}"
 

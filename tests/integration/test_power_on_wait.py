@@ -386,23 +386,63 @@ class TestOffPathsAndOutlets:
         assert lab.run("power", "on", "board").exit_code == 0
         assert lab.slept == []
 
-    def test_a_power_on_during_a_longer_cycle_waits_for_the_cycle(self, lab):
-        """A cycle records its off-time with its off: a separate power-on
-        meanwhile (another request or process) waits for all of it, not
-        just the outlet's cycle delay."""
+    def test_a_cycle_that_ended_holds_no_longer(self, lab):
+        """A cycle's off-time holds a power-on only while the cycle runs:
+        one whose on failed leaves the outlet's own cycle delay."""
         from labctl.actuators.runtime import power_cycle_with_bindings
 
-        lab.controller.power_on.side_effect = lambda: False  # cycle's on lost
+        lab.controller.power_on.side_effect = lambda: False
         assert not power_cycle_with_bindings(
             lab.manager, lab.board(), lab.controller, 120, sleep_fn=lambda s: None
         )
         lab.controller.power_on.side_effect = lambda: True
+        assert lab.manager.outlet_pending_off(lab.board().power_plug) == (START, None)
         lab.advance(30)
+        assert lab.run("power", "on", "board").exit_code == 0
+        assert lab.slept == [15.0]
+
+    def test_an_interrupted_cycle_holds_no_longer(self, lab):
+        """Ctrl-C in a one-hour cycle's sleep must not make the next
+        power-on wait out the hour."""
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        def interrupted(seconds):
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            power_cycle_with_bindings(
+                lab.manager, lab.board(), lab.controller, 3600, sleep_fn=interrupted
+            )
+        assert lab.manager.outlet_pending_off(lab.board().power_plug) == (START, None)
+        assert lab.run("power", "on", "board").exit_code == 0
+        assert lab.slept == [45.0]
+
+    def test_a_cycle_holds_a_power_on_while_it_runs(self, lab):
+        from labctl.actuators.runtime import power_cycle_with_bindings
+
+        seen = []
+
+        def sleep(seconds):
+            seen.append(lab.manager.outlet_pending_off(lab.board().power_plug))
+
+        assert power_cycle_with_bindings(
+            lab.manager, lab.board(), lab.controller, 120, sleep_fn=sleep
+        )
+        assert seen == [(START, 120.0)]
+
+    def test_an_unreadable_switch_record_refuses_cleanly(self, lab, monkeypatch):
+        def locked(plug):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(lab.manager, "outlet_pending_off", locked)
+        monkeypatch.setattr("labctl.cli.get_manager", lambda *a, **k: lab.manager)
         result = lab.run("power", "on", "board")
-        assert result.exit_code == 0, result.output
-        assert lab.slept == [90.0]
-        assert "the power cycle that switched it off" in result.output
-        assert lab.manager.outlet_pending_off(lab.board().power_plug) is None
+        assert result.exit_code == 1
+        assert "can't read when 'board''s outlet was last switched off" in (
+            result.output
+        )
+        assert "database is locked" in result.output
+        assert _ons(lab) == []
 
     def test_a_plain_off_clears_a_cycles_off_time(self, lab):
         plug = lab.board().power_plug
@@ -542,6 +582,28 @@ class TestMcp:
         mcp_server._sleep_unlocked(2)
         assert lab.slept == [2]
         assert not mcp_server._HARDWARE_LOCK.locked()
+
+    def test_a_claim_lost_during_the_wait_stops_the_power_on(self, lab):
+        """The lock is free while it waits, so the board can change hands:
+        the claim is checked again before switching (#143)."""
+        from labctl import mcp_server
+
+        refusal = '{"error": "claimed_by_other"}'
+        answers = iter([None, refusal])
+        _switch_off(lab)
+        with patch.object(
+            mcp_server, "_check_claim", side_effect=lambda *a, **k: next(answers)
+        ):
+            result = mcp_server.power_on(sbc_name="board")
+        assert result == refusal
+        assert _ons(lab) == []
+
+    def test_no_claim_check_again_without_a_wait(self, lab):
+        from labctl import mcp_server
+
+        with patch.object(mcp_server, "_check_claim", return_value=None) as check:
+            assert mcp_server.power_on(sbc_name="board").startswith("Power ON")
+        assert check.call_count == 1
 
     def test_no_wait_needs_a_reason(self, lab):
         from labctl.mcp_server import power_on
