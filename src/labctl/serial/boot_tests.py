@@ -12,7 +12,7 @@ import secrets
 import threading
 from collections import OrderedDict
 from datetime import datetime
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from labctl.core import timeutil
 
@@ -34,14 +34,19 @@ class BoardBusyError(RuntimeError):
 
 
 class BootTest:
-    """One test. ``boards`` are the board under test and those sharing the
-    hardware it switches."""
+    """One test. ``boards`` are the IDs of the board under test and of
+    those sharing its hardware (names can change meanwhile).
+
+    ``safe`` is set while the server may exit without leaving the board
+    off: not from the start of a deploy or a power cycle until the board
+    is switched on again."""
 
     def __init__(
         self,
         *,
         sbc_name: str,
-        boards: Iterable[str],
+        sbc_id: int,
+        boards: Iterable[int],
         runs: int,
         owner: Any,
         output_dir: Optional[str] = None,
@@ -49,7 +54,8 @@ class BootTest:
     ):
         self.id = f"bt-{secrets.token_hex(4)}"
         self.sbc_name = sbc_name
-        self.boards = frozenset(boards) | {sbc_name}
+        self.sbc_id = sbc_id
+        self.boards = frozenset(boards) | {sbc_id}
         self.runs_requested = runs
         self.owner = owner
         self.output_dir = output_dir
@@ -63,6 +69,11 @@ class BootTest:
         self.summary: Optional[str] = None
         self._runs: list[dict] = []
         self._stop_reason: Optional[str] = None
+        self._tests: Optional["BootTests"] = None
+        self.safe = threading.Event()
+        self.safe.set()
+        # The deploy switched the board off; the first run switches it on.
+        self._owes_power_on = False
         self._changed = threading.Condition()
 
     @property
@@ -73,17 +84,39 @@ class BootTest:
 
     def record_run(self, run: Any) -> None:
         """``run`` (a BootRunResult) has ended."""
+        self.cycle_over()
         with self._changed:
             self._runs.append(run.to_dict())
             self._changed.notify_all()
 
     def stop_reason(self) -> Optional[str]:
         """Why the next run mustn't start, if a stop was asked for."""
-        return self._stop_reason
+        return self._stop_reason or (self._tests.stopping if self._tests else None)
+
+    def may_not_go_on(self, check: Callable[[], Optional[str]]) -> Optional[str]:
+        """Asked right before the deploy and each power cycle: why not to
+        do it (a stop was asked for, or ``check()``, the claim), or None.
+        After the deploy a stop waits for the first run, which switches the
+        board on again."""
+        # Before looking for a stop, so that a server about to exit either
+        # is seen here or sees this.
+        self.safe.clear()
+        reason = (None if self._owes_power_on else self.stop_reason()) or check()
+        if reason:
+            self.safe.set()
+        return reason
+
+    def deployed(self) -> None:
+        self._owes_power_on = True
+
+    def cycle_over(self) -> None:
+        self._owes_power_on = False
+        self.safe.set()
 
     def end(self, result: Any = None, *, summary: str, error: str = "") -> None:
         """The test is over: ``result`` is its BootTestResult, or
         ``error`` says what kept it from having one."""
+        self.safe.set()
         with self._changed:
             if result is not None:
                 self.stopped_early = result.stopped_early
@@ -143,6 +176,9 @@ class BootTests:
     itself, and the last ones that ended."""
 
     def __init__(self) -> None:
+        #: Set when the server is about to exit: why no test goes on. A
+        #: plain attribute, as a signal handler sets it.
+        self.stopping: Optional[str] = None
         self._lock = threading.Lock()
         self._all: OrderedDict[str, BootTest] = OrderedDict()
 
@@ -152,6 +188,7 @@ class BootTests:
             for other in self._all.values():
                 if other.running and other.boards & test.boards:
                     raise BoardBusyError(other)
+            test._tests = self
             self._all[test.id] = test
             ended = [i for i, t in self._all.items() if not t.running]
             for old in ended[: max(0, len(ended) - KEPT_ENDED)]:
@@ -165,9 +202,20 @@ class BootTests:
         with self._lock:
             return list(self._all.values())
 
-    def running_on(self, sbc_name: str) -> Optional[BootTest]:
-        """The running test that has ``sbc_name`` to itself."""
+    def running_on(self, sbc_id: int) -> Optional[BootTest]:
+        """The running test that has this board to itself."""
         for test in self.all():
-            if test.running and sbc_name in test.boards:
+            if test.running and sbc_id in test.boards:
                 return test
         return None
+
+    def unsafe(self) -> list[BootTest]:
+        """The tests that would leave a board off if the server exited now.
+        Takes no lock (a signal handler asks)."""
+        return [
+            t for t in list(self._all.values()) if t.running and not t.safe.is_set()
+        ]
+
+    def wait_safe(self) -> None:
+        for test in self.unsafe():
+            test.safe.wait()

@@ -23,7 +23,7 @@ import shlex
 import sys
 import threading
 import time as _time_mod
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import timedelta
 from functools import wraps
@@ -54,6 +54,39 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+class _StreamWithEnd:
+    """A receive stream that calls ``on_end`` when the other side closes."""
+
+    def __init__(self, stream, on_end):
+        self._stream = stream
+        self._on_end = on_end
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    async def receive(self):
+        try:
+            return await self._stream.receive()
+        except anyio.EndOfStream:
+            self._on_end()
+            raise
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return await self.receive()
+        except anyio.EndOfStream:
+            raise StopAsyncIteration from None
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self._stream.aclose()
+
+
 class _LabctlMCPServer(MCPServer):
     """The SDK's server, registering every tool with its claim notices
     (#73, _with_claim_notices): over MCP a tool's result carries them as
@@ -61,6 +94,20 @@ class _LabctlMCPServer(MCPServer):
     its own result unchanged. A tool registered with
     ``structured_output=False`` (sdwire_cat) has no structured copy of its
     result at all."""
+
+    async def run_stdio_async(self) -> None:
+        """The SDK's, noticing when the client hangs up: the SDK then
+        first waits for the calls still running, and a boot test would
+        make all its runs for nobody (D030)."""
+        from mcp.server.stdio import stdio_server
+
+        server = self._lowlevel_server
+        async with stdio_server() as (read_stream, write_stream):
+            await server.run(
+                _StreamWithEnd(read_stream, _stop_boot_tests),
+                write_stream,
+                server.create_initialization_options(),
+            )
 
     def add_tool(self, fn, *args, **kwargs):
         structured = kwargs.get("structured_output") is not False
@@ -1018,8 +1065,16 @@ def _check_claim(manager, sbc_name: str, mutating: bool = True, **how) -> str | 
         return err
     if _CURRENT_TOOL.get() == "serial_capture_start":
         return None  # it only listens, beside the test
-    test = _BOOT_TESTS.running_on(sbc_name)
+    test = _boot_test_on(manager, sbc_name)
     return _board_busy(test, how.get("for_sbc") or sbc_name) if test else None
+
+
+def _boot_test_on(manager, sbc_name: str):
+    """The running boot test that has this board to itself, or None."""
+    if not any(t.running for t in _BOOT_TESTS.all()):
+        return None
+    sbc = manager.get_sbc_by_name(sbc_name)
+    return _BOOT_TESTS.running_on(sbc.id) if sbc is not None else None
 
 
 # The boot tests of this process (#137, D030).
@@ -1225,8 +1280,6 @@ def _check_shared_hardware(manager, sbc_name: str, **hardware) -> str | None:
     already have it: otherwise an agent could attach a claimed board's
     plug, SDWire or console to an unclaimed board and drive it from there.
     ``hardware`` is passed to ResourceManager.sbcs_sharing_hardware."""
-    if not _get_config().claims.enabled:
-        return None
     others = set(manager.sbcs_sharing_hardware(**hardware)) - {sbc_name}
     return _check_claims_of(manager, others, for_sbc=sbc_name)
 
@@ -4996,7 +5049,7 @@ def boot_test(
     renew_sbc_claim).
 
     While the test runs, other calls on the SBC, or on a board sharing its
-    plug outlet or SDWire, are refused with board_busy
+    hardware (outlet, SDWire, console, relay channel), are refused with board_busy
     (serial_capture_start is not), and release_sbc of it is refused. Other
     boards' calls go on between its power cycles.
 
@@ -5033,7 +5086,7 @@ def boot_test(
         return "Error: timeout must be positive"
 
     with _hardware():
-        execute, answer = _prepare_boot_test(
+        execute, answer, abandon = _prepare_boot_test(
             sbc_name=sbc_name,
             expect_pattern=expect_pattern,
             runs=runs,
@@ -5054,19 +5107,25 @@ def boot_test(
 
     context = copy_context()  # the caller, for the claim and the activity log
     context.run(_PROGRESS_NOTE.set, None)
-    threading.Thread(
+    thread = threading.Thread(
         target=context.run, args=(execute,), daemon=True, name=f"boot-test-{sbc_name}"
-    ).start()
+    )
+    try:
+        thread.start()
+    except RuntimeError as e:  # no more threads
+        abandon(str(e))
+        return f"Error: {e}. Nothing changed."
     return answer
 
 
 def _prepare_boot_test(**arguments):
     """Check a boot_test call and reserve its boards, under the hardware
-    lock. Returns ``(execute, answer)``: ``execute()`` makes the runs and
-    returns the result text, and ``answer`` is what a background call
-    returns; or ``(None, refusal)``."""
+    lock. Returns ``(execute, answer, abandon)``: ``execute()`` makes the
+    runs and returns the result text, ``answer`` is what a background call
+    returns, and ``abandon(error)`` gives up instead; or ``(None, refusal,
+    None)``."""
     checked = _checked_boot_test(**arguments)
-    return (None, checked) if isinstance(checked, str) else checked
+    return (None, checked, None) if isinstance(checked, str) else checked
 
 
 def _checked_boot_test(
@@ -5191,10 +5250,14 @@ def _checked_boot_test(
             if fd is not None:
                 os.close(fd)
 
-    shared = manager.hardware_sharers(sbc_name)
+    # Every kind of shared hardware, as claims cover: a send to a shared
+    # console, or a shared relay switched, would spoil a boot too.
+    names = set().union(*manager.hardware_sharers(sbc_name).values())
+    sharers = [manager.get_sbc_by_name(n) for n in names]
     test = BootTest(
         sbc_name=sbc_name,
-        boards=shared["plug"] | shared["sdwire"],
+        sbc_id=sbc.id,
+        boards=[b.id for b in sharers if b is not None],
         runs=runs,
         owner=_caller_actor(),
         output_dir=output_dir or None,
@@ -5210,12 +5273,27 @@ def _checked_boot_test(
     # stop between runs once it is lost or someone else claims the board.
     # A background caller may also claim it only once the test runs.
     keepalive = _claim_keepalive(manager, sbc_name, adopt=background, sbc_id=sbc.id)
+
+    def abandon(error: str) -> None:
+        keepalive.stop()
+        close_files()
+        test.end(summary="", error=error)
+
     try:
         keepalive.start()
     except BaseException as e:
-        test.end(summary="", error=str(e))
-        close_files()
+        abandon(str(e))
         raise
+
+    def deploy() -> None:
+        deploy_fn()
+        test.deployed()
+
+    def cycle() -> None:
+        try:
+            power_cycle_fn()
+        finally:
+            test.cycle_over()
 
     def progress(number: int, total: int, run) -> None:
         test.record_run(run)
@@ -5227,17 +5305,17 @@ def _checked_boot_test(
             expect_pattern=expect_pattern,
             tcp_host="localhost",
             tcp_port=sbc.console_port.tcp_port,
-            power_cycle_fn=power_cycle_fn,
+            power_cycle_fn=cycle,
             runs=runs,
             timeout=timeout,
-            deploy_fn=deploy_fn,
+            deploy_fn=deploy if deploy_fn else None,
             image=image or None,
             dest=dest or None,
             partition=partition,
             output_dir=output_dir or None,
             output_dir_fd=output_dir_fd,
             progress_fn=progress,
-            before_run_fn=lambda: test.stop_reason() or keepalive.checkpoint(),
+            before_run_fn=lambda: test.may_not_go_on(keepalive.checkpoint),
             claim_check_fn=keepalive.checkpoint,
             stop_on_failure=stop_on_failure,
             off_time=off_time,
@@ -5278,7 +5356,7 @@ def _checked_boot_test(
             text = f"{text}\n\n{advisory}" if advisory else text
         return text
 
-    return execute, json.dumps(test.to_dict())
+    return execute, json.dumps(test.to_dict()), abandon
 
 
 def _find_boot_test(test_id: str):
@@ -5343,7 +5421,8 @@ def boot_test_stop(test_id: str) -> str:
     Returns at once. The run in progress goes on to its end (up to the
     test's timeout), and a power cycle is never cut off between off and
     on; then the test's status is stopped. The board is left as that run
-    left it.
+    left it. During the deploy, which has the board switched off, the
+    first run is still made: it switches the board on again.
 
     Args:
         test_id: As boot_test(background=true) returned it, or from
@@ -5357,15 +5436,38 @@ def boot_test_stop(test_id: str) -> str:
     return json.dumps(test.to_dict())
 
 
+_SERVER_EXITING = "the MCP server is shutting down"
+
+
+def _stop_boot_tests() -> None:
+    """The server is about to exit, or its stdio client has gone: start no
+    further run. Safe in a signal handler."""
+    _BOOT_TESTS.stopping = _SERVER_EXITING
+
+
 def _end_boot_tests() -> None:
-    """The server is about to exit: start no further run, and let a power
-    cycle or deploy in progress finish, so no board is left off."""
-    running = [t for t in _BOOT_TESTS.all() if t.running]
-    for test in running:
-        test.request_stop("the MCP server is shutting down")
-    if running:
-        with _HARDWARE_LOCK:
-            pass
+    """_stop_boot_tests, and let a power cycle or deploy in progress
+    finish and switch its board on, so that no board is left off."""
+    _stop_boot_tests()
+    _BOOT_TESTS.wait_safe()
+
+
+def _on_sigterm(signum, frame) -> None:
+    """SIGTERM to a stdio server: as without a handler, but not while a
+    boot test has its board switched off. A second one isn't delayed."""
+    import signal
+
+    _stop_boot_tests()
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    def leave() -> None:
+        _BOOT_TESTS.wait_safe()
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    if _BOOT_TESTS.unsafe():
+        threading.Thread(target=leave, daemon=True, name="sigterm").start()
+    else:
+        os.kill(os.getpid(), signal.SIGTERM)
 
 
 # ---------------------------------------------------------------------------
@@ -6300,8 +6402,12 @@ def release_sbc(
         )
 
     manager = _get_manager()
-    test = _BOOT_TESTS.running_on(sbc_name)
-    if test is not None and test.sbc_name == sbc_name and _own(test):
+    test = _boot_test_on(manager, sbc_name)
+    if (
+        test is not None
+        and test.sbc_id == manager.get_sbc_by_name(sbc_name).id
+        and _own(test)
+    ):
         return _board_busy(test, sbc_name)
     try:
         released = manager.release_claim(
@@ -7053,8 +7159,6 @@ def _check_bound_claims(
     relay wired to a claimed board's reset or power is part of that board.
     ``same_device`` also covers other actuator records for the same relay
     board (needed when driving a channel, not when deleting a record)."""
-    if not _get_config().claims.enabled:
-        return None
     names = set(manager.sbcs_bound_to_channels(channel_ids, same_device=same_device))
     names.discard(for_sbc)
     return _check_claims_of(manager, names, for_sbc=for_sbc)
@@ -8009,6 +8113,11 @@ def run_server(
     # next one to start removes it.
     record = mcp_processes.ServerRecord(transport, _SESSION_ID)
     atexit.register(record.remove)
+    import signal
+
+    old_sigterm = None
+    if transport == "stdio" and threading.current_thread() is threading.main_thread():
+        old_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     _start_expiry_thread(interval=30, record=record)
 
     try:
@@ -8017,7 +8126,11 @@ def run_server(
         else:
             _serve_http(host, http_port, security, tls)
     finally:
-        _end_boot_tests()  # here: at atexit time a cycle can't start threads
+        # Not at atexit, when a cycle in progress couldn't start threads. An
+        # HTTP server stopped by a signal never gets here: _http_server.
+        _end_boot_tests()
+        if old_sigterm is not None:
+            signal.signal(signal.SIGTERM, old_sigterm)
 
 
 def _http_server(host: str, port: int, security, tls):
@@ -8035,8 +8148,20 @@ def _http_server(host: str, port: int, security, tls):
         host=host,
         session_idle_timeout=idle_minutes * 60,
     )
+    # On a signal uvicorn shuts the app down and then lets the signal kill
+    # the process: a power cycle in progress is waited for here (D030).
+    app_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with app_lifespan(app) as state:
+            yield state
+        await anyio.to_thread.run_sync(_end_boot_tests)
+
+    app.router.lifespan_context = lifespan
+
     ssl = {"ssl_certfile": tls[0], "ssl_keyfile": tls[1]} if tls else {}
-    return uvicorn.Server(
+    server = uvicorn.Server(
         uvicorn.Config(
             app,
             host=host,
@@ -8045,6 +8170,14 @@ def _http_server(host: str, port: int, security, tls):
             **ssl,
         )
     )
+    handle_exit = server.handle_exit
+
+    def on_signal(sig, frame) -> None:
+        _stop_boot_tests()  # before it waits for the open requests
+        handle_exit(sig, frame)
+
+    server.handle_exit = on_signal
+    return server
 
 
 # How long the HTTP server waits for a port that is in use before giving

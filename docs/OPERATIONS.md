@@ -55,7 +55,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `assign_serial_port` | db-write |  |  |
 | `bind` | db-write |  |  |
 | `bindings_list` | read |  |  |
-| `boot_test` | destructive | yes | Takes the MCP hardware lock for its deploy and each power cycle only; meanwhile other calls on its board, or one sharing its outlet or SDWire, are refused (`board_busy`). `background=true` goes on after the call |
+| `boot_test` | destructive | yes | Takes the MCP hardware lock for its deploy and each power cycle only; meanwhile other calls on its board, or one sharing its hardware, are refused (`board_busy`). `background=true` goes on after the call |
 | `boot_test_status` | read |  | In memory; skips the MCP hardware lock |
 | `boot_test_stop` | shared-resource |  | Starts no further run of the caller's own test (operators: any); skips the MCP hardware lock |
 | `claim_sbc` | db-write |  |  |

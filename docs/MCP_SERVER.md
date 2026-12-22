@@ -837,9 +837,12 @@ is no longer `running`:
 
 Once it is over, `summary` is the text a waiting `boot_test` returns.
 `boot_test_stop(test_id)` ends a test before its next power cycle; the run
-in progress goes on to its end. A test ends with its server: over stdio
-that is when the session ends, after a power cycle in progress has
-switched the board back on (a killed server can't do that). Tests are
+in progress goes on to its end (during the deploy, the first run is still
+made, since it switches the board on again). A test ends with its server:
+over stdio that is when the session ends, over HTTP when the service is
+stopped or restarted. The server first lets a deploy or power cycle in
+progress switch the board back on. It can't when it is killed (SIGKILL,
+which systemd sends 90 s after asking it to stop). Tests are
 forgotten when the server restarts; `results.jsonl` stays.
 
 Without `background` the call returns when all runs are done. Each run
@@ -852,7 +855,7 @@ example after the client gave up on the call.
 
 **What else can run meanwhile.** While a test runs, calls of the same
 server that would operate or reconfigure its board, or a board sharing its
-plug outlet or SDWire, are refused at once with `"error": "board_busy"` and
+hardware (outlet, SDWire, console, relay channel), are refused at once with `"error": "board_busy"` and
 the `test_id`; so is `release_sbc` of its board. `serial_capture_start` is
 allowed. Calls for other boards go on: the test holds the server's
 hardware lock only for its deploy and each power cycle, not while the

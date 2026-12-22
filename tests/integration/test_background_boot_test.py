@@ -242,7 +242,49 @@ class TestStop:
         exiting.join(10)
         assert not exiting.is_alive() and not lab.off and lab.cycles == 1
         lab.boots.release()
-        assert _ended(test_id)["status"] == "stopped"
+        done = _ended(test_id)
+        assert done["status"] == "stopped" and "shutting down" in done["stopped_reason"]
+
+    @pytest.mark.parametrize("how", ["stop", "exit"])
+    def test_during_the_deploy_the_board_is_switched_on_again(self, lab, tmp_path, how):
+        deploying, go_on = threading.Event(), threading.Event()
+
+        def deploy(*args):
+            deploying.set()
+            assert go_on.wait(10)
+
+        exiting = threading.Thread(target=mcp_server._end_boot_tests)
+        with patch("labctl.sdwire.power_guard.deploy_to_card", deploy):
+            test_id = _start(image=str(tmp_path / "test.img"), dest="k")["test_id"]
+            assert deploying.wait(10)
+            if how == "stop":
+                _stop(test_id)
+            else:
+                exiting.start()
+                exiting.join(0.2)
+                assert exiting.is_alive()
+            go_on.set()
+            if how == "exit":
+                exiting.join(10)
+                assert not exiting.is_alive() and lab.cycles == 1
+            lab.boots.release()
+            done = _ended(test_id)
+        assert lab.cycles == 1
+        assert done["status"] == "stopped" and done["runs_attempted"] == 1
+
+    def test_a_thread_that_cannot_start_leaves_nothing_reserved(self, lab):
+        _claim_as_caller()
+        with (
+            patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("no threads")
+            ),
+            patch("labctl.mcp_server._claim_keepalive"),
+        ):
+            result = mcp_server.boot_test(
+                sbc_name=BOARD, expect_pattern="ok", background=True
+            )
+        assert result == "Error: no threads. Nothing changed."
+        assert "board_busy" not in mcp_server.power_off(sbc_name=BOARD)
 
 
 class TestMeanwhile:
@@ -270,6 +312,35 @@ class TestMeanwhile:
         _start()
         refused = json.loads(mcp_server.power_off(sbc_name="test-sbc-2"))
         assert refused["error"] == "board_busy" and BOARD in refused["message"]
+
+    def test_a_board_on_the_same_console_too(self, lab):
+        from labctl.core.models import PortType
+
+        other = lab.manager.get_sbc_by_name("test-sbc-2")
+        lab.manager.assign_serial_port(
+            other.id, PortType.CONSOLE, "/dev/lab/port-1", tcp_port=4001
+        )
+        _start()
+        refused = json.loads(mcp_server.serial_send(port_name="test-sbc-2", data="x"))
+        assert refused["error"] == "board_busy"
+
+    def test_after_a_rename(self, lab):
+        _start()
+        sbc = lab.manager.get_sbc_by_name(BOARD)
+        lab.manager.update_sbc(sbc.id, name="renamed")
+        refused = json.loads(mcp_server.power_off(sbc_name="renamed"))
+        assert refused["error"] == "board_busy"
+
+    def test_with_claims_off(self, lab):
+        """Wiring the board's outlet to another board would cut its power."""
+        mcp_server._get_config().claims.enabled = False
+        _start()
+        refused = json.loads(
+            mcp_server.assign_power_plug(
+                sbc_name="test-sbc-2", plug_type="tasmota", address="192.168.1.200"
+            )
+        )
+        assert refused["error"] == "board_busy"
 
     def test_other_boards_are_not_held_up(self, lab):
         """While a board boots, the hardware lock is free."""

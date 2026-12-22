@@ -31,7 +31,7 @@ agents.
     whole length: it holds the server's hardware lock only to deploy and
     power-cycle.
   - **Changed**: while one runs, other calls of that server on its board,
-    or one sharing its plug outlet or SDWire, are refused with
+    or one sharing its hardware, are refused with
     `board_busy` instead of waiting, and so is `release_sbc`.
   - With an output directory (MCP and CLI), each run adds a line to
     `results.jsonl` there.
