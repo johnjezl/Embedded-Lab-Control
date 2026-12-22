@@ -29,6 +29,7 @@ from datetime import timedelta
 from functools import wraps
 from typing import TYPE_CHECKING, Annotated, Any, Optional
 
+import anyio
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, StrictBool
@@ -64,6 +65,88 @@ class _LabctlMCPServer(MCPServer):
         return super().add_tool(
             _with_claim_notices(fn, structured=structured), *args, **kwargs
         )
+
+    async def call_tool(self, name, arguments, context=None):
+        """A tool call that reports progress while it runs (#134): clients
+        drop a call that stays silent too long (Claude Code after 30 min
+        on stdio, 5 min over HTTP), while labctl works on. Every tool gets
+        it here, also while it waits for the hardware lock. The SDK sends
+        nothing when the client didn't ask for progress."""
+        if context is None:  # called from Python, not by a client
+            return await super().call_tool(name, arguments, context)
+        note = _ProgressNote()
+        token = _PROGRESS_NOTE.set(note)
+        error = None
+        try:
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(_send_progress, context, name, note)
+                try:
+                    return await super().call_tool(name, arguments, context)
+                except Exception as e:
+                    # Raised below: the group would wrap it.
+                    error = e
+                finally:
+                    tasks.cancel_scope.cancel()
+        finally:
+            _PROGRESS_NOTE.reset(token)
+        raise error
+
+
+# Seconds between a running call's progress notifications: well inside the
+# shortest limit a client is known to have (see call_tool).
+PROGRESS_INTERVAL_SECONDS = 15.0
+
+
+class _ProgressNote:
+    """What a running tool call is doing, for its progress messages. Set by
+    the tool's worker thread, read by the event loop."""
+
+    def __init__(self):
+        self.text = ""
+        self.waiting = False  # for the hardware lock
+
+
+_PROGRESS_NOTE: ContextVar[Optional[_ProgressNote]] = ContextVar(
+    "labctl_mcp_progress_note", default=None
+)
+
+
+def _note_progress(text: str) -> None:
+    """Say what this tool call is doing in its next progress message."""
+    note = _PROGRESS_NOTE.get()
+    if note is not None:
+        note.text = text
+
+
+def _note_boot_run(number: int, total: int, run) -> None:
+    """boot_test's progress after each run."""
+    outcome = "PASS" if run.passed else "FAIL"
+    _note_progress(
+        f"{number} of {total} runs done, the last one {outcome} "
+        f"({run.elapsed_seconds:.1f} s)"
+    )
+
+
+async def _send_progress(context, name: str, note: _ProgressNote) -> None:
+    """Report progress every PROGRESS_INTERVAL_SECONDS until cancelled.
+    The value is the seconds so far: MCP wants one that only grows."""
+    start = _time_mod.monotonic()
+    while True:
+        await anyio.sleep(PROGRESS_INTERVAL_SECONDS)
+        elapsed = round(_time_mod.monotonic() - start, 1)
+        doing = (
+            "waiting for another labctl call to finish"
+            if note.waiting
+            else note.text or "running"
+        )
+        try:
+            await context.report_progress(
+                elapsed, None, f"{name}: {doing} ({elapsed:.0f} s)"
+            )
+        except Exception:
+            # The client is gone or can't take it; the call goes on.
+            logger.debug("Progress of %s not sent", name, exc_info=True)
+            return
 
 
 mcp = _LabctlMCPServer(
@@ -1667,7 +1750,7 @@ def _with_mcp_activity(func):
 
     @wraps(func)
     def locked(*args, **kwargs):
-        with _HARDWARE_LOCK:
+        with _noting_the_wait(_HARDWARE_LOCK):
             token = _HOLDS_HARDWARE_LOCK.set(True)
             try:
                 return func(*args, **kwargs)
@@ -1675,6 +1758,18 @@ def _with_mcp_activity(func):
                 _HOLDS_HARDWARE_LOCK.reset(token)
 
     return _attributed(func, _with_confirmation(locked))
+
+
+@contextmanager
+def _noting_the_wait(lock):
+    """Hold ``lock``; the call's progress says so while it waits for it."""
+    note = _PROGRESS_NOTE.get()
+    if note is not None:
+        note.waiting = True
+    with lock:
+        if note is not None:
+            note.waiting = False
+        yield
 
 
 # True while this call holds _HARDWARE_LOCK (set by _with_mcp_activity).
@@ -4673,6 +4768,7 @@ def boot_test(
             partition=partition,
             output_dir=output_dir or None,
             output_dir_fd=output_dir_fd,
+            progress_fn=_note_boot_run,
             before_run_fn=keepalive.checkpoint,
             stop_on_failure=stop_on_failure,
             target=Target(manager.db, sbc),
@@ -4932,7 +5028,6 @@ async def upload_image_route(request):
     to replace an existing image (its uploader or an operator), sha256=HEX
     to verify the data before it's stored. Content-Length is required.
     """
-    import anyio
     from mcp.server.transport_security import TransportSecurityMiddleware
     from starlette.requests import ClientDisconnect
     from starlette.responses import JSONResponse
@@ -5140,6 +5235,7 @@ def claim_sbc(
     hold: str = "fixed",
     custody_id: str = "",
     acknowledge_nonfunctional: StrictBool = False,
+    idle_timeout_minutes: int | None = None,
     ctx: Context | None = None,
 ) -> str:
     """Claim exclusive access to an SBC, for a duration or for this session.
@@ -5186,9 +5282,8 @@ def claim_sbc(
             this MCP session lasts, however far apart your calls are. Over
             stdio the server keeps it alive and it ends with the session;
             over HTTP (API keys required) each tool call you make keeps it
-            alive. Either way it expires after
-            claims.session_timeout_minutes (30 unless configured) without a
-            sign of life. Release it with release_sbc when done. Claiming a
+            alive. Either way it expires after idle_timeout_minutes without
+            a sign of life. Release it with release_sbc when done. Claiming a
             board you already hold switches its hold.
         reason: Human-readable reason, recorded in the audit log
             (optional; "no reason given" when omitted)
@@ -5217,6 +5312,14 @@ def claim_sbc(
             only where the board requires it; otherwise ignored). Default
             false. A JSON boolean only: a string ("true", "yes") or a
             number is refused and nothing is claimed.
+        idle_timeout_minutes: With hold="session": how long the claim
+            outlasts the last sign of life from this session, e.g. 180
+            when you will be off labctl's tools for hours over HTTP
+            (default: claims.session_timeout_minutes, 30 unless configured;
+            within claims.min_duration_minutes..max_duration_minutes).
+            Claiming a board you hold with hold="session" again keeps its
+            timeout unless you give another. A fixed claim's idle timeout
+            is its duration_minutes.
 
     A reason or agent_name with a lone surrogate, which has no UTF-8 form,
     is refused (invalid_claim_text, naming the field) and nothing is
@@ -5300,6 +5403,31 @@ def claim_sbc(
                 ),
             }
         )
+    if idle_timeout_minutes is not None:
+        low = config.claims.min_duration_minutes
+        high = config.claims.max_duration_minutes
+        if hold != "session":
+            return json.dumps(
+                {
+                    "error": "idle_timeout_needs_session",
+                    "message": (
+                        'idle_timeout_minutes goes with hold="session". A fixed '
+                        "claim's idle timeout is its duration_minutes: each "
+                        "call on the board starts it again. Nothing was claimed."
+                    ),
+                }
+            )
+        if not low <= idle_timeout_minutes <= high:
+            return json.dumps(
+                {
+                    "error": "idle_timeout_out_of_bounds",
+                    "message": (
+                        f"idle_timeout_minutes {idle_timeout_minutes} is outside "
+                        f"[{low}, {high}] (claims.min_duration_minutes, "
+                        "claims.max_duration_minutes). Nothing was claimed."
+                    ),
+                }
+            )
     notes = {}
     if hold == "session":
         if duration_minutes is not None:
@@ -5307,7 +5435,11 @@ def claim_sbc(
                 'duration_minutes is not used with hold="session": the claim '
                 "lasts while this session does"
             )
-        duration_minutes = config.claims.session_timeout_minutes
+        duration_minutes = (
+            idle_timeout_minutes
+            if idle_timeout_minutes is not None
+            else config.claims.session_timeout_minutes
+        )
     elif duration_minutes is None:
         duration_minutes = config.claims.default_duration_minutes
     duration_s = duration_minutes * 60
@@ -5396,7 +5528,7 @@ def claim_sbc(
         _remember_custody_id(ctx, sbc_name, None if identity == default else identity)
         payload["custody"] = _custody_block(sbc_name, identity)
         if claim.session_held:
-            payload["session_hold"] = _session_hold_text()
+            payload["session_hold"] = _session_hold_text(claim)
         kept = []
         if notes:
             kept.append(notes["note"])
@@ -5449,7 +5581,14 @@ def claim_sbc(
             return _claimed_error(sbc_name, exc.claim)
         # Already yours (e.g. from your previous session or a server
         # restart): renew it for the duration asked, so a claim adopted
-        # with minutes left doesn't lapse mid-task.
+        # with minutes left doesn't lapse mid-task. A session claim keeps
+        # the idle timeout it was made with unless another is given (#134).
+        if (
+            hold == "session"
+            and idle_timeout_minutes is None
+            and exc.claim.session_held
+        ):
+            duration_s = exc.claim.duration_seconds
         try:
             renewed = manager.renew_claim(
                 sbc_name,
@@ -5497,9 +5636,9 @@ def claim_sbc(
     return claimed("claimed", claim)
 
 
-def _session_hold_text() -> str:
-    """How this transport keeps a session claim, for claim_sbc's result."""
-    window = _get_config().claims.session_timeout_minutes
+def _session_hold_text(claim) -> str:
+    """How this transport keeps session ``claim``, for claim_sbc's result."""
+    window = claim.duration_seconds // 60
     if _SESSION_KIND == "mcp-http":
         return (
             "Held while you keep using this server: each tool call you make "
@@ -6933,7 +7072,6 @@ class _ApiKeyVerifier:
                 )
 
     async def verify_token(self, token: str):
-        import anyio
         from mcp.server.auth.provider import AccessToken
 
         # A fresh load, not _get_config(): while the file is broken there
@@ -7303,7 +7441,14 @@ def _http_server(host: str, port: int, security, tls):
     config otherwise."""
     import uvicorn
 
-    app = mcp.streamable_http_app(transport_security=security, host=host)
+    # A session with no request in flight for this long is dropped by the
+    # SDK, and its client has to connect again (#134).
+    idle_minutes = _get_config().mcp.http_session_idle_minutes
+    app = mcp.streamable_http_app(
+        transport_security=security,
+        host=host,
+        session_idle_timeout=idle_minutes * 60,
+    )
     ssl = {"ssl_certfile": tls[0], "ssl_keyfile": tls[1]} if tls else {}
     return uvicorn.Server(
         uvicorn.Config(

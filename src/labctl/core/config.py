@@ -617,6 +617,10 @@ class McpConfig:
     ``max_read_mb`` caps what one ``sdwire_cat`` call may return
     (its content as encoded; #78).
 
+    ``http_session_idle_minutes`` is how long an HTTP session may go
+    without a request before the server drops it and its client has to
+    connect again (#134). The default is the default longest claim (24 h).
+
     ``cert_file`` / ``key_file`` serve the HTTP transport over TLS (both or
     neither; ``labctl mcp --cert/--key`` take precedence).
     """
@@ -631,6 +635,7 @@ class McpConfig:
     upload_dir: str = ""
     max_upload_mb: int = DEFAULT_MAX_UPLOAD_MB
     max_read_mb: int = DEFAULT_MAX_READ_MB
+    http_session_idle_minutes: int = 1440
     cert_file: str = ""
     key_file: str = ""
 
@@ -797,6 +802,9 @@ class Config:
                 mcp_data, "max_upload_mb", DEFAULT_MAX_UPLOAD_MB
             ),
             max_read_mb=_positive_int(mcp_data, "max_read_mb", DEFAULT_MAX_READ_MB),
+            http_session_idle_minutes=_positive_int(
+                mcp_data, "http_session_idle_minutes", 1440
+            ),
             cert_file=_abs_path(mcp_data, "cert_file"),
             key_file=_abs_path(mcp_data, "key_file"),
         )
@@ -911,6 +919,7 @@ class Config:
                 "upload_dir": self.mcp.upload_dir,
                 "max_upload_mb": self.mcp.max_upload_mb,
                 "max_read_mb": self.mcp.max_read_mb,
+                "http_session_idle_minutes": self.mcp.http_session_idle_minutes,
                 "cert_file": self.mcp.cert_file,
                 "key_file": self.mcp.key_file,
             },

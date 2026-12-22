@@ -131,7 +131,8 @@ ser2net:
 #   # A claim made with MCP claim_sbc(hold="session") lasts as long as
 #   # its session: the stdio server heartbeats it, and over HTTP each tool
 #   # call by its user does. Without a heartbeat for this many minutes it
-#   # expires. Kept within min..max_duration_minutes.
+#   # expires. Kept within min..max_duration_minutes. A claim can set its
+#   # own: claim_sbc(..., idle_timeout_minutes=N), within the same bounds.
 #   session_timeout_minutes: 30
 #   # After a claim expires, only its holder can claim the board again for
 #   # this long. The expired claim no longer protects the board or can be
@@ -181,6 +182,9 @@ mcp:
   # reads up to 3/4 of this as text or base64, half as hex. Larger
   # files: offset/length, or sdwire_hash.
   # max_read_mb: 4
+  # HTTP transport: a session without a request for this many minutes is
+  # dropped, and its client has to connect again (its claims stay).
+  # http_session_idle_minutes: 1440
   # HTTPS for the HTTP transport (or labctl mcp --cert/--key); the web
   # server's certificate can be reused.
   # cert_file: /etc/labctl/tls/cert.pem

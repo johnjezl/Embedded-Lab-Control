@@ -775,7 +775,8 @@ stored), about a second, and up to `timeout`, so the default 10 runs of
 30 s can take 6 minutes, plus the deploy. That can be longer than the
 client waits for one call (Claude Code then moves the call to the
 background, 120 s in our case); the test still runs to its end and the
-client gets the result then. An agent that needs each result promptly
+client gets the result then. It reports its runs as
+[progress](#idle-timeouts), which keeps the client from dropping it as idle. An agent that needs each result promptly
 should make one call per run, with `runs=1`:
 
 - pass `image` and `dest` in the first call only, or every call deploys
@@ -827,7 +828,7 @@ it has none. The result names the board it came from.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)), and `acknowledge_nonfunctional` (default false), needed on a board with `custody_ack_required` whose last release said `functional: no` ([below](#custody)). It is a strict boolean: anything else (`"yes"`, `"on"`, `1`, `"1"`, the strings `"true"`/`"false"`, `null`) is refused by the SDK's argument validation before the tool runs (an error result, "Input should be a valid boolean"; nothing claimed or recorded) |
+| `claim_sbc` | `sbc_name`, `duration_minutes` (default `claims.default_duration_minutes`), `reason` (optional), `agent_name`, `context`, `hold` (`fixed` or `session`, default `fixed`), `custody_id` (optional), `idle_timeout_minutes` (with `hold="session"`; [below](#session-claims)) | Claim exclusive access to an SBC. The duration must lie within `claims.min_duration_minutes`..`max_duration_minutes`. With `hold="session"` the claim lasts as long as the MCP session instead ([below](#session-claims)); `duration_minutes` is then not used (the result says so in `note`). Claiming a board you already hold switches its hold. `agent_name` is remembered for later calls over stdio, and per user with authenticated HTTP; an unauthenticated HTTP server uses it for that call only (its clients can't be told apart). Without one the claim is named after the remembered or authenticated name, else `unnamed-...`, which `claims.require_agent_name` refuses (`agent_name_required`). Also `custody_id` (optional): the result's `custody` reports what happened to the board since your last release ([below](#custody)), and `acknowledge_nonfunctional` (default false), needed on a board with `custody_ack_required` whose last release said `functional: no` ([below](#custody)). It is a strict boolean: anything else (`"yes"`, `"on"`, `1`, `"1"`, the strings `"true"`/`"false"`, `null`) is refused by the SDK's argument validation before the tool runs (an error result, "Input should be a valid boolean"; nothing claimed or recorded) |
 | `release_sbc` | `sbc_name`, `summary`, `functional_state`, `functional` (`yes`/`no`/`unknown`), `fingerprint` (all optional) | Release your claim (this session, or your user over authenticated HTTP), with a release statement for the next holder ([below](#custody)). The result adds `statement` and `observed` |
 | `record_change` | `sbc_name`, `category` (`software`, `boot`, `storage`, `firmware`, `config`, `hardware`, `other`), `description` (at most 1024 bytes as UTF-8), `revert_hint` (optional, at most 1024 bytes; blank means none) | Declare a change you made to a board you hold, for its later holders ([below](#custody)). Needs your own active claim on the board: this session, or your user from any session over authenticated HTTP (D013); a `custody_id` grants nothing and there is no operator override. Append-only, at most 100 per claim. The result is `{"status": "recorded", "sbc_name", "change"}`. The three texts are strings, recorded as given (text that looks like JSON included); a missing, null or non-string `category` or `description`, or a null or non-string `revert_hint` (leave it out or send `""` for none), is refused by the MCP SDK's argument validation, not with a labctl code. Refused, with nothing recorded: `invalid_category` (a category string not in the list; with `valid_categories`), `invalid_change` (blank or over-long text, or a lone surrogate; with `field`), `unknown_sbc`, `claim_not_found`, `not_claimant`, `too_many_changes` |
 | `renew_sbc_claim` | `sbc_name`, `duration_minutes` | Extend an active claim's deadline. A session claim is only heartbeated: `duration_minutes` is not applied (the result's `note` says so) |
@@ -961,6 +962,41 @@ A session claim's `duration_seconds` is that heartbeat window, so
 it as held for its session rather than counting down. Release it with
 `release_sbc` when done, as any claim.
 
+**Idle timeout of one claim.** `claim_sbc(..., hold="session",
+idle_timeout_minutes=N)` sets how long this claim outlasts the last sign of
+life, instead of `claims.session_timeout_minutes`. It must lie within
+`claims.min_duration_minutes`..`max_duration_minutes` (24 h unless
+configured), else `idle_timeout_out_of_bounds`. Over HTTP use it when you
+will be off labctl's tools for longer than the default; over stdio a live
+session's claim never idles out, so it only sets how long the claim
+outlasts a server that was killed. Claiming the board again with
+`hold="session"` keeps it unless you give another. A fixed claim's idle
+timeout is its `duration_minutes` (`idle_timeout_needs_session`).
+
+#### Idle timeouts
+
+Everything that ends something for being idle, and how to tell which one
+it was (#134):
+
+| Timeout | Default | What it covers | When it fires | Set by |
+|---|---|---|---|---|
+| Client's idle limit on a tool call (Claude Code) | 30 min stdio, 5 min HTTP | One call that sends neither a result nor progress | The **client** reports `sent no response or progress for Ns; aborting` and drops the call. labctl works on: a `boot_test` finishes its runs and writes its `output_dir` | Client: `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT` (ms), or `timeout` (ms) for the server in the MCP settings |
+| Client's move to the background (Claude Code) | 2 min | One call | Nothing is lost: the result comes later | Client: `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS` |
+| Fixed claim | 30 min | Time since the holder's last call on the board, or renewal | The claim lapses: `expired at ... (claim idle timeout: N min without a call on the board)` | `duration_minutes`; `claims.default_duration_minutes` |
+| Session claim, stdio | none while the session lasts | After a killed server: time since its last heartbeat | The claim lapses: `... without a sign of life from its session` | `idle_timeout_minutes`; `claims.session_timeout_minutes` |
+| Session claim, HTTP | 30 min | Time since the user's last tool call | As above | As above |
+| HTTP session | 24 h | A connection without a request | Its session ID answers 404 and the client connects again. Its claims stay the user's | `mcp.http_session_idle_minutes` |
+| Confirm token | 2 min | A destructive call's plan | `confirmation_failed`: ask for a new plan | fixed |
+
+**Progress.** So that a long call isn't dropped, every tool call sends an
+MCP progress notification each 15 s when the client asked for progress
+(Claude Code does), also while it waits for another call to finish:
+`boot_test: 4 of 15 runs done, the last one PASS (131.0 s) (610 s)`. A
+per-server `timeout` in Claude Code still ends a call that takes longer in
+all, whatever it reports.
+
+To keep a claim without touching the board, call `renew_sbc_claim`.
+
 #### Claim status and warnings in results
 
 Tool results report the caller's claims, so a claim that runs out
@@ -1004,7 +1040,7 @@ warning) unless it plainly means off (`"false"`, `"no"`, `"off"`, `0`). Other re
 When the caller's own claim on the board has lapsed (in the last 24
 hours, as for the notices above), the refusal names
 it (`your claim on '<sbc>' (claimed by '<agent>' at <time>) expired at
-<time>`, or was force-released, or its session ended) and carries it as
+<time> (claim idle timeout: ...)`, or was force-released, or its session ended) and carries it as
 `lapsed_claim`. This is the strict mode #73 asked for: a lapse ends in a
 refusal instead of a call on an unprotected board.
 

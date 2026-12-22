@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from labctl.core import timeutil
 from labctl.core.config import ClaimsConfig, Config
 from labctl.core.database import SCHEMA_VERSION, get_database
 from labctl.core.manager import ResourceManager
@@ -476,6 +477,91 @@ def power():
 
 def _me(srv):
     return srv._caller_actor()
+
+
+class TestIdleTimeout:
+    """claim_sbc(idle_timeout_minutes=N): a session claim's own window
+    (#134)."""
+
+    def _claim(self, srv, **kwargs):
+        return json.loads(srv.claim_sbc("pi-1", **kwargs))
+
+    def test_sets_the_window(self, http, manager):
+        result = self._claim(http, hold="session", idle_timeout_minutes=180)
+        assert result["claim"]["duration_seconds"] == 180 * 60
+        assert "expires after 180 min" in result["session_hold"]
+
+    def test_idle_past_30_minutes_keeps_the_claim(self, http, manager, monkeypatch):
+        """The point of #134: hours without a call, within the maximum."""
+        self._claim(http, hold="session", idle_timeout_minutes=180)
+        start = timeutil.now()
+        monkeypatch.setattr(timeutil, "now", lambda: start + timedelta(minutes=179))
+        manager.sweep_claims(60, 30)
+        assert manager.get_active_claim("pi-1") is not None
+
+    def test_expiry_names_the_timeout(self, http, manager, monkeypatch):
+        self._claim(http, hold="session", idle_timeout_minutes=180)
+        start = timeutil.now()
+        monkeypatch.setattr(timeutil, "now", lambda: start + timedelta(minutes=182))
+        manager.sweep_claims(60, 30)
+        assert manager.get_active_claim("pi-1") is None
+        text = manager.lapsed_claim("pi-1", _me(http)).lapse_text()
+        assert "expired at" in text
+        assert "claim idle timeout: 180 min without a sign of life" in text
+
+    def test_a_fixed_claims_expiry_names_its_timeout(self, mcp, manager, monkeypatch):
+        self._claim(mcp, duration_minutes=10)
+        start = timeutil.now()
+        monkeypatch.setattr(timeutil, "now", lambda: start + timedelta(minutes=12))
+        text = manager.lapsed_claim("pi-1", _me(mcp)).lapse_text()
+        assert "claim idle timeout: 10 min without a call on the board" in text
+
+    @pytest.mark.parametrize("minutes", [0, -5, 601])
+    def test_out_of_bounds_claims_nothing(self, mcp, manager, minutes):
+        result = self._claim(mcp, hold="session", idle_timeout_minutes=minutes)
+        assert result["error"] == "idle_timeout_out_of_bounds"
+        assert "[1, 600]" in result["message"]
+        assert manager.get_active_claim("pi-1") is None
+
+    def test_the_maximum_is_allowed(self, mcp):
+        result = self._claim(mcp, hold="session", idle_timeout_minutes=600)
+        assert result["status"] == "claimed"
+
+    def test_needs_a_session_hold(self, mcp, manager):
+        result = self._claim(mcp, idle_timeout_minutes=60)
+        assert result["error"] == "idle_timeout_needs_session"
+        assert "duration_minutes" in result["message"]
+        assert manager.get_active_claim("pi-1") is None
+
+    def test_reclaiming_keeps_it_unless_another_is_given(self, mcp, manager):
+        self._claim(mcp, hold="session", idle_timeout_minutes=180)
+        self._claim(mcp, hold="session")
+        assert manager.get_active_claim("pi-1").duration_seconds == 180 * 60
+        result = self._claim(mcp, hold="session", idle_timeout_minutes=60)
+        assert result["status"] == "already_claimed"
+        assert manager.get_active_claim("pi-1").duration_seconds == 60 * 60
+
+    def test_switching_from_fixed_uses_the_labs_default(self, mcp, manager):
+        self._claim(mcp, duration_minutes=300)
+        self._claim(mcp, hold="session")
+        assert manager.get_active_claim("pi-1").duration_seconds == 30 * 60
+
+
+class TestHttpSessionIdle:
+    def test_config(self, caplog):
+        assert Config.from_dict({}).mcp.http_session_idle_minutes == 1440
+        config = Config.from_dict({"mcp": {"http_session_idle_minutes": 90}})
+        assert config.mcp.http_session_idle_minutes == 90
+        assert config.to_dict()["mcp"]["http_session_idle_minutes"] == 90
+        bad = Config.from_dict({"mcp": {"http_session_idle_minutes": 0}})
+        assert bad.mcp.http_session_idle_minutes == 1440
+        assert "http_session_idle_minutes" in caplog.text
+
+    def test_the_server_uses_it(self, mcp, config):
+        config.mcp.http_session_idle_minutes = 90
+        with patch.object(mcp.mcp, "streamable_http_app") as app:
+            mcp._http_server("127.0.0.1", 1, None, None)
+        assert app.call_args.kwargs["session_idle_timeout"] == 90 * 60
 
 
 class TestMcpClaimSbcHold:
