@@ -2226,6 +2226,26 @@ class TestMcpFlashImage:
         power.power_off.assert_not_called()
         mock_ctrl.flash_image.assert_not_called()
 
+    def test_flash_image_queued_when_the_server_stops_changes_nothing(
+        self, mock_manager, monkeypatch
+    ):
+        from labctl.mcp_server import flash_image
+        from labctl.sdwire import writer
+
+        monkeypatch.setattr(writer, "stopping", "the server is shutting down")
+        with (
+            patch("labctl.sdwire.SDWireController") as ctrl,
+            patch(
+                "labctl.sdwire.power_guard.power_off_before_host_switch"
+            ) as power_off,
+        ):
+            result = flash_image(
+                sbc_name="test-sbc-1", image_path=f"{self.host_dir}/test.img"
+            )
+        assert result == "Error: the server is shutting down. Nothing changed."
+        power_off.assert_not_called()
+        ctrl.return_value.switch_to_host.assert_not_called()
+
     def test_flash_image_no_block_device(self, mock_manager):
         from unittest.mock import MagicMock
 

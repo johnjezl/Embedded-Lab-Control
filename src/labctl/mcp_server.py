@@ -4298,6 +4298,11 @@ def flash_image(
     keepalive = None
 
     try:
+        from labctl.sdwire import writer
+
+        if writer.stopping:  # while this call waited for its turn
+            return f"Error: {writer.stopping}. Nothing changed."
+
         # The relays the reboot will need are checked before the board is
         # switched off, not after the card has been written.
         if reboot and sbc.power_plug:
