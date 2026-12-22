@@ -412,6 +412,7 @@ class Target:
         sharer_action: Optional[str] = None,
         summary: Optional[Callable[[Any], Optional[dict]]] = None,
         failed: Optional[Callable[[Any], bool]] = None,
+        late_details: Optional[Callable[[], dict]] = None,
         **details: Any,
     ) -> Any:
         """:meth:`run` for hardware other boards may share. ``fn(touching)``
@@ -423,7 +424,11 @@ class Target:
         summary), and ``for: action`` with ``sharer_action``
         (:func:`record_on_sharers`). A refusal before that records
         nothing on them. Recording on them never changes the outcome:
-        the value is returned, or the exception raised, as without it."""
+        the value is returned, or the exception raised, as without it.
+
+        ``late_details()`` gives details known only once ``fn`` has run
+        (a power-on's wait, #141): called when the event is recorded,
+        whatever the outcome, and added to every row, sharers' included."""
         touched: list = []
 
         def boards() -> list:
@@ -442,7 +447,7 @@ class Target:
             if not touched or self.db is None:
                 return
             try:
-                echo = dict(details)
+                echo = {**_late(late_details), **details}
                 if "error" in more and result != "ok":
                     echo["error"] = more["error"]
                 record_on_sharers(
@@ -465,6 +470,7 @@ class Target:
             failed,
             details,
             emit_shared,
+            late_details,
         )
 
     @staticmethod
@@ -475,14 +481,27 @@ class Target:
         failed: Optional[Callable[[Any], bool]],
         details: dict,
         emit_fn: Callable[[str, str, dict], None],
+        late_details: Optional[Callable[[], dict]] = None,
     ) -> Any:
         try:
             value = fn()
         except Exception as e:
-            emit_fn(action, "error", {**details, "error": str(e) or type(e).__name__})
+            emit_fn(
+                action,
+                "error",
+                {
+                    **_late(late_details),
+                    **details,
+                    "error": str(e) or type(e).__name__,
+                },
+            )
             raise
         except BaseException as e:
-            emit_fn(action, "interrupted", {**details, "error": type(e).__name__})
+            emit_fn(
+                action,
+                "interrupted",
+                {**_late(late_details), **details, "error": type(e).__name__},
+            )
             raise
         extra: dict = {}
         if summary is not None and value is not False:
@@ -496,5 +515,21 @@ class Target:
                 bad = bool(failed(value))
             except Exception:  # noqa: BLE001
                 logger.debug("audit outcome for %s failed", action, exc_info=True)
-        emit_fn(action, "error" if bad else "ok", {**extra, **details})
+        emit_fn(
+            action,
+            "error" if bad else "ok",
+            {**extra, **_late(late_details), **details},
+        )
         return value
+
+
+def _late(late_details: Optional[Callable[[], dict]]) -> dict:
+    """``late_details()``, or {} when there is none or it fails: recording
+    never fails the action."""
+    if late_details is None:
+        return {}
+    try:
+        return dict(late_details() or {})
+    except Exception:  # noqa: BLE001 - never fail a done action
+        logger.debug("late audit details failed", exc_info=True)
+        return {}

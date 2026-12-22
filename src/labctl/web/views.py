@@ -17,6 +17,7 @@ from flask import (
 )
 
 from labctl.actuators.runtime import (
+    ClaimLostDuringWait,
     power_cycle_with_bindings,
     power_off_board,
     power_on_with_bindings,
@@ -28,6 +29,7 @@ from labctl.power import PowerController, PowerState
 from labctl.web import claims
 from labctl.web.api import (
     begin_power_cycle,
+    claim_still_free,
     end_power_cycle,
     outlet_cycle_in_progress,
 )
@@ -548,7 +550,9 @@ def sbc_power_action(name: str, action: str):
         controller = PowerController.from_plug(sbc.power_plug)
 
         if action == "on":
-            success = power_on_with_bindings(g.manager, sbc, controller)
+            success = power_on_with_bindings(
+                g.manager, sbc, controller, after_wait=claim_still_free(name)
+            )
             msg = "Power ON" if success else "Failed to power on"
         elif action == "off":
             success = power_off_board(g.manager, sbc, controller)
@@ -558,6 +562,9 @@ def sbc_power_action(name: str, action: str):
             msg = "Power cycled" if success else "Failed to power cycle"
 
         flash(msg, "success" if success else "error")
+    except ClaimLostDuringWait as e:
+        # Claimed by someone else while the power-on waited (#143).
+        return claims.refusal_page(e.refusal, name)
     except Exception as e:
         flash(f"Error: {e}", "error")
     finally:

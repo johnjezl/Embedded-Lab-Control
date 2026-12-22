@@ -138,6 +138,7 @@ class TestTheRule:
             ("claim_sbc", "acknowledge_nonfunctional"),
             ("flash_image", "no_plug_ok"),
             ("flash_image", "reboot"),
+            ("power_on", "no_wait"),
             ("power_samples", "include_samples"),
             ("sdwire_ls", "recursive"),
             ("sdwire_to_host", "force"),

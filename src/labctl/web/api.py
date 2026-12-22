@@ -13,6 +13,8 @@ from flask.typing import ResponseReturnValue
 from labctl import __version__
 from labctl.actuators.runtime import (
     ActuationError,
+    ClaimLostDuringWait,
+    OutletWait,
     PrePowerCheckError,
     board_cycle_delay,
     power_cycle_with_bindings,
@@ -83,6 +85,19 @@ def end_power_cycle(sbc, success: bool) -> None:
         _power_cycles_in_progress.discard(key)
         if success:
             _power_cycle_times[key] = time.monotonic()
+
+
+def claim_still_free(sbc_name: str):
+    """An ``after_wait`` for power_on_with_bindings: after a power-on's wait
+    (#141), refuse as the claim check before it would if the board was
+    claimed meanwhile (#143)."""
+
+    def check():
+        refusal = claims.check(sbc_name)
+        if refusal:
+            raise ClaimLostDuringWait(sbc_name, refusal)
+
+    return check
 
 
 def sbc_to_dict(sbc) -> dict:
@@ -418,6 +433,32 @@ def control_power(name: str):
     if action not in ["on", "off", "cycle"]:
         return jsonify({"error": "action must be on, off, or cycle"}), 400
 
+    # Skipping the rest of the cycle delay on "on" (#141, D027): a reason
+    # is required, as over MCP, so automation says why.
+    no_wait = data.get("no_wait", False)
+    reason = data.get("reason")
+    if not isinstance(no_wait, bool):
+        return jsonify({"error": "no_wait must be true or false"}), 400
+    if reason is not None and not isinstance(reason, str):
+        return jsonify({"error": "reason must be a string"}), 400
+    reason = (reason or "").strip() or None
+    if action != "on" and (no_wait or reason):
+        return jsonify({"error": "no_wait and reason go with action on"}), 400
+    if no_wait and not reason:
+        return (
+            jsonify(
+                {
+                    "error": (
+                        "no_wait needs a reason: say why the board can't wait "
+                        "out its cycle delay"
+                    )
+                }
+            ),
+            400,
+        )
+    if reason and not no_wait:
+        return jsonify({"error": "reason goes with no_wait"}), 400
+
     delay = None
     if action == "cycle":
         # Omitted: the outlet's minimum (runtime.board_cycle_delay: the
@@ -462,11 +503,20 @@ def control_power(name: str):
         )
 
     success = False
+    wait = OutletWait()
     try:
         controller = PowerController.from_plug(sbc.power_plug)
 
         if action == "on":
-            success = power_on_with_bindings(g.manager, sbc, controller)
+            success = power_on_with_bindings(
+                g.manager,
+                sbc,
+                controller,
+                no_wait=no_wait,
+                reason=reason,
+                wait=wait,
+                after_wait=claim_still_free(sbc.name),
+            )
         elif action == "off":
             success = power_off_board(g.manager, sbc, controller)
         else:
@@ -487,6 +537,15 @@ def control_power(name: str):
             if action == "cycle":
                 body["delay_seconds"] = delay.seconds
                 body["delay_source"] = delay.source
+            elif action == "on":
+                # The wait for the outlet's cycle delay (#141): 0 when the
+                # outlet had been off long enough (or wasn't switched off).
+                body["wait_seconds"] = round(wait.waited, 3)
+                if wait.delay is not None:
+                    body["delay_seconds"] = wait.delay.seconds
+                    body["delay_source"] = wait.delay.source
+                if no_wait:
+                    body["wait_skipped_seconds"] = round(wait.skipped or 0.0, 3)
             return jsonify(body)
         else:
             return (
@@ -500,6 +559,9 @@ def control_power(name: str):
                 ),
                 500,
             )
+    except ClaimLostDuringWait as e:
+        # Claimed by someone else while the power-on waited (#143).
+        return _refused(e.refusal)
     except ActuationError as e:
         # Refused before anything was switched (the pre-check, or a strap
         # that failed before power-on): the board is as it was. A strap

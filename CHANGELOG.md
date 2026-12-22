@@ -6,14 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-**Upgrading**: the database migrates itself to schema v18 (v15 adds
+**Upgrading**: the database migrates itself to schema v19 (v15 adds
 `claims.hold`; v16 adds the custody columns `claims.custody_id`,
 `release_summary`, `release_functional_state`, `release_functional`,
 `release_fingerprint` and `release_observed`, three indexes, and a
 backfill of `custody_id` for existing claims; v17 adds the
 `power_samples`, `power_watches` and `power_poller` tables; v18 adds the
 `custody_changes` table and `sbcs.custody_ack_required`, off on every
-existing board) on first use. After that an
+existing board; v19 adds the `outlet_switches` table) on first use. After that an
 older labctl refuses the database, so rolling back means restoring a
 backup taken before the upgrade. Upgrade and restart every labctl that
 shares it together (CLI, web, MCP services), and reconnect stdio MCP
@@ -36,6 +36,25 @@ agents.
     service records its build; update.sh installs it.
   - Servers already running at the upgrade have no record and don't show
     the notice: reconnect those sessions once by hand.
+- A power-on waits out the outlet's cycle delay since its last power-off
+  (#141, D027). The delay `power cycle` waits between off and on (the
+  largest stored delay of the boards on the outlet, 3 s for one without)
+  now also holds between a separate `power off` and `power on`, on every
+  surface: CLI `power on` and `power-all on`, MCP `power_on` and
+  `flash_image`'s power-on, REST and the web UI. The result says how long
+  it waited, and so does the activity stream (`wait_seconds`,
+  `delay_seconds`, `delay_source`). Every power-off (cycles, recovery,
+  `power-all`, the one before an SD card switch, and one that failed or
+  timed out, since it may have switched) is stored per outlet in the
+  database (schema v19, `outlet_switches`), so the wait survives a
+  restart and holds across processes; a cycle's off also stores its
+  delay, so a power-on meanwhile waits for the cycle's whole off-time. To
+  skip it: `labctl power on
+  --no-wait [--reason TEXT]`, MCP `power_on(no_wait=true, reason=...)`
+  and REST `{"action": "on", "no_wait": true, "reason": ...}`; MCP and
+  REST refuse `no_wait` without a reason. The event records
+  `wait_skipped_seconds` and `no_wait_reason`. After a wait, every
+  surface checks the claim and the plug again before switching (#143).
 - Development code doesn't migrate a database unless allowed (#112, D020):
   labctl run from a source tree (`PYTHONPATH=src`, an editable install)
   refuses to upgrade an existing database's schema (or create it in an

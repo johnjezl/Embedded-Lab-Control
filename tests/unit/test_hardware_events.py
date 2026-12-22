@@ -182,6 +182,66 @@ class TestRobustness:
             ("c", "pi-b", "ok", {"via": "pi", "via_id": board.id, "x": 1}),
         ]
 
+    def test_late_details_on_every_outcome_and_on_sharers(self, manager, board):
+        """Details known only once the action ran (a power-on's wait, #141)
+        are read when the event is recorded: ok, error or interrupted, and
+        echoed to the sharers. The caller's own details win a clash."""
+        other = manager.create_sbc(name="pi-b")
+        t = audit.Target(manager.db, board, sharers=lambda: [other])
+        late = {}
+
+        def run(touching, outcome):
+            touching()
+            late["waited"] = 3
+            if outcome == "error":
+                raise OSError("gone")
+            if outcome == "interrupted":
+                raise KeyboardInterrupt
+            return True
+
+        for action, outcome, raised in (
+            ("a", "ok", None),
+            ("b", "error", OSError),
+            ("c", "interrupted", KeyboardInterrupt),
+        ):
+            late.clear()
+            late["x"] = "late"
+            if raised:
+                with pytest.raises(raised):
+                    t.run_shared(
+                        action,
+                        lambda touching: run(touching, outcome),
+                        late_details=lambda: dict(late),
+                        x=1,
+                    )
+            else:
+                t.run_shared(
+                    action,
+                    lambda touching: run(touching, outcome),
+                    late_details=lambda: dict(late),
+                    x=1,
+                )
+        rows = {
+            (e["action"], e["entity_name"]): (e["result"], _details(e))
+            for e in _events(manager, "a", "b", "c")
+        }
+        assert rows[("a", "pi")] == ("ok", {"waited": 3, "x": 1})
+        assert rows[("a", "pi-b")][1]["waited"] == 3
+        assert rows[("b", "pi")] == ("error", {"waited": 3, "x": 1, "error": "gone"})
+        assert rows[("b", "pi-b")][1]["waited"] == 3
+        assert rows[("c", "pi")][0] == "interrupted"
+        assert rows[("c", "pi")][1]["waited"] == 3
+
+    def test_failing_late_details_never_fail_the_action(self, manager, board):
+        t = audit.Target(manager.db, board)
+
+        def broken():
+            raise RuntimeError("no")
+
+        assert t.run_shared("a", lambda touching: 5, late_details=broken, x=1) == 5
+        (event,) = _events(manager, "a")
+        assert (event["result"], _details(event)) == ("ok", {"x": 1})
+
     def test_details_named_like_the_echo_keys_dont_collide(self, manager, board):
         """A caller's detail named via, via_id, for or error: one merged
         dict, the echo's own keys winning there, never a TypeError after

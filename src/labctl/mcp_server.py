@@ -1668,9 +1668,34 @@ def _with_mcp_activity(func):
     @wraps(func)
     def locked(*args, **kwargs):
         with _HARDWARE_LOCK:
-            return func(*args, **kwargs)
+            token = _HOLDS_HARDWARE_LOCK.set(True)
+            try:
+                return func(*args, **kwargs)
+            finally:
+                _HOLDS_HARDWARE_LOCK.reset(token)
 
     return _attributed(func, _with_confirmation(locked))
+
+
+# True while this call holds _HARDWARE_LOCK (set by _with_mcp_activity).
+_HOLDS_HARDWARE_LOCK: ContextVar[bool] = ContextVar(
+    "labctl_mcp_holds_hardware_lock", default=False
+)
+
+
+def _sleep_unlocked(seconds: float) -> None:
+    """Sleep with _HARDWARE_LOCK released when this call holds it, so a
+    power_on waiting out its outlet's cycle delay (#141, D027) doesn't
+    stall every other board's tools. The wait re-reads the outlet's
+    record after it, so a switch sent meanwhile is seen."""
+    if not _HOLDS_HARDWARE_LOCK.get():
+        _time_mod.sleep(seconds)
+        return
+    _HARDWARE_LOCK.release()
+    try:
+        _time_mod.sleep(seconds)
+    finally:
+        _HARDWARE_LOCK.acquire()
 
 
 # Read-only tools whose hardware access has its own, narrower lock, so
@@ -2143,18 +2168,35 @@ def get_status_overview() -> str:
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_on"])
 @_with_mcp_activity
-def power_on(sbc_name: str) -> str:
+def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> str:
     """Turn on power to an SBC.
 
     Relays bound to the SBC with sample_phase=pre_power (e.g. a recovery
     strap) are set to their desired state first; if one can't be set,
     power is not switched.
 
+    If labctl switched the outlet off less than its cycle delay ago (the
+    delay power_cycle waits between off and on), this waits for the rest
+    before switching on, and the result says how long. That rest protects
+    the board's hardware: skip it (no_wait) only when you have a reason,
+    and give it; it goes in the activity stream with how much of the
+    delay was left.
+
     Args:
         sbc_name: Name of the SBC to power on
+        no_wait: Skip the rest of the cycle delay. Requires reason.
+        reason: Why the wait is skipped (required with no_wait, refused
+            without it)
     """
     from labctl.power import PowerController
 
+    if no_wait and not reason.strip():
+        return (
+            "Error: no_wait needs a reason: say why the board can't wait out "
+            "its cycle delay. Nothing was switched."
+        )
+    if reason.strip() and not no_wait:
+        return "Error: reason goes with no_wait. Nothing was switched."
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
     if claim_err:
@@ -2165,15 +2207,43 @@ def power_on(sbc_name: str) -> str:
     if not sbc.power_plug:
         return f"Error: No power plug assigned to '{sbc_name}'"
 
-    from labctl.actuators.runtime import ActuationError, power_on_with_bindings
+    from labctl.actuators.runtime import (
+        ActuationError,
+        ClaimLostDuringWait,
+        OutletWait,
+        power_on_with_bindings,
+    )
 
+    def claim_still_held():
+        # The claim may have lapsed or been taken while it waited (#143);
+        # the lock was released meanwhile (_sleep_unlocked).
+        err = _check_claim(manager, sbc_name, mutating=True)
+        if err:
+            raise ClaimLostDuringWait(sbc_name, err)
+
+    wait = OutletWait()
     try:
         controller = PowerController.from_plug(sbc.power_plug)
-        if power_on_with_bindings(manager, sbc, controller):
-            result = f"Power ON: {sbc_name}"
+        # Renews the caller's claim through a long wait.
+        with _claim_keepalive(manager, sbc_name):
+            switched = power_on_with_bindings(
+                manager,
+                sbc,
+                controller,
+                no_wait=no_wait,
+                reason=reason.strip() or None,
+                wait=wait,
+                sleep_fn=_sleep_unlocked,
+                after_wait=claim_still_held,
+            )
+        if switched:
+            note = wait.note()
+            result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")
             advisory = _claim_advisory(manager, sbc_name)
             return f"{result}\n\n{advisory}" if advisory else result
         return f"Failed to power on {sbc_name}"
+    except ClaimLostDuringWait as e:
+        return e.refusal
     except (RuntimeError, ActuationError) as e:
         return f"Error: {e}"
 
@@ -4108,21 +4178,24 @@ def flash_image(
         elif reboot and sbc.power_plug:
             from labctl.actuators.runtime import (
                 ActuationError,
+                OutletWait,
                 power_on_with_bindings,
             )
             from labctl.power import PowerController, PowerOutcomeUnknownError
 
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             how = "not powered on"
+            wait = OutletWait()
             try:
-                ok = power_on_with_bindings(manager, sbc, power_ctrl)
+                ok = power_on_with_bindings(manager, sbc, power_ctrl, wait=wait)
                 failure = None if ok else f"power_on failed on {sbc_name!r}"
             except PowerOutcomeUnknownError as e:
                 failure, how = str(e), "not confirmed on"
             except (ActuationError, RuntimeError) as e:
                 failure = str(e)
             if failure is None:
-                parts.append(f"Powered on {sbc_name}")
+                note = wait.note()
+                parts.append(f"Powered on {sbc_name}" + (f" ({note})" if note else ""))
             else:
                 parts.insert(0, f"Error: {sbc_name} {how}: {failure}")
 

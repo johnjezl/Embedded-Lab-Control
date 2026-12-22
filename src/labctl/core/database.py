@@ -37,7 +37,7 @@ from typing import Generator, Optional
 logger = logging.getLogger(__name__)
 
 # Current schema version
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 
 class DatabaseRefusedError(RuntimeError):
@@ -196,6 +196,29 @@ CUSTODY_CHANGES_DDL = (
 CUSTODY_ACK_COLUMN = (
     "custody_ack_required",
     "INTEGER NOT NULL DEFAULT 0 CHECK(custody_ack_required IN (0, 1))",
+)
+
+# The cycle delay between a separate power-off and power-on (v19, #141,
+# D027). One row per plug outlet labctl has switched, keyed as
+# labctl.core.manager.outlet_key compares outlets (the address trimmed and
+# case-folded, a missing index as 1), so boards sharing an outlet share
+# its row. ``off_at`` is the last power-off labctl sent that switched, or
+# may have switched, the outlet; ``on_at`` the last power-on it confirmed.
+# A power-on waits out the cycle delay while ``off_at`` is the later of
+# the two. Wall-clock UTC times, to the microsecond, so the wait survives
+# a restart of labctl. Rows are tiny and outlive a plug's removal on
+# purpose: an outlet just switched off still needs its rest.
+OUTLET_SWITCHES_DDL = (
+    """CREATE TABLE IF NOT EXISTS outlet_switches (
+    plug_type TEXT NOT NULL,
+    address TEXT NOT NULL,  -- outlet_key form: trimmed, case-folded
+    plug_index INTEGER NOT NULL,
+    off_at TIMESTAMP,  -- UTC: the last power-off sent (switched or may have)
+    off_for REAL,  -- seconds that off asked the outlet to stay off (a cycle's
+                   -- delay); NULL for a plain power-off
+    on_at TIMESTAMP,  -- UTC: the last power-on confirmed
+    PRIMARY KEY (plug_type, address, plug_index)
+)""",
 )
 
 # SQL statements for schema creation
@@ -486,7 +509,8 @@ CREATE INDEX IF NOT EXISTS idx_bindings_actuator_channel
     ON bindings(actuator_channel_id);
 """  # noqa: E501
 SCHEMA_SQL += "".join(
-    f"{statement};\n" for statement in (*POWER_SAMPLES_DDL, *CUSTODY_CHANGES_DDL)
+    f"{statement};\n"
+    for statement in (*POWER_SAMPLES_DDL, *CUSTODY_CHANGES_DDL, *OUTLET_SWITCHES_DDL)
 )
 
 
@@ -1068,6 +1092,11 @@ class Database:
 
         if from_version < 18:
             _migrate_v18_custody(conn)
+
+        if from_version < 19:
+            # v19 (#141): when each plug outlet was last switched off and on.
+            for statement in OUTLET_SWITCHES_DDL:
+                conn.execute(statement)
 
         # OR IGNORE: tolerate a concurrent process that has already
         # bumped schema_version to the current value during a race.

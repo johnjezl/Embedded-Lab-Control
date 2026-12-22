@@ -68,7 +68,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `list_images` | read |  | Uploading is not a tool: `PUT /images/<name>` on the HTTP port writes `mcp.upload_dir` (system-write; its uploader or an operator may replace an image) |
 | `power_cycle` | destructive | yes | Sets pre_power relays like `power_on`, after power-off; `delay` 0-86400 s; default and minimum the largest stored cycle delay among the boards on the outlet (3.0 for one without) |
 | `power_off` | destructive | yes |  |
-| `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set |
+| `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set. Waits out the rest of the outlet's cycle delay since its last power-off; `no_wait` skips it and requires `reason` |
 | `power_read` | read |  | Reads the plug outlet's energy meter; never claim-gated, records no activity (#94) |
 | `power_samples` | read |  | Reads stored power samples; never claim-gated, records no activity (#94) |
 | `power_watch` | db-write |  | Raises the outlet's sampling rate (a `power_watches` row); never claim-gated; skips the MCP hardware lock; recorded, but not counted by custody (#94) |
@@ -283,7 +283,7 @@ exactly like the commands they stand for.
 | `ports` | read |  |  |
 | `power cycle` | destructive | yes | `--dry-run`; the outlet's minimum (largest stored cycle delay among its boards, 3 s for one without) is the default and a floor; sets pre_power relays as `power on` |
 | `power off` | destructive | yes |  |
-| `power on` | hardware |  | Sets pre_power relays first, as MCP `power_on` |
+| `power on` | hardware |  | Sets pre_power relays first, as MCP `power_on`; waits out the rest of the outlet's cycle delay since its last power-off (`--no-wait`, optional `--reason`) |
 | `power measure` | db-write |  | Watches the board for a timed run or a command run on this host, then summarizes the window from stored readings; ends its own watch (#94) |
 | `power read` | read |  | The plug outlet's energy meter now (#94) |
 | `power samples` | read |  | Summarizes stored readings over a window (#94) |
@@ -460,18 +460,20 @@ checks, and the claims endpoints themselves.
 on for `cycle`: a number from 0 to 86400; the largest stored cycle delay
 among the boards on the plug outlet, a board without one counting as 3.0,
 is the default and the minimum, so a smaller value is raised to it;
-`null` is refused) and
+`null` is refused), `"no_wait"` (`on` only, a JSON boolean: skip the rest
+of the outlet's cycle delay since its last power-off) with `"reason"`
+(required with `no_wait`, refused without it) and
 `"override_claim"`. In the order checked:
 
 | Status | When |
 |---|---|
 | `404` | No such SBC |
-| `400` | No power plug assigned, missing or bad `action`, or for `cycle` a bad `delay` or an out-of-range stored cycle delay (checked before claims) |
+| `400` | No power plug assigned, missing or bad `action`, a bad `no_wait` or `reason` (not a boolean or string, `no_wait` without a reason or a reason without `no_wait`, either with an action other than `on`), or for `cycle` a bad `delay` or an out-of-range stored cycle delay (checked before claims) |
 | `409` / `403` | Claim refusals as above (`sbc_claimed`, `claim_required`, `not_operator`) |
 | `429` | A `cycle` while another REST or web-UI cycle of the same plug outlet (this board or one sharing it) is running in this server, or within 5 s of the outlet's last successful one |
 | `409` | `{"error": ..., "switched": false}`: `on`/`off` while a REST or web-UI cycle of the board's outlet is running; or a pre_power relay (on this board or one sharing its outlet) couldn't be checked, or, for `on`, couldn't be set; power was not switched |
 | `500` | The plug failed, or for `cycle` a strap couldn't be set after power-off (the board was left off). With `"outcome": "unknown"` and `"state"` (what the outlet read afterwards: `on`, `off`, `unknown`), a Kasa switch command was sent but not confirmed: it may still take effect, so check the state before switching again |
-| `200` | `{"name", "action", "success": true, "state"}`, plus `"delay_seconds"` (the delay used) and `"delay_source"` (e.g. `"SBC minimum"`, `"minimum of 'b' (on the same outlet)"`, `"requested"`) for `cycle` |
+| `200` | `{"name", "action", "success": true, "state"}`, plus `"delay_seconds"` (the delay used) and `"delay_source"` (e.g. `"SBC minimum"`, `"minimum of 'b' (on the same outlet)"`, `"requested"`) for `cycle`; for `on`, `"wait_seconds"` (0 when nothing was pending), with `"delay_seconds"` and `"delay_source"` when a delay was pending, and `"wait_skipped_seconds"` with `no_wait` |
 
 **Kasa time limits (D024), on every surface:** one switch or read returns
 within 18 s, waiting for other labctl calls in the same process to the
@@ -501,7 +503,37 @@ reboot after `sdwire flash`/`update` (CLI and MCP), `boot-test` (CLI and
 MCP) and the recovery commands. A stored delay outside 0-86400 s (stored
 before `edit --cycle-delay` checked the range) is refused on every path
 before anything is switched or written; clear it with `labctl edit <name>
---cycle-delay -1`. The web UI's power buttons follow the same
+--cycle-delay -1`.
+
+**Between a separate power-off and power-on (#141, D027).** The same
+delay holds when the off and the on are separate calls, on every
+surface: a power-on (CLI `power on` and `power-all on`, MCP `power_on`
+and the power-on after an MCP `flash_image`, REST and the web UI)
+waits for what is left of the outlet's cycle delay since labctl last
+switched it off, and says how long it waited (the CLI before it sleeps
+too); the activity-stream `power_on` event has `wait_seconds`,
+`delay_seconds` and `delay_source`. labctl stores the last power-off and
+the last confirmed power-on of each outlet in the database, so the wait
+survives a restart and holds across processes; every off counts (`power
+off`, cycles, recovery, `power-all`, the power-off before an SD card
+switch), including one that failed or timed out, since it may have
+switched; an on that wasn't confirmed leaves the off pending. A power-off
+sent while a power-on waits ends the power-on with an error, the board
+left off (the off was asked for later); a power cycle sent meanwhile
+starts the wait again, for the cycle's own delay if that is longer (only
+while the cycle runs: one that failed or was interrupted holds no
+longer). After a wait, every surface checks the claim and the board's plug again
+before switching: a board claimed by someone else meanwhile is refused
+as any claimed board is (nothing switched), as is one whose plug changed. A stored delay that is out of range is left out of the wait (the
+result says so) rather than refusing the power-on. Switches made outside
+labctl (the plug's app, its button) aren't seen. To skip the wait:
+`--no-wait` (CLI, `--reason` optional), `no_wait` with a required
+`reason` (MCP, REST); the event then has `no_wait`,
+`wait_skipped_seconds` and `no_wait_reason`. The wait runs inside the
+call; an MCP `power_on` releases the server's hardware lock while it
+sleeps, so other boards' tools don't queue behind it.
+
+The web UI's power buttons follow the same
 outlet rules as REST (a cycle in progress refuses another cycle and
 on/off). That guard covers REST and the web UI of one server process
 only: a power operation from the CLI, MCP, an `sdwire` reboot or

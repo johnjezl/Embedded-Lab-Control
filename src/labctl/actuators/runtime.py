@@ -24,6 +24,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 
 from labctl.actuators import get_driver
@@ -62,6 +63,21 @@ logger = logging.getLogger(__name__)
 
 class ActuationError(Exception):
     """Driver-level failure during a verb (e.g. WRITE_FAILED, DEVICE_GONE)."""
+
+
+class ClaimLostDuringWait(ActuationError):
+    """A power-on's ``after_wait`` check found the caller may no longer
+    change the board: its claim lapsed or someone else claimed it while the
+    power-on waited out the outlet's cycle delay (#143). Nothing was
+    switched. ``refusal`` is the surface's own refusal (a claim, or a
+    ready answer), for it to report as it reports any claim refusal."""
+
+    def __init__(self, board: str, refusal=None):
+        super().__init__(
+            f"{board!r} was claimed by someone else (or the claim lapsed) while "
+            "this power-on waited out its cycle delay; nothing was switched"
+        )
+        self.refusal = refusal
 
 
 class PrePowerCheckError(ActuationError):
@@ -1027,7 +1043,7 @@ class CycleDelay:
         )
 
 
-def cycle_delay_floor(manager, sbc) -> CycleDelay:
+def cycle_delay_floor(manager, sbc, unreadable: Optional[list] = None) -> CycleDelay:
     """The minimum delay of a power cycle of ``sbc``.
 
     Each board's own floor is its stored delay, or
@@ -1035,7 +1051,9 @@ def cycle_delay_floor(manager, sbc) -> CycleDelay:
     the board's plug outlet, so every board on it is cycled: the floor is
     the largest of their floors (``sbc``'s own on a tie), with ``source``
     naming it. Raises :class:`StoredCycleDelayError` when any of their
-    stored delays is out of range.
+    stored delays is out of range, unless ``unreadable`` is a list: then
+    the error's message is appended to it and that board counts as having
+    no stored delay.
     """
     boards = (
         boards_on_plug(manager, sbc)
@@ -1047,11 +1065,14 @@ def cycle_delay_floor(manager, sbc) -> CycleDelay:
         try:
             stored = stored_cycle_delay(board)
         except StoredCycleDelayError as e:
-            if board is sbc:
-                raise
-            raise StoredCycleDelayError(
-                f"{e} ({board.name!r} shares {sbc.name!r}'s power outlet)"
-            ) from None
+            if board is not sbc:
+                e = StoredCycleDelayError(
+                    f"{e} ({board.name!r} shares {sbc.name!r}'s power outlet)"
+                )
+            if unreadable is None:
+                raise e from None
+            unreadable.append(str(e))
+            stored = None
         kind = "minimum" if stored is not None else "default minimum"
         floor = stored if stored is not None else DEFAULT_CYCLE_DELAY_SECONDS
         if board is sbc:
@@ -1089,6 +1110,219 @@ def _resolved_delay(manager, sbc, delay) -> float:
     if isinstance(delay, CycleDelay):
         return delay.seconds
     return board_cycle_delay(manager, sbc, delay).seconds
+
+
+@dataclass
+class OutletWait:
+    """What a power-on did about its outlet's cycle delay (#141, D027).
+
+    A power-on of an outlet switched off less than its cycle delay ago
+    (:func:`cycle_delay_floor`, counted from that power-off) waits for the
+    rest of it, unless the caller skips the wait (``no_wait``). Pass one
+    to :func:`power_on_with_bindings` to learn what happened: ``waited``
+    is the seconds slept; ``delay`` the delay that applied (None: none was
+    pending); ``no_wait`` whether the caller asked to skip the wait, and
+    ``reason`` why; ``skipped`` the seconds of the delay that were left
+    when it was skipped (None: nothing was skipped); ``unreadable`` why a
+    stored delay couldn't be read (the delay then left it out).
+    """
+
+    waited: float = 0.0
+    skipped: Optional[float] = None
+    delay: Optional[CycleDelay] = None
+    no_wait: bool = False
+    reason: Optional[str] = None
+    unreadable: Optional[str] = None
+
+    def details(self) -> dict:
+        """The activity-stream details: the wait when a delay was pending,
+        and a ``no_wait`` request (with its reason) even when nothing was
+        left to skip, so the reason is on record."""
+        out: dict = {}
+        if self.delay is not None:
+            out["wait_seconds"] = round(self.waited, 3)
+            out["delay_seconds"] = self.delay.seconds
+            out["delay_source"] = self.delay.source
+        if self.no_wait:
+            out["no_wait"] = True
+            out["wait_skipped_seconds"] = round(self.skipped or 0.0, 3)
+            if self.reason:
+                out["no_wait_reason"] = self.reason
+        if self.unreadable:
+            out["delay_unreadable"] = self.unreadable
+        return out
+
+    def note(self) -> Optional[str]:
+        """A sentence for the caller, or None when no delay was pending."""
+        text = self._note()
+        if text and self.unreadable:
+            text += f" (a stored delay was left out: {self.unreadable})"
+        return text
+
+    def _note(self) -> Optional[str]:
+        if self.delay is None:
+            return None
+        delay = f"the {self.delay.seconds}s cycle delay ({self.delay.source})"
+        if self.skipped is not None:
+            text = (
+                f"skipped the last {self.skipped:.1f}s of {delay} since the "
+                "outlet was switched off"
+            )
+            if self.waited:
+                text = f"waited {self.waited:.1f}s, then {text}"
+            return f"{text}: {self.reason}" if self.reason else text
+        return (
+            f"waited {self.waited:.1f}s for {delay} since the outlet was "
+            "switched off"
+        )
+
+
+def _note_switch(manager, sbc, state: str, hold=None) -> None:
+    """Record the switch of ``sbc``'s outlet for :func:`_wait_for_outlet`
+    (an off with ``hold``'s delay and time, for a cycle). A failure to
+    record is logged, never raised: the switch happened."""
+    plug = getattr(sbc, "power_plug", None)
+    record = getattr(manager, "record_outlet_switch", None)
+    if plug is None or record is None:
+        return
+    try:
+        if hold is None:
+            record(plug, state)
+        else:
+            hold.at = timeutil.now()
+            record(plug, state, at=hold.at, off_for=hold.seconds)
+    except Exception:  # noqa: BLE001 - never fail a done switch
+        logger.warning(
+            "recording the power-%s of %r's outlet failed; the cycle delay "
+            "after it may not be enforced",
+            state,
+            sbc.name,
+            exc_info=True,
+        )
+
+
+def _switch_off(manager, sbc, controller, hold=None) -> bool:
+    """``controller.power_off()``, recorded as the outlet's last power-off
+    whatever the outcome: a failed or unconfirmed off may still have
+    switched (Tasmota and Shelly report a timeout as False, Kasa raises
+    PowerOutcomeUnknownError), and the cost of a wrong record is only a
+    wait on the next power-on. ``hold`` (from :func:`_cycle_hold`) stores
+    a cycle's delay with it: a separate power-on meanwhile waits for it
+    too."""
+    try:
+        return controller.power_off()
+    finally:
+        _note_switch(manager, sbc, "off", hold)
+
+
+@dataclass
+class _Hold:
+    seconds: float
+    at: Optional[datetime] = None
+
+
+@contextmanager
+def _cycle_hold(manager, sbc, seconds: float):
+    """Around a whole cycle, its off to its on: the off is stored with the
+    cycle's delay (``off_for``), which holds a separate power-on meanwhile.
+    When the cycle is over (its on recorded, or it failed or was
+    interrupted), the hold ends, so a later power-on waits only the
+    outlet's cycle delay. It ends only the hold of this cycle's own off: a
+    newer off (another cycle) keeps its own. A failure to end it is
+    logged, never raised."""
+    hold = _Hold(float(seconds))
+    try:
+        yield hold
+    finally:
+        plug = getattr(sbc, "power_plug", None)
+        end = getattr(manager, "end_outlet_hold", None)
+        if plug is not None and end is not None and hold.at is not None:
+            try:
+                end(plug, hold.at)
+            except Exception:  # noqa: BLE001 - never fail the cycle here
+                logger.warning(
+                    "ending the off-time hold on %r's outlet failed",
+                    sbc.name,
+                    exc_info=True,
+                )
+
+
+def _switch_on(manager, sbc, controller) -> bool:
+    """``controller.power_on()``, recorded only when confirmed: an on that
+    may not have happened leaves the last power-off pending."""
+    ok = controller.power_on()
+    if ok:
+        _note_switch(manager, sbc, "on")
+    return ok
+
+
+#: How many power-offs a power-on waits out before giving up: each is a
+#: cycle sent while it waited (a plain power-off ends the wait at once).
+_MAX_OUTLET_WAITS = 10
+
+
+def _wait_for_outlet(manager, sbc, wait: OutletWait, no_wait, sleep_fn, on_wait):
+    """Wait out the rest of ``sbc``'s outlet cycle delay since its last
+    power-off (#141, D027), filling in ``wait``; with ``no_wait``, record
+    what was left instead of waiting.
+
+    The wait is the outlet's cycle delay, or the delay of the power cycle
+    that sent the off if longer (a cycle in progress elsewhere). After each
+    sleep it looks again. A power cycle sent meanwhile starts the wait
+    again (up to :data:`_MAX_OUTLET_WAITS` times); a plain power-off sent
+    meanwhile raises ActuationError, nothing switched: it was asked for
+    after this power-on, and switching on would undo it. A stored delay out of range is
+    left out (as if the board had none), and ``wait.unreadable`` says why:
+    an error here would leave the board off, with no way past it on the
+    surfaces without ``no_wait``."""
+    pending = getattr(manager, "outlet_pending_off", None)
+    plug = getattr(sbc, "power_plug", None)
+    if pending is None or plug is None:
+        return
+    seen = None
+    for _ in range(_MAX_OUTLET_WAITS):
+        try:
+            off = pending(plug)
+        except Exception as e:  # noqa: BLE001 - e.g. sqlite "database is locked"
+            raise ActuationError(
+                f"can't read when {sbc.name!r}'s outlet was last switched "
+                f"off, so the cycle delay can't be kept: {e}"
+            ) from e
+        if not isinstance(off, tuple) or not isinstance(off[0], datetime):
+            return  # none pending (or a stand-in manager without the table)
+        off_at, off_for = off
+        if off_at == seen:
+            return
+        if seen is not None and off_for is None:
+            # Asked for after this power-on: switching on would undo it.
+            raise ActuationError(
+                f"{sbc.name!r}'s outlet was switched off again while this "
+                "power-on waited out its cycle delay; it was left off"
+            )
+        seen = off_at
+        unreadable: list = []
+        floor = cycle_delay_floor(manager, sbc, unreadable)
+        if unreadable:
+            wait.unreadable = "; ".join(unreadable)
+        if isinstance(off_for, (int, float)) and off_for > floor.seconds:
+            floor = CycleDelay(float(off_for), "the power cycle that switched it off")
+        elapsed = (timeutil.now() - off_at).total_seconds()
+        # A clock set back makes elapsed negative: wait the whole delay.
+        remaining = floor.seconds - max(elapsed, 0.0)
+        if remaining <= 0:
+            return
+        wait.delay = floor
+        if no_wait:
+            wait.skipped = remaining
+            return
+        if on_wait is not None:
+            on_wait(remaining, floor)
+        (sleep_fn or time.sleep)(remaining)
+        wait.waited += remaining
+    raise ActuationError(
+        f"{sbc.name!r}'s outlet kept being power-cycled while this power-on "
+        f"waited ({_MAX_OUTLET_WAITS} times); it was not switched on"
+    )
 
 
 def check_power_on(manager, sbc) -> list:
@@ -1139,8 +1373,32 @@ def _apply_after_power_off(manager, sbc, boards) -> None:
         raise ActuationError(f"{e}; {_left_off(sbc, boards)}") from e
 
 
+def _check_plug_unchanged(manager, sbc) -> None:
+    """After a wait: refuse if ``sbc``'s plug was changed meanwhile (the
+    controller in hand would switch the old outlet)."""
+    from labctl.core.manager import plug_outlet_key
+
+    fresh = manager.get_sbc_by_name(sbc.name)
+    plug = getattr(fresh, "power_plug", None)
+    if plug is None or plug_outlet_key(plug) != plug_outlet_key(sbc.power_plug):
+        raise ActuationError(
+            f"{sbc.name!r}'s power plug changed while this power-on waited out "
+            "its cycle delay; nothing was switched"
+        )
+
+
 def power_on_with_bindings(
-    manager, sbc, controller, *, skip_sharers=frozenset()
+    manager,
+    sbc,
+    controller,
+    *,
+    skip_sharers=frozenset(),
+    no_wait: bool = False,
+    reason: Optional[str] = None,
+    wait: Optional[OutletWait] = None,
+    sleep_fn=None,
+    on_wait=None,
+    after_wait=None,
 ) -> bool:
     """Drive the pre_power bindings of ``sbc`` (and of any board sharing
     its plug outlet), then power it on.
@@ -1151,15 +1409,41 @@ def power_on_with_bindings(
     any is driven; :class:`ActuationError` (a
     :class:`PrePowerCheckError` from the check) means power wasn't
     switched. Returns the controller's result otherwise.
+
+    If the outlet was switched off less than its cycle delay ago, it waits
+    for the rest of the delay after the relay check (#141, D027), calling
+    ``on_wait(seconds, delay)`` first; ``no_wait`` skips the wait, with
+    ``reason`` (why) recorded. The surfaces decide whether a reason is
+    required. ``wait`` (an :class:`OutletWait`) is filled in with what
+    happened; the activity-stream event carries it too. After a wait,
+    the relays are checked again (they may have changed meanwhile), and
+    ``after_wait()`` is called, which may raise to stop the power-on (a
+    surface's claim check: the caller may have lost the board meanwhile).
     """
+    wait = wait if wait is not None else OutletWait()
+    wait.no_wait = bool(no_wait)
+    wait.reason = (reason or None) if no_wait else None
 
     def run(switching):
         boards = check_power_on(manager, sbc)
+        _wait_for_outlet(manager, sbc, wait, no_wait, sleep_fn, on_wait)
+        if wait.waited:
+            if after_wait is not None:
+                after_wait()
+            _check_plug_unchanged(manager, sbc)
+            boards = check_power_on(manager, sbc)
         _apply_pre_power(manager, boards)
         switching()
-        return controller.power_on()
+        return _switch_on(manager, sbc, controller)
 
-    return _run_on_outlet(manager, sbc, "power_on", run, skip_sharers=skip_sharers)
+    return _run_on_outlet(
+        manager,
+        sbc,
+        "power_on",
+        run,
+        skip_sharers=skip_sharers,
+        late_details=wait.details,
+    )
 
 
 def power_off_board(manager, sbc, controller, *, skip_sharers=frozenset()) -> bool:
@@ -1172,7 +1456,7 @@ def power_off_board(manager, sbc, controller, *, skip_sharers=frozenset()) -> bo
 
     def run(switching):
         switching()
-        return controller.power_off()
+        return _switch_off(manager, sbc, controller)
 
     return _run_on_outlet(manager, sbc, "power_off", run, skip_sharers=skip_sharers)
 
@@ -1192,6 +1476,7 @@ def _run_on_outlet(
     *,
     sharer_action=None,
     skip_sharers=frozenset(),
+    late_details=None,
     **details,
 ):
     """Run ``fn(switching)``, recorded as ``action`` on ``sbc``. ``fn``
@@ -1205,7 +1490,12 @@ def _run_on_outlet(
         return [b for b in boards_on_plug(manager, sbc) if b.name not in skip_sharers]
 
     return _target(manager, sbc).run_shared(
-        action, fn, sharers, sharer_action=sharer_action, **details
+        action,
+        fn,
+        sharers,
+        sharer_action=sharer_action,
+        late_details=late_details,
+        **details,
     )
 
 
@@ -1240,13 +1530,14 @@ def power_cycle_with_bindings(
     def run(switching):
         boards = check_power_on(manager, sbc)
         switching()
-        with cycle_step(what, "off"):
-            if not controller.power_off():
-                raise RuntimeError(f"power_off failed on {sbc.name!r}")
-        (sleep_fn or time.sleep)(delay_s)
-        _apply_after_power_off(manager, sbc, boards)
-        with cycle_step(what, "on"):
-            return controller.power_on()
+        with _cycle_hold(manager, sbc, delay_s) as hold:
+            with cycle_step(what, "off"):
+                if not _switch_off(manager, sbc, controller, hold):
+                    raise RuntimeError(f"power_off failed on {sbc.name!r}")
+            (sleep_fn or time.sleep)(delay_s)
+            _apply_after_power_off(manager, sbc, boards)
+            with cycle_step(what, "on"):
+                return _switch_on(manager, sbc, controller)
 
     return _run_on_outlet(
         manager, sbc, "power_cycle", run, delay_seconds=float(delay_s)
@@ -1281,18 +1572,19 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
 
         # 1. Power off.
         switching()
-        with cycle_step(what, "off"):
-            switched = controller.power_off()
-        if not switched:
-            raise ActuationError(f"power_off failed on {sbc.name!r}")
-        # 2. Settling delay.
-        (sleep_fn or time.sleep)(delay_s)
-        # 3. Engage or release the recovery strap.
-        set_strap(manager, binding)
-        # 4. Power on (re-applies the strap via apply_pre_power_bindings).
-        _apply_after_power_off(manager, sbc, boards)
-        with cycle_step(what, "on"):
-            switched = controller.power_on()
+        with _cycle_hold(manager, sbc, delay_s) as hold:
+            with cycle_step(what, "off"):
+                switched = _switch_off(manager, sbc, controller, hold)
+            if not switched:
+                raise ActuationError(f"power_off failed on {sbc.name!r}")
+            # 2. Settling delay.
+            (sleep_fn or time.sleep)(delay_s)
+            # 3. Engage or release the recovery strap.
+            set_strap(manager, binding)
+            # 4. Power on (re-applies the strap via apply_pre_power_bindings).
+            _apply_after_power_off(manager, sbc, boards)
+            with cycle_step(what, "on"):
+                switched = _switch_on(manager, sbc, controller)
         if not switched:
             raise ActuationError(f"power_on failed on {sbc.name!r}")
 
