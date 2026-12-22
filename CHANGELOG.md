@@ -53,7 +53,8 @@ agents.
   --no-wait [--reason TEXT]`, MCP `power_on(no_wait=true, reason=...)`
   and REST `{"action": "on", "no_wait": true, "reason": ...}`; MCP and
   REST refuse `no_wait` without a reason. The event records
-  `wait_skipped_seconds` and `no_wait_reason`.
+  `wait_skipped_seconds` and `no_wait_reason`. After a wait, every
+  surface checks the claim and the plug again before switching (#143).
 - Development code doesn't migrate a database unless allowed (#112, D020):
   labctl run from a source tree (`PYTHONPATH=src`, an editable install)
   refuses to upgrade an existing database's schema (or create it in an

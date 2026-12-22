@@ -93,6 +93,19 @@ def _switch_off(lab, name="board"):
     assert power_off_board(lab.manager, lab.board(name), lab.controller)
 
 
+def _claimed_while_waiting(lab, monkeypatch):
+    """Another agent claims the board while the power-on sleeps."""
+
+    def sleep(seconds):
+        lab.slept.append(seconds)
+        lab.advance(seconds)
+        lab.manager.claim_sbc(
+            "board", "other-agent", "other-session", "mcp", 600, "taking over"
+        )
+
+    monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+
+
 def _ons(lab):
     return [t for what, t in lab.events if what == "on"]
 
@@ -319,6 +332,44 @@ class TestCli:
         assert lab.run("power", "on", "board").exit_code == 0
         # 45 s, then the rest of the cycle's 120 s (22.5 s had passed).
         assert calls == [45.0, 97.5]
+
+    def test_a_claim_taken_during_the_wait_stops_the_power_on(self, lab, monkeypatch):
+        _claimed_while_waiting(lab, monkeypatch)
+        _switch_off(lab)
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 1
+        assert "claimed by 'other-agent'" in result.output
+        assert _ons(lab) == []
+
+    def test_override_claim_skips_the_check_after_the_wait(self, lab, monkeypatch):
+        _claimed_while_waiting(lab, monkeypatch)
+        _switch_off(lab)
+        result = lab.run("power", "on", "board", "--override-claim")
+        assert result.exit_code == 0, result.output
+        assert len(_ons(lab)) == 1
+
+    def test_power_all_skips_a_board_claimed_during_its_wait(self, lab, monkeypatch):
+        _claimed_while_waiting(lab, monkeypatch)
+        _switch_off(lab)
+        result = lab.run("power-all", "on", "--yes")
+        assert "board: SKIPPED - claimed by 'other-agent' while it waited" in (
+            result.output
+        )
+        assert "(1 skipped: claimed by another user)" in result.output
+        assert _ons(lab) == []
+
+    def test_a_plug_changed_during_the_wait_stops_any_power_on(self, lab, monkeypatch):
+        def sleep(seconds):
+            lab.advance(seconds)
+            board = lab.board()
+            lab.manager.assign_power_plug(board.id, PlugType.TASMOTA, "10.0.0.9", 1)
+
+        monkeypatch.setattr("labctl.actuators.runtime.time.sleep", sleep)
+        _switch_off(lab)
+        result = lab.run("power", "on", "board")
+        assert result.exit_code == 1
+        assert "power plug changed while this power-on waited" in result.output
+        assert _ons(lab) == []
 
     def test_bad_stored_delay_is_left_out_not_refused(self, lab):
         """An out-of-range stored delay can't block power-on: the web page,
@@ -797,6 +848,22 @@ class TestRest:
         assert resp.status_code == 400
         assert resp.get_json()["error"] == "no_wait and reason go with action on"
         lab.controller.power_off.assert_not_called()
+
+    def test_a_claim_taken_during_the_wait_is_refused(self, lab, client, monkeypatch):
+        _claimed_while_waiting(lab, monkeypatch)
+        _switch_off(lab)
+        resp = self._on(client)
+        assert resp.status_code == 409, resp.get_json()
+        assert "other-agent" in json.dumps(resp.get_json())
+        assert _ons(lab) == []
+
+    def test_web_view_refuses_a_claim_taken_during_the_wait(
+        self, lab, client, monkeypatch
+    ):
+        _claimed_while_waiting(lab, monkeypatch)
+        _switch_off(lab)
+        client.post("/sbc/board/power/on")
+        assert _ons(lab) == []
 
     def test_web_view_power_on_waits(self, lab, client):
         """The frozen page needs no change: it goes through the same code."""

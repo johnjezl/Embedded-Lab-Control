@@ -13,6 +13,7 @@ from flask.typing import ResponseReturnValue
 from labctl import __version__
 from labctl.actuators.runtime import (
     ActuationError,
+    ClaimLostDuringWait,
     OutletWait,
     PrePowerCheckError,
     board_cycle_delay,
@@ -84,6 +85,19 @@ def end_power_cycle(sbc, success: bool) -> None:
         _power_cycles_in_progress.discard(key)
         if success:
             _power_cycle_times[key] = time.monotonic()
+
+
+def claim_still_free(sbc_name: str):
+    """An ``after_wait`` for power_on_with_bindings: after a power-on's wait
+    (#141), refuse as the claim check before it would if the board was
+    claimed meanwhile (#143)."""
+
+    def check():
+        refusal = claims.check(sbc_name)
+        if refusal:
+            raise ClaimLostDuringWait(sbc_name, refusal)
+
+    return check
 
 
 def sbc_to_dict(sbc) -> dict:
@@ -495,7 +509,13 @@ def control_power(name: str):
 
         if action == "on":
             success = power_on_with_bindings(
-                g.manager, sbc, controller, no_wait=no_wait, reason=reason, wait=wait
+                g.manager,
+                sbc,
+                controller,
+                no_wait=no_wait,
+                reason=reason,
+                wait=wait,
+                after_wait=claim_still_free(sbc.name),
             )
         elif action == "off":
             success = power_off_board(g.manager, sbc, controller)
@@ -539,6 +559,9 @@ def control_power(name: str):
                 ),
                 500,
             )
+    except ClaimLostDuringWait as e:
+        # Claimed by someone else while the power-on waited (#143).
+        return _refused(e.refusal)
     except ActuationError as e:
         # Refused before anything was switched (the pre-check, or a strap
         # that failed before power-on): the board is as it was. A strap

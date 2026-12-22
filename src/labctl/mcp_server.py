@@ -2209,31 +2209,17 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
 
     from labctl.actuators.runtime import (
         ActuationError,
+        ClaimLostDuringWait,
         OutletWait,
         power_on_with_bindings,
     )
-    from labctl.core.manager import plug_outlet_key
-
-    class ClaimLost(ActuationError):
-        """The caller lost the board while the power-on waited."""
 
     def claim_still_held():
-        # The lock was released while it waited (_sleep_unlocked): the
-        # claim may have been taken meanwhile (#143), or the board's plug
-        # changed (the controller would switch the old outlet).
+        # The claim may have lapsed or been taken while it waited (#143);
+        # the lock was released meanwhile (_sleep_unlocked).
         err = _check_claim(manager, sbc_name, mutating=True)
         if err:
-            raise ClaimLost(err)
-        fresh = manager.get_sbc_by_name(sbc_name)
-        if (
-            fresh is None
-            or fresh.power_plug is None
-            or plug_outlet_key(fresh.power_plug) != plug_outlet_key(sbc.power_plug)
-        ):
-            raise ActuationError(
-                f"{sbc_name!r}'s power plug changed while this power-on "
-                "waited out its cycle delay; nothing was switched"
-            )
+            raise ClaimLostDuringWait(sbc_name, err)
 
     wait = OutletWait()
     try:
@@ -2256,8 +2242,8 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
             advisory = _claim_advisory(manager, sbc_name)
             return f"{result}\n\n{advisory}" if advisory else result
         return f"Failed to power on {sbc_name}"
-    except ClaimLost as e:
-        return str(e)
+    except ClaimLostDuringWait as e:
+        return e.refusal
     except (RuntimeError, ActuationError) as e:
         return f"Error: {e}"
 

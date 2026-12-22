@@ -65,6 +65,21 @@ class ActuationError(Exception):
     """Driver-level failure during a verb (e.g. WRITE_FAILED, DEVICE_GONE)."""
 
 
+class ClaimLostDuringWait(ActuationError):
+    """A power-on's ``after_wait`` check found the caller may no longer
+    change the board: its claim lapsed or someone else claimed it while the
+    power-on waited out the outlet's cycle delay (#143). Nothing was
+    switched. ``refusal`` is the surface's own refusal (a claim, or a
+    ready answer), for it to report as it reports any claim refusal."""
+
+    def __init__(self, board: str, refusal=None):
+        super().__init__(
+            f"{board!r} was claimed by someone else (or the claim lapsed) while "
+            "this power-on waited out its cycle delay; nothing was switched"
+        )
+        self.refusal = refusal
+
+
 class PrePowerCheckError(ActuationError):
     """A pre_power actuator can't be used; power was not switched."""
 
@@ -1358,6 +1373,20 @@ def _apply_after_power_off(manager, sbc, boards) -> None:
         raise ActuationError(f"{e}; {_left_off(sbc, boards)}") from e
 
 
+def _check_plug_unchanged(manager, sbc) -> None:
+    """After a wait: refuse if ``sbc``'s plug was changed meanwhile (the
+    controller in hand would switch the old outlet)."""
+    from labctl.core.manager import plug_outlet_key
+
+    fresh = manager.get_sbc_by_name(sbc.name)
+    plug = getattr(fresh, "power_plug", None)
+    if plug is None or plug_outlet_key(plug) != plug_outlet_key(sbc.power_plug):
+        raise ActuationError(
+            f"{sbc.name!r}'s power plug changed while this power-on waited out "
+            "its cycle delay; nothing was switched"
+        )
+
+
 def power_on_with_bindings(
     manager,
     sbc,
@@ -1401,6 +1430,7 @@ def power_on_with_bindings(
         if wait.waited:
             if after_wait is not None:
                 after_wait()
+            _check_plug_unchanged(manager, sbc)
             boards = check_power_on(manager, sbc)
         _apply_pre_power(manager, boards)
         switching()

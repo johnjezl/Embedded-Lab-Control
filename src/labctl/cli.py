@@ -4363,6 +4363,7 @@ def power_on_cmd(
     """
     from labctl.actuators.runtime import (
         ActuationError,
+        ClaimLostDuringWait,
         OutletWait,
         power_on_with_bindings,
     )
@@ -4375,21 +4376,25 @@ def power_on_cmd(
     click.echo(f"Powering on {sbc_name}...")
     wait = OutletWait()
     try:
-        ok = power_on_with_bindings(
-            manager,
-            sbc,
-            controller,
-            no_wait=no_wait,
-            reason=reason,
-            wait=wait,
-            on_wait=_echo_outlet_wait,
-        )
+        with _cli_claim_keepalive(ctx, sbc_name):
+            ok = power_on_with_bindings(
+                manager,
+                sbc,
+                controller,
+                no_wait=no_wait,
+                reason=reason,
+                wait=wait,
+                on_wait=_echo_outlet_wait,
+                after_wait=_claim_still_free(ctx, sbc_name),
+            )
         if ok:
             note = wait.note()
             click.echo(f"Power ON: {sbc_name}" + (f" ({note})" if note else ""))
         else:
             click.echo(f"Error: Failed to power on {sbc_name}", err=True)
             sys.exit(1)
+    except ClaimLostDuringWait as e:
+        _refuse_claimed(sbc_name, e.refusal)
     except ActuationError as e:
         # A strap couldn't be applied; power wasn't switched.
         click.echo(f"Error: {e}", err=True)
@@ -4397,6 +4402,40 @@ def power_on_cmd(
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
+
+
+def _claim_still_free(ctx: click.Context, sbc_name: str, override: bool | None = None):
+    """An ``after_wait`` for power_on_with_bindings: after a power-on's wait
+    (#141), refuse if another user claimed the board (or one sharing its
+    hardware) meanwhile (#143). With --override-claim, nothing to check."""
+    if override is None:
+        override = bool(ctx.params.get("override_claim"))
+
+    def check():
+        if override:
+            return
+        from labctl.actuators.runtime import ClaimLostDuringWait
+
+        claim = _cli_claim_conflict(ctx, sbc_name)
+        if claim is not None:
+            raise ClaimLostDuringWait(sbc_name, claim)
+
+    return check
+
+
+def _cli_claim_keepalive(ctx: click.Context, sbc_name: str):
+    """Renews this CLI user's own claim on ``sbc_name`` while a power-on
+    waits (#141); does nothing when they hold none."""
+    from labctl.core.claim_keepalive import ClaimKeepalive
+
+    config: Config = ctx.obj["config"]
+    return ClaimKeepalive(
+        _get_manager(ctx),
+        sbc_name,
+        _cli_claim_actor(),
+        enabled=config.claims.enabled,
+        require_claim=False,
+    )
 
 
 def _echo_outlet_wait(seconds: float, delay) -> None:
@@ -5418,6 +5457,7 @@ def power_all_cmd(
     terminal; without one it needs --yes.
     """
     from labctl.actuators.runtime import (
+        ClaimLostDuringWait,
         OutletWait,
         power_off_board,
         power_on_with_bindings,
@@ -5518,6 +5558,7 @@ def power_all_cmd(
                     skip_sharers=later,
                     wait=wait,
                     on_wait=_echo_outlet_wait,
+                    after_wait=_claim_still_free(ctx, sbc.name, override_claim),
                 )
             else:
                 result = power_off_board(manager, sbc, controller, skip_sharers=later)
@@ -5531,6 +5572,15 @@ def power_all_cmd(
                 success_count += 1
             else:
                 click.echo(f"  {sbc.name}: FAILED", err=True)
+        except ClaimLostDuringWait as e:
+            # Claimed while this power-on waited out its cycle delay.
+            _record_cli_refusal(sbc.name, e.refusal)
+            click.echo(
+                f"  {sbc.name}: SKIPPED - claimed by '{_holder(e.refusal)}' "
+                "while it waited out its cycle delay",
+                err=True,
+            )
+            skipped += 1
         except Exception as e:
             click.echo(f"  {sbc.name}: ERROR - {e}", err=True)
 
