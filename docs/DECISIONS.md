@@ -516,3 +516,16 @@ _Template for new decisions:_
   4. **A refused connection is recognised.** ser2net accepts a second connection, says the port is in use and hangs up; that was read as console output, and `serial_send` reported success for bytes that went nowhere. `serial_capture` and `serial_send` (MCP and CLI) now fail with the reason, after one more try, since a port just closed takes a moment to be free.
 - **Consequences**: another process can't open the port during a capture, as during any capture before. Captures end with their server and aren't stored in the database; the files stay. They are recorded (`serial_capture_start`, `serial_capture_end`) but custody doesn't count them as activity: they send the board nothing.
 - **Rejected**: raising ser2net's `max-connections` (needs a ser2net restart on the lab host, and still loses output between connections); a `capture_dir` for `boot_test` (`output_dir` is it); a new setting for the directory; a CLI command (`labctl serial capture` can be redirected to a file already).
+
+## D030: Boot tests have a handle, and the hardware lock only while they switch
+
+- **Date**: 2026-12-22
+- **Context**: #137 item 4. A `boot_test` gave its results only when all runs were done, and held the server-wide hardware lock throughout: SLM-OS measured other boards' calls waiting 26 to 30 minutes behind one.
+- **Decisions**:
+  1. **`boot_test(background=true)`** returns a `test_id`; `boot_test_status` and `boot_test_stop` work on it (and on a test whose call is still waiting). The runs are made by the same code in a thread of the server, with the caller's identity.
+  2. **The lock is held for the checks, the deploy and each power cycle.** The claim is checked again inside it, right before each switch, since the test may have waited for its turn.
+  3. **A running test has its boards to itself**: the one under test and those sharing its plug outlet or SDWire. `_check_claim`, which every tool that acts on a board calls, refuses with `board_busy`. Refusing beats queueing: a queued call would run after the test, minutes later, on a board in another state. `serial_capture_start` is let through, since it only listens.
+  4. **Nothing is stored in the database.** `results.jsonl` in the output directory is the record that outlives the server.
+  5. **At exit** the server starts no further run and waits for a cycle or deploy in progress, so no board is left off. A killed server can't.
+- **Consequences**: configuration calls (`update_sbc` too) are refused on a board under test. Other processes aren't: the claim keeps them out, as before.
+- **Rejected**: MCP tasks (not every client has them, and they don't give results run by run; they can be added over the same handle); storing tests in the database (a schema change for what `results.jsonl` keeps).

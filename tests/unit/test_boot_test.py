@@ -499,7 +499,8 @@ class TestEveryRunHasAFile:
             ],
         )
         assert sorted(p.name for p in out.iterdir()) == [
-            f"run_{i:02d}.txt" for i in range(1, 6)
+            "results.jsonl",
+            *(f"run_{i:02d}.txt" for i in range(1, 6)),
         ]
         texts = [(out / f"run_{i:02d}.txt").read_text() for i in range(1, 6)]
         assert texts[0] == "boot\nslmos>"  # console output, as it was
@@ -625,12 +626,30 @@ class TestBeforeRunCheck:
                 power_cycle_fn=MagicMock(),
                 runs=2,
                 deploy_fn=MagicMock(),
-                before_run_fn=lambda: "claim lost",
+                before_run_fn=MagicMock(side_effect=[None, "claim lost"]),
             )
         assert result.deployed
         assert "test-sbc was powered off for the deploy and is left off." in (
             result.format_summary()
         )
+
+    def test_stop_before_the_deploy_touches_nothing(self):
+        """Someone claimed the board while the deploy waited its turn."""
+        deploy, cycle = MagicMock(), MagicMock()
+        result = run_boot_test(
+            sbc_name="test-sbc",
+            expect_pattern="ok",
+            tcp_host="localhost",
+            tcp_port=4000,
+            power_cycle_fn=cycle,
+            runs=2,
+            deploy_fn=deploy,
+            before_run_fn=lambda: "claim lost",
+        )
+        deploy.assert_not_called()
+        cycle.assert_not_called()
+        assert not result.deployed and result.stopped_reason == "claim lost"
+        assert "left off" not in result.format_summary()
 
 
 class TestStopOnFailure:
@@ -768,6 +787,7 @@ class TestStopOnFailure:
     def test_the_failed_run_still_gets_its_file(self, tmp_path):
         self._run([True, False, True], output_dir=str(tmp_path))
         assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "results.jsonl",
             "run_01.txt",
             "run_02.txt",
         ]

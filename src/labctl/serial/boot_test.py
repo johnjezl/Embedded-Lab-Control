@@ -5,14 +5,18 @@ Deploys a kernel image, reboots the SBC multiple times, and captures
 boot output to determine success rate.
 """
 
+import json
 import logging
 import os
 import re
 import time
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Optional
 
+from labctl.core import timeutil
 from labctl.serial.capture import capture_serial_output
 from labctl.serial.console import ConsoleInUseError, close_console, open_console
 
@@ -45,17 +49,34 @@ def _write_run_file(path: Path | str, text: str, dir_fd: Optional[int] = None) -
         os.close(fd)
 
 
-def _open_run_file(path: Path | str, dir_fd: Optional[int] = None) -> int:
-    """The emptied run file, opened as :func:`_write_run_file` says."""
+# With an output directory, one JSON line per run is added to this file in
+# it: the test's record, also when labctl dies before its result is read.
+RESULTS_FILE = "results.jsonl"
+
+
+def _append_result(path: Path | str, line: dict, dir_fd: Optional[int]) -> None:
+    fd = _open_run_file(path, dir_fd, append=True)
+    try:
+        with os.fdopen(fd, "w", closefd=False) as f:
+            f.write(json.dumps(line) + "\n")
+    finally:
+        os.close(fd)
+
+
+def _open_run_file(
+    path: Path | str, dir_fd: Optional[int] = None, append: bool = False
+) -> int:
+    """The emptied run file, opened as :func:`_write_run_file` says; with
+    ``append`` not emptied, and written at its end."""
     from labctl.core.safe_open import open_regular_nonblocking
 
-    fd = open_regular_nonblocking(
-        str(path), os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=dir_fd
-    )
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0)
+    fd = open_regular_nonblocking(str(path), flags, 0o644, dir_fd=dir_fd)
     try:
         if os.fstat(fd).st_nlink > 1:
             raise OSError(f"refusing to write {path}: it has other hard links")
-        os.ftruncate(fd, 0)
+        if not append:
+            os.ftruncate(fd, 0)
     except BaseException:
         os.close(fd)
         raise
@@ -129,6 +150,23 @@ class BootRunResult:
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
+    # From before the power-off to the end of the capture.
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+
+    def to_dict(self) -> dict:
+        """The run without its console output."""
+        return {
+            "run": self.run_number,
+            "passed": self.passed,
+            "elapsed_seconds": self.elapsed_seconds,
+            "started_at": timeutil.iso(self.started_at),
+            "ended_at": timeutil.iso(self.ended_at),
+            "last_line": _CONTROLS.sub("", self.last_line),
+            "error": self.error,
+            "cycle_failed": self.cycle_failed,
+            "console_gaps": self.console_gaps,
+        }
 
     def output_tail(self) -> str:
         """The end of the console output: at most TAIL_LINES lines and
@@ -418,6 +456,9 @@ def run_boot_test(
     *,
     stop_on_failure: bool = False,
     off_time: Optional[OffTime] = None,
+    hardware: Callable[[], ContextManager] = nullcontext,
+    claim_check_fn=None,
+    test_id: Optional[str] = None,
     target=None,
 ) -> BootTestResult:
     """:func:`_run_boot_test`, recorded as ``boot_test`` against
@@ -451,6 +492,9 @@ def run_boot_test(
         before_run_fn=before_run_fn,
         stop_on_failure=stop_on_failure,
         off_time=off_time,
+        hardware=hardware,
+        claim_check_fn=claim_check_fn,
+        test_id=test_id,
     )
     if target is None:
         return _run_with_console(**kwargs)
@@ -507,6 +551,9 @@ def _run_boot_test(
     before_run_fn=None,
     stop_on_failure: bool = False,
     off_time: Optional[OffTime] = None,
+    hardware: Callable[[], ContextManager] = nullcontext,
+    claim_check_fn=None,
+    test_id: Optional[str] = None,
 ) -> BootTestResult:
     """Run automated boot reliability test.
 
@@ -523,21 +570,29 @@ def _run_boot_test(
         dest: Destination filename (for reporting)
         partition: Partition number (for reporting)
         output_dir: Save per-run output here, one ``run_NN.txt`` per run
-            made (a run without console output gets a note saying so)
+            made (a run without console output gets a note saying so), and
+            add a line per run to RESULTS_FILE there
         output_dir_fd: Optional open handle for ``output_dir`` (already
             checked and created by the caller); files are created
             relative to it and ``output_dir`` is only used for messages
         progress_fn: Optional callback(run_number, total, result) for progress
-        before_run_fn: Optional callable run before each run's power cycle;
-            it returns None to go on, or a reason to stop the test there
-            (recorded as ``stopped_reason``). Used to stop when the
-            caller's claim on the board is lost mid-test.
+        before_run_fn: Optional callable run before the deploy and before
+            each run's power cycle, inside ``hardware``; it returns None
+            to go on, or a reason to stop the test there (recorded as
+            ``stopped_reason``). Used to stop when the caller's claim on
+            the board is lost mid-test.
         stop_on_failure: End the test at the first failed run: no further
             run starts and the board's power isn't touched again, so an OS
             it fell back to isn't cut off (``stopped_early``, #128)
         off_time: The ``sleep_fn`` that ``power_cycle_fn`` passes to
             power_cycle_with_bindings: a run counts output from the end of
             the off-time on. Without it, from the end of the cycle on.
+        hardware: Makes the context manager to hold around the deploy and
+            around each power cycle, not while a boot is awaited
+        claim_check_fn: Why the caller's claim is no longer good, or None;
+            asked after a run that stop_on_failure ends the test at
+            (default: before_run_fn)
+        test_id: Named in RESULTS_FILE
     """
     result = BootTestResult(
         sbc_name=sbc_name,
@@ -557,43 +612,52 @@ def _run_boot_test(
         os.makedirs(output_dir, exist_ok=True)
 
     # Deploy if requested
+    def must_stop() -> bool:
+        reason = before_run_fn() if before_run_fn else None
+        if reason:
+            logger.warning("Boot test of %s stopped: %s", sbc_name, reason)
+            result.stopped_reason = reason
+        return bool(reason)
+
     if deploy_fn:
-        deploy_fn()
+        with hardware():
+            if must_stop():  # e.g. claimed while this waited for its turn
+                return result
+            deploy_fn()
         result.deployed = True
 
     for i in range(1, runs + 1):
-        if before_run_fn:
-            reason = before_run_fn()
-            if reason:
-                logger.warning("Boot test of %s stopped: %s", sbc_name, reason)
-                result.stopped_reason = reason
-                break
-
         name = f"run_{i:02d}.txt"
         live = None
-        if output_dir:
+        with ExitStack() as held:  # held.close() lets go of it early
+            held.enter_context(hardware())
+            if must_stop():
+                break
+            started_at = timeutil.now()
+            if output_dir:
+                try:
+                    if output_dir_fd is not None:
+                        live = _LiveRunFile(name, output_dir_fd)
+                    else:
+                        live = _LiveRunFile(Path(output_dir) / name)
+                except OSError as e:  # reported by the write after the run
+                    logger.debug("No live run file %s: %s", name, e)
             try:
-                if output_dir_fd is not None:
-                    live = _LiveRunFile(name, output_dir_fd)
-                else:
-                    live = _LiveRunFile(Path(output_dir) / name)
-            except OSError as e:  # reported by the write after the run
-                logger.debug("No live run file %s: %s", name, e)
-
-        try:
-            run_result = _run_single_boot(
-                run_number=i,
-                tcp_host=tcp_host,
-                tcp_port=tcp_port,
-                power_cycle_fn=power_cycle_fn,
-                expect_pattern=expect_pattern,
-                timeout=timeout,
-                off_time=off_time,
-                live=live,
-            )
-        finally:
-            if live is not None:
-                live.close()
+                run_result = _run_single_boot(
+                    run_number=i,
+                    tcp_host=tcp_host,
+                    tcp_port=tcp_port,
+                    power_cycle_fn=power_cycle_fn,
+                    expect_pattern=expect_pattern,
+                    timeout=timeout,
+                    off_time=off_time,
+                    live=live,
+                    cycle_done=held.close,
+                )
+            finally:
+                if live is not None:
+                    live.close()
+        run_result.started_at, run_result.ended_at = started_at, timeutil.now()
 
         result.runs.append(run_result)
 
@@ -609,6 +673,17 @@ def _run_boot_test(
             except OSError as e:
                 logger.warning("Not writing %s: %s", run_file, e)
                 result.output_errors.append(f"{name}: {e.strerror or e}")
+            line = {"test_id": test_id, "sbc_name": sbc_name, **run_result.to_dict()}
+            try:
+                if output_dir_fd is not None:
+                    _append_result(RESULTS_FILE, line, output_dir_fd)
+                else:
+                    _append_result(Path(output_dir) / RESULTS_FILE, line, None)
+            except OSError as e:
+                logger.warning("Not adding to %s: %s", RESULTS_FILE, e)
+                result.output_errors.append(
+                    f"{RESULTS_FILE} (run {i}): {e.strerror or e}"
+                )
 
         if progress_fn:
             progress_fn(i, runs, run_result)
@@ -616,8 +691,9 @@ def _run_boot_test(
         if stop_on_failure and not run_result.passed:
             logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
             result.stopped_early = i < runs
-            if before_run_fn:
-                result.claim_problem = before_run_fn()
+            check = claim_check_fn or before_run_fn
+            if check:
+                result.claim_problem = check()
             break
 
     return result
@@ -632,6 +708,7 @@ def _run_single_boot(
     timeout: float,
     off_time: Optional[OffTime] = None,
     live: Optional[_LiveRunFile] = None,
+    cycle_done: Callable[[], None] = lambda: None,
 ) -> BootRunResult:
     """Execute a single boot cycle and capture output.
 
@@ -639,7 +716,9 @@ def _run_single_boot(
     is missed (#133), and what came before the end of the off-time is
     dropped. A console that can't be opened yet isn't an error until the
     board is on: a USB one may come up with it. One that another program
-    has open is: the board is then not power-cycled."""
+    has open is: the board is then not power-cycled.
+
+    ``cycle_done`` is called once the board has been switched on."""
     cycling = cycled = booting = False
     off_time = off_time or OffTime()
     reader = open_console(tcp_host, tcp_port, must_connect=False)
@@ -663,6 +742,7 @@ def _run_single_boot(
         power_cycle_fn()
         cycled = True
         off_time.over()
+        cycle_done()
 
         # Boot times count from 1 s after power-on, as they always have
         time.sleep(1)

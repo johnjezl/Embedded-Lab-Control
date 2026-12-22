@@ -21,6 +21,20 @@ agents.
 
 ### Added
 
+- Boot tests in the background, polled run by run (#137 item 4, D030; no
+  schema change):
+  - MCP `boot_test(background=true)` returns a `test_id` at once;
+    `boot_test_status` gives the runs made so far and can wait up to 60 s
+    for the next; `boot_test_stop` ends the test before its next power
+    cycle.
+  - A `boot_test` no longer keeps other boards' MCP calls waiting for its
+    whole length: it holds the server's hardware lock only to deploy and
+    power-cycle.
+  - **Changed**: while one runs, other calls of that server on its board,
+    or one sharing its plug outlet or SDWire, are refused with
+    `board_busy` instead of waiting, and so is `release_sbc`.
+  - With an output directory (MCP and CLI), each run adds a line to
+    `results.jsonl` there.
 - Console capture straight to a file, across power cycles (#133, D029; no
   schema change):
   - MCP `serial_capture_start` writes a board's console to a file in

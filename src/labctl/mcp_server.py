@@ -38,6 +38,7 @@ from labctl import __version__, build_id, mcp_processes
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
+from labctl.serial.boot_tests import BoardBusyError, BootTests
 from labctl.serial.file_capture import Captures
 
 if TYPE_CHECKING:
@@ -246,6 +247,8 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "serial_capture_stop": ("Stop capture to file", False, False, True, False),
     "serial_capture_status": ("Capture to file status", True, False, True, False),
     "serial_send": ("Send to serial console", False, True, False, True),
+    "boot_test_status": ("Boot test status", True, False, True, False),
+    "boot_test_stop": ("Stop a boot test", False, False, True, False),
     "boot_test": ("Run boot reliability test", False, True, False, True),
     # Claims (database only)
     "claim_sbc": ("Claim SBC", False, False, False, False),
@@ -1007,7 +1010,40 @@ def _claimed_error(sbc_name: str, claim) -> str:
     )
 
 
-def _check_claim(
+def _check_claim(manager, sbc_name: str, mutating: bool = True, **how) -> str | None:
+    """:func:`_check_claim_only`; a call that acts on the board is also
+    refused while a boot test of this server has the board (D030)."""
+    err = _check_claim_only(manager, sbc_name, mutating, **how)
+    if err or not mutating:
+        return err
+    if _CURRENT_TOOL.get() == "serial_capture_start":
+        return None  # it only listens, beside the test
+    test = _BOOT_TESTS.running_on(sbc_name)
+    return _board_busy(test, how.get("for_sbc") or sbc_name) if test else None
+
+
+# The boot tests of this process (#137, D030).
+_BOOT_TESTS = BootTests()
+
+
+def _board_busy(test, sbc_name: str) -> str:
+    why = "" if test.sbc_name == sbc_name else f", whose hardware '{sbc_name}' shares"
+    return json.dumps(
+        {
+            "error": "board_busy",
+            "sbc_name": sbc_name,
+            "test_id": test.id,
+            "message": f"Boot test {test.id} is running on '{test.sbc_name}'{why}. "
+            "Nothing was done.",
+            "hints": [
+                f"boot_test_status('{test.id}', wait_seconds=60) follows it",
+                f"boot_test_stop('{test.id}') ends it before its next power cycle",
+            ],
+        }
+    )
+
+
+def _check_claim_only(
     manager,
     sbc_name: str,
     mutating: bool = True,
@@ -1756,14 +1792,28 @@ def _with_mcp_activity(func):
 
     @wraps(func)
     def locked(*args, **kwargs):
-        with _noting_the_wait(_HARDWARE_LOCK):
-            token = _HOLDS_HARDWARE_LOCK.set(True)
-            try:
-                return func(*args, **kwargs)
-            finally:
-                _HOLDS_HARDWARE_LOCK.reset(token)
+        with _hardware():
+            return func(*args, **kwargs)
 
     return _attributed(func, _with_confirmation(locked))
+
+
+@contextmanager
+def _hardware():
+    """Hold _HARDWARE_LOCK, as this call."""
+    with _noting_the_wait(_HARDWARE_LOCK):
+        token = _HOLDS_HARDWARE_LOCK.set(True)
+        try:
+            yield
+        finally:
+            _HOLDS_HARDWARE_LOCK.reset(token)
+
+
+def _with_mcp_self_locked_activity(func):
+    """_with_mcp_activity for boot_test, which takes the hardware lock
+    itself, for its checks, its deploy and each power cycle, and leaves it
+    to other boards' calls while a board boots (D030)."""
+    return _attributed(func, _with_confirmation(func))
 
 
 @contextmanager
@@ -1801,13 +1851,15 @@ def _sleep_unlocked(seconds: float) -> None:
 
 # Read-only tools whose hardware access has its own, narrower lock, so
 # they needn't queue behind every other MCP hardware call (D017). The
-# capture tools here only ask about, or end, a reader of this process
-# (D029).
+# capture and boot test tools here only ask about, or end, something this
+# process is doing (D029, D030).
 _UNLOCKED_READ_TOOLS = frozenset(
     {
         "power_read",
         "power_samples",
         "power_watch",
+        "boot_test_status",
+        "boot_test_stop",
         "serial_capture_status",
         "serial_capture_stop",
     }
@@ -4411,10 +4463,10 @@ def _capture_error(error: str, message: str) -> str:
     return json.dumps({"error": error, "message": message})
 
 
-def _own_capture(capture) -> bool:
-    """The caller started it, or is an operator."""
+def _own(thing) -> bool:
+    """The caller started this capture or boot test, or is an operator."""
     caller = _caller_actor()
-    return caller.operator or not caller.keys().isdisjoint(capture.owner.keys())
+    return caller.operator or not caller.keys().isdisjoint(thing.owner.keys())
 
 
 def _open_capture_file(path: str, append: bool):
@@ -4589,11 +4641,7 @@ def serial_capture_start(
     if running is not None:
         running.recheck()  # the claim it began with may just have been lost
     if running is not None and running.running:
-        by = (
-            f"to {running.path} ({running.id})"
-            if _own_capture(running)
-            else "by someone else"
-        )
+        by = f"to {running.path} ({running.id})" if _own(running) else "by someone else"
         return _capture_error(
             "already_capturing", f"Port '{port_name}' is already being captured {by}"
         )
@@ -4658,7 +4706,7 @@ def _find_capture(capture_id: str):
             f"No capture {capture_id!r} on this server. A restart ends "
             "captures; what they wrote is still in their files.",
         )
-    if not _own_capture(capture):
+    if not _own(capture):
         return None, _capture_error(
             "not_your_capture", f"Capture {capture_id} was started by someone else"
         )
@@ -4699,9 +4747,7 @@ def serial_capture_status(capture_id: str = "") -> str:
     if capture_id:
         capture, err = _find_capture(capture_id)
         return err or json.dumps(capture.to_dict())
-    return json.dumps(
-        {"captures": [c.to_dict() for c in _CAPTURES.all() if _own_capture(c)]}
-    )
+    return json.dumps({"captures": [c.to_dict() for c in _CAPTURES.all() if _own(c)]})
 
 
 def _serial_send_payload(
@@ -4916,7 +4962,7 @@ def serial_send(
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["boot_test"])
-@_with_mcp_activity
+@_with_mcp_self_locked_activity
 def boot_test(
     sbc_name: str,
     expect_pattern: str,
@@ -4927,8 +4973,12 @@ def boot_test(
     partition: int = 1,
     output_dir: str = "",
     stop_on_failure: StrictBool = False,
+    background: StrictBool = False,
 ) -> str:
     """Automated boot reliability testing.
+
+    With many runs, use background=true: the call returns a test_id at
+    once, and boot_test_status gives each run's result as it ends.
 
     Optionally deploys an image (the SBC is powered off first; nothing is
     deployed if it can't be), then reboots the SBC multiple times
@@ -4945,6 +4995,11 @@ def boot_test(
     before the first run). Still claim it for the whole test (see
     renew_sbc_claim).
 
+    While the test runs, other calls on the SBC, or on a board sharing its
+    plug outlet or SDWire, are refused with board_busy
+    (serial_capture_start is not), and release_sbc of it is refused. Other
+    boards' calls go on between its power cycles.
+
     Args:
         sbc_name: Name of the SBC to test
         expect_pattern: Regex that indicates successful boot
@@ -4956,8 +5011,9 @@ def boot_test(
         dest: Destination filename on SD card (required with image)
         partition: Partition number for deploy (default: 1)
         output_dir: Save per-run output to files here (run_01.txt, ...; a
-            run with no console output gets a note saying so); must be
-            inside mcp.allowed_write_paths
+            run with no console output gets a note saying so), and add a
+            line per run to results.jsonl; must be inside
+            mcp.allowed_write_paths
         stop_on_failure: Stop at the first failed run (default false: make
             all runs). No further run starts and the board's power isn't
             touched again, so an OS it fell back to isn't cut off mid-write.
@@ -4967,14 +5023,76 @@ def boot_test(
             result line) if runs were left, "stopped_early: false" if not.
             With runs=1 it can't stop you: check for FAIL before you call
             again
+        background: Return at once with JSON: the test_id and the test's
+            state (default false: return when all runs are done). The test
+            ends with this server: over stdio, with your session
     """
     if runs < 1:
         return "Error: runs must be at least 1"
     if timeout <= 0:
         return "Error: timeout must be positive"
 
+    with _hardware():
+        execute, answer = _prepare_boot_test(
+            sbc_name=sbc_name,
+            expect_pattern=expect_pattern,
+            runs=runs,
+            timeout=timeout,
+            image=image,
+            dest=dest,
+            partition=partition,
+            output_dir=output_dir,
+            stop_on_failure=stop_on_failure,
+            background=background,
+        )
+    if execute is None:
+        return answer
+    if not background:
+        return execute()
+
+    from contextvars import copy_context
+
+    context = copy_context()  # the caller, for the claim and the activity log
+    context.run(_PROGRESS_NOTE.set, None)
+    threading.Thread(
+        target=context.run, args=(execute,), daemon=True, name=f"boot-test-{sbc_name}"
+    ).start()
+    return answer
+
+
+def _prepare_boot_test(**arguments):
+    """Check a boot_test call and reserve its boards, under the hardware
+    lock. Returns ``(execute, answer)``: ``execute()`` makes the runs and
+    returns the result text, and ``answer`` is what a background call
+    returns; or ``(None, refusal)``."""
+    checked = _checked_boot_test(**arguments)
+    return (None, checked) if isinstance(checked, str) else checked
+
+
+def _checked_boot_test(
+    *,
+    sbc_name: str,
+    expect_pattern: str,
+    runs: int,
+    timeout: float,
+    image: str,
+    dest: str,
+    partition: int,
+    output_dir: str,
+    stop_on_failure: bool,
+    background: bool,
+):
+    """:func:`_prepare_boot_test`, but a refusal is just its text."""
+    import re
+
     from labctl.core.audit import Target
     from labctl.serial.boot_test import OffTime, run_boot_test
+    from labctl.serial.boot_tests import BootTest
+
+    try:
+        re.compile(expect_pattern)
+    except re.error as e:
+        return f"Error: expect_pattern isn't a valid regex: {e}. Nothing changed."
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -5068,13 +5186,43 @@ def boot_test(
         if not ok:
             raise RuntimeError(f"power_on failed on {sbc_name!r}")
 
+    def close_files() -> None:
+        for fd in (image_fd, output_dir_fd):
+            if fd is not None:
+                os.close(fd)
+
+    shared = manager.hardware_sharers(sbc_name)
+    test = BootTest(
+        sbc_name=sbc_name,
+        boards=shared["plug"] | shared["sdwire"],
+        runs=runs,
+        owner=_caller_actor(),
+        output_dir=output_dir or None,
+        background=background,
+    )
+    try:
+        _BOOT_TESTS.add(test)
+    except BoardBusyError as e:  # it has a board sharing this one's hardware
+        close_files()
+        return _board_busy(e.test, sbc_name)
+
     # The run can outlast the claim: keep the caller's claim alive, and
     # stop between runs once it is lost or someone else claims the board.
-    keepalive = _claim_keepalive(manager, sbc_name)
-    handed_over = False
+    # A background caller may also claim it only once the test runs.
+    keepalive = _claim_keepalive(manager, sbc_name, adopt=background, sbc_id=sbc.id)
     try:
         keepalive.start()
-        result = run_boot_test(
+    except BaseException as e:
+        test.end(summary="", error=str(e))
+        close_files()
+        raise
+
+    def progress(number: int, total: int, run) -> None:
+        test.record_run(run)
+        _note_boot_run(number, total, run)
+
+    def run_all():
+        return run_boot_test(
             sbc_name=sbc_name,
             expect_pattern=expect_pattern,
             tcp_host="localhost",
@@ -5088,29 +5236,136 @@ def boot_test(
             partition=partition,
             output_dir=output_dir or None,
             output_dir_fd=output_dir_fd,
-            progress_fn=_note_boot_run,
-            before_run_fn=keepalive.checkpoint,
+            progress_fn=progress,
+            before_run_fn=lambda: test.stop_reason() or keepalive.checkpoint(),
+            claim_check_fn=keepalive.checkpoint,
             stop_on_failure=stop_on_failure,
             off_time=off_time,
+            hardware=_hardware,
+            test_id=test.id,
             target=Target(manager.db, sbc),
         )
-        result_str = result.format_summary()
-        if result.stopped_reason:
-            result_str = f"Stopped: {result.stopped_reason}\n\n{result_str}"
-        advisory = _claim_advisory(manager, sbc_name)
-        return f"{result_str}\n\n{advisory}" if advisory else result_str
-    except RuntimeError as e:
-        if not getattr(e, "writer_stopped", True):
-            # The deploy's flush may still be writing the card (#71).
-            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
-            return f"Error: {e}. {note}."
-        return f"Error: {e}"
-    finally:
-        if not handed_over:
-            keepalive.stop()
-        for fd in (image_fd, output_dir_fd):
-            if fd is not None:
-                os.close(fd)
+
+    def execute() -> str:
+        handed_over = False
+        result = None
+        text = error = ""
+        try:
+            result = run_all()
+            text = result.format_summary()
+            if result.stopped_reason:
+                text = f"Stopped: {result.stopped_reason}\n\n{text}"
+        except RuntimeError as e:
+            error = str(e)
+            text = f"Error: {e}"
+            if not getattr(e, "writer_stopped", True):
+                # The deploy's flush may still be writing the card (#71).
+                note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
+                text = f"Error: {e}. {note}."
+        except BaseException as e:
+            error = str(e) or type(e).__name__
+            text = f"Error: {error}"
+            if not background:
+                raise
+            logger.exception("Boot test %s failed", test.id)
+        finally:
+            if not handed_over:
+                keepalive.stop()
+            close_files()
+            test.end(result, summary=text, error=error)
+        if result is not None:
+            advisory = _claim_advisory(manager, sbc_name)
+            text = f"{text}\n\n{advisory}" if advisory else text
+        return text
+
+    return execute, json.dumps(test.to_dict())
+
+
+def _find_boot_test(test_id: str):
+    """``(test, None)`` or ``(None, error)``."""
+    test = _BOOT_TESTS.get(test_id)
+    if test is None:
+        message = (
+            f"No boot test {test_id!r} on this server. A restart ends tests; "
+            "results.jsonl in the test's output_dir has the runs it made."
+        )
+        return None, json.dumps({"error": "unknown_boot_test", "message": message})
+    if not _own(test):
+        message = f"Boot test {test_id} was started by someone else"
+        return None, json.dumps({"error": "not_your_boot_test", "message": message})
+    return test, None
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["boot_test_status"])
+@_with_mcp_read_activity
+def boot_test_status(
+    test_id: str = "", after_run: int = 0, wait_seconds: float = 0
+) -> str:
+    """How a boot test is doing, run by run, or all of your tests.
+
+    status is running, finished (every run made, or stop_on_failure ended
+    it: see stopped_early), stopped (before all its runs: stopped_reason)
+    or failed (error, e.g. the deploy). runs has each run made: passed,
+    elapsed_seconds (to the pattern), started_at, ended_at, last_line and
+    error. Once the test is over, summary is the text boot_test returns.
+
+    To follow a test, call this with after_run set to runs_attempted from
+    the call before and wait_seconds=60, until status isn't running.
+
+    Args:
+        test_id: As boot_test(background=true) returned it; leave it out to
+            list your tests, also those of a boot_test call that is still
+            waiting or was cut off
+        after_run: Give only the runs after this one
+        wait_seconds: Wait up to this long (0 to 60) for a run after
+            after_run to end, or the test
+    """
+    if not 0 <= wait_seconds <= 60:
+        return json.dumps(
+            {"error": "bad_wait_seconds", "message": "wait_seconds must be 0 to 60"}
+        )
+    if not test_id:
+        tests = [t.to_dict(after_run) for t in _BOOT_TESTS.all() if _own(t)]
+        return json.dumps({"tests": tests})
+    test, err = _find_boot_test(test_id)
+    if err:
+        return err
+    if wait_seconds:
+        test.wait(after_run, wait_seconds)
+    return json.dumps(test.to_dict(after_run))
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["boot_test_stop"])
+@_with_mcp_read_activity
+def boot_test_stop(test_id: str) -> str:
+    """End a boot test before its next power cycle.
+
+    Returns at once. The run in progress goes on to its end (up to the
+    test's timeout), and a power cycle is never cut off between off and
+    on; then the test's status is stopped. The board is left as that run
+    left it.
+
+    Args:
+        test_id: As boot_test(background=true) returned it, or from
+            boot_test_status
+    """
+    test, err = _find_boot_test(test_id)
+    if err:
+        return err
+    if test.running:
+        test.request_stop("boot_test_stop was called")
+    return json.dumps(test.to_dict())
+
+
+def _end_boot_tests() -> None:
+    """The server is about to exit: start no further run, and let a power
+    cycle or deploy in progress finish, so no board is left off."""
+    running = [t for t in _BOOT_TESTS.all() if t.running]
+    for test in running:
+        test.request_stop("the MCP server is shutting down")
+    if running:
+        with _HARDWARE_LOCK:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -6045,6 +6300,9 @@ def release_sbc(
         )
 
     manager = _get_manager()
+    test = _BOOT_TESTS.running_on(sbc_name)
+    if test is not None and test.sbc_name == sbc_name and _own(test):
+        return _board_busy(test, sbc_name)
     try:
         released = manager.release_claim(
             sbc_name,
@@ -7753,10 +8011,13 @@ def run_server(
     atexit.register(record.remove)
     _start_expiry_thread(interval=30, record=record)
 
-    if transport == "stdio":
-        mcp.run(transport="stdio")
-    else:
-        _serve_http(host, http_port, security, tls)
+    try:
+        if transport == "stdio":
+            mcp.run(transport="stdio")
+        else:
+            _serve_http(host, http_port, security, tls)
+    finally:
+        _end_boot_tests()  # here: at atexit time a cycle can't start threads
 
 
 def _http_server(host: str, port: int, security, tls):

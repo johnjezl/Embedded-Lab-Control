@@ -1,0 +1,328 @@
+"""Boot tests with a handle: background=true, boot_test_status,
+boot_test_stop, and what other calls may do meanwhile (#137, D030)."""
+
+import json
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from labctl import mcp_server
+from labctl.core.models import ClaimActor
+from labctl.serial.boot_tests import BootTests
+from labctl.serial.capture import CaptureResult
+from tests.unit.test_mcp_claim_keepalive import (  # noqa: F401 (fixtures)
+    _claim_as_caller,
+    keepalive_env,
+)
+from tests.unit.test_mcp_server import (  # noqa: F401 (fixtures)
+    _skip_destructive_confirmation,
+    manager,
+    populated_manager,
+)
+
+BOARD = "test-sbc-1"
+
+
+def _until(condition, seconds=10.0):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.01)
+
+
+def _boot(passed=True):
+    return CaptureResult(
+        output="ok" if passed else "stuck",
+        lines=1,
+        pattern_matched=passed,
+        elapsed_seconds=1.0,
+    )
+
+
+@pytest.fixture
+def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
+    """``lab.boots.release()`` lets one boot reach the end of its capture;
+    ``lab.cycling`` holds a power cycle between off and on while set."""
+    monkeypatch.setattr(mcp_server, "_BOOT_TESTS", BootTests())
+    out = tmp_path / "out"
+    out.mkdir()
+    mcp_server._get_config().mcp.allowed_write_paths = [str(out)]
+    lab = SimpleNamespace(
+        manager=keepalive_env,
+        out=out,
+        boots=threading.Semaphore(0),
+        outcomes=[],
+        cycles=0,
+        off=False,
+        hold_off=threading.Event(),
+        problems=[],
+    )
+
+    def cycle(*args, sleep_fn, **kwargs):
+        if not mcp_server._HARDWARE_LOCK.locked():
+            lab.problems.append("a cycle without the hardware lock")
+        lab.off = True
+        while lab.hold_off.is_set():
+            time.sleep(0.01)
+        lab.off = False
+        lab.cycles += 1
+        return True
+
+    def capture(**kwargs):
+        assert lab.boots.acquire(timeout=20)
+        return _boot(lab.outcomes.pop(0) if lab.outcomes else True)
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(
+        "labctl.serial.boot_test.time",
+        SimpleNamespace(sleep=lambda s: real_sleep(0), monotonic=time.monotonic),
+    )
+    with (
+        patch("labctl.serial.boot_test.capture_serial_output", capture),
+        patch("labctl.actuators.runtime.power_cycle_with_bindings", cycle),
+        patch("labctl.power.base.PowerController.from_plug"),
+    ):
+        yield lab
+        lab.hold_off.clear()
+        for test in mcp_server._BOOT_TESTS.all():
+            test.request_stop("the test is over")
+        lab.boots.release(50)
+        _until(lambda: not any(t.running for t in mcp_server._BOOT_TESTS.all()))
+    assert not lab.problems
+
+
+def _start(runs=3, **kwargs):
+    return json.loads(
+        mcp_server.boot_test(
+            sbc_name=BOARD, expect_pattern="ok", runs=runs, background=True, **kwargs
+        )
+    )
+
+
+def _status(test_id="", **kwargs):
+    return json.loads(mcp_server.boot_test_status(test_id=test_id, **kwargs))
+
+
+def _stop(test_id):
+    return json.loads(mcp_server.boot_test_stop(test_id=test_id))
+
+
+def _ended(test_id):
+    _until(lambda: _status(test_id)["status"] != "running")
+    return _status(test_id)
+
+
+class TestHandle:
+    def test_run_by_run(self, lab):
+        started = _start(runs=3)
+        assert started["status"] == "running" and started["runs"] == []
+        test_id = started["test_id"]
+        lab.outcomes = [True, False, True]
+        for n in (1, 2):
+            lab.boots.release()
+            now = _status(test_id, after_run=n - 1, wait_seconds=10)
+            assert [r["run"] for r in now["runs"]] == [n]
+            assert now["status"] == "running" and now["runs_attempted"] == n
+        assert now["runs"][0]["last_line"] == "stuck"
+        assert now["runs"][0]["started_at"] <= now["runs"][0]["ended_at"]
+        lab.boots.release()
+        done = _ended(test_id)
+        assert done["status"] == "finished"
+        assert (done["passed"], done["failed"]) == (2, 1)
+        assert "Result: 2/3 boots successful" in done["summary"]
+        assert done["ended_at"]
+
+    def test_wait_is_bounded(self, lab):
+        test_id = _start()["test_id"]
+        start = time.monotonic()
+        assert _status(test_id, wait_seconds=0.2)["runs"] == []
+        assert 0.2 <= time.monotonic() - start < 5
+        for bad in (-1, 61):
+            assert _status(test_id, wait_seconds=bad)["error"] == "bad_wait_seconds"
+
+    def test_stop_on_failure(self, lab):
+        lab.outcomes = [False]
+        lab.boots.release(3)
+        done = _ended(_start(stop_on_failure=True)["test_id"])
+        assert done["status"] == "finished" and done["stopped_early"]
+        assert lab.cycles == 1
+
+    def test_results_file(self, lab):
+        lab.boots.release(2)
+        test_id = _start(runs=2, output_dir=str(lab.out))["test_id"]
+        _ended(test_id)
+        lines = (lab.out / "results.jsonl").read_text().splitlines()
+        rows = [json.loads(line) for line in lines]
+        assert [(r["test_id"], r["run"], r["passed"]) for r in rows] == [
+            (test_id, 1, True),
+            (test_id, 2, True),
+        ]
+        assert (lab.out / "run_02.txt").read_text() == "ok"
+
+    def test_a_deploy_that_fails(self, lab, tmp_path):
+        with patch(
+            "labctl.sdwire.power_guard.deploy_to_card",
+            side_effect=RuntimeError("no card"),
+        ):
+            sbc = lab.manager.get_sbc_by_name(BOARD)
+            sbc.sdwire = SimpleNamespace(serial_number="s", device_type="sdwire")
+            with patch.object(lab.manager, "get_sbc_by_name", return_value=sbc):
+                test_id = _start(image=str(tmp_path / "test.img"), dest="k")["test_id"]
+                done = _ended(test_id)
+        assert done["status"] == "failed" and done["error"] == "no card"
+        assert lab.cycles == 0
+
+    def test_a_waiting_call_can_be_found(self, lab):
+        """A boot_test call the client gave up on."""
+        call = threading.Thread(
+            target=mcp_server.boot_test,
+            kwargs={"sbc_name": BOARD, "expect_pattern": "ok", "runs": 1},
+        )
+        call.start()
+        _until(lambda: _status()["tests"])
+        (test,) = _status()["tests"]
+        assert not test["background"]
+        lab.boots.release()
+        call.join(10)
+        assert _status(test["test_id"])["status"] == "finished"
+
+    def test_someone_elses(self, lab):
+        test_id = _start()["test_id"]
+        with patch(
+            "labctl.mcp_server._caller_actor",
+            return_value=ClaimActor(session_id="s2", owner="bob"),
+        ):
+            assert _stop(test_id)["error"] == "not_your_boot_test"
+            assert _status() == {"tests": []}
+        assert _status("bt-nope")["error"] == "unknown_boot_test"
+
+    def test_a_bad_pattern_changes_nothing(self, lab):
+        result = mcp_server.boot_test(
+            sbc_name=BOARD, expect_pattern="(", runs=1, background=True
+        )
+        assert result.startswith("Error:") and "Nothing changed" in result
+        assert lab.cycles == 0 and _status() == {"tests": []}
+
+
+class TestStop:
+    def test_before_the_next_cycle(self, lab):
+        test_id = _start(runs=5)["test_id"]
+        _until(lambda: lab.cycles == 1)
+        asked = _stop(test_id)
+        assert asked["status"] == "running" and asked["stop_requested"]
+        lab.boots.release()  # the run in progress goes on to its end
+        done = _ended(test_id)
+        assert done["status"] == "stopped" and lab.cycles == 1
+        assert done["runs_attempted"] == 1
+        assert "boot_test_stop" in done["stopped_reason"]
+        assert _stop(test_id)["status"] == "stopped"
+
+    def test_when_the_claim_is_lost(self, lab):
+        _claim_as_caller()
+        test_id = _start()["test_id"]
+        _until(lambda: lab.cycles == 1)
+        lab.manager.force_release_claim(BOARD, "operator", "needed")
+        lab.boots.release()
+        done = _ended(test_id)
+        assert done["status"] == "stopped" and lab.cycles == 1
+        assert "no longer held" in done["stopped_reason"]
+
+    def test_server_exit_waits_for_a_cycle_in_progress(self, lab):
+        lab.hold_off.set()
+        test_id = _start()["test_id"]
+        _until(lambda: lab.off)
+        exiting = threading.Thread(target=mcp_server._end_boot_tests)
+        exiting.start()
+        exiting.join(0.3)
+        assert exiting.is_alive(), "it left with the board off"
+        lab.hold_off.clear()
+        exiting.join(10)
+        assert not exiting.is_alive() and not lab.off and lab.cycles == 1
+        lab.boots.release()
+        assert _ended(test_id)["status"] == "stopped"
+
+
+class TestMeanwhile:
+    def test_its_board_is_refused_at_once(self, lab):
+        test_id = _start()["test_id"]
+        for call in (
+            lambda: mcp_server.power_off(sbc_name=BOARD),
+            lambda: mcp_server.serial_send(port_name=BOARD, data="x"),
+            lambda: mcp_server.update_sbc(name=BOARD, description="d"),
+            lambda: mcp_server.boot_test(sbc_name=BOARD, expect_pattern="x"),
+        ):
+            refused = json.loads(call())
+            assert refused["error"] == "board_busy", refused
+            assert refused["test_id"] == test_id
+        lab.boots.release(3)
+        _ended(test_id)
+        assert "board_busy" not in mcp_server.update_sbc(name=BOARD, description="d")
+
+    def test_a_board_on_the_same_outlet_too(self, lab):
+        plug = lab.manager.get_sbc_by_name(BOARD).power_plug
+        other = lab.manager.get_sbc_by_name("test-sbc-2")
+        lab.manager.assign_power_plug(
+            other.id, plug.plug_type, plug.address, plug.plug_index
+        )
+        _start()
+        refused = json.loads(mcp_server.power_off(sbc_name="test-sbc-2"))
+        assert refused["error"] == "board_busy" and BOARD in refused["message"]
+
+    def test_other_boards_are_not_held_up(self, lab):
+        """While a board boots, the hardware lock is free."""
+        _start()
+        _until(lambda: lab.cycles == 1)
+        _until(lambda: not mcp_server._HARDWARE_LOCK.locked())
+        result = mcp_server.power_off(sbc_name="test-sbc-2")
+        assert "board_busy" not in result
+
+    def test_a_capture_to_a_file_may_start(self, lab):
+        _start()
+        result = json.loads(
+            mcp_server.serial_capture_start(port_name=BOARD, path=str(lab.out / "log"))
+        )
+        # On the test's own reader (no real console is open in tests)
+        assert result["status"] == "running" and not result["connected"]
+        mcp_server.serial_capture_stop(capture_id=result["capture_id"])
+
+    def test_release_waits_for_the_test(self, lab):
+        _claim_as_caller()
+        test_id = _start()["test_id"]
+        refused = json.loads(mcp_server.release_sbc(sbc_name=BOARD))
+        assert refused["error"] == "board_busy"
+        assert lab.manager.get_active_claim(BOARD)
+        lab.boots.release(3)
+        _ended(test_id)
+        assert json.loads(mcp_server.release_sbc(sbc_name=BOARD))["status"] == (
+            "released"
+        )
+
+    def test_it_keeps_the_claim(self, lab):
+        _claim_as_caller()
+        _start()
+        before = lab.manager.get_active_claim(BOARD).expires_at
+        _until(lambda: lab.manager.get_active_claim(BOARD).expires_at > before)
+
+    def test_the_callers_name_is_on_the_record(self, lab):
+        lab.boots.release(3)
+        _ended(_start()["test_id"])
+        (row,) = lab.manager.db.execute(
+            "SELECT source, actor FROM audit_log WHERE action = 'boot_test'"
+        )
+        assert row["source"] == "mcp" and row["actor"] != "internal"
+
+
+def test_a_cycle_waits_for_other_calls(lab):
+    """The lock still keeps a cycle and another board's call apart."""
+    with mcp_server._HARDWARE_LOCK:
+        done = MagicMock()
+        thread = threading.Thread(target=lambda: done(_start(runs=1)))
+        thread.start()
+        time.sleep(0.2)
+        assert lab.cycles == 0
+    thread.join(10)
+    lab.boots.release()
+    _until(lambda: lab.cycles == 1)

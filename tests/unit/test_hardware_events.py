@@ -749,6 +749,7 @@ RECORDED_AS = {
     "serial_capture_start": {"serial_capture_start"},
     "serial_capture_stop": {"serial_capture_end"},
     "boot_test": {"boot_test", "power_cycle"},
+    "boot_test_stop": {"boot_test"},  # the test's own event says stopped
     "claim_sbc": {"claim"},
     "release_sbc": {"release"},
     "record_change": {"record_change"},
