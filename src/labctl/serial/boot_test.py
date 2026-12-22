@@ -323,6 +323,10 @@ class BootTestResult:
 
         if self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
+        elif self.runs and self.runs[-1].cycle_failed:
+            lines.append(
+                f"The last power cycle failed: {self.sbc_name} may be switched off."
+            )
 
         lines.append("")
         if self.stopped_reason and not self.runs:
@@ -674,7 +678,9 @@ def _run_boot_test(
                     off_time=off_time,
                     live=live,
                     cycle_done=held.close,
-                    board_off=result.deployed and i == 1,
+                    board_off=(
+                        result.runs[-1].cycle_failed if result.runs else result.deployed
+                    ),
                 )
             finally:
                 if live is not None:
@@ -739,8 +745,9 @@ def _run_single_boot(
     is missed (#133), and what came before the end of the off-time is
     dropped. A console that can't be opened yet isn't an error until the
     board is on: a USB one may come up with it. One that another program
-    has open is: the board is then not power-cycled, unless the deploy left
-    it off (``board_off``): then it is switched on all the same.
+    has open is: the board is then not power-cycled, unless the deploy or a
+    failed power cycle left it off (``board_off``): then it is switched on
+    all the same.
 
     ``cycle_done`` is called once the board has been switched on."""
     cycling = cycled = booting = False

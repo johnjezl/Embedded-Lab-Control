@@ -3229,13 +3229,12 @@ def remove_serial_device(name: str) -> str:
     device = manager.get_serial_device_by_name(name)
     if not device:
         return f"Error: Serial device '{name}' not found"
-    if _get_config().claims.enabled:
-        boards = manager.sbcs_sharing_hardware(
-            serial_device_path=f"/dev/lab/{device.name}", serial_device_id=device.id
-        )
-        claim_err = _check_claims_of(manager, boards)
-        if claim_err:
-            return claim_err
+    boards = manager.sbcs_sharing_hardware(
+        serial_device_path=f"/dev/lab/{device.name}", serial_device_id=device.id
+    )
+    claim_err = _check_claims_of(manager, boards)
+    if claim_err:
+        return claim_err
 
     try:
         manager.delete_serial_device(device.id)
@@ -5330,8 +5329,10 @@ def _checked_boot_test(
     def cycle() -> None:
         try:
             power_cycle_fn()
-        finally:
-            test.cycle_over()
+        except BaseException:
+            test.cycle_failed()
+            raise
+        test.cycle_over()
 
     def progress(number: int, total: int, run) -> None:
         test.record_run(run)
@@ -5358,7 +5359,7 @@ def _checked_boot_test(
             stop_on_failure=stop_on_failure,
             off_time=off_time,
             hardware=lambda: _hardware(
-                lambda: test.stop_reason() or keepalive.checkpoint()
+                lambda: test.due_stop() or keepalive.checkpoint()
             ),
             test_id=test.id,
             target=Target(manager.db, sbc),
@@ -5464,7 +5465,9 @@ def boot_test_stop(test_id: str) -> str:
     test's timeout), and a power cycle is never cut off between off and
     on; then the test's status is stopped. The board is left as that run
     left it. During the deploy, which has the board switched off, the
-    first run is still made: it switches the board on again.
+    first run is still made: it switches the board on again. After a
+    power cycle that failed, up to two more runs are made for the same
+    reason; if they fail too, the summary says the board may be off.
 
     Args:
         test_id: As boot_test(background=true) returned it, or from

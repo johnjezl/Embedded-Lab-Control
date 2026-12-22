@@ -56,6 +56,8 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         boots=threading.Semaphore(0),
         outcomes=[],
         cycles=0,
+        attempts=0,
+        plug_errors=0,  # so many power cycles fail
         off=False,
         hold_off=threading.Event(),
         problems=[],
@@ -64,6 +66,10 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
     def cycle(*args, sleep_fn, **kwargs):
         if not mcp_server._HARDWARE_LOCK.locked():
             lab.problems.append("a cycle without the hardware lock")
+        lab.attempts += 1
+        if lab.plug_errors:
+            lab.plug_errors -= 1
+            raise RuntimeError("power-on failed")
         lab.off = True
         while lab.hold_off.is_set():
             time.sleep(0.01)
@@ -300,6 +306,33 @@ class TestStop:
             lab.boots.release()
             assert _ended(test_id)["summary"].endswith("[advisory] x")
 
+    @pytest.mark.parametrize("errors", [1, 10])
+    def test_a_stop_waits_for_a_failed_power_on_to_be_made_up_for(
+        self, lab, tmp_path, errors
+    ):
+        """But not for a plug that keeps failing."""
+        lab.plug_errors = errors
+        deploying, ready = threading.Event(), threading.Event()
+
+        def deploy(*args):
+            deploying.set()
+            assert ready.wait(10)
+
+        with patch("labctl.sdwire.power_guard.deploy_to_card", deploy):
+            started = _start(runs=8, image=str(tmp_path / "test.img"), dest="k")
+            assert deploying.wait(10)
+            _stop(started["test_id"])
+            exiting = threading.Thread(target=mcp_server._end_boot_tests)
+            exiting.start()
+            ready.set()
+            exiting.join(10)
+            assert not exiting.is_alive()
+            lab.boots.release()
+            done = _ended(started["test_id"])
+        assert done["status"] == "stopped"
+        assert (lab.attempts, lab.cycles) == ((2, 1) if errors == 1 else (3, 0))
+        assert ("may be switched off" in done["summary"]) == (errors == 10)
+
     @pytest.mark.parametrize("how", ["stop", "exit"])
     def test_during_the_deploy_the_board_is_switched_on_again(self, lab, tmp_path, how):
         deploying, go_on = threading.Event(), threading.Event()
@@ -430,6 +463,24 @@ class TestMeanwhile:
             )
         )
         assert refused["error"] == "board_busy"
+
+    def test_its_console_adapter_with_claims_off(self, lab):
+        from labctl.core.models import PortType
+
+        device = lab.manager.create_serial_device("adapter-x", "1-1.4")
+        sbc = lab.manager.get_sbc_by_name(BOARD)
+        lab.manager.assign_serial_port(
+            sbc.id,
+            PortType.CONSOLE,
+            "/dev/lab/adapter-x",
+            tcp_port=4001,
+            serial_device_id=device.id,
+        )
+        mcp_server._get_config().claims.enabled = False
+        _start()
+        refused = json.loads(mcp_server.remove_serial_device(name="adapter-x"))
+        assert refused["error"] == "board_busy"
+        assert lab.manager.get_serial_device_by_name("adapter-x")
 
     def test_other_boards_are_not_held_up(self, lab):
         """While a board boots, the hardware lock is free."""

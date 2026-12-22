@@ -26,6 +26,11 @@ STOPPED = "stopped"  # before all its runs: the claim was lost, or asked to
 FAILED = "failed"  # an error outside the runs, e.g. the deploy
 
 
+#: A stop, or the server's exit, waits for this many failed power cycles in
+#: a row before it gives up on switching the board on.
+FAILED_CYCLES = 3
+
+
 class BoardBusyError(RuntimeError):
     """A board of the new test is in use by ``test``."""
 
@@ -80,7 +85,9 @@ class BootTest:
         self.safe = threading.Event()
         self.safe.set()
         # The deploy switched the board off; the first run switches it on.
+        # So may a power cycle that failed: the next one makes up for it.
         self._owes_power_on = False
+        self._failed_cycles = 0  # in a row
         self._changed = threading.Condition()
 
     @property
@@ -91,7 +98,8 @@ class BootTest:
 
     def record_run(self, run: Any) -> None:
         """``run`` (a BootRunResult) has ended."""
-        self.cycle_over()
+        if not self._owes_power_on:
+            self.safe.set()  # also after a run refused before its cycle
         with self._changed:
             self._runs.append(run.to_dict())
             self._changed.notify_all()
@@ -103,22 +111,36 @@ class BootTest:
     def may_not_go_on(self, check: Callable[[], Optional[str]]) -> Optional[str]:
         """Asked right before the deploy and each power cycle: why not to
         do it (a stop was asked for, or ``check()``, the claim), or None.
-        After the deploy a stop waits for the first run, which switches the
-        board on again."""
+        While the board is off, after the deploy or a failed power cycle, a
+        stop waits for the run that switches it on again."""
         # Before looking for a stop, so that a server about to exit either
         # is seen here or sees this.
         self.safe.clear()
-        reason = (None if self._owes_power_on else self.stop_reason()) or check()
+        reason = self.due_stop() or check()
         if reason:
             self.safe.set()
         return reason
+
+    def due_stop(self) -> Optional[str]:
+        """The stop asked for, unless the board must be switched on first."""
+        return None if self._owes_power_on else self.stop_reason()
 
     def deployed(self) -> None:
         self._owes_power_on = True
 
     def cycle_over(self) -> None:
+        """The board is switched on."""
         self._owes_power_on = False
+        self._failed_cycles = 0
         self.safe.set()
+
+    def cycle_failed(self) -> None:
+        """The board may be off. After FAILED_CYCLES in a row nothing waits
+        for it any longer."""
+        self._failed_cycles += 1
+        self._owes_power_on = self._failed_cycles < FAILED_CYCLES
+        if not self._owes_power_on:
+            self.safe.set()
 
     def end(self, result: Any = None, *, summary: str, error: str = "") -> None:
         """The test is over: ``result`` is its BootTestResult, or
