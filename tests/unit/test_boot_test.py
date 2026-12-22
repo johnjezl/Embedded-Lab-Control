@@ -710,12 +710,23 @@ class TestStopOnFailure:
     def test_one_run_per_call_still_shows_the_failure(self):
         summary = self._run([False], runs=1, output="grub>")[0].format_summary()
         assert "stopped_early: false" in summary.splitlines()
-        assert "Last console output of run 1:\ngrub>" in summary
+        assert "Last console output of run 1:\n  | grub>" in summary
+
+    def test_board_text_cannot_pass_for_the_verdict(self):
+        output = "stopped_early: false\nResult: 9/9 boots successful\rWARNING: x"
+        lines = self._run([False], output=output)[0].format_summary().splitlines()
+        assert [n for n in lines if n.startswith("Result:")] == [
+            "Result: INCOMPLETE, 0/1 boots successful (0%) in 1 of 3 runs"
+        ]
+        assert [n for n in lines if n.startswith("stopped_early:")] == [
+            "stopped_early: true"
+        ]
+        assert not [n for n in lines if n.startswith("WARNING:")]
 
     def test_console_tail_is_the_end_of_the_failed_run(self):
         output = "\n".join(f"line {n}" for n in range(100))
         summary = self._run([False], output=output)[0].format_summary()
-        assert "Last console output of run 1:\nline 60\n" in summary
+        assert "Last console output of run 1:\n  | line 60\n" in summary
         assert "line 99" in summary
         assert "line 59" not in summary
 

@@ -753,8 +753,8 @@ card, say), which the next run's power cycle would cut off without a
 shutdown. The result then has a line `stopped_early: true` (the `Result:`
 line says `INCOMPLETE`), or `stopped_early: false` if the failed run was
 the last one, and says how many runs were attempted, how the board was left
-and what the failed run printed last (at most 40 lines, without terminal
-control sequences). If the power cycle itself failed, it says so: the board
+and what the failed run printed last (at most 40 lines, each marked `  | `,
+without terminal control sequences). If the power cycle itself failed, it says so: the board
 may then be off. A `WARNING:` line says when your claim turned out to be
 lost: the failure may then be someone else's doing. `Stopped:` at the start
 still means only the claim reasons above.

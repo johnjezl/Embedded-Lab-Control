@@ -291,8 +291,9 @@ class BootTestResult:
             )
         tail = failed.output_tail()
         if tail:
+            # Marked line by line: a board can print "Result: ..." too.
             lines.append(f"Last console output of run {failed.run_number}:")
-            lines.append(tail)
+            lines.extend(f"  | {line}" for line in tail.split("\n"))
         else:
             lines.append(f"Run {failed.run_number} has no console output to show.")
         return lines
