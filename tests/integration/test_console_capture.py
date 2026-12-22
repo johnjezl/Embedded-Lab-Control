@@ -180,6 +180,19 @@ class TestFileCapture:
         _until(lambda: not capture.running)
         assert "disk space" in capture.end_reason
 
+    def test_a_close_that_fails_still_ends_it(self, board, tmp_path, monkeypatch):
+        capture = _capture(board, tmp_path / "out").start()
+        real = os.close
+
+        def close(fd):
+            real(fd)
+            if fd == capture._fd:
+                raise OSError(5, "I/O error")
+
+        monkeypatch.setattr(file_capture.os, "close", close)
+        capture.stop()
+        assert "I/O error" in capture.to_dict()["end_reason"]
+
     def test_not_started_on_a_full_disk(self, board, tmp_path, monkeypatch):
         monkeypatch.setattr(FileCapture, "_free_bytes", lambda self: 1000)
         with pytest.raises(RuntimeError, match="free"):
@@ -250,6 +263,13 @@ class TestSharing:
         assert result.pattern_matched
         assert result.output == "hello\nlogin:"
         _until(lambda: capture.bytes_written == 14)
+
+    def test_an_outage_is_said(self, board, tmp_path):
+        capture = _capture(board, tmp_path / "out").start()
+        threading.Timer(0.2, board.drop).start()
+        result = capture_serial_output(HOST, board.port, 0.8)
+        capture.stop()
+        assert "connection was lost 1 time(s)" in result.to_mcp_string()
 
     def test_serial_send(self, board, capture):
         assert send_serial_data(HOST, board.port, "reboot").bytes_sent == 8
@@ -385,14 +405,52 @@ class TestBootTest:
         assert result.runs[0].output == "half a boot"
         assert "console connection lost 1 time(s)" in result.format_summary()
 
-    def test_console_that_cannot_be_opened_fails_the_run(self, monkeypatch):
+    def test_console_in_use_elsewhere_leaves_the_board_alone(self, board):
+        cycle = MagicMock()
+        with socket.create_connection((HOST, board.port)):
+            _until(lambda: board.client is not None)
+            result = self._run(board, cycle, runs=2, stop_on_failure=True)
+        cycle.assert_not_called()
+        assert "in use" in result.runs[0].error
+        assert not result.runs[0].cycle_failed
+        assert "was not power-cycled" in result.format_summary()
+
+    def test_console_that_comes_up_late(self, board, monkeypatch):
+        """Within the run's timeout is soon enough."""
         from labctl.serial import capture
 
-        monkeypatch.setattr(capture, "CONSOLE_WAIT_SECONDS", 0.1)
+        monkeypatch.setattr(capture, "CONSOLE_WAIT_SECONDS", 0.05)
+        real, there = console._connect, threading.Event()
+
+        def connect(host, port):
+            if not there.is_set():
+                raise console.ConsoleError("no device")
+            return real(host, port)
+
+        monkeypatch.setattr(console, "_connect", connect)
+        threading.Timer(0.5, there.set).start()
+        threading.Timer(0.6, board.say, [b"login: "]).start()
+        assert self._run(board, MagicMock()).passed_count == 1
+
+    def test_output_is_kept_when_power_on_reports_an_error(self, board, tmp_path):
+        off_time = OffTime()
+
+        def cycle():
+            off_time(0)
+            board.say(b"U-Boot\r\nKernel")
+            _until(lambda: _buffered(board))
+            raise RuntimeError("the plug didn't answer")
+
+        result = self._run(board, cycle, off_time, output_dir=str(tmp_path))
+        run = result.runs[0]
+        assert run.cycle_failed and "didn't answer" in run.error
+        assert (tmp_path / "run_01.txt").read_text() == "U-Boot\nKernel"
+
+    def test_console_that_cannot_be_opened_fails_the_run(self):
         with socket.create_server((HOST, 0)) as s:
             port = s.getsockname()[1]
         cycle = MagicMock()
-        result = self._run(SimpleNamespace(port=port), cycle)
+        result = self._run(SimpleNamespace(port=port), cycle, timeout=0.2)
         cycle.assert_called_once_with()
         assert "Cannot connect to serial port" in result.runs[0].error
         assert not result.runs[0].cycle_failed
@@ -610,6 +668,24 @@ class TestTools:
         _claim_as_other(lab.manager)
         _until(lambda: not capture.running)
         assert "other-agent" in capture.end_reason
+
+    def test_a_new_holder_need_not_wait_for_the_old_capture(
+        self, lab, tmp_path, monkeypatch
+    ):
+        from labctl.core.models import ClaimActor
+        from labctl.mcp_server import _CAPTURES
+        from tests.unit.test_mcp_claim_keepalive import _claim_as_other
+
+        monkeypatch.setattr(file_capture, "CHECK_SECONDS", 60)
+        old = _CAPTURES.get(_start(lab.out / "log")["capture_id"])
+        other = ClaimActor(session_id="other-session")
+        with patch("labctl.mcp_server._caller_actor", return_value=other):
+            refused = _start(lab.out / "log2")
+            assert refused["error"] == "already_capturing"
+            assert "log" not in refused["message"]
+            _claim_as_other(lab.manager)
+            assert _start(lab.out / "log2")["status"] == "running"
+        assert not old.running
 
     def test_refused_on_another_holders_board(self, lab):
         from tests.unit.test_mcp_claim_keepalive import _claim_as_other

@@ -127,6 +127,12 @@ class FileCapture:
         self._end(reason)
         self._done.wait()
 
+    def recheck(self) -> None:
+        """End it now if its next check would."""
+        reason = self._check() if self.running else None
+        if reason:
+            self.stop(str(reason))
+
     def _end(self, reason: str) -> None:
         if self._reason is None:
             self._reason = reason
@@ -169,11 +175,11 @@ class FileCapture:
         self._reader.remove(self)
         self.ended_at = timeutil.now()
         self.end_reason = self._reason
-        try:
-            os.fsync(self._fd)
-        except OSError as e:
-            self.end_reason = f"{self.end_reason}; syncing the file failed: {e}"
-        os.close(self._fd)
+        for finish in (os.fsync, os.close):  # close can report a lost write too
+            try:
+                finish(self._fd)
+            except OSError as e:
+                self.end_reason = f"{self.end_reason}; finishing the file failed: {e}"
         for done in (lambda: close_console(self._reader), self._on_end):
             try:
                 done()

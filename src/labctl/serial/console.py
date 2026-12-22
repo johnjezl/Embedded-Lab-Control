@@ -44,7 +44,7 @@ class ConsoleError(RuntimeError):
 
 
 class ConsoleInUseError(ConsoleError):
-    """The server hung up on a new connection: the port is in use."""
+    """The server hung up on a new connection, saying the port is in use."""
 
 
 class Subscription:
@@ -107,7 +107,8 @@ def _connect(host: str, port: int) -> socket.socket:
         refusal = str(e)
     if refusal is not None:
         sock.close()
-        raise ConsoleInUseError(
+        in_use = "in use" in refusal.lower()
+        raise (ConsoleInUseError if in_use else ConsoleError)(
             f"The serial port at {host}:{port} closed the connection"
             + (f": {refusal}" if refusal else "")
             + ". Another program may be using it (a console or a capture in "
@@ -164,6 +165,8 @@ class ConsoleReader:
         self._stop = threading.Event()
         self._connected = threading.Event()
         self.last_error = ""
+        # The last attempt to connect was refused because of another program
+        self.in_use = False
         # Since when the connection is down (under _lock), while reading.
         self._lost_at: Optional[datetime] = None
         self._thread: Optional[threading.Thread] = None
@@ -174,10 +177,9 @@ class ConsoleReader:
         """Connect and read. With ``must_connect`` a refusal raises
         ConsoleError; without, the reader keeps trying."""
         try:
-            first = connect if must_connect else _connect
-            self._attach(first(self.host, self.port))
+            self._attach(connect(self.host, self.port))
         except ConsoleError as e:
-            self.last_error = str(e)
+            self._note_error(e)
             if must_connect:
                 raise
             self._lost_at = timeutil.now()
@@ -234,7 +236,12 @@ class ConsoleReader:
 
     # -- the reading thread --------------------------------------------------
 
+    def _note_error(self, e: ConsoleError) -> None:
+        self.last_error = str(e)
+        self.in_use = isinstance(e, ConsoleInUseError)
+
     def _attach(self, sock: socket.socket) -> None:
+        self.in_use = False
         sock.settimeout(CONNECT_TIMEOUT_SECONDS)  # for writers
         self._sock = sock
         self._connected.set()
@@ -288,7 +295,7 @@ class ConsoleReader:
             self._attach(_connect(self.host, self.port))
             return True
         except ConsoleError as e:
-            self.last_error = str(e)
+            self._note_error(e)
             self._stop.wait(RECONNECT_SECONDS)
             return False
 

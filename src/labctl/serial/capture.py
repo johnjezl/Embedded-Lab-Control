@@ -53,6 +53,11 @@ class CaptureResult:
             f"[Captured {self.lines} lines in {self.elapsed_seconds:.1f}s, "
             f"{status}]"
         )
+        if self.gaps:
+            header += (
+                f"\n[The console connection was lost {self.gaps} time(s) "
+                "meanwhile: output may be missing]"
+            )
         return f"{header}\n{self.output}"
 
 
@@ -344,7 +349,10 @@ def capture_serial_output(
     start_time = time.monotonic()
     gaps = 0
     shared = None
+    # A boot test's console may come up with its board, at any time
+    wait = timeout
     if console is None:
+        wait = min(timeout, CONSOLE_WAIT_SECONDS)
         shared = shared_console(tcp_host, tcp_port)
         if shared is not None:
             console = shared.subscribe()
@@ -352,7 +360,7 @@ def capture_serial_output(
     if console is not None:
         try:
             if not console.pending:  # else read that, console or not
-                _await_console(console.reader, min(timeout, CONSOLE_WAIT_SECONDS))
+                _await_console(console.reader, wait)
             captured_lines, matched, elapsed = _read_lines(
                 console, start_time, timeout, compiled_pattern
             )

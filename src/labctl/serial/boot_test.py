@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from labctl.serial.capture import capture_serial_output
-from labctl.serial.console import close_console, open_console
+from labctl.serial.console import ConsoleInUseError, close_console, open_console
 
 if TYPE_CHECKING:
     from labctl.core.audit import Target
@@ -622,19 +622,27 @@ def _run_single_boot(
     The console is opened before the power-off, so nothing the board prints
     is missed (#133), and what came before the end of the off-time is
     dropped. A console that can't be opened yet isn't an error until the
-    board is on: a USB one may come up with it."""
-    cycled = False
+    board is on: a USB one may come up with it. One that another program
+    has open is: the board is then not power-cycled."""
+    cycling = cycled = booting = False
     off_time = off_time or OffTime()
     reader = open_console(tcp_host, tcp_port, must_connect=False)
     console = reader.subscribe()
 
     def boot_starts() -> None:
+        nonlocal booting
+        booting = True
         if live is not None:
             reader.add(live)
         console.restart()
 
     try:
+        if reader.in_use and not reader.connected:
+            raise ConsoleInUseError(
+                f"{reader.last_error} The board was not power-cycled."
+            )
         # Power cycle: off, wait, on
+        cycling = True
         off_time.arm(boot_starts)
         power_cycle_fn()
         cycled = True
@@ -670,13 +678,20 @@ def _run_single_boot(
         )
 
     except RuntimeError as e:
+        # E.g. a power-on whose outcome is unknown: keep what the board said
+        said = (console.recv_within(0) or b"") if booting else b""
+        lines = [x.rstrip() for x in said.decode("utf-8", "replace").split("\n")]
+        output = "\n".join(lines).rstrip()
         return BootRunResult(
             run_number=run_number,
             passed=False,
             elapsed_seconds=0.0,
             pattern_matched=False,
+            output=output,
+            last_line=output.split("\n")[-1][:80],
             error=str(e),
-            cycle_failed=not cycled,
+            cycle_failed=cycling and not cycled,
+            console_gaps=console.gaps if booting else 0,
         )
     finally:
         reader.remove(console)
