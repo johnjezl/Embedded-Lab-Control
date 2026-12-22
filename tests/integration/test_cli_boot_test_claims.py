@@ -205,3 +205,18 @@ def test_claim_taken_after_the_override_check_still_stops(lab, hardware):
     cycle.assert_not_called()
     assert "'pi-d' is now claimed by 'agent-y'" in result.output
     assert "Result: STOPPED before the first run" in result.output
+
+
+def test_stop_on_failure(lab, hardware):
+    """#128: the failed run ends the test, exit 1, no further power cycle."""
+    from labctl.serial.capture import CaptureResult
+
+    run, _ = lab
+    cycle, capture = hardware
+    ok = capture.return_value
+    capture.side_effect = [ok, CaptureResult(output="panic", lines=1), ok]
+    result = run(*ARGS, "--stop-on-failure")
+    assert result.exit_code == 1, result.output
+    assert cycle.call_count == 2
+    assert "stopped_early: true" in result.output
+    assert "2 of 3 runs attempted" in result.output

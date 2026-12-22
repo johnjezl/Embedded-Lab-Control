@@ -733,7 +733,7 @@ line is always in the output, also when that takes more than `tail` lines
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `boot_test` | `sbc_name`, `expect_pattern`, `runs`, `timeout`, `image`, `dest`, `partition`, `output_dir` | Automated boot reliability testing with deploy and serial capture. `image` is an uploaded image's name or a path in `allowed_read_paths`; `output_dir` must be in `allowed_write_paths`. Keeps the caller's claim alive while it runs and stops between runs once the claim is lost or someone else claims the board ([below](#claims-exclusive-access-coordination)) |
+| `boot_test` | `sbc_name`, `expect_pattern`, `runs`, `timeout`, `image`, `dest`, `partition`, `output_dir`, `stop_on_failure` | Automated boot reliability testing with deploy and serial capture. `image` is an uploaded image's name or a path in `allowed_read_paths`; `output_dir` must be in `allowed_write_paths`. Keeps the caller's claim alive while it runs and stops between runs once the claim is lost or someone else claims the board ([below](#claims-exclusive-access-coordination)) |
 
 **Reading the result.** It is text: a line per run (`PASS`/`FAIL`, the
 time to the pattern, why it failed) and a `Result:` line with the pass
@@ -745,6 +745,17 @@ stops. If you hold the claim and another agent has asked for the board
 (`request_sbc_release`), the text ends with `[claim advisory] Pending
 release request(s)`. Your claim's status comes beside the text
 ([Result shapes](#result-shapes)).
+
+**Stop at a failure.** With `stop_on_failure=true` a run that fails ends
+the test: no further run starts and the board's power isn't touched again.
+Use it when a failed boot can fall back to another OS (Linux on the SD
+card, say), which the next run's power cycle would cut off without a
+shutdown. When runs were left, the result has a line `stopped_early: true`,
+how many runs were attempted, how the board was left and the end of the
+failed run's console output (at most 40 lines), and the `Result:` line says
+`INCOMPLETE`. If the power cycle itself failed, it says so: the board may
+then be off. A failure in the last run skips nothing, so it is an ordinary
+result. `Stopped:` at the start still means only the claim reasons above.
 
 **Output files.** With `output_dir`, each run made writes one file,
 `run_01.txt`, `run_02.txt`, ..., replacing one of that name. It holds the

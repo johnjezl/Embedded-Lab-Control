@@ -996,6 +996,11 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   `outlet_switches`, so it survives a restart; `--no-wait` (CLI, reason
   optional) and `no_wait` with a required `reason` (MCP, REST), recorded
   in the activity stream with what was left
+- Long hardware runs (joint design: the comment on #128):
+  - ✅ #128 `boot_test` `stop_on_failure` / `--stop-on-failure`
+  - ☐ #134 progress for long MCP calls, idle timeouts settable and documented
+  - ☐ #133 console capture straight to a file, across power cycles
+  - ☐ #137 item 4: background boot tests with a handle to poll
 - Device custody (spec #84):
   - ✅ #85 Phase 1 (schema v16, D016): `claim_sbc` / `labctl claim` /
     `POST /api/claims/<sbc>` report `custody` (activity since your last

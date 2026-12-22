@@ -369,6 +369,7 @@ check on its own with `sudo ./scripts/check-sdwire-sudo.sh labctl $USER`.
 |---------|-------------|
 | `labctl boot-test <sbc> -i <image> -d <dest> -e <pattern> -r N` | Deploy a file to the SD card, then power-cycle N times and count boots that print the pattern |
 | `labctl boot-test <sbc> --no-deploy -e <pattern> -r N` | Same, without deploying |
+| `labctl boot-test ... --stop-on-failure` | Stop at the first failed run and leave the board powered and as it is (exit 1) |
 
 ### Serial Console
 

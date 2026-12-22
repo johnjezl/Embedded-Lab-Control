@@ -571,6 +571,33 @@ class TestBootTestOutcome:
         assert event["result"] == "error"
         assert _details(event)["stopped"] == "claim lost"
 
+    def test_stop_on_failure_is_an_outcome(self, manager, board):
+        from labctl.serial.boot_test import run_boot_test
+        from labctl.serial.capture import CaptureResult
+
+        with (
+            patch(
+                "labctl.serial.boot_test.capture_serial_output",
+                return_value=CaptureResult(output="x", lines=1),
+            ),
+            patch("labctl.serial.boot_test.time.sleep"),
+        ):
+            run_boot_test(
+                "pi",
+                "login:",
+                "localhost",
+                4000,
+                power_cycle_fn=lambda: None,
+                runs=3,
+                stop_on_failure=True,
+                target=audit.Target(manager.db, board),
+            )
+        (event,) = _events(manager, "boot_test")
+        assert event["result"] != "error"
+        details = _details(event)
+        assert details["stopped_early"] is True
+        assert details["completed_runs"] == 1
+
 
 def test_claim_renew_and_release_request_carry_the_claim(manager, board):
     claim = manager.claim_sbc(

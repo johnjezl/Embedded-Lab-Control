@@ -633,6 +633,126 @@ class TestBeforeRunCheck:
         )
 
 
+class TestStopOnFailure:
+    """stop_on_failure: a failed run ends the test, and the board's power
+    isn't touched after it (#128)."""
+
+    def _run(self, outcomes, *, power=None, output="out", **kwargs):
+        """``outcomes``: True, False or an exception for each run. Returns
+        the result and the order of "cycle" and "capture" calls."""
+        from labctl.serial.capture import CaptureResult
+
+        calls = []
+        answers = iter(outcomes)
+
+        def cycle():
+            calls.append("cycle")
+            if power is not None:
+                power(calls.count("cycle"))
+
+        def capture(**_):
+            calls.append("capture")
+            outcome = next(answers)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return CaptureResult(
+                output=output, lines=1, pattern_matched=outcome, elapsed_seconds=1.0
+            )
+
+        with (
+            patch("labctl.serial.boot_test.capture_serial_output", capture),
+            patch("labctl.serial.boot_test.time.sleep"),
+        ):
+            result = run_boot_test(
+                sbc_name="pi",
+                expect_pattern="ok",
+                tcp_host="localhost",
+                tcp_port=4000,
+                power_cycle_fn=cycle,
+                timeout=10.0,
+                **{"runs": 3, "stop_on_failure": True, **kwargs},
+            )
+        return result, calls
+
+    def test_run_2_of_3_fails(self):
+        result, calls = self._run([True, False, True])
+        # Run 3 never started, and nothing followed the failed capture.
+        assert calls == ["cycle", "capture", "cycle", "capture"]
+        assert result.stopped_early
+        assert result.stopped_reason is None
+        summary = result.format_summary()
+        assert "stopped_early: true" in summary.splitlines()
+        assert "2 of 3 runs attempted, run 2 failed" in summary
+        assert "pi was left powered and as it is" in summary
+        assert "Result: INCOMPLETE, 1/2 boots successful (50%) in 2 of 3 runs" in (
+            summary
+        )
+
+    def test_off_by_default(self):
+        result, calls = self._run([True, False, True], stop_on_failure=False)
+        assert calls.count("cycle") == 3
+        assert not result.stopped_early
+        assert "stopped_early" not in result.format_summary()
+
+    def test_all_passing_runs_are_made(self):
+        result, calls = self._run([True, True, True])
+        assert calls.count("cycle") == 3
+        assert not result.stopped_early
+
+    def test_a_failed_last_run_skipped_nothing(self):
+        result, _ = self._run([True, True, False])
+        assert len(result.runs) == 3
+        assert not result.stopped_early
+        assert "INCOMPLETE" not in result.format_summary()
+
+    def test_console_tail_is_the_end_of_the_failed_run(self):
+        output = "\n".join(f"line {n}" for n in range(100))
+        summary = self._run([False], output=output)[0].format_summary()
+        assert "Last console output of run 1:\nline 60\n" in summary
+        assert "line 99" in summary
+        assert "line 59" not in summary
+
+    def test_console_tail_is_bounded(self):
+        result, _ = self._run([False], output="x" * 100_000 + "END")
+        tail = result.runs[-1].output_tail()
+        assert len(tail) == 4096
+        assert tail.endswith("END")
+
+    def test_silent_run(self):
+        summary = self._run([False], output="")[0].format_summary()
+        assert "Run 1 has no console output to show." in summary
+
+    def test_failed_power_cycle_does_not_claim_the_board_is_on(self):
+        def power(n):
+            raise RuntimeError("strap failed; the board was left off")
+
+        result, calls = self._run([], power=power)
+        assert calls == ["cycle"]
+        assert result.stopped_early
+        summary = result.format_summary()
+        assert "the board may be off: strap failed; the board was left off" in summary
+        assert "left powered" not in summary
+
+    def test_lost_console_leaves_the_board_powered(self):
+        result, calls = self._run([RuntimeError("console gone")])
+        assert calls == ["cycle", "capture"]
+        assert "left powered" in result.format_summary()
+
+    def test_the_failed_run_still_gets_its_file(self, tmp_path):
+        self._run([True, False, True], output_dir=str(tmp_path))
+        assert sorted(p.name for p in tmp_path.iterdir()) == [
+            "run_01.txt",
+            "run_02.txt",
+        ]
+
+    def test_the_claim_is_not_checked_after_the_failure(self):
+        """The stop is reported as the failure, not as a lost claim."""
+        answers = iter([None, "claim lost"])
+        result, _ = self._run([False, True], before_run_fn=lambda: next(answers))
+        assert result.stopped_early
+        assert result.stopped_reason is None
+
+
 class TestSharedBootTestEchoes:
     """A boot test is also recorded on the boards sharing its plug outlet
     or SDWire, once it first power-cycles or deploys. It only reads the

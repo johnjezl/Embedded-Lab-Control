@@ -61,6 +61,21 @@ class BootRunResult:
     output: str = ""
     last_line: str = ""
     error: str = ""
+    # The power cycle itself failed (``error`` says how): the board may be
+    # off, unlike after a boot that didn't reach the pattern.
+    cycle_failed: bool = False
+
+    def output_tail(self) -> str:
+        """The end of the console output: at most TAIL_LINES lines and
+        TAIL_CHARS characters."""
+        tail = "\n".join(self.output.rstrip().splitlines()[-TAIL_LINES:])
+        return tail[-TAIL_CHARS:]
+
+
+# How much of a failed run's console output the result of a test stopped by
+# stop_on_failure quotes.
+TAIL_LINES = 40
+TAIL_CHARS = 4096
 
 
 def _run_file_text(result: BootRunResult, total_runs: int, timeout: float) -> str:
@@ -111,6 +126,9 @@ class BootTestResult:
     # Why the test stopped before all its runs (e.g. the caller's claim
     # on the board was lost), or None when every run was made.
     stopped_reason: Optional[str] = None
+    # stop_on_failure ended the test at a failed run, with runs left to make
+    # (#128). An outcome the caller asked for, unlike stopped_reason.
+    stopped_early: bool = False
     # The deploy ran (it leaves the board powered off until the first run).
     deployed: bool = False
 
@@ -179,10 +197,13 @@ class BootTestResult:
                     "left off."
                 )
 
+        if self.stopped_early:
+            lines.extend(self._stopped_early_lines())
+
         lines.append("")
         if self.stopped_reason and not self.runs:
             lines.append("Result: STOPPED before the first run (no boots tested)")
-        elif self.stopped_reason:
+        elif self.stopped_reason or self.stopped_early:
             lines.append(
                 f"Result: INCOMPLETE, {self.passed_count}/{len(self.runs)} "
                 f"boots successful ({self.pass_rate:.0f}%) in "
@@ -223,6 +244,34 @@ class BootTestResult:
             lines.extend(f"  - {err}" for err in self.output_errors)
 
         return "\n".join(lines)
+
+    def _stopped_early_lines(self) -> list[str]:
+        """What a test ended by stop_on_failure says about it: how far it
+        got, how the board was left, and the failed run's last output."""
+        failed = self.runs[-1]
+        lines = [
+            "stopped_early: true",
+            f"STOPPED at the first failure (stop_on_failure): "
+            f"{len(self.runs)} of {self.total_runs} runs attempted, run "
+            f"{failed.run_number} failed.",
+        ]
+        if failed.cycle_failed:
+            lines.append(
+                "The power cycle itself failed, so the board may be off: "
+                f"{failed.error}"
+            )
+        else:
+            lines.append(
+                f"{self.sbc_name} was left powered and as it is: no power "
+                "action after the failed run."
+            )
+        tail = failed.output_tail()
+        if tail:
+            lines.append(f"Last console output of run {failed.run_number}:")
+            lines.append(tail)
+        else:
+            lines.append(f"Run {failed.run_number} has no console output to show.")
+        return lines
 
 
 def _touching(
@@ -271,12 +320,14 @@ def run_boot_test(
     progress_fn=None,
     before_run_fn=None,
     *,
+    stop_on_failure: bool = False,
     target=None,
 ) -> BootTestResult:
     """:func:`_run_boot_test`, recorded as ``boot_test`` against
     ``target`` (an audit.Target for the SBC) when given: one event for
     the test, with its counts, and ``error`` if it stopped before all its
-    runs (failed boots are an outcome, in the counts). Its power cycles,
+    runs (failed boots are an outcome, in the counts, and so is a stop at
+    one that ``stop_on_failure`` asked for: ``stopped_early``). Its power cycles,
     deploy and card switches are recorded by the code that does them.
     Once it first deploys or power-cycles, the boards sharing the plug
     outlet or SDWire are affected too and get the event
@@ -301,6 +352,7 @@ def run_boot_test(
         output_dir_fd=output_dir_fd,
         progress_fn=progress_fn,
         before_run_fn=before_run_fn,
+        stop_on_failure=stop_on_failure,
     )
     if target is None:
         return _run_boot_test(**kwargs)
@@ -317,6 +369,7 @@ def run_boot_test(
             "completed_runs": len(r.runs),
             "passed": r.passed_count,
             "stopped": r.stopped_reason,
+            **({"stopped_early": True} if r.stopped_early else {}),
         },
         failed=lambda r: r.stopped_reason is not None,
         runs=runs,
@@ -340,6 +393,7 @@ def _run_boot_test(
     output_dir_fd: Optional[int] = None,
     progress_fn=None,
     before_run_fn=None,
+    stop_on_failure: bool = False,
 ) -> BootTestResult:
     """Run automated boot reliability test.
 
@@ -365,6 +419,9 @@ def _run_boot_test(
             it returns None to go on, or a reason to stop the test there
             (recorded as ``stopped_reason``). Used to stop when the
             caller's claim on the board is lost mid-test.
+        stop_on_failure: End the test at the first failed run: no further
+            run starts and the board's power isn't touched again, so an OS
+            it fell back to isn't cut off (``stopped_early``, #128)
     """
     result = BootTestResult(
         sbc_name=sbc_name,
@@ -423,6 +480,11 @@ def _run_boot_test(
         if progress_fn:
             progress_fn(i, runs, run_result)
 
+        if stop_on_failure and not run_result.passed and i < runs:
+            logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
+            result.stopped_early = True
+            break
+
     return result
 
 
@@ -435,9 +497,11 @@ def _run_single_boot(
     timeout: float,
 ) -> BootRunResult:
     """Execute a single boot cycle and capture output."""
+    cycled = False
     try:
         # Power cycle: off, wait, on
         power_cycle_fn()
+        cycled = True
 
         # Small delay for power to settle before capturing
         time.sleep(1)
@@ -473,4 +537,5 @@ def _run_single_boot(
             elapsed_seconds=0.0,
             pattern_matched=False,
             error=str(e),
+            cycle_failed=not cycled,
         )
