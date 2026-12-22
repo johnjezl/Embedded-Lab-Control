@@ -8953,7 +8953,7 @@ def boot_test_cmd(
     """  # noqa: E501
 
     from labctl.core.audit import Target
-    from labctl.serial.boot_test import run_boot_test
+    from labctl.serial.boot_test import OffTime, run_boot_test
 
     manager = _get_manager(ctx)
 
@@ -9028,6 +9028,7 @@ def boot_test_cmd(
         deploy_fn = _deploy
 
     # Build power cycle function
+    off_time = OffTime()
     from labctl.actuators.runtime import ActuationError, power_cycle_with_bindings
 
     def power_cycle_fn():
@@ -9035,7 +9036,9 @@ def boot_test_cmd(
 
         power_ctrl = PowerController.from_plug(sbc.power_plug)
         try:
-            ok = power_cycle_with_bindings(manager, sbc, power_ctrl, cycle_delay)
+            ok = power_cycle_with_bindings(
+                manager, sbc, power_ctrl, cycle_delay, sleep_fn=off_time
+            )
         except ActuationError as e:
             # Recorded as a failed run, like a plug failure.
             raise RuntimeError(str(e)) from e
@@ -9090,6 +9093,7 @@ def boot_test_cmd(
                     progress_fn=progress,
                     before_run_fn=keepalive.checkpoint,
                     stop_on_failure=stop_on_failure,
+                    off_time=off_time,
                     target=Target(manager.db, sbc),
                 )
         except KeyboardInterrupt as e:

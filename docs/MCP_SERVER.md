@@ -717,6 +717,9 @@ See [Uploading images](#uploading-images).
 | Tool | Parameters | Description |
 |------|------------|-------------|
 | `serial_capture` | `port_name`, `timeout`, `until_pattern`, `tail` | Capture serial output until timeout or pattern match. A long capture keeps the caller's claim on the board alive ([below](#claims-exclusive-access-coordination)) |
+| `serial_capture_start` | `port_name`, `path`, `append`, `max_minutes` | Capture a console straight to a file in the background, across power cycles, and return a `capture_id` ([below](#capturing-to-a-file)) |
+| `serial_capture_stop` | `capture_id` | End that capture: path, bytes, start and end time, why it ended, gaps |
+| `serial_capture_status` | `capture_id` | The same for a running capture, or for all of yours |
 | `serial_send` | `port_name`, `data`, `newline`, `capture_timeout`, `capture_until`, `keys`, `data_hex` | Send data to serial port, optionally capture response. Control characters can't travel in `data` (clients drop them), so name keys in `keys` (`["F11"]`, `["Down", "Enter"]`, `["Ctrl-C"]`; xterm encodings, not yet checked on real firmware; a short pause between keys; function keys differ by terminal type, so firmware that ignores one needs its own sequence as `data_hex`) or give raw bytes as `data_hex`; `newline` defaults to off with either. The confirmation shows the exact bytes (`will_do.bytes_hex`). `capture_until` applies only with `capture_timeout` |
 
 Both stop at the first match of their pattern (`until_pattern`,
@@ -728,6 +731,36 @@ which has no newline, returns promptly) and never past the timeout. The
 time in the first line is the time to the match. With `tail`, the matched
 line is always in the output, also when that takes more than `tail` lines
 (others can arrive together with it).
+
+#### Capturing to a file
+
+`serial_capture_start(port_name, path)` returns at once, and every byte
+the console prints goes to `path` as it arrives until
+`serial_capture_stop(capture_id)`. Use it for output too long for a tool
+result, or to have everything around a power cycle: the connection stays
+open while the board is off, so nothing is lost at the boundary.
+
+- **The file** must be inside `mcp.allowed_write_paths`
+  ([Host file access](#host-file-access-allowlist)). It holds the raw bytes
+  received. An existing file is refused unless `append=true`; missing
+  directories are created.
+- **Other calls keep working on the port.** One reader in the server owns
+  the ser2net connection and shares it, so `serial_capture`, `serial_send`
+  and `boot_test` can be used during the capture. Other processes (the
+  CLI, another agent's stdio server) can't open the port until it ends:
+  ser2net allows one connection per port.
+- **Gaps.** If the connection drops (a USB adapter powered by the board, a
+  ser2net restart), the capture connects again and lists the outage in
+  `gaps`: `lost_at`, `back_at`, and `at_byte`, the place in this capture's
+  output. What the board printed meanwhile isn't in the file.
+- **It ends** at `serial_capture_stop`; after `max_minutes` (default 120,
+  at most `claims.max_duration_minutes`); when your claim is lost or you
+  release the board (`release_sbc` then lists it in `captures_ended`); when
+  someone else claims the board or one sharing its hardware; on a write
+  error; with less than 1 GiB of disk free; and when the server exits.
+  `end_reason` says which. A claim you hold is kept alive while it runs.
+- Captures are known to the server that runs them, and forgotten when it
+  restarts; their files stay.
 
 ### Boot Testing
 
@@ -763,11 +796,18 @@ still means only the claim reasons above.
 `run_01.txt`, `run_02.txt`, ..., replacing one of that name. It holds the
 run's console output. A run with none (nothing, or only blank lines) gets
 a note instead, starting `[labctl boot_test: NO CONSOLE OUTPUT CAPTURED in
-run N of M]`, that says whether the run timed out or how else it ended. If
-the run failed with an error, such as a lost console connection, the board
-may have printed something: what had been read is lost, and the note says
-so. Files that couldn't be written are listed at the end of the result
+run N of M]`, that says whether the run timed out or how else it ended. The
+file is written as the output arrives, so it can be followed during the
+run. If the console connection is lost during a run, the test connects
+again, and the run's line says `console connection lost N time(s)`: output
+may be missing. Files that couldn't be written are listed at the end of the result
 (`WARNING: ... NOT saved`).
+
+**What counts as a run's output.** The console is opened before the
+power-off, and the pattern is looked for in everything from the end of the
+off-time on. Output from before, such as the old system's prompt, can't
+pass a run. The time to the pattern counts from 1 s after power-on; a
+pattern that came earlier shows as 0.0 s.
 
 **Long tests.** The call returns only when all its runs are done. Each
 run takes the cycle delay (as for `power_cycle`: 3 s unless another is
@@ -839,8 +879,8 @@ it has none. The result names the board it came from.
 | `force_release_sbc` | `sbc_name`, `reason` | Operator override — forcibly release (operators only, D013) |
 
 **Claim enforcement:** every tool that changes a board checks its claim:
-operating it (`power_on/off/cycle`, `serial_send`, `serial_capture`
-(it holds the console's connection), `sdwire_to_host/dut`,
+operating it (`power_on/off/cycle`, `serial_send`, `serial_capture` and
+`serial_capture_start` (it holds the console's connection), `sdwire_to_host/dut`,
 `sdwire_update`, `sdwire_ls/cat/hash/info`, `flash_image`, `boot_test`,
 `actuate`/`release`/`press`, `enter_recovery`/`exit_recovery`) and changing
 its configuration (`update_sbc`, `remove_sbc`, `assign_serial_port`,
@@ -878,8 +918,8 @@ with).
 
 **Long calls keep the caller's claim alive** (issue #2). A claim's
 deadline otherwise moves only when a call starts, so one long call could
-outlast it. While `boot_test`, `serial_capture`, `sdwire_update` and
-`flash_image` run, a claim the caller already holds on the board is
+outlast it. While `boot_test`, `serial_capture`, `sdwire_update`,
+`flash_image` or a capture to a file run, a claim the caller already holds on the board is
 heartbeated in the background (every quarter of the claim's current
 duration, between 5 and 60 s). Nothing is claimed for a caller who holds no claim.
 Between steps they check again and stop rather than act on a board the
@@ -1379,7 +1419,7 @@ system-write / hardware / destructive) in
    loopback, and list the public name in `mcp.allowed_hosts`.
 4. List the directories MCP tools may use in `mcp.allowed_read_paths`
    (images, files to copy) and `mcp.allowed_write_paths` (boot-test
-   output); nothing is allowed until you do. The install script creates
+   output, console captures); nothing is allowed until you do. The install script creates
    `/var/lib/labctl/images` and `/var/lib/labctl/output` for this, and
    fresh installs' example config lists them; existing installs must add
    them (`update.sh` prints the lines). Check that
@@ -1458,14 +1498,14 @@ it on), and unknown names in `confirm_exempt` are logged at startup.
 
 Some tools take paths on the **host** machine: `flash_image` (`image_path`,
 `post_flash_copies` sources), `sdwire_update` (`copies` sources) and
-`boot_test` (`image`, `output_dir`). Over MCP these are **denied unless
+`boot_test` (`image`, `output_dir`) and `serial_capture_start` (`path`). Over MCP these are **denied unless
 allowlisted** in `config.yaml`:
 
 ```yaml
 mcp:
   allowed_read_paths:          # images, files to copy onto SD cards
     - /var/lib/labctl/images
-  allowed_write_paths:         # boot_test output_dir
+  allowed_write_paths:         # boot_test output_dir, serial_capture_start
     - /var/lib/labctl/output
 ```
 
@@ -1484,7 +1524,7 @@ mcp:
   [Uploading images](#uploading-images). The allowlist still applies to
   it, so `upload_dir` must be inside `allowed_read_paths`. Dot files there
   (uploads still in progress) can't be read, and tools never write into
-  `upload_dir` (a `boot_test` `output_dir` there is refused), even if it
+  `upload_dir` (a `boot_test` `output_dir` or a capture there is refused), even if it
   is also in `allowed_write_paths`.
 - Paths on the SD card itself (`dest`, `renames`, `deletes`, and the
   `sdwire_ls`/`sdwire_cat` `path`) are not host paths and are not affected.

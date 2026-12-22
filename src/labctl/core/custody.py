@@ -143,7 +143,8 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
 #:   it is recorded as ``create binding``;
 #: - deleting an actuator: each binding it removes is recorded as that
 #:   board's ``delete binding``;
-#: - power watches: they change how often labctl samples the outlet.
+#: - power watches: they change how often labctl samples the outlet;
+#: - console captures to a file: they send the board nothing.
 #:
 #: Reads and health probes record nothing.
 CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
@@ -177,6 +178,9 @@ CUSTODY_IGNORED_ACTIONS: frozenset[tuple[str, str]] = frozenset(
         # the board (#94).
         ("power_watch", "sbc"),
         ("power_unwatch", "sbc"),
+        # A capture to a file only reads the console (#133).
+        ("serial_capture_start", "sbc"),
+        ("serial_capture_end", "sbc"),
     }
 )
 

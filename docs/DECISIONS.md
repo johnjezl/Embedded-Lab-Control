@@ -504,3 +504,15 @@ _Template for new decisions:_
   3. **The lapse message names the timeout**, so an agent can tell it from a fault of the board.
   4. **`mcp.http_session_idle_minutes`, default 24 h.** The SDK drops an idle HTTP session after 30 min unless told otherwise; that would disconnect an agent whose claim is still good.
 - **Rejected**: only a longer claim timeout (not what fired); a `keepalive` tool (`renew_sbc_claim` does it); no HTTP session limit at all (sessions of clients that vanished would pile up).
+
+## D029: One shared reader per console; captures to a file run in the server
+
+- **Date**: 2026-12-22
+- **Context**: #133. Long console output had to pass through a tool result, and nothing could record across a power cycle. ser2net accepts one connection per port here (its default), so a capture that simply held the connection would have blocked `serial_send` and `boot_test` on its board.
+- **Decisions**:
+  1. **`labctl.serial.console`**: one reader per console port in a process owns the connection and hands every byte to its subscribers. It outlives the board's power cycles, connects again after a drop, and tells its subscribers about the gap. `serial_capture` and `serial_send` use it when there is one, and connect directly as before when there isn't.
+  2. **`serial_capture_start` / `_stop` / `_status`** (MCP). A capture is a subscriber that writes to a file opened safely inside `mcp.allowed_write_paths`, refusing an existing file unless told to append. It keeps the claim alive, so it always has a time limit. Stop and status don't take the hardware lock: they touch no board.
+  3. **`boot_test` opens the console before the power-off** and counts output from the end of the off-time (`OffTime`, the `sleep_fn` of `power_cycle_with_bindings`). It connected 1 s after power-on before, and lost what came first. Boot times still count from 1 s after power-on, so they stay comparable.
+  4. **A refused connection is recognised.** ser2net accepts a second connection, says the port is in use and hangs up; that was read as console output.
+- **Consequences**: another process can't open the port during a capture, as during any capture before. Captures end with their server and aren't stored in the database; the files stay. They are recorded (`serial_capture_start`, `serial_capture_end`) but custody doesn't count them as activity: they send the board nothing.
+- **Rejected**: raising ser2net's `max-connections` (needs a ser2net restart on the lab host, and still loses output between connections); a `capture_dir` for `boot_test` (`output_dir` is it); a new setting for the directory; a CLI command (`labctl serial capture` can be redirected to a file already).

@@ -21,6 +21,22 @@ agents.
 
 ### Added
 
+- Console capture straight to a file, across power cycles (#133, D029; no
+  schema change):
+  - MCP `serial_capture_start` writes a board's console to a file in
+    `mcp.allowed_write_paths` in the background until
+    `serial_capture_stop`; `serial_capture_status` reports it. It keeps the
+    claim alive, connects again if the console drops (listed in `gaps`),
+    and ends at `max_minutes` (default 120) or when the claim is lost.
+  - `serial_capture`, `serial_send` and `boot_test` share the connection of
+    a running capture in the same server.
+- `boot_test` (MCP and CLI) opens the console before the power-off (#133):
+  - The first second after power-on is no longer lost, and output from
+    before the off-time, such as an old prompt, can't pass a run. Boot
+    times keep their zero point, 1 s after power-on.
+  - Run files are written as output arrives. A lost console connection is
+    made again and reported on the run's line; it used to end the run.
+  - A console another program holds now fails the run with that reason.
 - Long MCP calls are no longer dropped as idle, and idle timeouts can be
   set and are documented (#134, D028; no schema change):
   - Every tool call reports progress each 15 s to a client that asks for

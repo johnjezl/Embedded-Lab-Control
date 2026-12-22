@@ -145,6 +145,7 @@ class TestTheRule:
             ("sdwire_to_host", "force"),
             ("sdwire_update", "no_plug_ok"),
             ("sdwire_update", "reboot"),
+            ("serial_capture_start", "append"),
             ("serial_send", "newline"),
             ("update_sbc", "custody_ack_required"),
         ]
