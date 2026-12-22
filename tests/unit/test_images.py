@@ -1129,20 +1129,20 @@ class TestUploadRoute:
         assert not (tmp_path / "escape").exists()
 
     def test_chunked_without_length_refused(self, serve, images_dir):
-        base = serve()
+        """Refused on its headers alone. The body isn't sent: the server
+        hangs up after the 411, and a client still writing then gets a
+        broken pipe instead of the answer."""
+        import http.client
+        from urllib.parse import urlsplit
 
-        def body():
-            yield b"x"
-
-        request = urllib.request.Request(
-            f"{base}/images/a.img",
-            data=body(),
-            method="PUT",
-            headers={**_bearer(BOT_KEY), "Transfer-Encoding": "chunked"},
-        )
-        with pytest.raises(urllib.error.HTTPError) as e:
-            urllib.request.urlopen(request, timeout=10)
-        assert e.value.code == 411
+        conn = http.client.HTTPConnection(urlsplit(serve()).netloc, timeout=10)
+        conn.putrequest("PUT", "/images/a.img")
+        for name, value in _bearer(BOT_KEY).items():
+            conn.putheader(name, value)
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        assert conn.getresponse().status == 411
+        conn.close()
         assert os.listdir(images_dir) == []
 
     def test_unexpected_error_is_json_500_and_audited(self, serve, lab, images_dir):
