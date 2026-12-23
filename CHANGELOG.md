@@ -21,6 +21,19 @@ agents.
 
 ### Added
 
+- Long MCP calls are no longer dropped as idle, and idle timeouts can be
+  set and are documented (#134, D028; no schema change):
+  - Every tool call reports progress each 15 s to a client that asks for
+    it, also while it waits for the hardware lock; `boot_test` says how
+    many runs are done. The interruption reported in #134 was Claude
+    Code's limit on a silent call (30 min on stdio, 5 min over HTTP).
+  - `claim_sbc(hold="session", idle_timeout_minutes=N)` sets one claim's
+    idle timeout, up to `claims.max_duration_minutes`.
+  - An expired claim's message names the timeout that ended it.
+  - New setting `mcp.http_session_idle_minutes` (1440): labctl no longer
+    inherits the MCP SDK's 30 minutes, after which an idle HTTP client had
+    to connect again.
+  - `docs/MCP_SERVER.md` lists every idle timeout.
 - `boot_test` can stop at the first failed run (#128; no schema change):
   MCP `stop_on_failure` (default false), CLI `boot-test --stop-on-failure`
   (exit 1 if a run failed). No further run starts and the board's power isn't touched

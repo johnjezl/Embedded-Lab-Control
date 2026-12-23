@@ -493,3 +493,14 @@ _Template for new decisions:_
 - **Consequences**: the wait runs inside the call. An MCP `power_on` releases the server's hardware lock while it sleeps, so other boards' tools don't queue behind it (a cycle still holds it for its delay, as before; so does `flash_image`'s power-on, inside a flash). With long delays plus D024's 18 s per Kasa call a power-on, like a cycle, can outlast the 60 s that MCP clients and HTTP proxies commonly allow (the board still comes on; the activity stream has the outcome). `power-all on` waits per outlet, in turn.
 - **Not covered**: switches made outside labctl (the plug's app or button). `power-all on` and `power cycle` get no way below the floor (out of #141's scope). A lab-wide outlet operation with a structured result is #38.
 - **Rejected**: refusing a too-early power-on (the caller would have to retry; waiting is what it wants); keeping the time in memory (lost on restart, not shared between the CLI, the MCP server and the web server); an in-memory monotonic clock (same).
+
+## D028: Long MCP calls report progress; a claim's idle timeout is its own
+
+- **Date**: 2026-12-22
+- **Context**: #134. A 15-run `boot_test` was cut off after 30 minutes on 2026-12-14 and the report blamed "labctl's idle timeout". The transcript shows Claude Code's error `sent no response or progress for 1800s; aborting`: the client's limit on one silent call (30 min on stdio, 5 min over HTTP). labctl finished all 15 runs. No claim had lapsed.
+- **Decisions**:
+  1. **Progress from one place.** `_LabctlMCPServer.call_tool` sends `notifications/progress` every 15 s beside any running tool, so no tool has to, and a call waiting for the hardware lock isn't silent either. The value is the seconds so far (it must only grow); the message says what the tool is doing (`_note_progress`). Checked with Claude Code 2.1.355 and its limit set to 10 s: a silent 75 s call was aborted (at 30 s), the same call with progress finished.
+  2. **`claim_sbc(idle_timeout_minutes)`** sets the heartbeat window of one session claim (`claims.duration_seconds`, as before; no schema change), within the bounds of any claim. Not for fixed claims: their `duration_minutes` already is one.
+  3. **The lapse message names the timeout**, so an agent can tell it from a fault of the board.
+  4. **`mcp.http_session_idle_minutes`, default 24 h.** The SDK drops an idle HTTP session after 30 min unless told otherwise; that would disconnect an agent whose claim is still good.
+- **Rejected**: only a longer claim timeout (not what fired); a `keepalive` tool (`renew_sbc_claim` does it); no HTTP session limit at all (sessions of clients that vanished would pile up).

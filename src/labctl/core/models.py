@@ -1367,6 +1367,18 @@ class Claim:
             return self.expires_at
         return self.released_at
 
+    def _idle_timeout_text(self) -> str:
+        """Which timeout ended an expired claim, so that its holder doesn't
+        take the lapse for a fault of the board (#134)."""
+        seconds = self.duration_seconds
+        length = f"{seconds // 60} min" if seconds >= 60 else f"{seconds} s"
+        if self.session_held:
+            return (
+                f"claim idle timeout: {length} without a sign of life from "
+                "its session"
+            )
+        return f"claim idle timeout: {length} without a call on the board"
+
     def lapse_text(self) -> str:
         """How this (lapsed) claim ended, addressed to its holder: "your
         claim on 'x' (claimed by 'a' at T) expired at T2"."""
@@ -1376,7 +1388,10 @@ class Claim:
             f"{timeutil.iso(self.acquired_at)})"
         )
         if self.released_at is None or self.release_reason == ReleaseReason.EXPIRED:
-            return f"{text} expired at {timeutil.iso(self.expires_at)}"
+            return (
+                f"{text} expired at {timeutil.iso(self.expires_at)} "
+                f"({self._idle_timeout_text()})"
+            )
         when = timeutil.iso(self.released_at)
         if self.release_reason == ReleaseReason.FORCE_RELEASED:
             return f"{text} was force-released by '{self.released_by}' at {when}"

@@ -392,7 +392,8 @@ agent's `CLAUDE.md`:
   `functional_state`, `functional` (`yes`/`no`/`unknown`) and a
   `fingerprint` the next holder can check against the board. Over HTTP
   a session claim lasts while you make tool calls; it expires after
-  `claims.session_timeout_minutes` (30) without one. Act on
+  `claims.session_timeout_minutes` (30) without one, or after the
+  `idle_timeout_minutes` you gave `claim_sbc`. Act on
   `claim_warnings`: a lapsed claim must be claimed again. They and
   `claim_status` come with a tool result, under `claim_notices` next to
   `result` (a string: the tool's own text), or, for `sdwire_cat`, in a
