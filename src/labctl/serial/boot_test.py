@@ -177,6 +177,8 @@ class BootRunResult:
     # The power cycle itself failed (``error`` says how): the board may be
     # off, unlike after a boot that didn't reach the pattern.
     cycle_failed: bool = False
+    # The run was refused before its power cycle.
+    not_cycled: bool = False
     # It failed with the board switched off, or possibly so.
     board_may_be_off: bool = False
     # The next run is to switch the board on again, whatever else is asked
@@ -571,13 +573,16 @@ class HardwareWaitEnded(RuntimeError):
 
 def _run_with_console(**kwargs: Any) -> BootTestResult:
     """:func:`_run_boot_test`, holding the console from before the deploy
-    to the end, so no other program can take it in between. A deploy
-    switches the board off, so it isn't started when one has it already:
-    the runs would be refused, and the board left off."""
+    to the end, so no other program can take it in between. When one has
+    it already, nothing is started: every run would be refused, and a
+    deploy would leave the board off."""
     reader = open_console(kwargs["tcp_host"], kwargs["tcp_port"], must_connect=False)
     try:
-        if kwargs["deploy_fn"] and reader.in_use and not reader.connected:
-            raise ConsoleInUseError(f"{reader.last_error} Nothing was deployed.")
+        if reader.in_use and not reader.connected:
+            untouched = "The board was not power-cycled."
+            if kwargs["deploy_fn"]:
+                untouched = "Nothing was deployed."
+            raise ConsoleInUseError(f"{reader.last_error} {untouched}")
         return _run_boot_test(**kwargs)
     finally:
         close_console(reader)
@@ -779,6 +784,13 @@ def _run_boot_test(
                 if check:
                     result.claim_problem = check()
                 break
+
+            if run_result.not_cycled:  # the runs left would be refused as well
+                logger.warning(
+                    "Boot test of %s stopped: %s", sbc_name, run_result.error
+                )
+                result.stopped_reason = f"run {i} was refused: {run_result.error}"
+                break
     finally:
         deploying.close()
 
@@ -882,6 +894,7 @@ def _run_single_boot(
             last_line=output.split("\n")[-1][:80],
             error=str(e),
             cycle_failed=cycling and not cycled,
+            not_cycled=not cycling,
             board_may_be_off=(
                 cycling and not cycled and (board_off or off_time.may_be_off(e))
             ),

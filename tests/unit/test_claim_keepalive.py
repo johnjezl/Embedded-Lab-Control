@@ -119,6 +119,32 @@ class TestNoMoreThreads:
             ka.stop()
 
 
+def test_two_threads_checking_while_a_claim_is_adopted(manager):
+    """One has read that there is no claim when the other adopts it: that
+    isn't a lost claim, and one heartbeat thread is enough."""
+    ka = ClaimKeepalive(manager, "pi-1", ALICE, interval=3600, adopt=True).start()
+    real, started = manager.check_claim, []
+    adopter = threading.Thread(target=lambda: started.append(ka.checkpoint()))
+
+    def check_claim(*args, **kwargs):
+        claim = real(*args, **kwargs)
+        if threading.current_thread() is not adopter and not started:
+            _claim(manager)
+            started.append("claimed")
+            adopter.start()
+            adopter.join(0.5)  # it has to wait for this checkpoint
+        return claim
+
+    manager.check_claim = check_claim
+    try:
+        assert ka.checkpoint() is None
+        adopter.join(10)
+        assert started == ["claimed", None]
+        assert ka.held and ka.lost_reason is None
+    finally:
+        ka.stop()
+
+
 class TestBeat:
     def test_heartbeats_the_holders_claim(self, manager):
         _claim(manager)

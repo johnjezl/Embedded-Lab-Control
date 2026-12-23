@@ -124,6 +124,9 @@ class ClaimKeepalive:
         # Monotonic time of the last recheck that succeeded (or the start).
         self._last_checked = time.monotonic()
         self._lock = threading.Lock()
+        # One checkpoint at a time: two threads may ask, and one that adopts
+        # a claim must not look like a lost claim to the other.
+        self._checking = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -293,6 +296,10 @@ class ClaimKeepalive:
         """
         if not self.enabled:
             return None
+        with self._checking:
+            return self._checkpoint()
+
+    def _checkpoint(self) -> Optional[StopReason]:
         self._follow_rename()
         if self.adopt and not self.held:
             try:

@@ -832,7 +832,7 @@ is no longer `running`:
 |---|---|
 | `running` | Runs are being made |
 | `finished` | Every run was made, or `stop_on_failure` ended it (`stopped_early`) |
-| `stopped` | It ended before all its runs: `stopped_reason` (the claim was lost, or `boot_test_stop`) |
+| `stopped` | It ended before all its runs: `stopped_reason` (the claim was lost, another program took the console, or `boot_test_stop`) |
 | `failed` | An error outside the runs, such as the deploy: `error` |
 
 Once it is over, `summary` is the text a waiting `boot_test` returns.
