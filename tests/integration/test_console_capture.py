@@ -1,6 +1,7 @@
 """The shared console reader and captures to a file (#133), against a
 stand-in for ser2net that takes one connection at a time."""
 
+import contextlib
 import json
 import os
 import socket
@@ -87,8 +88,10 @@ class FakeSer2net:
 
     def close(self):
         self._listener.close()
-        if self.client is not None:
-            self.drop()
+        client = self.client
+        if client is not None:
+            with contextlib.suppress(OSError):  # it may hang up just now
+                client.shutdown(socket.SHUT_RDWR)
 
 
 @pytest.fixture
