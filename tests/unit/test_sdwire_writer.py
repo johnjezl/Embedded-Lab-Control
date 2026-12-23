@@ -474,10 +474,11 @@ def test_sync_that_hangs_is_stopped(fakes):
 
 
 def test_sync_that_cant_be_stopped_is_reported_and_reaped_later(fakes):
+    # The fake needs time to start and ignore SIGTERM, also on a busy host
     fakes.configure(sync={"hang": True, "ignore_term": True})
     with pytest.raises(writer.CardWriteError) as info:
         writer.run_root_bounded(
-            ["sudo", "-n", "sync"], timeout=0.3, what="sync", busy_keys=("sdw-2",)
+            ["sudo", "-n", "sync"], timeout=3, what="sync", busy_keys=("sdw-2",)
         )
     err = info.value
     assert not err.writer_stopped and writer.BUSY_ADVICE in str(err)
@@ -569,7 +570,8 @@ def test_umount_that_hangs_is_bounded(fakes, monkeypatch):
     from labctl.sdwire import SDWireController
 
     fakes.configure(umount={"hang": True, "ignore_term": True})
-    monkeypatch.setattr(writer, "SYNC_TIMEOUT_SECONDS", 0.3)
+    # Time for the fake to start and ignore SIGTERM, also on a busy host
+    monkeypatch.setattr(writer, "SYNC_TIMEOUT_SECONDS", 3)
     ctrl = SDWireController("sdw-um")
     with (
         patch.object(ctrl, "get_block_device", return_value=str(fakes.card)),

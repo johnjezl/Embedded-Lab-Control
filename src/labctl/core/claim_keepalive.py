@@ -80,6 +80,11 @@ class ClaimKeepalive:
     ``allowed_claim_ids`` are other users' claims the caller overrode to
     start (CLI ``--override-claim``): they don't stop it, but a claim
     taken by anyone after the start still does.
+
+    For an operation the caller doesn't wait for (a background capture),
+    ``adopt`` also keeps a claim the actor takes after the start, found at
+    the next :meth:`checkpoint`; and ``sbc_id`` follows the board when it
+    is renamed.
     """
 
     def __init__(
@@ -93,6 +98,8 @@ class ClaimKeepalive:
         recheck: bool = True,
         allowed_claim_ids: Iterable[int] = (),
         interval: Optional[float] = None,
+        adopt: bool = False,
+        sbc_id: Optional[int] = None,
     ):
         self.manager = manager
         self.sbc_name = sbc_name
@@ -102,6 +109,8 @@ class ClaimKeepalive:
         self.recheck = recheck
         self.allowed_claim_ids = set(allowed_claim_ids)
         self._interval = interval
+        self.adopt = adopt
+        self.sbc_id = sbc_id
         #: The actor held the board's claim when the operation started.
         self.held = False
         #: That claim's id: a later claim (even by the same holder) is not it.
@@ -115,19 +124,25 @@ class ClaimKeepalive:
         # Monotonic time of the last recheck that succeeded (or the start).
         self._last_checked = time.monotonic()
         self._lock = threading.Lock()
+        # One checkpoint at a time: two threads may ask, and one that adopts
+        # a claim must not look like a lost claim to the other.
+        self._checking = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> "ClaimKeepalive":
-        if not self.enabled:
-            return self
-        self._last_checked = time.monotonic()
+        if self.enabled:
+            self._last_checked = time.monotonic()
+            self._look_for_claim()
+        return self
+
+    def _look_for_claim(self) -> None:
         try:
             claim = self.manager.get_open_claim(self.sbc_name)
         except UnknownSBCError:
-            return self
+            return
         except Exception:
             # Never fail the call over this: it just runs unprotected.
             logger.warning(
@@ -135,13 +150,16 @@ class ClaimKeepalive:
                 self.sbc_name,
                 exc_info=True,
             )
-            return self
-        if claim is None or not claim.is_active or not self.actor.holds(claim):
-            return self
+            return
+        if claim is not None and claim.is_active and self.actor.holds(claim):
+            self._keep(claim)
+
+    def _keep(self, claim) -> None:
+        """Heartbeat ``claim``, the actor's, from now on."""
         self.held = True
         self.claim_id = claim.id
         self._duration = float(claim.duration_seconds or 0)
-        remaining = (claim.expires_at.timestamp() - time.time()) if claim else 0
+        remaining = claim.expires_at.timestamp() - time.time()
         self._deadline = time.monotonic() + max(0.0, remaining)
         self._thread = threading.Thread(
             target=self._run,
@@ -149,7 +167,23 @@ class ClaimKeepalive:
             name=f"claim-keepalive-{self.sbc_name}",
         )
         self._thread.start()
-        return self
+
+    def _follow_rename(self) -> bool:
+        """Take the board's current name, if ``sbc_id`` is known. Whether
+        the board is there: a lookup by name that failed was then of its
+        old name (renamed in between, perhaps seen by the other thread
+        already), and is worth another try."""
+        if self.sbc_id is None:
+            return False
+        try:
+            sbc = self.manager.get_sbc(self.sbc_id)
+        except Exception:
+            logger.debug("Reading the board's name failed", exc_info=True)
+            return False
+        if sbc is None:
+            return False
+        self.sbc_name = sbc.name
+        return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -197,11 +231,14 @@ class ClaimKeepalive:
         with self._lock:
             if self.lost_reason is not None:
                 return False
+            self._follow_rename()
             try:
                 still_held = self.manager.heartbeat_held_claim(
                     self.sbc_name, self.actor, claim_id=self.claim_id
                 )
             except UnknownSBCError:
+                if self._follow_rename():  # renamed just now: next beat
+                    return True
                 self.lost_reason = StopReason(
                     f"SBC '{self.sbc_name}' no longer exists", GONE
                 )
@@ -254,6 +291,13 @@ class ClaimKeepalive:
         """
         if not self.enabled:
             return None
+        with self._checking:
+            return self._checkpoint()
+
+    def _checkpoint(self) -> Optional[StopReason]:
+        self._follow_rename()
+        if self.adopt and not self.held:
+            self._look_for_claim()
         if self.recheck:
             try:
                 reason = self._recheck()
@@ -294,6 +338,8 @@ class ClaimKeepalive:
         try:
             boards += list(self.manager.sbcs_sharing_hardware_with(self.sbc_name))
         except UnknownSBCError:
+            if self._follow_rename():  # renamed just now: next time
+                return None
             return StopReason(f"SBC '{self.sbc_name}' no longer exists", GONE)
         for i, board in enumerate(boards):
             try:
@@ -314,6 +360,8 @@ class ClaimKeepalive:
                     return self._mark_lost()
             except UnknownSBCError:
                 if i == 0:
+                    if self._follow_rename():
+                        return None
                     return StopReason(f"SBC '{self.sbc_name}' no longer exists", GONE)
                 continue
             except ClaimConflict as e:

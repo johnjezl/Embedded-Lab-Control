@@ -13,6 +13,15 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Union
 
+from labctl.serial.console import (
+    ConsoleError,
+    ConsoleReader,
+    Subscription,
+    close_console,
+    connect,
+    shared_console,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,6 +38,8 @@ class CaptureResult:
     lines: int = 0
     pattern_matched: bool = False
     elapsed_seconds: float = 0.0
+    # Times the console connection was lost and made again meanwhile.
+    gaps: int = 0
 
     def to_mcp_string(self, pattern: Optional[str] = None) -> str:
         """Format as MCP tool return string."""
@@ -42,6 +53,11 @@ class CaptureResult:
             f"[Captured {self.lines} lines in {self.elapsed_seconds:.1f}s, "
             f"{status}]"
         )
+        if self.gaps:
+            header += (
+                f"\n[The console connection was lost {self.gaps} time(s) "
+                "meanwhile: output may be missing]"
+            )
         return f"{header}\n{self.output}"
 
 
@@ -186,9 +202,19 @@ def port_target(manager, port):
 LINE_GRACE_SECONDS = 0.3
 
 
-def _recv_within(sock: socket.socket, seconds: float) -> Optional[bytes]:
+# How long a capture on a shared console waits for its connection, when that
+# is down (a USB console that comes up with its board).
+CONSOLE_WAIT_SECONDS = 10.0
+
+# A connection of our own, or this process's shared reader (#133).
+_Source = Union[socket.socket, Subscription]
+
+
+def _recv_within(sock: _Source, seconds: float) -> Optional[bytes]:
     """Data from the non-blocking ``sock`` within ``seconds``: None if
     there was none, ``b""`` if the connection was closed."""
+    if isinstance(sock, Subscription):
+        return sock.recv_within(seconds)
     readable, _, _ = select.select([sock], [], [], seconds)
     if not readable:
         return None
@@ -198,7 +224,7 @@ def _recv_within(sock: socket.socket, seconds: float) -> Optional[bytes]:
         return None
 
 
-def _finish_line(sock: socket.socket, buffer: bytes, deadline: float) -> bytes:
+def _finish_line(sock: _Source, buffer: bytes, deadline: float) -> bytes:
     """``buffer``, the start of a line, with the rest of the line: up to
     its newline, or what came by ``deadline``. Anything after the newline
     is dropped, as if it hadn't been read."""
@@ -219,7 +245,7 @@ def _finish_line(sock: socket.socket, buffer: bytes, deadline: float) -> bytes:
 
 
 def _read_lines(
-    sock: socket.socket,
+    sock: _Source,
     start_time: float,
     timeout: float,
     until_pattern: Optional[re.Pattern] = None,
@@ -286,11 +312,13 @@ def capture_serial_output(
     timeout: float = 15.0,
     until_pattern: Optional[str] = None,
     tail: Optional[int] = None,
+    console: Optional[Subscription] = None,
 ) -> CaptureResult:
     """Capture serial output from a ser2net TCP port.
 
     Connects to the ser2net TCP port, reads output until timeout or
-    pattern match, then disconnects.
+    pattern match, then disconnects. If this process is already reading
+    the port (a capture to a file, #133), it shares that connection.
 
     Args:
         tcp_host: Host where ser2net is running (usually "localhost")
@@ -301,6 +329,8 @@ def capture_serial_output(
             of it (LINE_GRACE_SECONDS, within the timeout)
         tail: Return only last N lines (None = all); more if needed to
             include the line that matched, when others arrived with it
+        console: Read from this subscription, with what it already holds,
+            instead of connecting (boot tests)
 
     Returns:
         CaptureResult with captured output and metadata.
@@ -317,26 +347,32 @@ def capture_serial_output(
         compiled_pattern = re.compile(until_pattern)
 
     start_time = time.monotonic()
+    gaps = 0
+    shared = None
+    # A boot test's console may come up with its board, at any time
+    wait = timeout
+    if console is None:
+        wait = min(timeout, CONSOLE_WAIT_SECONDS)
+        shared = shared_console(tcp_host, tcp_port)
+        if shared is not None:
+            console = shared.subscribe()
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)  # Connection timeout
-
-    try:
-        sock.connect((tcp_host, tcp_port))
-        sock.setblocking(False)
-        captured_lines, matched, elapsed = _read_lines(
-            sock, start_time, timeout, compiled_pattern
-        )
-
-    except (ConnectionRefusedError, OSError) as e:
-        raise RuntimeError(
-            f"Cannot connect to serial port at {tcp_host}:{tcp_port}: {e}"
-        )
-    finally:
+    if console is not None:
         try:
-            sock.close()
-        except Exception:
-            pass
+            if not console.pending:  # else read that, console or not
+                _await_console(console.reader, wait)
+            captured_lines, matched, elapsed = _read_lines(
+                console, start_time, timeout, compiled_pattern
+            )
+            gaps = console.gaps
+        finally:
+            if shared is not None:
+                shared.remove(console)
+                close_console(shared)
+    else:
+        captured_lines, matched, elapsed = _capture_directly(
+            tcp_host, tcp_port, start_time, timeout, compiled_pattern
+        )
 
     if tail and len(captured_lines) > tail:
         first = len(captured_lines) - tail
@@ -351,7 +387,36 @@ def capture_serial_output(
         lines=len(output_lines),
         pattern_matched=matched is not None,
         elapsed_seconds=round(elapsed, 1),
+        gaps=gaps,
     )
+
+
+def _await_console(reader: ConsoleReader, seconds: float) -> None:
+    if not reader.wait_connected(seconds):
+        raise ConsoleError(reader.last_error or "The console is not connected")
+
+
+def _capture_directly(
+    tcp_host: str,
+    tcp_port: int,
+    start_time: float,
+    timeout: float,
+    pattern: Optional[re.Pattern],
+) -> tuple[list[str], Optional[int], float]:
+    """:func:`_read_lines` on a connection of its own."""
+    sock = connect(tcp_host, tcp_port)
+    try:
+        sock.setblocking(False)
+        return _read_lines(sock, start_time, timeout, pattern)
+    except (ConnectionRefusedError, OSError) as e:
+        raise RuntimeError(
+            f"Cannot connect to serial port at {tcp_host}:{tcp_port}: {e}"
+        )
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 def send_serial_data(
@@ -428,6 +493,15 @@ def _send_serial_data(
         if newline:
             raw += b"\r\n"
 
+    shared = shared_console(tcp_host, tcp_port)
+    if shared is not None:
+        try:
+            return _send_shared(
+                shared, raw, capture_timeout, capture_until, pacing, touching
+            )
+        finally:
+            close_console(shared)
+
     if capture_timeout is not None:
         # Send and capture in one connection
         return _send_and_capture(
@@ -441,11 +515,8 @@ def _send_serial_data(
         )
 
     # Send only
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)
-
+    sock = connect(tcp_host, tcp_port)
     try:
-        sock.connect((tcp_host, tcp_port))
         if touching is not None:
             touching()
         _write_payload(sock, raw, pacing)
@@ -459,6 +530,47 @@ def _send_serial_data(
             sock.close()
         except Exception:
             pass
+
+
+def _send_shared(
+    reader: ConsoleReader,
+    raw: Union[bytes, list[bytes]],
+    capture_timeout: Optional[float],
+    capture_until: Optional[str],
+    pacing: Optional[SendPacing],
+    touching: Optional[Callable[[], None]],
+) -> SendResult:
+    """Send, and capture the response if asked, over the connection this
+    process already has (#133)."""
+    pattern = re.compile(capture_until) if capture_until else None
+    _await_console(reader, CONSOLE_WAIT_SECONDS)
+
+    def send(sock: socket.socket) -> None:
+        if touching is not None:
+            touching()
+        _write_payload(sock, raw, pacing)
+
+    result = SendResult(sent=True, bytes_sent=_payload_len(raw))
+    if capture_timeout is None:
+        reader.write(send)
+        return result
+
+    console = reader.subscribe()
+    try:
+        reader.write(send)
+        lines, matched, elapsed = _read_lines(
+            console, time.monotonic(), capture_timeout, pattern
+        )
+    finally:
+        reader.remove(console)
+    result.capture = CaptureResult(
+        output="\n".join(lines),
+        lines=len(lines),
+        pattern_matched=matched is not None,
+        elapsed_seconds=round(elapsed, 1),
+        gaps=console.gaps,
+    )
+    return result
 
 
 def _send_and_capture(
@@ -476,12 +588,8 @@ def _send_and_capture(
     if until_pattern:
         compiled_pattern = re.compile(until_pattern)
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(5.0)
-
+    sock = connect(tcp_host, tcp_port)
     try:
-        sock.connect((tcp_host, tcp_port))
-
         # Drain stale data (100ms)
         sock.setblocking(False)
         drain_end = time.monotonic() + 0.1

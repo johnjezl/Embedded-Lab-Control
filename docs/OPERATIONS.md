@@ -97,6 +97,9 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `sdwire_unassign` | destructive | yes |  |
 | `sdwire_update` | destructive | yes |  |
 | `serial_capture` | shared-resource |  | Holds a ser2net session while capturing; sends nothing |
+| `serial_capture_start` | shared-resource |  | Holds the ser2net session until it ends, and writes a new host file in `mcp.allowed_write_paths` (or adds to one); sends nothing; recorded, but not counted by custody (#133) |
+| `serial_capture_status` | read |  | In memory; skips the MCP hardware lock |
+| `serial_capture_stop` | shared-resource |  | Ends the caller's own capture (operators: any); skips the MCP hardware lock; recorded as `serial_capture_end` |
 | `serial_discover` | read |  |  |
 | `serial_send` | destructive | yes |  |
 | `set_network_address` | db-write |  |  |

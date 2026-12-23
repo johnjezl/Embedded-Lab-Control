@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from labctl.serial.capture import capture_serial_output
+from labctl.serial.console import ConsoleInUseError, close_console, open_console
 
 if TYPE_CHECKING:
     from labctl.core.audit import Target
@@ -36,6 +37,16 @@ def _write_run_file(path: Path | str, text: str, dir_fd: Optional[int] = None) -
     directory path itself can't be swapped either. Raises OSError on
     refusal.
     """
+    fd = _open_run_file(path, dir_fd)
+    try:
+        with os.fdopen(fd, "w", closefd=False) as f:
+            f.write(text)
+    finally:
+        os.close(fd)
+
+
+def _open_run_file(path: Path | str, dir_fd: Optional[int] = None) -> int:
+    """The emptied run file, opened as :func:`_write_run_file` says."""
     from labctl.core.safe_open import open_regular_nonblocking
 
     fd = open_regular_nonblocking(
@@ -45,10 +56,58 @@ def _write_run_file(path: Path | str, text: str, dir_fd: Optional[int] = None) -
         if os.fstat(fd).st_nlink > 1:
             raise OSError(f"refusing to write {path}: it has other hard links")
         os.ftruncate(fd, 0)
-        with os.fdopen(fd, "w", closefd=False) as f:
-            f.write(text)
-    finally:
+    except BaseException:
         os.close(fd)
+        raise
+    return fd
+
+
+class _LiveRunFile:
+    """Writes a run's console output to its file as it comes (#133), so it
+    can be followed, and is there if labctl dies in mid-run. When the run
+    ends its file is written once more, as :func:`_run_file_text` has it."""
+
+    def __init__(self, path: Path | str, dir_fd: Optional[int] = None):
+        self._fd = _open_run_file(path, dir_fd)
+
+    def feed(self, data: bytes) -> None:
+        view = memoryview(data)
+        try:
+            while view:
+                view = view[os.write(self._fd, view) :]
+        except OSError as e:  # the write at the end of the run reports it
+            logger.debug("Writing a run file failed: %s", e)
+
+    def lost(self, at: Any) -> None:
+        pass
+
+    back = lost
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class OffTime:
+    """The ``sleep_fn`` of a boot test's power cycles
+    (``power_cycle_with_bindings``): it sleeps through the off-time and
+    then marks the start of the boot, so that output from before, such as
+    the old system's prompt, can't pass the run (#133)."""
+
+    def __init__(self) -> None:
+        self._then: Optional[Callable[[], None]] = None
+
+    def arm(self, then: Callable[[], None]) -> None:
+        self._then = then
+
+    def __call__(self, seconds: float) -> None:
+        time.sleep(seconds)
+        self.over()
+
+    def over(self) -> None:
+        """The boot starts here, unless it was already marked."""
+        then, self._then = self._then, None
+        if then is not None:
+            then()
 
 
 @dataclass
@@ -65,6 +124,11 @@ class BootRunResult:
     # The power cycle itself failed (``error`` says how): the board may be
     # off, unlike after a boot that didn't reach the pattern.
     cycle_failed: bool = False
+    # Refused before its power cycle (the console is in use elsewhere).
+    not_cycled: bool = False
+    # Times the console connection was lost during the run (and made
+    # again): output may be missing.
+    console_gaps: int = 0
 
     def output_tail(self) -> str:
         """The end of the console output: at most TAIL_LINES lines and
@@ -99,8 +163,10 @@ def _run_file_text(result: BootRunResult, total_runs: int, timeout: float) -> st
     if result.output.strip():
         return result.output
     source = "no text came from the board"
+    if result.console_gaps:
+        source = "the console connection was lost for a while, so text may be missing"
     if result.error:
-        # E.g. the connection dropped mid-capture: the lines read are gone
+        # E.g. the console couldn't be opened
         source = "if the board printed anything, it was lost"
         end = f"Timed out: no. The run failed: {result.error}"
     elif result.pattern_matched:
@@ -198,6 +264,11 @@ class BootTestResult:
                     detail = f'timeout, last output: "{r.last_line}"'
                 else:
                     detail = "timeout, no output"
+            if r.console_gaps:
+                detail += (
+                    f" (console connection lost {r.console_gaps} time(s): "
+                    "output may be missing)"
+                )
             lines.append(
                 f"Run {r.run_number:2d}/{self.total_runs}: "
                 f"{status} ({r.elapsed_seconds:.1f}s) - {detail}"
@@ -208,11 +279,11 @@ class BootTestResult:
                 f"STOPPED after {len(self.runs)} of {self.total_runs} runs: "
                 f"{self.stopped_reason}"
             )
-            if not self.runs and self.deployed:
-                lines.append(
-                    f"{self.sbc_name} was powered off for the deploy and is "
-                    "left off."
-                )
+
+        if self.deployed and all(r.not_cycled for r in self.runs):
+            lines.append(
+                f"{self.sbc_name} was powered off for the deploy and is left off."
+            )
 
         if self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
@@ -346,6 +417,7 @@ def run_boot_test(
     before_run_fn=None,
     *,
     stop_on_failure: bool = False,
+    off_time: Optional[OffTime] = None,
     target=None,
 ) -> BootTestResult:
     """:func:`_run_boot_test`, recorded as ``boot_test`` against
@@ -378,13 +450,14 @@ def run_boot_test(
         progress_fn=progress_fn,
         before_run_fn=before_run_fn,
         stop_on_failure=stop_on_failure,
+        off_time=off_time,
     )
     if target is None:
-        return _run_boot_test(**kwargs)
+        return _run_with_console(**kwargs)
 
     def run(touching: Callable[[], None]) -> BootTestResult:
         touched.append(touching)
-        return _run_boot_test(**kwargs)
+        return _run_with_console(**kwargs)
 
     return target.run_shared(
         "boot_test",
@@ -400,6 +473,23 @@ def run_boot_test(
         runs=runs,
         image=os.path.basename(image) if image else None,
     )
+
+
+def _run_with_console(**kwargs: Any) -> BootTestResult:
+    """:func:`_run_boot_test`, holding the console from before the deploy
+    to the end, so no other program can take it in between. When one has
+    it already, nothing is started: every run would be refused, and a
+    deploy would leave the board off."""
+    reader = open_console(kwargs["tcp_host"], kwargs["tcp_port"], must_connect=False)
+    try:
+        if reader.in_use and not reader.connected:
+            untouched = "The board was not power-cycled."
+            if kwargs["deploy_fn"]:
+                untouched = "Nothing was deployed."
+            raise ConsoleInUseError(f"{reader.last_error} {untouched}")
+        return _run_boot_test(**kwargs)
+    finally:
+        close_console(reader)
 
 
 def _run_boot_test(
@@ -419,6 +509,7 @@ def _run_boot_test(
     progress_fn=None,
     before_run_fn=None,
     stop_on_failure: bool = False,
+    off_time: Optional[OffTime] = None,
 ) -> BootTestResult:
     """Run automated boot reliability test.
 
@@ -447,6 +538,9 @@ def _run_boot_test(
         stop_on_failure: End the test at the first failed run: no further
             run starts and the board's power isn't touched again, so an OS
             it fell back to isn't cut off (``stopped_early``, #128)
+        off_time: The ``sleep_fn`` that ``power_cycle_fn`` passes to
+            power_cycle_with_bindings: a run counts output from the end of
+            the off-time on. Without it, from the end of the cycle on.
     """
     result = BootTestResult(
         sbc_name=sbc_name,
@@ -478,21 +572,37 @@ def _run_boot_test(
                 result.stopped_reason = reason
                 break
 
-        run_result = _run_single_boot(
-            run_number=i,
-            tcp_host=tcp_host,
-            tcp_port=tcp_port,
-            power_cycle_fn=power_cycle_fn,
-            expect_pattern=expect_pattern,
-            timeout=timeout,
-        )
+        name = f"run_{i:02d}.txt"
+        live = None
+        if output_dir:
+            try:
+                if output_dir_fd is not None:
+                    live = _LiveRunFile(name, output_dir_fd)
+                else:
+                    live = _LiveRunFile(Path(output_dir) / name)
+            except OSError as e:  # reported by the write after the run
+                logger.debug("No live run file %s: %s", name, e)
+
+        try:
+            run_result = _run_single_boot(
+                run_number=i,
+                tcp_host=tcp_host,
+                tcp_port=tcp_port,
+                power_cycle_fn=power_cycle_fn,
+                expect_pattern=expect_pattern,
+                timeout=timeout,
+                off_time=off_time,
+                live=live,
+            )
+        finally:
+            if live is not None:
+                live.close()
 
         result.runs.append(run_result)
 
         # Save per-run output, one file per run
         if output_dir:
             text = _run_file_text(run_result, runs, timeout)
-            name = f"run_{i:02d}.txt"
             run_file = Path(output_dir) / name
             try:
                 if output_dir_fd is not None:
@@ -513,6 +623,11 @@ def _run_boot_test(
                 result.claim_problem = before_run_fn()
             break
 
+        if run_result.not_cycled:  # the runs left would be refused as well
+            logger.warning("Boot test of %s stopped: %s", sbc_name, run_result.error)
+            result.stopped_reason = f"run {i} was refused: {run_result.error}"
+            break
+
     return result
 
 
@@ -523,15 +638,41 @@ def _run_single_boot(
     power_cycle_fn,
     expect_pattern: str,
     timeout: float,
+    off_time: Optional[OffTime] = None,
+    live: Optional[_LiveRunFile] = None,
 ) -> BootRunResult:
-    """Execute a single boot cycle and capture output."""
-    cycled = False
+    """Execute a single boot cycle and capture output.
+
+    The console is opened before the power-off, so nothing the board prints
+    is missed (#133), and what came before the end of the off-time is
+    dropped. A console that can't be opened yet isn't an error until the
+    board is on: a USB one may come up with it. One that another program
+    has open is: the board is then not power-cycled."""
+    cycling = cycled = booting = False
+    off_time = off_time or OffTime()
+    reader = open_console(tcp_host, tcp_port, must_connect=False)
+    console = reader.subscribe()
+
+    def boot_starts() -> None:
+        nonlocal booting
+        booting = True
+        if live is not None:
+            reader.add(live)
+        console.restart()
+
     try:
+        if reader.in_use and not reader.connected:
+            raise ConsoleInUseError(
+                f"{reader.last_error} The board was not power-cycled."
+            )
         # Power cycle: off, wait, on
+        cycling = True
+        off_time.arm(boot_starts)
         power_cycle_fn()
         cycled = True
+        off_time.over()
 
-        # Small delay for power to settle before capturing
+        # Boot times count from 1 s after power-on, as they always have
         time.sleep(1)
 
         # Capture serial output
@@ -540,6 +681,7 @@ def _run_single_boot(
             tcp_port=tcp_port,
             timeout=timeout,
             until_pattern=expect_pattern,
+            console=console,
         )
 
         # Extract last non-empty line for failure reporting
@@ -556,14 +698,28 @@ def _run_single_boot(
             pattern_matched=capture.pattern_matched,
             output=capture.output,
             last_line=last_line,
+            console_gaps=capture.gaps,
         )
 
     except RuntimeError as e:
+        # E.g. a power-on whose outcome is unknown: keep what the board said
+        said = (console.recv_within(0) or b"") if booting else b""
+        lines = [x.rstrip() for x in said.decode("utf-8", "replace").split("\n")]
+        output = "\n".join(lines).rstrip()
         return BootRunResult(
             run_number=run_number,
             passed=False,
             elapsed_seconds=0.0,
             pattern_matched=False,
+            output=output,
+            last_line=output.split("\n")[-1][:80],
             error=str(e),
-            cycle_failed=not cycled,
+            cycle_failed=cycling and not cycled,
+            not_cycled=not cycling,
+            console_gaps=console.gaps if booting else 0,
         )
+    finally:
+        reader.remove(console)
+        if live is not None:
+            reader.remove(live)
+        close_console(reader)

@@ -38,6 +38,7 @@ from labctl import __version__, build_id, mcp_processes
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
+from labctl.serial.file_capture import Captures
 
 if TYPE_CHECKING:
     from labctl.core.models import Claim
@@ -240,6 +241,10 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "flash_image": ("Flash image to SD card", False, True, False, True),
     # Serial console
     "serial_capture": ("Capture serial output", True, False, True, True),
+    # They write a host file, and to no board.
+    "serial_capture_start": ("Start capture to file", False, False, False, True),
+    "serial_capture_stop": ("Stop capture to file", False, False, True, False),
+    "serial_capture_status": ("Capture to file status", True, False, True, False),
     "serial_send": ("Send to serial console", False, True, False, True),
     "boot_test": ("Run boot reliability test", False, True, False, True),
     # Claims (database only)
@@ -1079,7 +1084,7 @@ def _check_claim(
     return None
 
 
-def _claim_keepalive(manager, sbc_name: str):
+def _claim_keepalive(manager, sbc_name: str, **options):
     """A :class:`ClaimKeepalive` for this caller's claim on ``sbc_name``
     (issue #2): heartbeats it while a long call runs, and its checkpoint
     stops a multi-step call once the claim is lost or someone else claims
@@ -1094,6 +1099,7 @@ def _claim_keepalive(manager, sbc_name: str):
         _caller_actor(),
         enabled=config.claims.enabled,
         require_claim=config.claims.require_claim,
+        **options,
     )
 
 
@@ -1794,8 +1800,18 @@ def _sleep_unlocked(seconds: float) -> None:
 
 
 # Read-only tools whose hardware access has its own, narrower lock, so
-# they needn't queue behind every other MCP hardware call (D017).
-_UNLOCKED_READ_TOOLS = frozenset({"power_read", "power_samples", "power_watch"})
+# they needn't queue behind every other MCP hardware call (D017). The
+# capture tools here only ask about, or end, a reader of this process
+# (D029).
+_UNLOCKED_READ_TOOLS = frozenset(
+    {
+        "power_read",
+        "power_samples",
+        "power_watch",
+        "serial_capture_status",
+        "serial_capture_stop",
+    }
+)
 
 
 def _with_mcp_read_activity(func):
@@ -4387,6 +4403,307 @@ def serial_capture(
         return f"Error: {e}"
 
 
+# Captures to a file (#133, D029): this process's.
+_CAPTURES = Captures()
+
+
+def _capture_error(error: str, message: str) -> str:
+    return json.dumps({"error": error, "message": message})
+
+
+def _own_capture(capture) -> bool:
+    """The caller started it, or is an operator."""
+    caller = _caller_actor()
+    return caller.operator or not caller.keys().isdisjoint(capture.owner.keys())
+
+
+def _open_capture_file(path: str, append: bool):
+    """``(fd, resolved path, undo, None)`` for a new (or, with ``append``,
+    any regular) file inside mcp.allowed_write_paths, or ``(None, None,
+    None, error)``. ``undo()`` removes a file this call created."""
+    from labctl.core.safe_open import open_regular_nonblocking
+
+    folder, name = os.path.split(path)
+    if not os.path.isabs(path) or name in ("", ".", ".."):
+        return (
+            None,
+            None,
+            None,
+            _capture_error("bad_path", f"{path!r} is not an absolute file path"),
+        )
+    dir_fd, folder, err = _open_host_write_dir(folder)
+    if err:
+        return None, None, None, _capture_error("bad_path", err[len("Error: ") :])
+    created = False
+    try:
+        flags = os.O_WRONLY | os.O_APPEND
+        try:
+            fd = open_regular_nonblocking(
+                name, flags | os.O_CREAT | os.O_EXCL, 0o644, dir_fd=dir_fd
+            )
+            created = True
+        except FileExistsError:
+            if not append:
+                return (
+                    None,
+                    None,
+                    None,
+                    _capture_error(
+                        "file_exists",
+                        f"{path!r} exists. Nothing was written; give another "
+                        "path, or append=true to add to it.",
+                    ),
+                )
+            fd = open_regular_nonblocking(name, flags, dir_fd=dir_fd)
+            if os.fstat(fd).st_nlink > 1:
+                os.close(fd)
+                return (
+                    None,
+                    None,
+                    None,
+                    _capture_error("bad_path", f"{path!r} has other hard links"),
+                )
+    except OSError as e:
+        return (
+            None,
+            None,
+            None,
+            _capture_error("bad_path", _host_open_error(path, e)[len("Error: ") :]),
+        )
+    finally:
+        os.close(dir_fd)
+    resolved = os.path.join(folder, name)
+    made = os.fstat(fd)
+
+    def undo() -> None:
+        if created:
+            try:
+                if os.path.samestat(os.lstat(resolved), made):
+                    os.unlink(resolved)
+            except OSError:
+                logger.debug("Not removing %s", resolved, exc_info=True)
+
+    return fd, resolved, undo, None
+
+
+def _end_released_captures(sbc_id: int) -> list[str]:
+    """The caller has released this board: end the captures they run on it,
+    so the next holder finds the console free. Returns their IDs."""
+    keys = _caller_actor().keys()
+    ended = []
+    for capture in _CAPTURES.all():
+        if (
+            capture.running
+            and capture.sbc_id == sbc_id
+            and not keys.isdisjoint(capture.owner.keys())
+        ):
+            capture.stop("the board was released")
+            ended.append(capture.id)
+    return ended
+
+
+def _capture_check(manager, port, keepalive):
+    """What a running capture asks now and then: why it must end, or None.
+    Its port may be removed or given to another board meanwhile, and its
+    TCP number with it, and a capture mustn't record another board."""
+
+    def check() -> str | None:
+        try:
+            now = manager.get_serial_port(port.sbc_id, port.port_type)
+        except Exception:  # a busy database: ask again next time
+            logger.debug("Reading serial port %s failed", port.id, exc_info=True)
+            now = port
+        if now is None or (now.tcp_port, now.device_path) != (
+            port.tcp_port,
+            port.device_path,
+        ):
+            return "the serial port was removed or reassigned"
+        return keepalive.checkpoint() if keepalive is not None else None
+
+    return check
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["serial_capture_start"])
+@_with_mcp_activity
+def serial_capture_start(
+    port_name: str,
+    path: str,
+    append: StrictBool = False,
+    max_minutes: int | None = None,
+) -> str:
+    """Capture a serial console straight to a file, in the background.
+
+    Returns at once with a capture_id; the capture runs on across power
+    cycles, boot tests and your other calls until serial_capture_stop.
+    Use it for output too long for a tool result, or to have everything
+    around a power cycle. serial_capture, serial_send and boot_test on
+    this server keep working on the port meanwhile. Other programs (the
+    labctl CLI, another agent's server) can't open it until it ends.
+
+    The file holds the raw bytes received, as they come. If the console
+    connection drops (a USB adapter powered by the board), the capture
+    connects again and lists the outage in ``gaps``.
+
+    It also ends at max_minutes, when your claim on the board is lost or
+    released, when the port is removed or reassigned, on a write error,
+    when under 1 GiB of disk is free, and when this server exits. A claim
+    you hold is kept alive while it runs.
+
+    Args:
+        port_name: Port alias or SBC name (SBC defaults to console port)
+        path: Absolute path on the lab host of the file to write, inside
+            mcp.allowed_write_paths. Missing directories are created. An
+            existing file is refused unless append is true
+        append: Add to the file if it exists (default false)
+        max_minutes: End the capture after this long (default 120, or the
+            maximum if lower; at most claims.max_duration_minutes, 1440
+            unless configured)
+    """
+    from contextvars import copy_context
+
+    from labctl.serial.capture import port_target, resolve_port
+    from labctl.serial.file_capture import FileCapture
+
+    longest = _get_config().claims.max_duration_minutes
+    if max_minutes is None:
+        max_minutes = min(120, longest)
+    if not 1 <= max_minutes <= longest:
+        return _capture_error(
+            "max_minutes_out_of_bounds", f"max_minutes must be 1 to {longest}"
+        )
+    manager = _get_manager()
+    try:
+        port = resolve_port(manager, port_name)
+    except ValueError as e:
+        return _capture_error("unknown_port", str(e))
+    sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
+    if sbc:
+        claim_err = _check_claim(manager, sbc.name, mutating=True)
+        if claim_err:
+            return claim_err
+    if not port.tcp_port:
+        return _capture_error(
+            "no_tcp_port", f"Port '{port_name}' has no TCP port configured"
+        )
+    running = _CAPTURES.running_on("localhost", port.tcp_port)
+    if running is not None:
+        running.recheck()  # the claim it began with may just have been lost
+    if running is not None and running.running:
+        by = (
+            f"to {running.path} ({running.id})"
+            if _own_capture(running)
+            else "by someone else"
+        )
+        return _capture_error(
+            "already_capturing", f"Port '{port_name}' is already being captured {by}"
+        )
+
+    fd, resolved, undo, err = _open_capture_file(path, append)
+    if err:
+        return err
+
+    target = port_target(manager, port)
+    context = copy_context()  # the caller, for the event at the end
+    keepalive = (
+        _claim_keepalive(manager, sbc.name, adopt=True, sbc_id=sbc.id) if sbc else None
+    )
+
+    def record_end() -> None:
+        target.record(
+            "serial_capture_end",
+            capture_id=capture.id,
+            path=resolved,
+            bytes=capture.bytes_written,
+            reason=capture.end_reason,
+        )
+
+    def on_end() -> None:
+        if keepalive is not None:
+            keepalive.stop()
+        context.run(record_end)
+
+    capture = FileCapture(
+        port_name=port_name,
+        sbc_name=sbc.name if sbc else None,
+        sbc_id=sbc.id if sbc else None,
+        path=resolved,
+        fd=fd,
+        host="localhost",
+        tcp_port=port.tcp_port,
+        max_seconds=max_minutes * 60,
+        owner=_caller_actor(),
+        check=_capture_check(manager, port, keepalive),
+        on_end=on_end,
+    )
+    if keepalive is not None:
+        keepalive.start()
+    try:
+        capture.start()
+    except (RuntimeError, OSError) as e:
+        if keepalive is not None:
+            keepalive.stop()
+        undo()
+        return _capture_error("not_started", str(e))
+    _CAPTURES.add(capture)
+    target.record("serial_capture_start", capture_id=capture.id, path=resolved)
+    return json.dumps(capture.to_dict())
+
+
+def _find_capture(capture_id: str):
+    """``(capture, None)`` or ``(None, error)``."""
+    capture = _CAPTURES.get(capture_id)
+    if capture is None:
+        return None, _capture_error(
+            "unknown_capture",
+            f"No capture {capture_id!r} on this server. A restart ends "
+            "captures; what they wrote is still in their files.",
+        )
+    if not _own_capture(capture):
+        return None, _capture_error(
+            "not_your_capture", f"Capture {capture_id} was started by someone else"
+        )
+    return capture, None
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["serial_capture_stop"])
+@_with_mcp_read_activity
+def serial_capture_stop(capture_id: str) -> str:
+    """End a capture started with serial_capture_start.
+
+    Returns once the file is complete: its path, the bytes written, when
+    the capture started and ended (server clock, UTC), why it ended and
+    any gaps. A capture that has already ended is reported the same way.
+
+    Args:
+        capture_id: As serial_capture_start returned it
+    """
+    capture, err = _find_capture(capture_id)
+    if err:
+        return err
+    capture.stop()
+    return json.dumps(capture.to_dict())
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["serial_capture_status"])
+@_with_mcp_read_activity
+def serial_capture_status(capture_id: str = "") -> str:
+    """The state of a capture to a file, or of all of yours.
+
+    Gives status (running or ended), connected, path, bytes so far,
+    started_at, ended_at, end_reason and gaps. Read the file itself for
+    the output. Captures are forgotten when this server restarts.
+
+    Args:
+        capture_id: One capture; leave it out to list yours
+    """
+    if capture_id:
+        capture, err = _find_capture(capture_id)
+        return err or json.dumps(capture.to_dict())
+    return json.dumps(
+        {"captures": [c.to_dict() for c in _CAPTURES.all() if _own_capture(c)]}
+    )
+
+
 def _serial_send_payload(
     data: str, newline: bool | None, keys: list[str] | None, data_hex: str | None
 ) -> list[bytes]:
@@ -4657,7 +4974,7 @@ def boot_test(
         return "Error: timeout must be positive"
 
     from labctl.core.audit import Target
-    from labctl.serial.boot_test import run_boot_test
+    from labctl.serial.boot_test import OffTime, run_boot_test
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -4734,6 +5051,7 @@ def boot_test(
         deploy_fn = _deploy
 
     # Build power cycle function
+    off_time = OffTime()
     from labctl.actuators.runtime import ActuationError, power_cycle_with_bindings
 
     def power_cycle_fn():
@@ -4741,7 +5059,9 @@ def boot_test(
 
         power_ctrl = PowerController.from_plug(sbc.power_plug)
         try:
-            ok = power_cycle_with_bindings(manager, sbc, power_ctrl, cycle_delay)
+            ok = power_cycle_with_bindings(
+                manager, sbc, power_ctrl, cycle_delay, sleep_fn=off_time
+            )
         except ActuationError as e:
             # Recorded as a failed run, like a plug failure.
             raise RuntimeError(str(e)) from e
@@ -4771,6 +5091,7 @@ def boot_test(
             progress_fn=_note_boot_run,
             before_run_fn=keepalive.checkpoint,
             stop_on_failure=stop_on_failure,
+            off_time=off_time,
             target=Target(manager.db, sbc),
         )
         result_str = result.format_summary()
@@ -5753,14 +6074,16 @@ def release_sbc(
             }
         )
 
-    return json.dumps(
-        {
-            "status": "released",
-            "sbc_name": sbc_name,
-            "statement": released.statement_dict(),
-            "observed": released.release_observed,
-        }
-    )
+    result = {
+        "status": "released",
+        "sbc_name": sbc_name,
+        "statement": released.statement_dict(),
+        "observed": released.release_observed,
+    }
+    ended = _end_released_captures(released.sbc_id)
+    if ended:
+        result["captures_ended"] = ended
+    return json.dumps(result)
 
 
 # record_change's text arguments. Each annotation is exactly ``str`` as

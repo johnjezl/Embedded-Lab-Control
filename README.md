@@ -782,7 +782,7 @@ pip install -e ".[mcp]"
 `power_samples`, `power_watch`, `run_health_check`,
 `add_sbc`, `remove_sbc`, `update_sbc`, `assign_serial_port`, `assign_power_plug`,
 `set_network_address`, `sdwire_to_dut`, `sdwire_to_host`, `sdwire_update`,
-`flash_image`, `serial_capture`, `serial_send`, `boot_test`, `list_images`,
+`flash_image`, `serial_capture`, `serial_capture_start`, `serial_send`, `boot_test`, `list_images`,
 `delete_image` (and more: see the docs)
 
 **Uploads**: clients upload builds over HTTP to the MCP server

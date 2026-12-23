@@ -412,6 +412,9 @@ agent's `CLAUDE.md`:
   with `sha256=`), then pass its bare name to `flash_image`,
   `sdwire_update` or `boot_test`. `delete_image` the ones you uploaded
   once they are no longer needed.
+- For a long console log, or everything around a power cycle, use
+  `serial_capture_start` with a file path; it runs on during your other
+  calls, `boot_test` included, until `serial_capture_stop`.
 - `boot_test` returns when all its runs are done, which can be longer
   than one call may take here: the call then goes on in the background
   and its result comes later. To get each result promptly, call it with

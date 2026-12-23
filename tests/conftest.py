@@ -175,6 +175,24 @@ def _no_network(monkeypatch):
         monkeypatch.setattr(socket, name, guard_lookup(getattr(socket, name)))
 
 
+@pytest.fixture(autouse=True)
+def _no_real_console(monkeypatch):
+    """Refuse the shared console reader (#133) the fixtures' ser2net ports
+    (4000 and up): on a lab host they are real boards' consoles, and a boot
+    test opens its console even when its capture is mocked. A test's own
+    server listens on an ephemeral port, which passes."""
+    from labctl.serial import console
+
+    real = console._connect
+
+    def connect(host, port):
+        if port < 10000:
+            raise console.ConsoleError(f"tests may not open console port {port}")
+        return real(host, port)
+
+    monkeypatch.setattr(console, "_connect", connect)
+
+
 def _words(text: str) -> list:
     """Words of a command line, with shell quoting and operators removed."""
     return [w for w in re.split(r"[\s;&|()`'\"\\]+", text) if w]

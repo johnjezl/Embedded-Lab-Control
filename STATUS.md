@@ -4,9 +4,10 @@
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
 - **Sub-task**: long hardware runs, designed together in a comment on
-  #128: #128 (`stop_on_failure`, PR #144) and #134 (progress, idle
-  timeouts, D028; branch `feat/134-progress-idle-timeouts`, on top of
-  #144) for review; then #133 and background boot tests (#137 item 4).
+  #128, as PRs stacked in this order: #128 (`stop_on_failure`, PR #144),
+  #134 (progress, idle timeouts, D028, PR #145), #133 (console capture to
+  a file, D029; branch `feat/133-capture-to-file`); then background boot
+  tests (#137 item 4).
   #141 (D027, schema v19, PR #142) merged 2026-12-22, not deployed. #138
   (D026, PR #140) merged 2026-12-21 and #137 items 1, 2 and 5 (PR #139)
   2026-12-20, not deployed. #98 and #101 (D025, PR #136) deployed
@@ -31,8 +32,10 @@
   - `boot_test` `stop_on_failure`, CLI `--stop-on-failure` (PR #144)
   - #134: progress for every MCP call, `claim_sbc` `idle_timeout_minutes`,
     `mcp.http_session_idle_minutes`, the timeouts documented
-- **Next**: review and merge #144, then #134's PR (the user merges); then
-  #133
+  - #133: one shared reader per console, `serial_capture_start/_stop/_status`,
+    `boot_test` reads the console from power-on
+- **Next**: review and merge #144, #145 and #133's PR in that order (the
+  user merges); then #137 item 4
 
 ## Previous Session (#141)
 

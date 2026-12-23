@@ -20,7 +20,7 @@ def test_parts_written_separately_with_a_pause():
 def test_send_counts_all_parts_and_appends_newline():
     sock = MagicMock()
     with (
-        patch.object(capture.socket, "socket", return_value=sock),
+        patch.object(capture, "connect", return_value=sock),
         patch.object(capture.time, "sleep"),
     ):
         result = capture.send_serial_data("localhost", 1, [b"ab", b"c"], newline=True)
@@ -30,7 +30,7 @@ def test_send_counts_all_parts_and_appends_newline():
 
 def test_empty_part_list_sends_nothing():
     sock = MagicMock()
-    with patch.object(capture.socket, "socket", return_value=sock):
+    with patch.object(capture, "connect", return_value=sock):
         result = capture.send_serial_data("localhost", 1, [], newline=False)
     assert result.bytes_sent == 0
     sock.sendall.assert_not_called()
