@@ -433,15 +433,51 @@ class TestBootTest:
         assert result.runs[0].output == "half a boot"
         assert "console connection lost 1 time(s)" in result.format_summary()
 
-    def test_console_in_use_elsewhere_leaves_the_board_alone(self, board):
+    def test_console_in_use_elsewhere_leaves_the_board_alone(self, board, tmp_path):
         cycle = MagicMock()
         with socket.create_connection((HOST, board.port)):
             _until(lambda: board.client is not None)
-            result = self._run(board, cycle, runs=2, stop_on_failure=True)
+            old = tmp_path / "run_01.txt"
+            old.write_text("an earlier test's")
+            with pytest.raises(console.ConsoleInUseError, match="not power-cycled"):
+                self._run(board, cycle, runs=2, output_dir=str(tmp_path))
         cycle.assert_not_called()
-        assert "in use" in result.runs[0].error
-        assert not result.runs[0].cycle_failed
-        assert "was not power-cycled" in result.format_summary()
+        assert old.read_text() == "an earlier test's"
+
+    def test_console_taken_during_the_test_ends_it(self, board):
+        """The runs left would all be refused at once."""
+        others = []
+
+        def taken(number, total, run):
+            if number > 1:
+                return
+            board.close()
+            reader = console._CONSOLES[(HOST, board.port)]
+            _until(lambda: not reader.connected)
+            others.append(
+                patch.object(
+                    console,
+                    "_connect",
+                    side_effect=console.ConsoleInUseError("Port already in use."),
+                )
+            )
+            others[0].start()
+            _until(lambda: reader.in_use)
+
+        off_time = OffTime()
+
+        def boot():
+            off_time(0)
+            board.say(b"login: ")
+
+        cycle = MagicMock(side_effect=boot)
+        try:
+            result = self._run(board, cycle, off_time, runs=10, progress_fn=taken)
+        finally:
+            others[0].stop()
+        cycle.assert_called_once()
+        assert [r.passed for r in result.runs] == [True, False]
+        assert "run 2 was refused: Port already in use." in result.stopped_reason
 
     def test_no_deploy_while_the_console_is_in_use(self, board):
         """The deploy switches the board off, and no run would switch it

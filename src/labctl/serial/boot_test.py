@@ -477,13 +477,16 @@ def run_boot_test(
 
 def _run_with_console(**kwargs: Any) -> BootTestResult:
     """:func:`_run_boot_test`, holding the console from before the deploy
-    to the end, so no other program can take it in between. A deploy
-    switches the board off, so it isn't started when one has it already:
-    the runs would be refused, and the board left off."""
+    to the end, so no other program can take it in between. When one has
+    it already, nothing is started: every run would be refused, and a
+    deploy would leave the board off."""
     reader = open_console(kwargs["tcp_host"], kwargs["tcp_port"], must_connect=False)
     try:
-        if kwargs["deploy_fn"] and reader.in_use and not reader.connected:
-            raise ConsoleInUseError(f"{reader.last_error} Nothing was deployed.")
+        if reader.in_use and not reader.connected:
+            untouched = "The board was not power-cycled."
+            if kwargs["deploy_fn"]:
+                untouched = "Nothing was deployed."
+            raise ConsoleInUseError(f"{reader.last_error} {untouched}")
         return _run_boot_test(**kwargs)
     finally:
         close_console(reader)
@@ -618,6 +621,11 @@ def _run_boot_test(
             result.stopped_early = i < runs
             if before_run_fn:
                 result.claim_problem = before_run_fn()
+            break
+
+        if run_result.not_cycled:  # the runs left would be refused as well
+            logger.warning("Boot test of %s stopped: %s", sbc_name, run_result.error)
+            result.stopped_reason = f"run {i} was refused: {run_result.error}"
             break
 
     return result
