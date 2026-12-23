@@ -158,12 +158,17 @@ class ClaimKeepalive:
         self._duration = float(claim.duration_seconds or 0)
         remaining = claim.expires_at.timestamp() - time.time()
         self._deadline = time.monotonic() + max(0.0, remaining)
-        self._thread = threading.Thread(
+        thread = threading.Thread(
             target=self._run,
             daemon=True,
             name=f"claim-keepalive-{self.sbc_name}",
         )
-        self._thread.start()
+        try:
+            thread.start()
+        except BaseException:  # no more threads: nothing keeps it alive
+            self.held, self.claim_id = False, None
+            raise
+        self._thread = thread
 
     def _follow_rename(self) -> bool:
         """Take the board's current name, if ``sbc_id`` is known. Whether
@@ -290,7 +295,12 @@ class ClaimKeepalive:
             return None
         self._follow_rename()
         if self.adopt and not self.held:
-            self._look_for_claim()
+            try:
+                self._look_for_claim()
+            except RuntimeError as e:  # no more threads: the next one tries again
+                logger.warning(
+                    "Can't keep the claim on %s alive yet: %s", self.sbc_name, e
+                )
         if self.recheck:
             try:
                 reason = self._recheck()

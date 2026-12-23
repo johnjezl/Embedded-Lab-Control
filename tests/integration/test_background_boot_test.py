@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from labctl import mcp_server
+from labctl.actuators.runtime import power_cycle_with_bindings as REAL_CYCLE
 from labctl.core.models import ClaimActor
 from labctl.serial.boot_tests import BootTests
 from labctl.serial.capture import CaptureResult
@@ -60,6 +61,7 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         plug_errors=0,  # so many power cycles fail, after the power-off
         plug_error=RuntimeError("power-on failed"),
         fail_before_off=False,
+        refused=0,  # so many cycles fail before that, with the board on
         off=False,
         hold_off=threading.Event(),
         problems=[],
@@ -69,6 +71,9 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         if not mcp_server._HARDWARE_LOCK.locked():
             lab.problems.append("a cycle without the hardware lock")
         lab.attempts += 1
+        if lab.refused:
+            lab.refused -= 1
+            raise RuntimeError("the relay is busy; power was not switched")
         if lab.plug_errors:
             lab.plug_errors -= 1
             if lab.fail_before_off:
@@ -103,6 +108,23 @@ def lab(keepalive_env, tmp_path, monkeypatch):  # noqa: F811
         lab.boots.release(50)
         _until(lambda: not any(t.running for t in mcp_server._BOOT_TESTS.all()))
     assert not lab.problems
+
+
+def _no_wait(off_time, seconds):
+    off_time._switched_off = True
+    off_time.over()
+
+
+def _no_keepalive_thread():
+    """No more threads, when a claim's keepalive wants one."""
+    real = threading.Thread.start
+
+    def start(thread):
+        if thread.name.startswith("claim-keepalive"):
+            raise RuntimeError("no threads")
+        real(thread)
+
+    return patch.object(threading.Thread, "start", start)
 
 
 def _start(runs=3, **kwargs):
@@ -354,6 +376,71 @@ class TestStop:
         assert not done["runs"][0]["board_may_be_off"]
         assert "may be switched off" not in done["summary"]
 
+    def test_refused_cycles_do_not_use_up_the_retries(self, lab):
+        """Two cycles refused with the board running, then a power-on that
+        fails, and a stop: the board is still switched on again."""
+        lab.refused, lab.plug_errors = 2, 1
+        real = mcp_server._note_boot_run
+        safe = []
+
+        def run_over(number, total, run):
+            real(number, total, run)
+            (test,) = mcp_server._BOOT_TESTS.all()
+            safe.append(test.safe.is_set())
+            if number == 3:
+                test.request_stop("enough")
+
+        with patch("labctl.mcp_server._note_boot_run", run_over):
+            test_id = _start(runs=8)["test_id"]
+            lab.boots.release()
+            done = _ended(test_id)
+        assert safe == [True, True, False, True]
+        assert done["status"] == "stopped"
+        assert (lab.attempts, lab.cycles) == (4, 1)
+        assert "may be switched off" not in done["summary"]
+
+    @pytest.mark.parametrize("reads", ["OFF", "ON", None])
+    def test_a_power_off_that_was_not_confirmed(self, lab, reads):
+        """Tasmota reports a timeout as a failure, but may have switched."""
+        from labctl.power.tasmota import TasmotaController
+
+        sent = []
+
+        def get(url, params, timeout):
+            sent.append(params["cmnd"])
+            if len(sent) == 1 or (reads is None and len(sent) == 2):
+                raise TimeoutError("read timed out")
+            state = params["cmnd"].partition(" ")[2] or reads
+            return SimpleNamespace(
+                raise_for_status=lambda: None, json=lambda: {"POWER": state.upper()}
+            )
+
+        real = mcp_server._note_boot_run
+
+        def run_over(number, total, run):
+            real(number, total, run)
+            _stop(mcp_server._BOOT_TESTS.all()[0].id)
+
+        with (
+            patch("labctl.actuators.runtime.power_cycle_with_bindings", REAL_CYCLE),
+            patch(
+                "labctl.power.base.PowerController.from_plug",
+                return_value=TasmotaController("10.0.0.1", 1),
+            ),
+            patch("labctl.power.tasmota.requests.get", get),
+            patch("labctl.mcp_server._note_boot_run", run_over),
+            patch("labctl.serial.boot_test.OffTime.__call__", _no_wait),
+        ):
+            test_id = _start(runs=5)["test_id"]
+            lab.boots.release()
+            done = _ended(test_id)
+        first = done["runs"][0]
+        assert first["cycle_failed"] and "power_off failed" in first["error"]
+        assert first["board_may_be_off"] == (reads != "ON")
+        assert done["status"] == "stopped"
+        off_on = ["Power1 Off", "Power1 On"]
+        assert sent == ["Power1 Off", "Power1"] + ([] if reads == "ON" else off_on)
+
     def test_an_unexpected_error_in_a_power_cycle_is_a_failed_run(self, lab):
         import sqlite3
 
@@ -461,6 +548,39 @@ class TestStop:
                 sbc_name=BOARD, expect_pattern="ok", background=True
             )
         assert result == "Error: no threads. Nothing changed."
+        assert "board_busy" not in mcp_server.power_off(sbc_name=BOARD)
+
+    @pytest.mark.parametrize("background", [False, True])
+    def test_a_keepalive_that_cannot_start_leaves_nothing_reserved(
+        self, lab, background
+    ):
+        _claim_as_caller()
+        with _no_keepalive_thread(), pytest.raises(RuntimeError, match="no threads"):
+            mcp_server.boot_test(
+                sbc_name=BOARD, expect_pattern="ok", background=background
+            )
+        assert lab.attempts == 0
+        assert "board_busy" not in mcp_server.power_off(sbc_name=BOARD)
+
+    def test_a_claim_made_meanwhile_that_cannot_be_kept_alive_yet(self, lab):
+        """The test goes on, and takes the claim on at its next check."""
+        test_id = _start(runs=3)["test_id"]
+        _until(lambda: lab.cycles == 1)
+        _claim_as_caller()
+        with _no_keepalive_thread():
+            lab.boots.release()
+            _until(lambda: lab.cycles == 2)
+        lab.boots.release(2)
+        done = _ended(test_id)
+        assert done["status"] == "finished" and done["passed"] == 3
+
+    def test_an_error_while_ending_does_not_keep_the_board_busy(self, lab):
+        from labctl.core.claim_keepalive import ClaimKeepalive
+
+        lab.boots.release()
+        with patch.object(ClaimKeepalive, "stop", side_effect=RuntimeError("odd")):
+            with pytest.raises(RuntimeError, match="odd"):
+                mcp_server.boot_test(sbc_name=BOARD, expect_pattern="ok", runs=1)
         assert "board_busy" not in mcp_server.power_off(sbc_name=BOARD)
 
 

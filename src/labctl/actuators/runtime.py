@@ -47,7 +47,7 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
-from labctl.power.base import cycle_step
+from labctl.power.base import PowerOffFailedError, cycle_step
 
 if TYPE_CHECKING:
     from labctl.core.manager import ResourceManager
@@ -1533,7 +1533,7 @@ def power_cycle_with_bindings(
         with _cycle_hold(manager, sbc, delay_s) as hold:
             with cycle_step(what, "off"):
                 if not _switch_off(manager, sbc, controller, hold):
-                    raise RuntimeError(f"power_off failed on {sbc.name!r}")
+                    raise PowerOffFailedError(f"power_off failed on {sbc.name!r}")
             (sleep_fn or time.sleep)(delay_s)
             _apply_after_power_off(manager, sbc, boards)
             with cycle_step(what, "on"):

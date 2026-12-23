@@ -117,6 +117,8 @@ class OffTime:
     def __init__(self) -> None:
         self._then: Optional[Callable[[], None]] = None
         self._switched_off = False
+        #: The cycle's PowerController, to read a power-off that failed.
+        self.controller: Any = None
 
     def arm(self, then: Callable[[], None]) -> None:
         self._then = then
@@ -125,12 +127,29 @@ class OffTime:
     def may_be_off(self, error: BaseException) -> bool:
         """Whether the power cycle that failed with ``error`` may have left
         the board off: the power-off was done, or its outcome is unknown.
-        Not if a relay check or the power-off itself was refused."""
-        from labctl.power.base import PowerOutcomeUnknownError
+        Not if a relay check refused it before, or if the power-off failed
+        and the outlet reads on."""
+        from labctl.power.base import PowerOffFailedError, PowerOutcomeUnknownError
 
-        return self._switched_off or any(
-            isinstance(e, PowerOutcomeUnknownError) for e in (error, error.__cause__)
+        errors = (error, error.__cause__)
+        if self._switched_off or any(
+            isinstance(e, PowerOutcomeUnknownError) for e in errors
+        ):
+            return True
+        return any(isinstance(e, PowerOffFailedError) for e in errors) and (
+            not self._reads_on()
         )
+
+    def _reads_on(self) -> bool:
+        from labctl.power.base import PowerState
+
+        if self.controller is None:
+            return False
+        try:
+            return self.controller.get_state() is PowerState.ON
+        except Exception as e:
+            logger.warning("Reading the outlet after a failed power-off failed: %s", e)
+            return False
 
     def __call__(self, seconds: float) -> None:
         self._switched_off = True
@@ -160,6 +179,9 @@ class BootRunResult:
     cycle_failed: bool = False
     # It failed with the board switched off, or possibly so.
     board_may_be_off: bool = False
+    # The next run is to switch the board on again, whatever else is asked
+    # for meanwhile: not after FAILED_CYCLES in a row that left it off.
+    owes_power_on: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -653,7 +675,7 @@ def _run_boot_test(
     # Also from a power cycle that failed until the next one.
     deploying = ExitStack()
     board_off = False
-    failed_cycles = 0  # in a row
+    failed_cycles = 0  # in a row, with the board (possibly) off
 
     def take_hardware(held: ExitStack) -> bool:
         try:
@@ -711,13 +733,9 @@ def _run_boot_test(
                     if live is not None:
                         live.close()
                 board_off = run_result.board_may_be_off
-                failed_cycles = failed_cycles + 1 if run_result.cycle_failed else 0
-                if (
-                    board_off
-                    and failed_cycles < FAILED_CYCLES
-                    and i < runs
-                    and not stop_on_failure
-                ):
+                failed_cycles = failed_cycles + 1 if board_off else 0
+                run_result.owes_power_on = board_off and failed_cycles < FAILED_CYCLES
+                if run_result.owes_power_on and i < runs and not stop_on_failure:
                     deploying, carried = held.pop_all(), True
             run_result.started_at, run_result.ended_at = started_at, timeutil.now()
 

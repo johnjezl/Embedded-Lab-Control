@@ -3,6 +3,7 @@
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 import pytest
 
@@ -89,6 +90,33 @@ class TestHeartbeatHeldClaim:
         assert manager.touch_claim(claim) is True
         manager.force_release_claim("pi-1", reason="r")
         assert manager.touch_claim(claim) is False
+
+
+class TestNoMoreThreads:
+    @pytest.mark.parametrize("adopt", [False, True])
+    def test_start_fails_and_stop_does_not(self, manager, adopt):
+        _claim(manager)
+        ka = ClaimKeepalive(manager, "pi-1", ALICE, adopt=adopt)
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("no")):
+            with pytest.raises(RuntimeError):
+                ka.start()
+        assert not ka.held
+        ka.stop()
+
+    def test_a_claim_to_adopt_is_tried_again(self, manager):
+        ka = ClaimKeepalive(manager, "pi-1", ALICE, interval=3600, adopt=True)
+        ka.start()
+        try:
+            _claim(manager)
+            with patch.object(
+                threading.Thread, "start", side_effect=RuntimeError("no")
+            ):
+                assert ka.checkpoint() is None
+            assert not ka.held
+            assert ka.checkpoint() is None
+            assert ka.held
+        finally:
+            ka.stop()
 
 
 class TestBeat:

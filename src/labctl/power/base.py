@@ -49,6 +49,12 @@ class PowerOutcomeUnknownError(RuntimeError):
         self.state = state
 
 
+class PowerOffFailedError(RuntimeError):
+    """The power-off of a cycle was sent and not confirmed. The outlet may
+    have switched all the same: Tasmota and Shelly controllers report a
+    timeout like a refusal."""
+
+
 _finishing_cycle: ContextVar[bool] = ContextVar("labctl_finishing_cycle", default=False)
 
 

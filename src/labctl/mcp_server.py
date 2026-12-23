@@ -5264,6 +5264,7 @@ def _checked_boot_test(
         from labctl.power import PowerController
 
         power_ctrl = PowerController.from_plug(sbc.power_plug)
+        off_time.controller = power_ctrl
         try:
             ok = power_cycle_with_bindings(
                 manager, sbc, power_ctrl, cycle_delay, sleep_fn=off_time
@@ -5312,9 +5313,11 @@ def _checked_boot_test(
     keepalive = _claim_keepalive(manager, sbc_name, adopt=background, sbc_id=sbc.id)
 
     def abandon(error: str) -> None:
-        keepalive.stop()
-        close_files()
-        test.end(summary="", error=error)
+        try:
+            keepalive.stop()
+            close_files()
+        finally:  # or its boards stay busy until the server restarts
+            test.end(summary="", error=error)
 
     try:
         keepalive.start()
@@ -5327,11 +5330,7 @@ def _checked_boot_test(
         test.deployed()
 
     def cycle() -> None:
-        try:
-            power_cycle_fn()
-        except BaseException as e:
-            test.cycle_failed(off_time.may_be_off(e))
-            raise
+        power_cycle_fn()  # if it fails, record_run says what is owed
         test.cycle_over()
 
     def progress(number: int, total: int, run) -> None:
@@ -5388,10 +5387,10 @@ def _checked_boot_test(
                 raise
             logger.exception("Boot test %s failed", test.id)
         finally:
-            if not handed_over:
-                keepalive.stop()
-            close_files()
             try:
+                if not handed_over:
+                    keepalive.stop()
+                close_files()
                 if result is not None:
                     advisory = _claim_advisory(manager, sbc_name)
                     text = f"{text}\n\n{advisory}" if advisory else text

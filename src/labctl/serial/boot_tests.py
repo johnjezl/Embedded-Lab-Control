@@ -16,7 +16,6 @@ from datetime import datetime
 from typing import Any, Callable, Iterable, Optional
 
 from labctl.core import timeutil
-from labctl.serial.boot_test import FAILED_CYCLES
 
 #: Ended tests kept for boot_test_status, per process.
 KEPT_ENDED = 50
@@ -83,7 +82,6 @@ class BootTest:
         # The deploy switched the board off; the first run switches it on.
         # So may a power cycle that failed: the next one makes up for it.
         self._owes_power_on = False
-        self._failed_cycles = 0  # in a row
         self._changed = threading.Condition()
 
     @property
@@ -93,7 +91,9 @@ class BootTest:
     # -- the test's side -----------------------------------------------------
 
     def record_run(self, run: Any) -> None:
-        """``run`` (a BootRunResult) has ended."""
+        """``run`` (a BootRunResult) has ended. Until this is called after
+        a power cycle that failed, the test isn't ``safe``."""
+        self._owes_power_on = run.owes_power_on
         if not self._owes_power_on:
             self.safe.set()  # also after a run refused before its cycle
         with self._changed:
@@ -127,19 +127,7 @@ class BootTest:
     def cycle_over(self) -> None:
         """The board is switched on."""
         self._owes_power_on = False
-        self._failed_cycles = 0
         self.safe.set()
-
-    def cycle_failed(self, may_be_off: bool) -> None:
-        """``may_be_off``: this one may have switched the board off (it may
-        have been off before). After FAILED_CYCLES in a row nothing waits
-        for it any longer."""
-        self._failed_cycles += 1
-        self._owes_power_on = (
-            self._owes_power_on or may_be_off
-        ) and self._failed_cycles < FAILED_CYCLES
-        if not self._owes_power_on:
-            self.safe.set()
 
     def end(self, result: Any = None, *, summary: str, error: str = "") -> None:
         """The test is over: ``result`` is its BootTestResult, or

@@ -129,7 +129,9 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 
 ## After a deploy
 
-`scripts/update.sh` restarts labctl's systemd services. Agents' stdio
+`scripts/update.sh` restarts labctl's systemd services. It stops an enabled
+`labctl-mcp` before it installs the new unit files, so that the old server
+gets the stop timeout it was started with. Agents' stdio
 servers (`labctl mcp`, one per Claude Code session) keep the old code until
 their sessions reconnect (#138, D026). The script ends with a warning that
 counts them; it never fails the update.
