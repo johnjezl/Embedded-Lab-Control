@@ -6,8 +6,8 @@
 - **Sub-task**: long hardware runs, designed together in a comment on
   #128, as PRs stacked in this order: #128 (`stop_on_failure`, PR #144),
   #134 (progress, idle timeouts, D028, PR #145), #133 (console capture to
-  a file, D029; branch `feat/133-capture-to-file`); then background boot
-  tests (#137 item 4).
+  a file, D029, PR #146), #137 item 4 (background boot tests, D030; branch
+  `feat/137-background-boot-test`).
   #141 (D027, schema v19, PR #142) merged 2026-12-22, not deployed. #138
   (D026, PR #140) merged 2026-12-21 and #137 items 1, 2 and 5 (PR #139)
   2026-12-20, not deployed. #98 and #101 (D025, PR #136) deployed
@@ -34,8 +34,10 @@
     `mcp.http_session_idle_minutes`, the timeouts documented
   - #133: one shared reader per console, `serial_capture_start/_stop/_status`,
     `boot_test` reads the console from power-on
-- **Next**: review and merge #144, #145 and #133's PR in that order (the
-  user merges); then #137 item 4
+  - #137 item 4: `boot_test(background=true)`, `boot_test_status`,
+    `boot_test_stop`, `board_busy`, a narrower hardware lock
+- **Next**: review and merge #144, #145, #146 and #137 item 4's PR in that
+  order (the user merges); try them on a real board after deployment
 
 ## Previous Session (#141)
 

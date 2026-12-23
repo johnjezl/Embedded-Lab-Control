@@ -53,7 +53,7 @@ fi
 # Refuse early, before installing anything, if the service copy of the
 # config is a symlink, not a regular file, or hard-linked: step 3 refuses
 # it anyway (race-free, via admin_files), and stopping there would leave
-# a new venv and units with the old services still running.
+# a new venv with the old services still running.
 # Every component below the labctl home counts, as in admin_files.
 for rel in .config .config/labctl .config/labctl/config.yaml; do
     if [ -L "$LABCTL_HOME/$rel" ]; then
@@ -133,14 +133,6 @@ fi
 echo "[+] Installing labctl from $PROJECT_DIR..."
 "$LABCTL_VENV/bin/pip" install "$PROJECT_DIR[web,mcp,kasa,sdwire]" --quiet
 echo "[ok] Package installed"
-
-# 2. Refresh installed service definitions
-echo "[+] Refreshing systemd unit files..."
-cp "$SYSTEMD_CONFIG_DIR/labctl-monitor.service" /etc/systemd/system/
-cp "$SYSTEMD_CONFIG_DIR/labctl-web.service" /etc/systemd/system/
-cp "$SYSTEMD_CONFIG_DIR/labctl-mcp.service" /etc/systemd/system/
-systemctl daemon-reload
-echo "[ok] systemd unit files refreshed"
 
 # 3. Repair shared config permissions and seed if missing
 echo "[+] Checking shared config..."
@@ -271,6 +263,22 @@ fi
 # 4. Verify install
 VERSION=$("$LABCTL_VENV/bin/labctl" --version 2>&1 || true)
 echo "[ok] $VERSION"
+
+# 4b. Refresh the installed service definitions. labctl-mcp is stopped first,
+# under the unit it was started with: an older server doesn't end its calls
+# in time by itself, and under the new unit systemd would give it 10 minutes
+# (TimeoutStopSec, for a boot test's card write) instead of 90 s. This comes
+# last, so that nothing above can leave it stopped.
+if systemctl is-enabled labctl-mcp &>/dev/null; then
+    echo "[+] Stopping labctl-mcp (it first finishes a card write or power cycle)..."
+    systemctl stop labctl-mcp || echo "[!!] Stopping labctl-mcp failed; restarting it below"
+fi
+echo "[+] Refreshing systemd unit files..."
+cp "$SYSTEMD_CONFIG_DIR/labctl-monitor.service" /etc/systemd/system/
+cp "$SYSTEMD_CONFIG_DIR/labctl-web.service" /etc/systemd/system/
+cp "$SYSTEMD_CONFIG_DIR/labctl-mcp.service" /etc/systemd/system/
+systemctl daemon-reload
+echo "[ok] systemd unit files refreshed"
 
 # 5. Restart services
 # Agents' stdio servers (`labctl mcp`) belong to their client sessions and

@@ -2226,6 +2226,26 @@ class TestMcpFlashImage:
         power.power_off.assert_not_called()
         mock_ctrl.flash_image.assert_not_called()
 
+    def test_flash_image_queued_when_the_server_stops_changes_nothing(
+        self, mock_manager, monkeypatch
+    ):
+        from labctl.mcp_server import flash_image
+        from labctl.sdwire import writer
+
+        monkeypatch.setattr(writer, "stopping", "the server is shutting down")
+        with (
+            patch("labctl.sdwire.SDWireController") as ctrl,
+            patch(
+                "labctl.sdwire.power_guard.power_off_before_host_switch"
+            ) as power_off,
+        ):
+            result = flash_image(
+                sbc_name="test-sbc-1", image_path=f"{self.host_dir}/test.img"
+            )
+        assert result == "Error: the server is shutting down. Nothing changed."
+        power_off.assert_not_called()
+        ctrl.return_value.switch_to_host.assert_not_called()
+
     def test_flash_image_no_block_device(self, mock_manager):
         from unittest.mock import MagicMock
 
@@ -3821,10 +3841,10 @@ class TestMcpSdkRegistration:
         return anyio.run(coro_fn, *args)
 
     def test_counts_unchanged(self):
-        """63 tools, 14 resources (8 static + 6 templates), 2 prompts."""
+        """65 tools, 14 resources (8 static + 6 templates), 2 prompts."""
         from labctl.mcp_server import mcp
 
-        assert len(self._run(mcp.list_tools)) == 63
+        assert len(self._run(mcp.list_tools)) == 65
         resources = self._run(mcp.list_resources)
         templates = self._run(mcp.list_resource_templates)
         assert len(resources) + len(templates) == 14
@@ -7971,6 +7991,8 @@ class TestPowerReadSkipsTheHardwareLock:
                 "power_read",
                 "power_samples",
                 "power_watch",
+                "boot_test_status",
+                "boot_test_stop",
                 "serial_capture_status",
                 "serial_capture_stop",
             }

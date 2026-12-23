@@ -85,6 +85,10 @@ FAILED = "failed"
 INTERRUPTED = "interrupted"
 BUSY = "busy"
 
+#: Set (by a signal handler) when this process is about to exit: why
+#: write_image stops the write in progress and starts no other.
+stopping: Optional[str] = None
+
 BUSY_ADVICE = "the card may still be being written; don't switch or pull it"
 
 
@@ -753,6 +757,11 @@ def write_image(
     deadline = start + timeout
     last_progress = start
     reason = None  # (kind, text) when we stop it
+    if stopping:
+        raise CardWriteError(
+            f"Flash refused: {stopping}; nothing was written to the card",
+            kind=INTERRUPTED,
+        )
     w = _Writer(block_dev, (block_dev, *busy_keys))
     try:
         w.reserve()
@@ -763,6 +772,9 @@ def write_image(
         src_eof = False
         while not w.dd_exited():
             now = monotonic()
+            if stopping:
+                reason = (INTERRUPTED, f"interrupted ({stopping})")
+                break
             if now >= deadline:
                 reason = (TIMED_OUT, f"timed out after {_secs(timeout)}")
                 break

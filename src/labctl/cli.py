@@ -9035,6 +9035,7 @@ def boot_test_cmd(
         from labctl.power import PowerController
 
         power_ctrl = PowerController.from_plug(sbc.power_plug)
+        off_time.controller = power_ctrl
         try:
             ok = power_cycle_with_bindings(
                 manager, sbc, power_ctrl, cycle_delay, sleep_fn=off_time

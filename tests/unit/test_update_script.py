@@ -69,6 +69,46 @@ class TestAllowlistCheck:
 # ---------------------------------------------------------------------------
 
 
+class TestUnitFiles:
+    """Step 4b: the old server is stopped under the unit it was started
+    with, before the new one is installed (its stop limit is 10 min)."""
+
+    @pytest.mark.parametrize("enabled", [True, False])
+    @pytest.mark.parametrize("stop_fails", [True, False])
+    def test_order(self, tmp_path, enabled, stop_fails):
+        text = UPDATE_SH.read_text()
+        step = text[text.index("# 4b. ") : text.index("# 5. Restart services")]
+        assert text.count("daemon-reload") == step.count("systemctl daemon-reload") == 1
+        calls = tmp_path / "calls"
+        for name, body in {
+            "systemctl": f"""case "$1" in
+                is-enabled) exit {0 if enabled else 1} ;;
+                stop) echo "stop $2" >> {calls}; exit {1 if stop_fails else 0} ;;
+                *) echo "$1" >> {calls} ;;
+            esac""",
+            "cp": f'echo "cp $(basename "$1") $2" >> {calls}',
+        }.items():
+            stub = tmp_path / name
+            stub.write_text(f"#!/bin/bash\n{body}\n")
+            stub.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "-c", "set -e\nSYSTEMD_CONFIG_DIR=/x\n" + step],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert calls.read_text().splitlines() == [
+            *(["stop labctl-mcp"] if enabled else []),
+            *(
+                f"cp labctl-{name}.service /etc/systemd/system/"
+                for name in ("monitor", "web", "mcp")
+            ),
+            "daemon-reload",
+        ]
+
+
 def _steps_5_6() -> str:
     text = UPDATE_SH.read_text()
     return text[text.index("# 5. Restart services") :]

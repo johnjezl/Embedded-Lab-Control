@@ -135,6 +135,7 @@ class TestTheRule:
         assert ("release_sbc", "summary") in TEXTS
         assert ("force_release_sbc", "confirm_token") in TEXTS
         assert BOOLS == [
+            ("boot_test", "background"),
             ("boot_test", "stop_on_failure"),
             ("claim_sbc", "acknowledge_nonfunctional"),
             ("flash_image", "no_plug_ok"),

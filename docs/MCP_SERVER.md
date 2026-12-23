@@ -768,7 +768,9 @@ open while the board is off, so nothing is lost at the boundary.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `boot_test` | `sbc_name`, `expect_pattern`, `runs`, `timeout`, `image`, `dest`, `partition`, `output_dir`, `stop_on_failure` | Automated boot reliability testing with deploy and serial capture. `image` is an uploaded image's name or a path in `allowed_read_paths`; `output_dir` must be in `allowed_write_paths`. Keeps the caller's claim alive while it runs and stops between runs once the claim is lost or someone else claims the board ([below](#claims-exclusive-access-coordination)) |
+| `boot_test` | `sbc_name`, `expect_pattern`, `runs`, `timeout`, `image`, `dest`, `partition`, `output_dir`, `stop_on_failure`, `background` | Automated boot reliability testing with deploy and serial capture. `image` is an uploaded image's name or a path in `allowed_read_paths`; `output_dir` must be in `allowed_write_paths`. Keeps the caller's claim alive while it runs and stops between runs once the claim is lost or someone else claims the board ([below](#claims-exclusive-access-coordination)) |
+| `boot_test_status` | `test_id`, `after_run`, `wait_seconds` | A test's state and runs as JSON, or all of yours; can wait for the next run |
+| `boot_test_stop` | `test_id` | End a test before its next power cycle |
 
 **Reading the result.** It is text: a line per run (`PASS`/`FAIL`, the
 time to the pattern, why it failed) and a `Result:` line with the pass
@@ -811,24 +813,54 @@ off-time on. Output from before, such as the old system's prompt, can't
 pass a run. The time to the pattern counts from 1 s after power-on; a
 pattern that came earlier shows as 0.0 s.
 
-**Long tests.** The call returns only when all its runs are done. Each
-run takes the cycle delay (as for `power_cycle`: 3 s unless another is
-stored), about a second, and up to `timeout`, so the default 10 runs of
-30 s can take 6 minutes, plus the deploy. That can be longer than the
-client waits for one call (Claude Code then moves the call to the
-background, 120 s in our case); the test still runs to its end and the
-client gets the result then. It reports its runs as
-[progress](#idle-timeouts), which keeps the client from dropping it as idle. An agent that needs each result promptly
-should make one call per run, with `runs=1`:
+`results.jsonl` in the same directory gets one JSON line per run (test ID,
+run, passed, seconds, start and end time, last line, error) and is added
+to, not replaced, by later tests.
 
-- pass `image` and `dest` in the first call only, or every call deploys
-  again;
-- give each call its own `output_dir`: every call's first file is
-  `run_01.txt`;
-- stop yourself after a `FAIL` if the next power cycle could cut off an OS
-  the board fell back to: `stop_on_failure` can't hold back your next call;
-- add up the passes yourself, and hold the claim across the calls
-  (`hold="session"`).
+**Many runs: `background=true`.** The call makes the same checks (and
+needs the same confirmation), then returns a `test_id` at once. Follow the
+test with
+
+```
+boot_test_status(test_id, after_run=<runs_attempted so far>, wait_seconds=60)
+```
+
+which returns when the next run has ended, or after 60 s, until `status`
+is no longer `running`:
+
+| `status` | Meaning |
+|---|---|
+| `running` | Runs are being made |
+| `finished` | Every run was made, or `stop_on_failure` ended it (`stopped_early`) |
+| `stopped` | It ended before all its runs: `stopped_reason` (the claim was lost, another program took the console, or `boot_test_stop`) |
+| `failed` | An error outside the runs, such as the deploy: `error` |
+
+Once it is over, `summary` is the text a waiting `boot_test` returns.
+`boot_test_stop(test_id)` ends a test before its next power cycle; the run
+in progress goes on to its end (during the deploy, the first run is still
+made, since it switches the board on again). A test ends with its server:
+over stdio that is when the session ends, over HTTP when the service is
+stopped or restarted. The server first lets a deploy or power cycle in
+progress switch the board back on. It can't when it is killed (SIGKILL,
+which systemd sends 10 min after asking it to stop; calls that have no
+board switched off get 80 s). Tests are
+forgotten when the server restarts; `results.jsonl` stays.
+
+Without `background` the call returns when all runs are done. Each run
+takes the cycle delay (as for `power_cycle`: 3 s unless another is
+stored), about a second, and up to `timeout`, so the default 10 runs of
+30 s can take 6 minutes, plus the deploy. It reports its runs as
+[progress](#idle-timeouts), which keeps the client from dropping it as
+idle. `boot_test_status()` without a `test_id` lists such a test too, for
+example after the client gave up on the call.
+
+**What else can run meanwhile.** While a test runs, calls of the same
+server that would operate or reconfigure its board, or a board sharing its
+hardware (outlet, SDWire, console, relay channel), are refused at once with `"error": "board_busy"` and
+the `test_id`; so is `release_sbc` of its board. `serial_capture_start` is
+allowed. Calls for other boards go on: the test holds the server's
+hardware lock only for its deploy and each power cycle, not while the
+board boots. Other processes are kept off the board by your claim.
 
 ### Actuators and Bindings
 
@@ -1347,7 +1379,7 @@ decisions: D011, D012, D014 in [`DECISIONS.md`](DECISIONS.md).
 | [Image uploads](#uploading-images) | `PUT /images/<name>` into one directory: bare names, size and free-space limits, atomic replace, only the uploader or an operator replaces or deletes | off | `mcp.upload_dir`, `mcp.max_upload_mb` |
 | Privileged actuator tools | `actuator_add/remove/set` (raw actuator access, bypassing bindings) | off | `mcp.allow_admin_actuator_ops` |
 | Claims | An agent's claim on a board blocks other agents' calls that operate or reconfigure it; only operators may force-release; optionally, changing a board requires claiming it | on (`require_claim` off) | `claims.*`, `auth.users[].role` |
-| Serialization | One tool call (and hardware-reading resource) at a time | always | — |
+| Serialization | One tool call that touches hardware (and hardware-reading resource) at a time; a `boot_test` counts only while it deploys or power-cycles, and has its board to itself | always | — |
 | Audit | Every change, hardware actions included, is recorded with the actor (`<session>[:<user>]`) and the agent name given to `claim_sbc` | always | `labctl activity tail` / `export`, web `/activity` page |
 | systemd unit | `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`: on disk, only `/var/lib/labctl` is writable, plus private `/tmp` and `/var/tmp` and the host's shared `/dev` (including `/dev/shm`). Devices are outside this: SD cards are written through the SDWire `sudo` rules (`dd`, `mount`, `partprobe`; D008b), serial ports through group permissions | as shipped | `config/systemd/labctl-mcp.service` |
 

@@ -193,6 +193,19 @@ def _no_real_console(monkeypatch):
     monkeypatch.setattr(console, "_connect", connect)
 
 
+@pytest.fixture(autouse=True)
+def _no_server_exiting():
+    """A server a test ran and stopped in this process leaves "no boot
+    test may go on" behind (#137): not for the next test."""
+    yield
+    server = sys.modules.get("labctl.mcp_server")
+    if server is not None:
+        server._BOOT_TESTS.stopping = None
+    writer = sys.modules.get("labctl.sdwire.writer")
+    if writer is not None:
+        writer.stopping = None
+
+
 def _words(text: str) -> list:
     """Words of a command line, with shell quoting and operators removed."""
     return [w for w in re.split(r"[\s;&|()`'\"\\]+", text) if w]

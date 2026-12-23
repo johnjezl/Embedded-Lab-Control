@@ -55,7 +55,9 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `assign_serial_port` | db-write |  |  |
 | `bind` | db-write |  |  |
 | `bindings_list` | read |  |  |
-| `boot_test` | destructive | yes |  |
+| `boot_test` | destructive | yes | Takes the MCP hardware lock for its deploy and each power cycle only; meanwhile other calls on its board, or one sharing its hardware, are refused (`board_busy`). `background=true` goes on after the call |
+| `boot_test_status` | read |  | In memory; skips the MCP hardware lock |
+| `boot_test_stop` | shared-resource |  | Starts no further run of the caller's own test (operators: any); skips the MCP hardware lock |
 | `claim_sbc` | db-write |  |  |
 | `delete_image` | destructive | yes | Deletes a file in `mcp.upload_dir`; only its uploader or an operator |
 | `enter_recovery` | destructive | yes |  |
@@ -127,7 +129,9 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 
 ## After a deploy
 
-`scripts/update.sh` restarts labctl's systemd services. Agents' stdio
+`scripts/update.sh` restarts labctl's systemd services. It stops an enabled
+`labctl-mcp` before it installs the new unit files, so that the old server
+gets the stop timeout it was started with. Agents' stdio
 servers (`labctl mcp`, one per Claude Code session) keep the old code until
 their sessions reconnect (#138, D026). The script ends with a warning that
 counts them; it never fails the update.

@@ -415,11 +415,10 @@ agent's `CLAUDE.md`:
 - For a long console log, or everything around a power cycle, use
   `serial_capture_start` with a file path; it runs on during your other
   calls, `boot_test` included, until `serial_capture_stop`.
-- `boot_test` returns when all its runs are done, which can be longer
-  than one call may take here: the call then goes on in the background
-  and its result comes later. To get each result promptly, call it with
-  `runs=1` per boot, with `image` in the first call only and a different
-  `output_dir` each time. A result that starts with `Stopped:` (its
+- For more than a run or two, call `boot_test` with `background=true` and
+  follow it with `boot_test_status(test_id, after_run=N, wait_seconds=60)`:
+  it gives each run's result as it ends. Meanwhile other calls on that
+  board are refused with `board_busy`; other boards can be used. A result that starts with `Stopped:` (its
   `Result:` line says `INCOMPLETE` or `STOPPED`) is not a pass rate:
   report why it stopped. If a failed boot can fall back to another OS on
   the board, pass `stop_on_failure=true`, so that the next run doesn't cut
