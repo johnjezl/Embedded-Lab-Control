@@ -417,7 +417,11 @@ agent's `CLAUDE.md`:
   `runs=1` per boot, with `image` in the first call only and a different
   `output_dir` each time. A result that starts with `Stopped:` (its
   `Result:` line says `INCOMPLETE` or `STOPPED`) is not a pass rate:
-  report why it stopped.
+  report why it stopped. If a failed boot can fall back to another OS on
+  the board, pass `stop_on_failure=true`, so that the next run doesn't cut
+  its power: the result then says `stopped_early: true`. With `runs=1` per
+  call that is up to you: after a `FAIL`, don't make the next call before
+  you have checked what is running.
 ```
 
 Options agents tend to miss; [MCP_SERVER.md](MCP_SERVER.md#tools-actions)

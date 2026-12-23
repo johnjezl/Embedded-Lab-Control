@@ -4514,6 +4514,7 @@ def boot_test(
     dest: str = "",
     partition: int = 1,
     output_dir: str = "",
+    stop_on_failure: StrictBool = False,
 ) -> str:
     """Automated boot reliability testing.
 
@@ -4545,6 +4546,15 @@ def boot_test(
         output_dir: Save per-run output to files here (run_01.txt, ...; a
             run with no console output gets a note saying so); must be
             inside mcp.allowed_write_paths
+        stop_on_failure: Stop at the first failed run (default false: make
+            all runs). No further run starts and the board's power isn't
+            touched again, so an OS it fell back to isn't cut off mid-write.
+            The result then says how many runs were attempted and how the
+            board was left, quotes the end of the failed run's console
+            output, and has "stopped_early: true" (and INCOMPLETE in its
+            result line) if runs were left, "stopped_early: false" if not.
+            With runs=1 it can't stop you: check for FAIL before you call
+            again
     """
     if runs < 1:
         return "Error: runs must be at least 1"
@@ -4664,6 +4674,7 @@ def boot_test(
             output_dir=output_dir or None,
             output_dir_fd=output_dir_fd,
             before_run_fn=keepalive.checkpoint,
+            stop_on_failure=stop_on_failure,
             target=Target(manager.db, sbc),
         )
         result_str = result.format_summary()

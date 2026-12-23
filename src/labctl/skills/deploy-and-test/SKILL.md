@@ -4,7 +4,7 @@ description: Build, deploy to hardware via SDWire, boot, capture serial output, 
 argument-hint: "[sbc-name] [--runs N]"
 ---
 
-<!-- labctl-bundled-skill: deploy-and-test rev=3 sha256=3e40de3712c7681875e5919c8eae305268c8b4e1b006010c3f8227f02a57751d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
+<!-- labctl-bundled-skill: deploy-and-test rev=4 sha256=c86ce3aa6a04f1df5d67063900c5b5ce7632fd7269b9a2b32c111f0d968ff65d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
 
 # Deploy and Test Skill
 
@@ -164,6 +164,8 @@ boot_test(sbc_name=<sbc>, expect_pattern=<pattern>, runs=<N>, timeout=<boot_time
 ```
 
 The `boot_test` tool handles deploy, repeated power cycling, and serial capture internally. Report its output directly. Claim the board for the whole test first (Step 1b sizes it); `boot_test` keeps that claim alive while it runs, and stops early (its result starts with `Stopped: <reason>`) if the claim is lost or someone else claims the board. Report a stopped test as incomplete, not as a pass rate.
+
+If a failed boot can fall back to another OS on this board (e.g. Linux on the SD card), add `stop_on_failure=true`: the next run would otherwise cut its power without a shutdown. A test it ended says `stopped_early: true` and leaves the board as the failed run left it: report it as incomplete, with the console output it quotes.
 
 If `boot_test` is not available, loop Steps 2-4 manually N times and report aggregate results (with a fixed claim, call `renew_sbc_claim` between iterations if the loop may outlast it).
 

@@ -21,6 +21,13 @@ agents.
 
 ### Added
 
+- `boot_test` can stop at the first failed run (#128; no schema change):
+  MCP `stop_on_failure` (default false), CLI `boot-test --stop-on-failure`
+  (exit 1 if a run failed). No further run starts and the board's power isn't touched
+  again, so an OS it fell back to isn't cut off. The result says
+  `stopped_early: true` (`false` if the last run failed), how many runs
+  were attempted, how the board was left, and the end of the failed run's
+  console output.
 - MCP servers left on an old build after an update are noticed, listed and
   reported (#138, D026; no schema change):
   - A running `labctl mcp` server notices when labctl is reinstalled, and

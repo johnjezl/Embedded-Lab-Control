@@ -92,7 +92,7 @@ def _ok():
 
 
 class TestBootTest:
-    def _boot_test(self, capture, runs=3):
+    def _boot_test(self, capture, runs=3, **kwargs):
         from labctl.mcp_server import boot_test
 
         cycle = MagicMock(return_value=True)
@@ -102,8 +102,24 @@ class TestBootTest:
             patch("labctl.actuators.runtime.power_cycle_with_bindings", cycle),
             patch("labctl.power.base.PowerController.from_plug"),
         ):
-            result = boot_test(sbc_name="test-sbc-1", expect_pattern="ok", runs=runs)
+            result = boot_test(
+                sbc_name="test-sbc-1", expect_pattern="ok", runs=runs, **kwargs
+            )
         return result, cycle
+
+    def test_stop_on_failure(self, keepalive_env):
+        """#128: run 2 of 3 fails, run 3 doesn't start."""
+        from labctl.serial.capture import CaptureResult
+
+        _claim_as_caller()
+        failed = CaptureResult(output="Debian login:", lines=1, elapsed_seconds=30.0)
+        capture = MagicMock(side_effect=[_ok(), failed, _ok()])
+        result, cycle = self._boot_test(capture, stop_on_failure=True)
+        assert cycle.call_count == 2
+        assert "stopped_early: true" in result.splitlines()
+        assert "2 of 3 runs attempted" in result
+        assert "Debian login:" in result
+        assert not result.startswith("Stopped:")  # that means the claim
 
     def test_heartbeats_the_claim_on_every_run(self, keepalive_env):
         _claim_as_caller()

@@ -3,14 +3,13 @@
 ## Current State
 
 - **Milestone**: Public PyPI release (`embedded-lab-control`)
-- **Sub-task**: #141 (D027, schema v19): a power-on waits out the
-  outlet's cycle delay since its last power-off, on branch
-  `feat/141-power-on-wait` (PR #142 for review). #138 (D026, PR #140)
-  merged 2026-12-21, not deployed. #137 items 1, 2 and 5 plus docs merged
-  2026-12-20 (PR #139). #98 and #101 (D025, PR #136) merged 2026-12-16,
-  deployed 2026-12-17. #104 (D024, PR #135) merged 2026-12-15. #114,
-  #115, #116 (D023) and #117 merged 2026-12-15. #71 (D022) merged
-  2026-12-15. Custody Phase 3 (#87, PR #120) merged 2026-12-14
+- **Sub-task**: long hardware runs, designed together in a comment on
+  #128: #128 (`stop_on_failure`) on branch `feat/128-stop-on-failure`, PR
+  for review; then #134, #133 and background boot tests (#137 item 4).
+  #141 (D027, schema v19, PR #142) merged 2026-12-22, not deployed. #138
+  (D026, PR #140) merged 2026-12-21 and #137 items 1, 2 and 5 (PR #139)
+  2026-12-20, not deployed. #98 and #101 (D025, PR #136) deployed
+  2026-12-17
 - **Status**: `main` has everything merged through PR #110 (power
   readings docs); #94 part 3 (PR #108: CLI, REST, dashboard watts) deployed
   2026-12-08 and the MCP tools checked live against it; 0.3.0 published.
@@ -21,6 +20,17 @@
   lock); #48 coverage; #9 serial flow control.
 
 ## Last Session
+
+- **Date**: 2026-12-22
+- **Branch**: `feat/128-stop-on-failure` (#128), PR for review
+- **Completed**:
+  - The 30-minute interruption in #134 traced: Claude Code's idle limit on
+    a silent tool call, not a labctl timeout
+  - Joint design for #128, #133, #134 and #137 item 4, posted on #128
+  - `boot_test` `stop_on_failure`, CLI `--stop-on-failure`
+- **Next**: review and merge (the user merges); then #134 (progress)
+
+## Previous Session (#141)
 
 - **Date**: 2026-12-20
 - **Branch**: `feat/141-power-on-wait` (#141), PR for review

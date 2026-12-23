@@ -8908,6 +8908,11 @@ def web_cmd(
     is_flag=True,
     help="Skip deploy, test current SD card contents",
 )
+@click.option(
+    "--stop-on-failure",
+    is_flag=True,
+    help="Stop at the first failed run and leave the SBC as it is",
+)
 @click.pass_context
 def boot_test_cmd(
     ctx: click.Context,
@@ -8920,6 +8925,7 @@ def boot_test_cmd(
     timeout: float,
     output_dir: str | None,
     no_deploy: bool,
+    stop_on_failure: bool,
 ) -> None:
     """Automated boot reliability testing.
 
@@ -8933,7 +8939,11 @@ def boot_test_cmd(
     first. A claim you hold on the SBC is kept alive while the test runs;
     the test stops (exit 1) before a run once that claim is lost or
     another user claims the SBC or a board sharing its hardware (claims
-    overridden with --override-claim at the start don't count).
+    overridden with --override-claim at the start don't count). With
+    --stop-on-failure it also stops after a run that fails (exit 1, also
+    when that was the last run), and
+    doesn't touch the SBC's power again, so an OS it fell back to keeps
+    running.
 
     \b
     Examples:
@@ -9079,6 +9089,7 @@ def boot_test_cmd(
                     output_dir=output_dir,
                     progress_fn=progress,
                     before_run_fn=keepalive.checkpoint,
+                    stop_on_failure=stop_on_failure,
                     target=Target(manager.db, sbc),
                 )
         except KeyboardInterrupt as e:
@@ -9090,7 +9101,7 @@ def boot_test_cmd(
 
         click.echo("")
         click.echo(result.format_summary())
-        if result.stopped_reason:
+        if result.stopped_reason or (stop_on_failure and result.failed_count):
             sys.exit(1)
 
     except RuntimeError as e:
