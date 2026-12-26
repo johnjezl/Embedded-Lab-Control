@@ -223,26 +223,32 @@ class TestExportImport:
 
 
 class ConsoleServer:
-    """A TCP server that sends one canned chunk per connection, then closes."""
+    """A TCP server that sends one canned chunk per connection, then closes.
+
+    After the last chunk it stops listening, so a further connection is
+    refused rather than left waiting for data.
+    """
 
     def __init__(self, *chunks):
         self._listener = socket.create_server(("127.0.0.1", 0))
+        self._listener.settimeout(5)
         self.port = self._listener.getsockname()[1]
         self._thread = threading.Thread(target=self._serve, args=(chunks,), daemon=True)
         self._thread.start()
 
     def _serve(self, chunks):
-        for chunk in chunks:
-            try:
-                conn, _ = self._listener.accept()
-            except OSError:  # closed by the test
-                return
-            with conn:
-                conn.sendall(chunk)
+        with self._listener:
+            for chunk in chunks:
+                try:
+                    conn, _ = self._listener.accept()
+                except TimeoutError:  # the test made fewer connections
+                    return
+                with conn:
+                    conn.sendall(chunk)
 
     def close(self):
-        self._listener.close()
-        self._thread.join(5)
+        self._thread.join(10)
+        assert not self._thread.is_alive()
 
 
 @pytest.fixture
@@ -296,7 +302,12 @@ class TestLog:
 
     def test_reconnects_after_a_drop(self, lab, console, tmp_path, monkeypatch):
         sleeps = []
-        monkeypatch.setattr("time.sleep", sleeps.append)
+
+        def one_retry(seconds):
+            sleeps.append(seconds)
+            assert len(sleeps) == 1, "log reconnected more than once"
+
+        monkeypatch.setattr("time.sleep", one_retry)
         console(b"one\n", b"two\n")
         out = tmp_path / "out.log"
         output = lab.ok("log", "pi-a", "-f", "-n", "2", "--no-timestamp", "-o", out)
