@@ -76,10 +76,24 @@ class TestOk:
         assert summary(outcome) == (None, True, state, None)
         assert outcome.raise_for_run() is None
 
-    @pytest.mark.parametrize("verb", ("on",) + CYCLES)
+    @pytest.mark.parametrize("verb", ("on", "off") + CYCLES)
     def test_names_the_boards_on_the_outlet(self, lab, verb):
         outcome = getattr(BoardPower(lab.manager, lab.sbc), verb)()
         assert outcome.boards == ["pi-1", "pi-2"]
+
+    def test_off_with_its_boards_unreadable(self, lab, monkeypatch):
+        """The board was switched off: that isn't lost."""
+        power = BoardPower(lab.manager, lab.sbc)
+
+        def off():
+            broken = MagicMock(side_effect=sqlite3.OperationalError("locked"))
+            monkeypatch.setattr(runtime, "boards_on_plug", broken)
+            return True
+
+        lab.plug.power_off.side_effect = off
+        outcome = power.off()
+        assert outcome.ok and outcome.state == "off"
+        assert outcome.boards == ["pi-1"]
 
     def test_check_switches_nothing(self, lab):
         outcome = BoardPower(lab.manager, lab.sbc).check()

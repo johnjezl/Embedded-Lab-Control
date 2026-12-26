@@ -128,6 +128,37 @@ class TestDirectory:
             os.umask(old)
         assert {p.stat().st_mode & 0o777 for p in run_dir.iterdir()} == {0o644}
 
+    def test_never_there_unreadable(self, run_dir, monkeypatch):
+        """Another user who finds a file it can't open goes ahead without
+        the lock: a file has its mode before it has its name."""
+        seen = []
+        real = os.fchmod
+
+        def fchmod(fd, mode):
+            seen.append(sorted(p.name for p in run_dir.glob("outlet-*")))
+            real(fd, mode)
+
+        monkeypatch.setattr(module.os, "fchmod", fchmod)
+        with outlet_lock(A1):
+            pass
+        assert [len(names) for names in seen] == [0, 1]  # device, then outlet
+        assert not list(run_dir.glob("new-*"))
+
+    def test_two_processes_make_a_file_at_once(self, run_dir, monkeypatch):
+        """Both use the file that got the name."""
+        real = os.link
+
+        def link(src, dst):
+            monkeypatch.setattr(module.os, "link", real)
+            with open(dst, "x"):  # the other was first
+                pass
+            real(src, dst)
+
+        monkeypatch.setattr(module.os, "link", link)
+        with outlet_lock(A1):
+            assert _locked(A1)
+        assert not list(run_dir.glob("new-*"))
+
     def test_a_file_of_another_user_is_enough(self, run_dir, monkeypatch):
         """Locking needs no write access to a file or its directory."""
         with outlet_lock(A1):

@@ -11,14 +11,26 @@ which a front end only puts into its own words.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Optional, Union
 
 from labctl.actuators import runtime
-from labctl.actuators.runtime import OutletWait, PowerTrace
+from labctl.actuators.runtime import CycleDelay, OutletWait, PowerTrace
 from labctl.power.base import PowerController, PowerOutcomeUnknownError
+
+if TYPE_CHECKING:
+    from labctl.core.manager import ResourceManager
+    from labctl.core.models import SBC
+
+logger = logging.getLogger(__name__)
+
+#: Asked whether the caller may still change the board: None, or why not.
+ClaimCheck = Callable[[], Optional[str]]
+#: Seconds, ``runtime.board_cycle_delay``'s result, or None: the minimum.
+Delay = Union[CycleDelay, float, None]
 
 # PowerOutcome.code: why it isn't ok.
 REFUSED = "refused"  # before the outlet was switched: the board is as it was
@@ -82,7 +94,7 @@ class PowerOutcome:
 class BoardPower:
     """The power of ``sbc``, which must have a power plug."""
 
-    def __init__(self, manager, sbc):
+    def __init__(self, manager: ResourceManager, sbc: SBC) -> None:
         self.manager = manager
         self.sbc = sbc
         #: How far the last operation got: an operation that raised has it
@@ -112,11 +124,11 @@ class BoardPower:
         *,
         no_wait: bool = False,
         reason: Optional[str] = None,
-        sleep_fn=None,
-        on_wait=None,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        on_wait: Optional[Callable[[float, CycleDelay], None]] = None,
         after_wait: Optional[Callable[[], None]] = None,
-        claim_check: Optional[Callable[[], Optional[str]]] = None,
-        skip_sharers=frozenset(),
+        claim_check: Optional[ClaimCheck] = None,
+        skip_sharers: AbstractSet[str] = frozenset(),
     ) -> PowerOutcome:
         """Power on, after the rest of the outlet's cycle delay
         (:func:`runtime.power_on_with_bindings`). ``claim_check``, in place
@@ -152,9 +164,9 @@ class BoardPower:
             wait=wait,
         )
 
-    def off(self, *, skip_sharers=frozenset()) -> PowerOutcome:
+    def off(self, *, skip_sharers: AbstractSet[str] = frozenset()) -> PowerOutcome:
         """Power off (:func:`runtime.power_off_board`)."""
-        return self._outcome(
+        outcome = self._outcome(
             "power_off",
             lambda trace: runtime.power_off_board(
                 self.manager,
@@ -164,8 +176,22 @@ class BoardPower:
                 trace=trace,
             ),
         )
+        try:
+            boards = runtime.boards_on_plug(self.manager, self.sbc)
+            outcome.boards = [b.name for b in boards]
+        except Exception:  # noqa: BLE001 - never lose the result of the switch
+            logger.warning(
+                "reading the boards on %r's outlet failed", self.sbc.name, exc_info=True
+            )
+        return outcome
 
-    def cycle(self, delay=None, *, sleep_fn=None, claim_check=None) -> PowerOutcome:
+    def cycle(
+        self,
+        delay: Delay = None,
+        *,
+        sleep_fn: Optional[Callable[[float], None]] = None,
+        claim_check: Optional[ClaimCheck] = None,
+    ) -> PowerOutcome:
         """Off, wait, straps, on
         (:func:`runtime.power_cycle_with_bindings`). ``delay`` is a
         CycleDelay from ``board_cycle_delay``, or seconds, or None for the
@@ -183,12 +209,16 @@ class BoardPower:
             ),
         )
 
-    def enter_recovery(self, delay=None, *, claim_check=None) -> PowerOutcome:
+    def enter_recovery(
+        self, delay: Delay = None, *, claim_check: Optional[ClaimCheck] = None
+    ) -> PowerOutcome:
         """A cycle that engages the recovery strap
         (:func:`runtime.enter_recovery`)."""
         return self._recovery("enter_recovery", delay, claim_check)
 
-    def exit_recovery(self, delay=None, *, claim_check=None) -> PowerOutcome:
+    def exit_recovery(
+        self, delay: Delay = None, *, claim_check: Optional[ClaimCheck] = None
+    ) -> PowerOutcome:
         """A cycle that releases the recovery strap
         (:func:`runtime.exit_recovery`)."""
         return self._recovery("exit_recovery", delay, claim_check)
@@ -265,7 +295,11 @@ class BoardPower:
 
 
 def reboot_left_out(
-    manager, sbc, action: str, reason: str, off_at: Optional[datetime]
+    manager: ResourceManager,
+    sbc: SBC,
+    action: str,
+    reason: str,
+    off_at: Optional[datetime],
 ) -> PowerOutcome:
     """The outcome of the ``action`` (``power_cycle`` or ``power_on``) that
     a card write leaves out because its caller lost the board while it was

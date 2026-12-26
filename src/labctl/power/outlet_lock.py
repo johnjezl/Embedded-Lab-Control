@@ -27,6 +27,7 @@ import fcntl
 import hashlib
 import logging
 import os
+import tempfile
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -64,16 +65,18 @@ def _open(directory: str, name: str) -> int:
         return os.open(path, flags)
     except FileNotFoundError:
         pass
+    # Under another name until other users can read it: one who couldn't
+    # would go ahead without the lock.
+    fd, new = tempfile.mkstemp(prefix="new-", dir=directory)
     try:
-        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o644)
+        os.fchmod(fd, 0o644)
+        os.link(new, path)
     except FileExistsError:  # made by another process just now
-        return os.open(path, flags)
-    try:
-        os.fchmod(fd, 0o644)  # whatever the umask
-    except OSError:
+        pass
+    finally:
         os.close(fd)
-        raise
-    return fd
+        os.unlink(new)
+    return os.open(path, flags)
 
 
 def _lock(directory: str, name: str, how: int, held: list[int]) -> None:
