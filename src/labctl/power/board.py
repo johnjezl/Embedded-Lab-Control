@@ -13,10 +13,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from typing import Any, Callable, Optional
 
 from labctl.actuators import runtime
-from labctl.actuators.runtime import CycleDelay, OutletWait, PowerTrace
+from labctl.actuators.runtime import OutletWait, PowerTrace
 from labctl.power.base import PowerController, PowerOutcomeUnknownError
 
 # PowerOutcome.code: why it isn't ok.
@@ -35,7 +36,8 @@ class PowerOutcome:
     action: str  # check, power_on, power_off, power_cycle, enter_recovery, ...
     board: str
     ok: bool
-    #: Whether the outlet was switched, or may have been.
+    #: Whether the outlet was switched, or may have been (for LEFT_OFF also
+    #: by the caller itself, before the operation).
     switched: bool
     #: The outlet as the operation left it: ``on``, ``off`` or ``unknown``
     #: (also when it wasn't switched: nobody looked).
@@ -77,22 +79,27 @@ class PowerOutcome:
 
 
 class BoardPower:
-    """The power of ``sbc``, which must have a power plug. ValueError if
-    labctl can't control that kind of plug."""
+    """The power of ``sbc``, which must have a power plug."""
 
     def __init__(self, manager, sbc):
         self.manager = manager
         self.sbc = sbc
-        self.controller = PowerController.from_plug(sbc.power_plug)
+        #: How far the last operation got: an operation that raised has it
+        #: nowhere else.
+        self.trace = PowerTrace()
 
-    def check(self, delay: Optional[float] = None) -> PowerOutcome:
-        """Whether a power-on or cycle would be let through: the relays of
-        the boards on the outlet, and the cycle delay (``delay`` as for
-        :meth:`cycle`). Switches nothing, and records nothing."""
+    @cached_property
+    def controller(self) -> PowerController:
+        """The plug's controller. An operation reports a failure to make it
+        as its outcome."""
+        return PowerController.from_plug(self.sbc.power_plug)
+
+    def check(self) -> PowerOutcome:
+        """Whether the relays that a power-on or cycle would set can be:
+        those of every board on the outlet. Switches nothing, and records
+        nothing. (The cycle delay is checked by ``runtime.board_cycle_delay``.)"""
 
         def run(trace):
-            if not isinstance(delay, CycleDelay):
-                runtime.board_cycle_delay(self.manager, self.sbc, delay)
             boards = runtime.check_power_on(self.manager, self.sbc)
             trace.boards = [b.name for b in boards]
             return True
@@ -107,11 +114,25 @@ class BoardPower:
         sleep_fn=None,
         on_wait=None,
         after_wait: Optional[Callable[[], None]] = None,
+        claim_check: Optional[Callable[[], Optional[str]]] = None,
         skip_sharers=frozenset(),
     ) -> PowerOutcome:
         """Power on, after the rest of the outlet's cycle delay
-        (:func:`runtime.power_on_with_bindings`)."""
+        (:func:`runtime.power_on_with_bindings`). ``claim_check``, in place
+        of ``after_wait``, is for a caller that had switched the board off
+        itself: as in :meth:`cycle`, a reason from it leaves the board
+        off."""
         wait = OutletWait()
+        if claim_check is not None:
+
+            def after_wait():
+                reason = claim_check()
+                if reason:
+                    what = f"power-on of {self.sbc.name!r}"
+                    raise runtime.left_off_error(
+                        self.manager, self.sbc, what, reason, wait.off_at
+                    )
+
         return self._outcome(
             "power_on",
             lambda trace: runtime.power_on_with_bindings(
@@ -190,7 +211,7 @@ class BoardPower:
     def _outcome(self, action: str, run, wait: Optional[OutletWait] = None):
         """``run(trace)`` as a PowerOutcome. An error that isn't of the
         power operation (a database that can't be read, say) propagates."""
-        trace = PowerTrace()
+        trace = self.trace = PowerTrace()
         error = cause = None
         try:
             ok = run(trace)
@@ -226,7 +247,7 @@ class BoardPower:
             outcome.code = NOT_DONE
         elif isinstance(cause, runtime.PowerLeftOffError):
             outcome.code, outcome.reason = LEFT_OFF, cause.reason
-            outcome.state = cause.state
+            outcome.switched, outcome.state = True, cause.state
             outcome.boards = cause.boards or outcome.boards
         elif isinstance(cause, runtime.ClaimLostDuringWait):
             outcome.code, outcome.refusal = CLAIM_LOST, cause.refusal

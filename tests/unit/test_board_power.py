@@ -81,7 +81,7 @@ class TestOk:
         assert outcome.boards == ["pi-1", "pi-2"]
 
     def test_check_switches_nothing(self, lab):
-        outcome = BoardPower(lab.manager, lab.sbc).check(5)
+        outcome = BoardPower(lab.manager, lab.sbc).check()
         assert outcome.ok and not outcome.switched
         assert not lab.plug.method_calls
 
@@ -105,7 +105,7 @@ class TestRefusedBeforeSwitching:
         assert outcome.error == "relay gone"
         assert not lab.plug.method_calls
 
-    @pytest.mark.parametrize("verb", ("check",) + CYCLES)
+    @pytest.mark.parametrize("verb", CYCLES)
     def test_bad_delay(self, lab, verb):
         outcome = getattr(BoardPower(lab.manager, lab.sbc), verb)(-1)
         assert summary(outcome) == ("refused", False, "unknown", "check")
@@ -193,6 +193,14 @@ class TestStoppedWithTheBoardOff:
         assert outcome.code == "failed" and outcome.stage == "straps"
         assert "were left powered off" in outcome.error
 
+    def test_claim_lost_in_the_wait_of_a_caller_that_switched_it_off(self, lab):
+        power = BoardPower(lab.manager, lab.sbc)
+        power.off()
+        outcome = power.on(claim_check=lambda: "bob has it")
+        assert summary(outcome) == ("left_off", True, "off", "check")
+        assert outcome.boards_left_off == ["pi-1", "pi-2"]
+        lab.plug.power_on.assert_not_called()
+
     def test_reboot_left_out(self, lab):
         power = BoardPower(lab.manager, lab.sbc)
         power.off()
@@ -204,8 +212,8 @@ class TestStoppedWithTheBoardOff:
         assert outcome.boards_left_off == ["pi-1", "pi-2"]
 
 
-class TestErrorsThatPropagate:
-    def test_database_error(self, lab, monkeypatch):
+class TestOtherErrors:
+    def test_database_error_propagates(self, lab, monkeypatch):
         def broken(*a, **kw):
             raise sqlite3.OperationalError("database is locked")
 
@@ -218,8 +226,9 @@ class TestErrorsThatPropagate:
             raise ValueError("Unknown plug type")
 
         monkeypatch.setattr(PowerController, "from_plug", unknown)
-        with pytest.raises(ValueError):
-            BoardPower(lab.manager, lab.sbc)
+        outcome = BoardPower(lab.manager, lab.sbc).off()
+        assert summary(outcome) == ("refused", False, "unknown", "check")
+        assert outcome.error == "Unknown plug type"
 
 
 def test_raise_for_run(lab):
