@@ -9190,6 +9190,7 @@ def boot_test_cmd(
                     progress_fn=progress,
                     before_run_fn=keepalive.checkpoint,
                     left_off_fn=left_off_fn,
+                    confirm_fn=keepalive.confirm,
                     stop_on_failure=stop_on_failure,
                     off_time=off_time,
                     target=Target(manager.db, sbc),

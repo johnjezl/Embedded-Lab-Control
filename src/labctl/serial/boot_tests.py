@@ -72,6 +72,7 @@ class BootTest:
         self.status = RUNNING
         self.stopped_early = False
         self.stopped_reason: Optional[str] = None
+        self.left_off = False
         self.error: Optional[str] = None
         self.summary: Optional[str] = None
         self._runs: list[dict] = []
@@ -138,6 +139,7 @@ class BootTest:
             if result is not None:
                 self.stopped_early = result.stopped_early
                 self.stopped_reason = result.stopped_reason
+                self.left_off = result.left_off
                 self.status = STOPPED if result.stopped_reason else FINISHED
             else:
                 self.error = error
@@ -179,6 +181,7 @@ class BootTest:
                 "failed": len(self._runs) - passed,
                 "stopped_early": self.stopped_early,
                 "stopped_reason": self.stopped_reason,
+                "left_off": self.left_off,
                 "stop_requested": self._stop_reason is not None,
                 "error": self.error,
                 "output_dir": self.output_dir,

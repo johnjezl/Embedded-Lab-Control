@@ -518,6 +518,7 @@ def run_boot_test(
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
     left_off_fn=None,
+    confirm_fn=None,
     test_id: Optional[str] = None,
     target=None,
 ) -> BootTestResult:
@@ -555,6 +556,7 @@ def run_boot_test(
         hardware=hardware,
         claim_check_fn=claim_check_fn,
         left_off_fn=left_off_fn,
+        confirm_fn=confirm_fn,
         test_id=test_id,
     )
     if target is None:
@@ -628,6 +630,7 @@ def _run_boot_test(
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
     left_off_fn=None,
+    confirm_fn=None,
     test_id: Optional[str] = None,
 ) -> BootTestResult:
     """Run automated boot reliability test.
@@ -668,6 +671,9 @@ def _run_boot_test(
             switched the board off, if ``before_run_fn`` stops the test
             between the deploy and the first run: records that the board
             was left off, and returns the PowerLeftOffError
+        confirm_fn: As ``claim_check_fn``, but a check that can't be made
+            is a reason too. Asked before the first run after a deploy: the
+            board is off, and a new holder may have switched it on
         claim_check_fn: Why the caller's claim is no longer good, or None;
             asked after a run that stop_on_failure ends the test at
             (default: before_run_fn)
@@ -691,8 +697,10 @@ def _run_boot_test(
         os.makedirs(output_dir, exist_ok=True)
 
     # Deploy if requested
-    def must_stop() -> bool:
+    def must_stop(after_deploy: bool = False) -> bool:
         reason = before_run_fn() if before_run_fn else None
+        if not reason and after_deploy and confirm_fn:
+            reason = confirm_fn()
         if reason:
             logger.warning("Boot test of %s stopped: %s", sbc_name, reason)
             result.stopped_reason = reason
@@ -734,8 +742,9 @@ def _run_boot_test(
                 if not carried and not take_hardware(held):
                     break
                 carried = False
-                if must_stop():
-                    if result.deployed and i == 1 and left_off_fn:
+                after_deploy = result.deployed and i == 1
+                if must_stop(after_deploy):
+                    if after_deploy and left_off_fn:
                         if not isinstance(off_at, datetime):
                             off_at = None
                         error = left_off_fn(result.stopped_reason, off_at)

@@ -1791,6 +1791,97 @@ class TestClaimLostMidCycle:
         *_, (_, _, outcome, details, _) = self._events(lab, "power_cycle")
         assert (outcome, details["left_off"]) == ("error", not switched_on)
 
+    @pytest.mark.parametrize("surface", ["cli", "mcp"])
+    def test_boot_test_claim_unreadable_after_the_deploy(
+        self, lab, mcp, console, card, monkeypatch, surface
+    ):
+        """Not even the first run's power-off: the board may be someone
+        else's, and running."""
+        import sqlite3
+
+        from labctl.core.manager import ResourceManager
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        done = card.update_files.return_value
+
+        def lose(*args, **kwargs):
+            monkeypatch.setattr(ResourceManager, "check_claim", fails)
+            return done
+
+        monkeypatch.setattr("labctl.core.claim_keepalive.CONFIRM_RETRY_SECONDS", 0)
+        card.update_files.side_effect = lose
+        if surface == "cli":
+            result = lab.run(
+                "boot-test", "board", "-e", "login", "-r", "2",
+                "--image", str(card.image), "--dest", "kernel.img",
+            )  # fmt: skip
+            assert result.exit_code == 4, result.output
+        else:
+            mcp.boot_test(
+                sbc_name="board",
+                expect_pattern="login",
+                runs=2,
+                image=str(card.image),
+                dest="kernel.img",
+            )
+            (test,) = [t for t in mcp._BOOT_TESTS.all() if t.runs_requested == 2][-1:]
+            assert test.to_dict()["runs"] == []
+            assert test.to_dict()["left_off"] is True
+        assert lab.events == ["off"]  # the deploy's
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "flash_image"])
+    @pytest.mark.parametrize("seconds, state", [(30, "off"), (60, "on")])
+    def test_monitor_saw_it_on_during_the_delay(
+        self, lab, mcp, card, during_delay, tool, seconds, state
+    ):
+        """A reading just after the off may be of a probe from before it."""
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        def seen_on(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            at = timeutil.to_db(timeutil.now() + timedelta(seconds=seconds))
+            lab.manager.db.execute_modify(
+                "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
+            )
+
+        during_delay(seen_on)
+        args = {}
+        if tool == "flash_image":
+            args = {"image_path": str(card.image), "reboot": True}
+        result = getattr(mcp, tool)(sbc_name="board", **args)
+        assert "left_off" in result
+        assert ("was left powered off" in result) is (state == "off")
+        action = "power_on" if tool == "flash_image" else "power_cycle"
+        *_, (_, _, _, details, _) = self._events(lab, action)
+        assert details["power_state"] == state
+
+    def test_switched_on_while_the_card_commands_power_off_is_recorded(
+        self, lab, card, monkeypatch
+    ):
+        """The new holder's power-on comes before the guard returns."""
+        from labctl.actuators import runtime
+
+        real = runtime.power_off_board
+
+        def power_off_board(manager, sbc, controller, **kwargs):
+            result = real(manager, sbc, controller, **kwargs)
+            manager.claim_sbc("board", *OTHER)
+            runtime.power_on_with_bindings(
+                manager, sbc, controller, no_wait=True, reason="mine"
+            )
+            return result
+
+        monkeypatch.setattr(runtime, "power_off_board", power_off_board)
+        result = lab.run("sdwire", "flash", "board", str(card.image), "--yes")
+        assert result.exit_code == 4, result.output
+        assert "someone else has switched it on since" in result.output
+        sbc = lab.manager.get_sbc_by_name("board")
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "on"
+
     @pytest.mark.parametrize("command", ["flash", "update"])
     def test_switched_on_right_after_the_card_commands_power_off(
         self, lab, card, monkeypatch, command
@@ -1902,13 +1993,13 @@ class TestClaimLostMidCycle:
         def lose(*args, **kwargs):
             LOSSES["taken over"][0](lab)
             if str(switched_on).startswith("seen"):  # not through labctl
-                at = timeutil.to_db(timeutil.now() + timedelta(seconds=1))
+                at = timeutil.to_db(timeutil.now() + timedelta(seconds=60))
                 lab.manager.db.execute_modify(
                     "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
                 )
                 if switched_on == "seen, then off":  # by the new holder
                     plug = lab.manager.get_sbc_by_name("board").power_plug
-                    later = timeutil.now() + timedelta(seconds=2)
+                    later = timeutil.now() + timedelta(seconds=61)
                     lab.manager.record_outlet_switch(plug, "off", at=later)
             elif switched_on:
                 sbc = lab.manager.get_sbc_by_name("board")

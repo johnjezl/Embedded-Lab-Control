@@ -142,7 +142,7 @@ def power_off_before_host_switch(
     manager, sbc, *, no_plug_ok: bool = False
 ) -> Optional[datetime]:
     """Switch ``sbc`` off before its SD card goes to the host. Returns when
-    it was off (None: there is no plug to switch).
+    that was sent (None: there is no plug to switch).
 
     Raises RuntimeError, before the card is touched, when the board can't
     be switched off: moving the card away from a running board risks bus
@@ -159,6 +159,10 @@ def power_off_before_host_switch(
     from labctl.power import PowerController, PowerOutcomeUnknownError
 
     failed = "could not power off"
+    # Before the switch: recording it takes time, in which someone else may
+    # switch the board on. Compare it with recorded switches only, which
+    # have this power-off itself too.
+    off_at = timeutil.now()
     try:
         ok = power_off_board(manager, sbc, PowerController.from_plug(sbc.power_plug))
     except Exception as e:
@@ -172,14 +176,14 @@ def power_off_before_host_switch(
             f"{failed} {sbc.name!r} before switching its SD card "
             f"to the host{why}; nothing was written to the card"
         )
-    off_at = timeutil.now()  # before the sleep: it may be switched on in it
     time.sleep(1)
     return off_at
 
 
 def deploy_to_card(manager, sbc, ctrl, write) -> Optional[datetime]:
     """Power ``sbc`` off, switch its card to the host, run ``write()``, and
-    hand the card back to the board. Returns when the board was off.
+    hand the card back to the board. Returns when the power-off was
+    sent.
 
     Raises RuntimeError for any failure. Once the board is off, the error
     says it was left off, and whether the card is still on the host.

@@ -1396,15 +1396,36 @@ def _left_off(sbc, boards) -> str:
     return _names_left_off([sbc.name] + [b.name for b in boards if b is not sbc])
 
 
+#: A monitor reading this soon after a power-off may be of a probe made
+#: before it: reading a slow Kasa strip takes up to 36 s (D024).
+MONITOR_LAG_SECONDS = 40.0
+
+
+def _monitor_saw_on(manager, sbc, off_at: datetime) -> bool:
+    """Whether the health monitor has seen ``sbc`` on since its power-off at
+    ``off_at`` and any recorded since: switched on without labctl."""
+    pending = manager.outlet_pending_off(sbc.power_plug)
+    if pending is not None:
+        off_at = max(off_at, pending[0])
+    fresh = manager.get_sbc_by_name(sbc.name)
+    at = timeutil.from_db(fresh.last_power_at)
+    return (
+        (fresh.last_power_state or "").lower() == "on"
+        and at is not None
+        and (at - off_at).total_seconds() > MONITOR_LAG_SECONDS
+    )
+
+
 def left_off_error(
     manager, sbc, what: str, reason: str, off_at: Optional[datetime], boards=None
 ) -> PowerLeftOffError:
     """The :class:`PowerLeftOffError` for ``what``, an operation that
     switched ``sbc`` off at ``off_at`` and stops there, with how its outlet
     is now: on only if a later power-on is recorded (a missing record of the
-    power-off doesn't count as one). ``boards`` are those switched off, if
-    the caller knows them. Works without a readable database, which may be
-    the ``reason``: it then names ``sbc`` alone, as off."""
+    power-off doesn't count as one), or the monitor has seen it on since.
+    ``boards`` are those switched off, if the caller knows them. Works
+    without a readable database, which may be the ``reason``: it then names
+    ``sbc`` alone, as off."""
     if boards is None:
         try:
             boards = boards_on_plug(manager, sbc)
@@ -1418,7 +1439,9 @@ def left_off_error(
     on_since = getattr(manager, "outlet_on_since", None)
     if on_since is not None and off_at is not None:
         try:
-            if on_since(sbc.power_plug, off_at) is True:
+            if on_since(sbc.power_plug, off_at) is True or _monitor_saw_on(
+                manager, sbc, off_at
+            ):
                 state = "on"
         except Exception:  # noqa: BLE001 - only words the error
             logger.warning(
@@ -1427,39 +1450,17 @@ def left_off_error(
     return PowerLeftOffError(what, names, reason, state, off_at)
 
 
-def _monitor_saw_on(manager, sbc, off_at: Optional[datetime]) -> bool:
-    """Whether the health monitor's last reading of ``sbc`` is on, and
-    newer than its power-off at ``off_at`` and any recorded since."""
-    try:
-        pending = manager.outlet_pending_off(sbc.power_plug)
-        if pending is not None and off_at is not None:
-            off_at = max(off_at, pending[0])
-        fresh = manager.get_sbc_by_name(sbc.name)
-        at = timeutil.from_db(fresh.last_power_at)
-        state = (fresh.last_power_state or "").lower()
-        return state == "on" and None not in (at, off_at) and at > off_at
-    except Exception:  # noqa: BLE001 - only words the error
-        logger.warning("reading %r's last power state failed", sbc.name, exc_info=True)
-        return False
-
-
 def left_off_before_reboot(
     manager, sbc, action: str, reason: str, off_at: Optional[datetime]
 ) -> PowerLeftOffError:
     """For a card write that switched ``sbc`` off at ``off_at`` and won't
     switch it on again (``action``, the reboot it leaves out), its caller
     having lost the board meanwhile: record that, as for a cycle that
-    stopped, and return the error that says so. A write takes minutes, so
-    the monitor may have seen the board on since (switched on without
-    labctl): then its state is on too. Not so for a cycle's delay, where a
-    reading may be from before the power-off."""
+    stopped, and return the error that says so."""
 
     def run(switching):
         what = f"{action} of {sbc.name!r}".replace("_", " ")
-        error = left_off_error(manager, sbc, what, reason, off_at)
-        if error.state == "off" and _monitor_saw_on(manager, sbc, off_at):
-            raise PowerLeftOffError(what, [sbc.name], reason, "on", off_at)
-        raise error
+        raise left_off_error(manager, sbc, what, reason, off_at)
 
     try:
         # Literal actions: the custody tests check each is classified.

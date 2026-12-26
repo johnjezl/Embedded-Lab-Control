@@ -5450,6 +5450,7 @@ def _checked_boot_test(
             before_run_fn=lambda: test.may_not_go_on(keepalive.checkpoint),
             claim_check_fn=keepalive.checkpoint,
             left_off_fn=left_off_fn,
+            confirm_fn=keepalive.confirm,
             stop_on_failure=stop_on_failure,
             off_time=off_time,
             hardware=lambda: _hardware(
@@ -5519,7 +5520,8 @@ def boot_test_status(
     """How a boot test is doing, run by run, or all of your tests.
 
     status is running, finished (every run made, or stop_on_failure ended
-    it: see stopped_early), stopped (before all its runs: stopped_reason)
+    it: see stopped_early), stopped (before all its runs: stopped_reason;
+    left_off if the claim was lost while the test had the board off)
     or failed (error, e.g. the deploy). runs has each run made: passed,
     elapsed_seconds (to the pattern), started_at, ended_at, last_line and
     error. Once the test is over, summary is the text boot_test returns.
