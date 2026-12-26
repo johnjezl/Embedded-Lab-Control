@@ -806,9 +806,10 @@ class TestStopOnFailure:
 
 
 class TestSharedBootTestEchoes:
-    """A boot test is also recorded on the boards sharing its plug outlet
-    or SDWire, once it first power-cycles or deploys. It only reads the
-    console, so a board sharing just the serial device is not."""
+    """A boot test is also recorded on the boards sharing the hardware it
+    touched: its plug outlet once it power-cycles, its SDWire once it
+    deploys (#97). It only reads the console, so a board sharing just the
+    serial device is not."""
 
     @pytest.fixture
     def manager(self, tmp_path):
@@ -820,12 +821,14 @@ class TestSharedBootTestEchoes:
             m.create_sbc(name=name)
         return m
 
-    def _run(self, manager, power_cycles=True):
+    def _run(self, manager, power_cycles=True, deploy_fn=None):
         from labctl.core import audit
 
         def fake(**kwargs):
             if not power_cycles:
                 raise RuntimeError("no console")
+            if kwargs["deploy_fn"]:
+                kwargs["deploy_fn"]()
             kwargs["power_cycle_fn"]()
             return BootTestResult(
                 sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
@@ -839,6 +842,7 @@ class TestSharedBootTestEchoes:
                 4101,
                 lambda: True,
                 runs=1,
+                deploy_fn=deploy_fn,
                 target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
             )
 
@@ -866,8 +870,38 @@ class TestSharedBootTestEchoes:
         pi2 = manager.get_sbc_by_name("pi-2")
         assert self._rows(manager)[-1] == (
             "pi-1",
-            {"via": "pi-2", "via_id": pi2.id, "runs": 1},
+            {"via": "pi-2", "via_id": pi2.id, "runs": 1, "touched": ["plug"]},
         )
+
+    @staticmethod
+    def _share_sdwire(manager):
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for name in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(name).id, sw.id)
+
+    def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):
+        self._share_sdwire(manager)
+        self._run(manager)
+        ((name, details),) = self._rows(manager)
+        assert (name, details["touched"]) == ("pi-2", ["plug"])
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_recorded_on_an_sdwire_sharer_once_it_deploys(self, manager, fails):
+        """Also when the deploy fails: the card may have changed."""
+        self._share_sdwire(manager)
+
+        def deploy():
+            if fails:
+                raise RuntimeError("no card")
+
+        if fails:
+            with pytest.raises(RuntimeError):
+                self._run(manager, deploy_fn=deploy)
+        else:
+            self._run(manager, deploy_fn=deploy)
+        rows = self._rows(manager)
+        assert [name for name, _ in rows] == ["pi-2", "pi-1"]
+        assert all(d["touched"] == ["plug", "sdwire"] for _, d in rows)
 
     def test_not_recorded_on_a_serial_only_sharer(self, manager):
         from labctl.core.models import PortType

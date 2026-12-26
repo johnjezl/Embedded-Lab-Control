@@ -208,6 +208,37 @@ class TestHandle:
         assert done["status"] == "failed" and done["error"] == "no card"
         assert lab.cycles == 0
 
+    @pytest.mark.parametrize("background", [True, False])
+    @pytest.mark.parametrize("deploys", [False, True])
+    def test_recorded_on_an_sdwire_sharer_only_if_it_deployed(
+        self, lab, tmp_path, background, deploys
+    ):
+        """#97, in the background and in the call."""
+        sw = lab.manager.create_sdwire_device(name="mux", serial_number="mux-1")
+        other = lab.manager.create_sbc(name="sharer")
+        board = lab.manager.get_sbc_by_name(BOARD)
+        for sbc in (board, other):
+            lab.manager.assign_sdwire(sbc.id, sw.id)
+        kwargs = {}
+        if deploys:
+            kwargs = {"image": str(tmp_path / "test.img"), "dest": "k"}
+        lab.boots.release()
+        with patch("labctl.sdwire.power_guard.deploy_to_card"):
+            if background:
+                _ended(_start(runs=1, **kwargs)["test_id"])
+            else:
+                mcp_server.boot_test(
+                    sbc_name=BOARD, expect_pattern="ok", runs=1, **kwargs
+                )
+        rows = lab.manager.db.execute(
+            "SELECT entity_name, details FROM audit_log WHERE action = 'boot_test'"
+            " ORDER BY id"
+        )
+        touched = ["plug", "sdwire"] if deploys else ["plug"]
+        assert [
+            (r["entity_name"], json.loads(r["details"])["touched"]) for r in rows
+        ] == [(n, touched) for n in ([BOARD, "sharer"] if deploys else [BOARD])]
+
     def test_a_waiting_call_can_be_found(self, lab):
         """A boot_test call the client gave up on."""
         call = threading.Thread(

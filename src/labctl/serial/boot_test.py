@@ -451,14 +451,19 @@ class BootTestResult:
 
 
 def _touching(
-    fn: Optional[Callable[..., Any]], touched: list[Callable[[], None]]
+    fn: Optional[Callable[..., Any]],
+    touched: list[Callable[[], None]],
+    used: set[str],
+    *kinds: str,
 ) -> Optional[Callable[..., Any]]:
     """``fn`` (None stays None), calling the boot test's ``touching()``
-    (the first item of ``touched`` once it runs) before each call."""
+    (the first item of ``touched`` once it runs) before each call, and
+    adding ``kinds``, the shared hardware ``fn`` touches, to ``used``."""
     if fn is None:
         return None
 
     def wrapped(*args: Any, **kwargs: Any) -> Any:
+        used.update(kinds)
         if touched:
             touched[0]()
         return fn(*args, **kwargs)
@@ -466,15 +471,15 @@ def _touching(
     return wrapped
 
 
-def _boot_test_sharers(target: "Target") -> list:
-    """The boards sharing the hardware a boot test changes with
-    ``target``'s board: its plug outlet and SDWire. It only reads the
+def _boot_test_sharers(target: "Target", used: set[str]) -> list:
+    """The boards sharing the hardware a boot test touched (``used``:
+    ``plug``, ``sdwire``) with ``target``'s board. It only reads the
     console, so a board sharing just the serial device isn't affected."""
     from labctl.core.manager import ResourceManager
 
     manager = ResourceManager(target.db)
     shared = manager.hardware_sharers(target.sbc_name)
-    names = sorted(shared["plug"] | shared["sdwire"])
+    names = sorted(set().union(*(shared[kind] for kind in used)))
     boards = (manager.get_sbc_by_name(n) for n in names)
     return [b for b in boards if b is not None]
 
@@ -509,13 +514,16 @@ def run_boot_test(
     runs (failed boots are an outcome, in the counts, and so is a stop at
     one that ``stop_on_failure`` asked for: ``stopped_early``). Its power cycles,
     deploy and card switches are recorded by the code that does them.
-    Once it first deploys or power-cycles, the boards sharing the plug
-    outlet or SDWire are affected too and get the event
-    with ``via=<sbc>`` (:meth:`Target.run_shared`)."""
+    The boards sharing hardware it touched are affected too and get the
+    event with ``via=<sbc>`` (:meth:`Target.run_shared`): those on the
+    plug outlet once it power-cycles, those on the SDWire once it deploys
+    (which also switches the board off, so the outlet's too). Every event
+    says which it touched, for custody (``touched``, #97)."""
     if target is not None:
         touched = []
-        power_cycle_fn = _touching(power_cycle_fn, touched)
-        deploy_fn = _touching(deploy_fn, touched)
+        used: set[str] = set()
+        power_cycle_fn = _touching(power_cycle_fn, touched, used, "plug")
+        deploy_fn = _touching(deploy_fn, touched, used, "plug", "sdwire")
     kwargs = dict(
         sbc_name=sbc_name,
         expect_pattern=expect_pattern,
@@ -548,7 +556,7 @@ def run_boot_test(
     return target.run_shared(
         "boot_test",
         run,
-        target.sharers or (lambda: _boot_test_sharers(target)),
+        target.sharers or (lambda: _boot_test_sharers(target, used)),
         summary=lambda r: {
             "completed_runs": len(r.runs),
             "passed": r.passed_count,
@@ -556,6 +564,7 @@ def run_boot_test(
             **({"stopped_early": True} if r.stopped_early else {}),
         },
         failed=lambda r: r.stopped_reason is not None,
+        late_details=lambda: {"touched": sorted(used)},
         runs=runs,
         image=os.path.basename(image) if image else None,
     )

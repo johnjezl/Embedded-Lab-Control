@@ -396,6 +396,10 @@ agents.
 
 ### Fixed
 
+- A boot test that only power-cycled is no longer recorded, or counted by
+  custody, on boards that share just the SDWire (#97). Its activity rows
+  say what it touched (`touched`: `plug`, and `sdwire` once it deploys),
+  in the background too. Rows from before this count as they did.
 - Custody no longer misses what was recorded under a board's old name after
   a rename (#96; no schema change). Relay actions are found by their
   binding; changes to a board's plug, address, SDWire, serial port and

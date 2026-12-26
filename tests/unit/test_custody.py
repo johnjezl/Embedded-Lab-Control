@@ -2392,6 +2392,23 @@ class TestSharedHardware:
             {"actor": "cli:eve", "counts": {"boot_test": 1}, "via": "pi-2"}
         ]
 
+    def test_sdwire_sharers_boot_test_counts_only_if_it_deployed(self, manager, clock):
+        """#97: pi-1 and pi-2 share only an SDWire. A row from before
+        boot tests recorded what they touched, or a damaged one, counts:
+        it may have deployed."""
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for n in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(n).id, sw.id)
+        self._released(manager, clock)
+        for touched in (["plug"], []):
+            _act(manager, "pi-2", "cli:eve", "boot_test", touched=touched)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        for touched in (["plug", "sdwire"], None, "plug", [1], ["card"], [{}]):
+            _act(manager, "pi-2", "cli:eve", "boot_test", touched=touched)
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"boot_test": 6}, "via": "pi-2"}
+        ]
+
     def test_serial_sharers_power_flash_and_boot_test_do_not_count(
         self, manager, clock
     ):
@@ -2704,10 +2721,12 @@ class TestEchoesOutliveSharing:
 
     # --- boot test -----------------------------------------------------
 
-    def _boot_test(self, manager):
+    def _boot_test(self, manager, deploy_fn=None):
         from labctl.serial.boot_test import BootTestResult, run_boot_test
 
         def fake(**kwargs):
+            if deploy_fn:
+                kwargs["deploy_fn"]()
             kwargs["power_cycle_fn"]()
             return BootTestResult(
                 sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
@@ -2722,6 +2741,7 @@ class TestEchoesOutliveSharing:
                     4101,
                     lambda: True,
                     runs=1,
+                    deploy_fn=deploy_fn,
                     target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
                 )
 
@@ -2729,6 +2749,35 @@ class TestEchoesOutliveSharing:
         self._outlet(manager, "pi-1", "pi-2")
         self._released(manager, clock)
         self._boot_test(manager)
+        assert self._counts(manager) == [{"boot_test": 1}]
+
+    def test_boot_test_on_an_sdwire_sharer(self, manager, clock):
+        """#97: not activity when it only power-cycled pi-2's own outlet.
+        Once it deploys it is, once, and still after pi-2 gives up the
+        SDWire."""
+        self._sdwire(manager)
+        self._released(manager, clock)
+        self._boot_test(manager)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        self._boot_test(manager, deploy_fn=lambda: None)
+        assert self._counts(manager) == [{"boot_test": 1}]
+        clock.advance(1)
+        manager.unassign_sdwire(manager.get_sbc_by_name("pi-2").id)
+        assert self._counts(manager) == [{"boot_test": 1}]
+
+    def test_boot_test_echo_kept_when_only_the_sdwire_is_still_shared(
+        self, manager, clock
+    ):
+        """It power-cycled the shared outlet, which pi-2 then left: pi-2's
+        own row no longer counts through the SDWire they still share, so
+        pi-1's echo does."""
+        self._sdwire(manager)
+        self._outlet(manager, "pi-1", "pi-2")
+        self._released(manager, clock)
+        self._boot_test(manager)
+        assert self._counts(manager) == [{"boot_test": 1}]
+        clock.advance(1)
+        manager.remove_power_plug(manager.get_sbc_by_name("pi-2").id)
         assert self._counts(manager) == [{"boot_test": 1}]
 
     def test_boot_test_on_a_serial_only_sharer_is_not_activity(self, manager, clock):

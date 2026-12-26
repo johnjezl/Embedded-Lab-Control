@@ -546,6 +546,7 @@ class TestSerialAndBootTest:
             "image": "os.img",
             "completed_runs": 2,
             "passed": 1,
+            "touched": [],  # the test itself is faked: nothing was cycled
         }
 
 

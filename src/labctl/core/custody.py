@@ -106,8 +106,9 @@ _RELAY = frozenset({"relay"})
 #: - Power and the recovery composites switch the plug outlet. (A
 #:   composite's relay press is recorded as its own binding row.)
 #: - boot_test power-cycles and may first deploy an image through the
-#:   SDWire. It only reads the console, which changes nothing on a board
-#:   sharing the serial device.
+#:   SDWire. Its row says which it did (``touched``: :func:`hardware_used`);
+#:   this is for rows from before that was recorded. It only reads the
+#:   console, which changes nothing on a board sharing the serial device.
 #: - A binding verb, a raw channel write or a pre_power strap drives a
 #:   relay channel.
 #:
@@ -735,6 +736,18 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
     return set()
 
 
+def hardware_used(label: str, details: Mapping) -> frozenset[str]:
+    """The kinds of shared hardware an action used: what its row says it
+    touched (``touched``, recorded by a boot test, #97), else everything
+    an action of its label may use (HARDWARE_USED), as for a value that
+    can't be made out."""
+    uses = HARDWARE_USED.get(label, frozenset())
+    touched = details.get("touched")
+    if isinstance(touched, list) and all(k in list(uses) for k in touched):
+        return frozenset(touched)
+    return uses
+
+
 def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     """The activity rows that count for ``board_map.board`` (#84 §3).
 
@@ -758,7 +771,7 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
       original row no longer counts here and the echo does.
     - Fallback, for rows from before echoes were recorded: a hardware
       action on a sharing board counts if it uses hardware the two share
-      now (HARDWARE_USED), with ``via`` naming that board. The placement
+      now (:func:`hardware_used`), with ``via`` naming that board. The placement
       is by the current configuration, so it can count a row from before
       the boards shared that hardware (another board's power cycle before
       it moved onto this board's outlet). That is a false positive, in
@@ -778,7 +791,8 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     for row in rows:
         pair = (row["action"], row["entity_type"])
         label = CUSTODY_ACTIONS[pair]
-        uses = HARDWARE_USED.get(label, frozenset())
+        details = json_object(row["details"]) or {}
+        uses = hardware_used(label, details)
         boards = row_boards(row, board_map)
         if board not in boards:
             if pair in CUSTODY_CONFIG_ACTIONS:
@@ -786,7 +800,6 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
             boards = {b for b in boards if shared(b, uses)}
             if not boards:
                 continue
-        details = json_object(row["details"]) or {}
         via = details.get("via")
         via = via if isinstance(via, str) else None
         channel_id = details.get("channel_id")
