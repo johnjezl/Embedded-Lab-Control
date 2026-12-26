@@ -256,6 +256,24 @@ class TestCardPositionAfterARename:
         _act(manager, "pi-1", MCP_A, "sdwire_to_host")
         assert self._position(manager, "pi-1") == "host"
 
+    def test_assignment_under_a_name_no_other_row_has(
+        self, manager, clock  # noqa: F811
+    ):
+        """An idle board whose earlier rows were pruned: its assignment row
+        is found by the board's id, not by a name it is known to have had,
+        so a switch right after it counts, and one before it doesn't."""
+        sbc = manager.get_sbc_by_name("pi-1")
+        _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
+        manager.db.execute_modify(
+            "UPDATE audit_log SET entity_name = 'x' WHERE entity_id = ?", (sbc.id,)
+        )
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        manager.assign_sdwire(sbc.id, sw.id)
+        _rename(manager, "pi-1", "new")
+        assert self._position(manager, "new") is None
+        _act(manager, "new", MCP_A, "sdwire_to_dut")
+        assert self._position(manager, "new") == "dut"
+
     @pytest.mark.parametrize("first_on_record", [True, False])
     def test_reassignment_not_on_record(
         self, manager, clock, first_on_record  # noqa: F811

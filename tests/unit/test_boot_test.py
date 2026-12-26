@@ -933,7 +933,7 @@ class TestSharedBootTestEchoes:
         from labctl.core.manager import ResourceManager
 
         self._share_outlet(manager)
-        real, calls = ResourceManager.sbcs_sharing, []
+        real, calls = ResourceManager.sbcs_sharing_hardware, []
 
         def sharing(m, **hardware):
             calls.append(hardware)
@@ -941,10 +941,30 @@ class TestSharedBootTestEchoes:
                 raise RuntimeError("database is locked")
             return real(m, **hardware)
 
-        with patch.object(ResourceManager, "sbcs_sharing", sharing):
+        with patch.object(ResourceManager, "sbcs_sharing_hardware", sharing):
             self._run(manager, cycles=2)
         assert len(calls) == 3
         assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
+
+    def test_a_board_renamed_during_the_lookup(self, manager):
+        """pi-1 is renamed between its name being read and the board, and
+        leaves the outlet before the test ends."""
+        from labctl.core.manager import ResourceManager
+
+        pi1, _ = self._share_outlet(manager)
+        real, calls = ResourceManager.sbcs_sharing_hardware, []
+
+        def sharing(m, **hardware):
+            names = real(m, **hardware)
+            if not calls:
+                manager.update_sbc(pi1, name="new")
+            calls.append(names)
+            return names
+
+        with patch.object(ResourceManager, "sbcs_sharing_hardware", sharing):
+            self._run(manager, after=lambda: manager.remove_power_plug(pi1))
+        assert calls == [["pi-1", "pi-2"], ["new", "pi-2"]]
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "new"]
 
     def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):
         self._share_sdwire(manager)

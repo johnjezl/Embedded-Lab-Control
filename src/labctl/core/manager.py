@@ -3701,12 +3701,12 @@ class ResourceManager:
           days); it counts as the cutoff, since what came before may be
           another card's.
 
-        Assignment rows name the board, so they are found under every name
-        it has had: those its own rows carry (a rename is one, and so is
-        any card event). Another board may have used such a name: a row
-        says whose it is by its ``sbc_id``, and one from before that was
-        recorded is this board's if it names the board as the board's own
-        rows did at that point.
+        Assignment rows say whose they are by ``sbc_id``. Those from before
+        that was recorded only name the board, so they are found under every
+        name it has had: those its own rows carry (a rename is one, and so is
+        any card event). Another board may have used such a name: such a
+        row is this board's if it names the board as the board's own rows
+        did at that point.
 
         Recording is best effort, so there may be no such row, though the
         board has the device. The cutoff is then the ``created_at`` of its
@@ -3731,10 +3731,11 @@ class ResourceManager:
             f" COALESCE(({own} AND id < a.id ORDER BY id DESC LIMIT 1),"
             f" ({own} AND id > a.id ORDER BY id LIMIT 1), ?) AS name_then"
             " FROM audit_log a WHERE entity_type = 'sdwire'"
-            f" AND entity_name IN ({', '.join('?' * len(names))})"
+            f" AND (entity_name IN ({', '.join('?' * len(names))})"
+            " OR details LIKE ?)"  # narrowed down; read exactly below
             " AND action IN ('assign', 'remove') AND result = 'ok'"
             " ORDER BY id DESC",
-            (sbc_id, sbc_id, sbc_name, *sorted(names)),
+            (sbc_id, sbc_id, sbc_name, *sorted(names), f'%"sbc_id":{sbc_id}%'),
         )
         oldest, repeat = 0, False
         for row in rows:
