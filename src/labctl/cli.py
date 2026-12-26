@@ -8840,15 +8840,14 @@ def web_cmd(
         click.echo("Error: Both --cert and --key are required for SSL.", err=True)
         ctx.exit(1)
 
-    options: dict[str, Any] = {}
-    if ssl_cert and ssl_key:
-        from labctl.web.tls import TLSRequestHandler, create_ssl_context
+    from labctl.web.server import WebRequestHandler, create_ssl_context
 
+    options: dict[str, Any] = {"request_handler": WebRequestHandler}
+    if ssl_cert and ssl_key:
         # Not a plain (cert, key) tuple: with one, a client that never
         # finishes its TLS handshake blocks every other client (D031).
         options["ssl_context"] = create_ssl_context(ssl_cert, ssl_key)
-        options["request_handler"] = TLSRequestHandler
-    scheme = "https" if options else "http"
+    scheme = "https" if "ssl_context" in options else "http"
 
     click.echo("Starting Lab Controller web server...")
     click.echo(f"Dashboard: {scheme}://{host}:{port}/")

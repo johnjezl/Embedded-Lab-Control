@@ -26,7 +26,7 @@
 - **Date**: 2026-12-25
 - **Branch**: `fix/web-tls-handshake`, PR for review
 - **Completed**: a client that stalls its TLS handshake no longer blocks
-  the web server (D031). Found on the lab host, where a port scanner had
+  the web server, and one that sends no request is dropped (D031). Found on the lab host, where a port scanner had
   hung the dashboard
 - **Next**: review and merge (the user merges), then deploy
 

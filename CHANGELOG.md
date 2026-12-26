@@ -400,6 +400,10 @@ agents.
   connects and doesn't complete its TLS handshake, as port scanners do
   (D031). The handshake now runs in the connection's own thread and is
   dropped after 10 s. Plain HTTP was not affected.
+- The web server drops a client that connects and sends no request, or
+  stops partway through the headers, after 30 s of silence (D031), over
+  HTTP and HTTPS. It kept a thread and a socket for as long as the client
+  stayed.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it
