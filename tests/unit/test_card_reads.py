@@ -461,6 +461,114 @@ def test_hardware_of_the_read_given_to_another_board_stays_reserved(lab, moved):
     assert lab.steps == ["host", "dut"]
 
 
+def test_sdwire_registered_anew_stays_reserved(lab):
+    """By another process, under a new ID, for ``other``."""
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    pi, other = (lab.manager.get_sbc_by_name(n) for n in ("pi", "other"))
+    for name in ("pi", "twin-card"):
+        lab.manager.unassign_sdwire(lab.manager.get_sbc_by_name(name).id)
+    lab.manager.delete_sdwire_device(pi.sdwire.id)
+    new = lab.manager.create_sdwire_device(name="again", serial_number="sn")
+    assert new.id != pi.sdwire.id
+    lab.manager.assign_sdwire(other.id, new.id)
+    refused = json.loads(mcp_server.sdwire_to_dut(sbc_name="other"))
+    assert refused["error"] == "board_busy"
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
+
+
+@pytest.mark.parametrize("claimed", ["pi", "twin-plug"])
+def test_board_renamed_and_claimed_during_the_power_check(lab, claimed):
+    def get_state():
+        board = lab.manager.get_sbc_by_name(claimed)
+        lab.manager.update_sbc(board.id, name="renamed")
+        _claim(lab.manager, "bob", "renamed")
+        return PowerState.OFF
+
+    lab.plug.get_state.side_effect = get_state
+    result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
+    assert result["error"] == "sbc_claimed", result
+    assert lab.steps == []
+
+
+def test_outlet_given_away_and_claimed_during_the_power_check(lab):
+    """pi's outlet is another, claimed board's by the time of the switch."""
+
+    def get_state():
+        pi, other = (lab.manager.get_sbc_by_name(n) for n in ("pi", "other"))
+        lab.manager.assign_power_plug(pi.id, PlugType.TASMOTA, "10.0.0.9", 8)
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 1)
+        _claim(lab.manager, "bob", "other")
+        return PowerState.OFF
+
+    lab.plug.get_state.side_effect = get_state
+    result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
+    assert result["error"] == "sbc_claimed", result
+    assert lab.steps == []
+
+
+def test_claim_is_renewed_after_a_rename(lab, monkeypatch):
+    from labctl.core import claim_keepalive
+
+    monkeypatch.setattr(claim_keepalive, "MIN_INTERVAL_SECONDS", 0.01)
+    monkeypatch.setattr(claim_keepalive, "MAX_INTERVAL_SECONDS", 0.01)
+    mcp_server.claim_sbc(sbc_name="pi", reason="r")
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    lab.manager.update_sbc(lab.manager.get_sbc_by_name("pi").id, name="renamed")
+
+    def heartbeat():
+        return lab.manager.get_active_claim("renamed").last_activity
+
+    renamed_at = heartbeat()
+    _until(lambda: heartbeat() > renamed_at)
+    lab.finish.set()
+    assert "error" not in join()
+
+
+def test_release_is_refused_also_when_another_read_covers_the_board(lab, monkeypatch):
+    """The first read's outlet is given to the board of the second."""
+    monkeypatch.setattr(mcp_server, "_caller_is_operator", lambda: False)
+    other = lab.manager.get_sbc_by_name("other")
+    device = lab.manager.create_sdwire_device(name="sdw2", serial_number="sn2")
+    lab.manager.assign_sdwire(other.id, device.id)
+    mcp_server.claim_sbc(sbc_name="other", reason="r")
+    first = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    second = lab.start(mcp_server.sdwire_hash, "other", 1, "/f")
+    _until(lambda: lab.steps == ["host", "host"])
+    lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 1)
+    assert json.loads(mcp_server.release_sbc("other"))["error"] == "board_busy"
+    lab.finish.set()
+    assert "error" not in first() and "error" not in second()
+
+
+def test_no_read_of_a_board_given_the_outlet_of_a_running_boot_test(lab, monkeypatch):
+    """The test goes on switching the outlet it began with."""
+    from labctl.serial.boot_tests import BootTest, BootTests
+
+    pi, other = (lab.manager.get_sbc_by_name(n) for n in ("pi", "other"))
+    tests = BootTests()
+    tests.add(
+        BootTest(
+            sbc_name="other",
+            sbc_id=other.id,
+            boards=[],
+            hardware=mcp_server._card_and_outlet(other),
+            runs=2,
+            owner=MagicMock(),
+        )
+    )
+    monkeypatch.setattr(mcp_server, "_BOOT_TESTS", tests)
+    lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 8)
+    lab.manager.assign_power_plug(pi.id, PlugType.TASMOTA, "10.0.0.9", 3)
+    refused = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
+    assert refused["error"] == "board_busy" and "test_id" in refused
+    assert lab.steps == []
+
+
 def test_ls_and_info_keep_the_lock(lab):
     held = []
     lab.ctrl.list_files.side_effect = lambda **kw: held.append(LOCK.locked()) or {}

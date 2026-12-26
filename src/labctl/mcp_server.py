@@ -1073,26 +1073,42 @@ def _check_claim(manager, sbc_name: str, mutating: bool = True, **how) -> str | 
 
 
 def _board_user(manager, sbc_name: str):
-    """The running BootTest or CardRead that has this board to itself, or
+    """The running CardRead or BootTest that has this board to itself, or
     None."""
-    if not _CARD_READS.running() and not any(t.running for t in _BOOT_TESTS.all()):
-        return None
-    sbc = manager.get_sbc_by_name(sbc_name)
+    return next(iter(_board_users(manager, sbc_name)), None)
+
+
+def _board_users(manager, sbc_name: str) -> list:
+    """All of them: two can each share other hardware with the board. The
+    reads come first, as claims must see those."""
+    users = [*_CARD_READS.running(), *(t for t in _BOOT_TESTS.all() if t.running)]
+    sbc = manager.get_sbc_by_name(sbc_name) if users else None
     if sbc is None:
-        return None
-    # A read first: a boot test on a board sharing only a console with the
-    # read one has that one to itself too, and claims must see the read.
-    for read in _CARD_READS.running():
-        if sbc.id in _card_read_boards(manager, read):
-            return read
-    return _BOOT_TESTS.running_on(sbc.id)
+        return []
+    return [u for u in users if sbc.id in _boards_kept(manager, u)]
 
 
-def _card_read_boards(manager, read) -> set[int]:
-    """The boards a card read keeps to itself: those on its SDWire or plug
-    outlet when it began, and those on them now (another process may have
-    wired one to them since)."""
-    return read.boards | {b.id for b in manager.sbcs_sharing(**read.hardware)}
+def _boards_kept(manager, user) -> set[int]:
+    """The boards a card read or boot test keeps to itself: those sharing
+    its hardware when it began, and those on its SDWire or plug outlet now
+    (another process may have wired one to them since)."""
+    hardware = dict(user.hardware)
+    serial = hardware.pop("sdwire_serial", None)
+    # By serial number: a device registered anew has another ID.
+    devices = manager.list_sdwire_devices() if serial else []
+    device_id = next((d.id for d in devices if d.serial_number == serial), None)
+    boards = manager.sbcs_sharing(sdwire_device_id=device_id, **hardware)
+    return user.boards | {b.id for b in boards}
+
+
+def _card_and_outlet(sbc) -> dict:
+    """The SDWire and plug outlet a call on ``sbc`` goes on using, whatever
+    the board is given meanwhile."""
+    plug = sbc.power_plug
+    return {
+        "sdwire_serial": sbc.sdwire.serial_number if sbc.sdwire else None,
+        "plug": plug and (plug.plug_type.value, plug.address, plug.plug_index),
+    }
 
 
 # The boot tests of this process (#137, D030).
@@ -2299,17 +2315,14 @@ def _sdwire_mcp_read(
 
     from labctl.sdwire.session import Stage
 
-    plug = sbc.power_plug
-    hardware = {
-        "sdwire_device_id": sbc.sdwire.id,
-        "plug": plug and (plug.plug_type.value, plug.address, plug.plug_index),
-    }
+    shared = manager.hardware_sharers(sbc_name)
+    sharers = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
     read = CardRead(
         tool=_CURRENT_TOOL.get() or "A read tool",
         sbc_name=sbc_name,
         sbc_id=sbc.id,
-        boards=[b.id for b in manager.sbcs_sharing(**hardware)],
-        hardware=hardware,
+        boards=[b.id for b in sharers if b is not None],
+        hardware=_card_and_outlet(sbc),
         owner=_caller_actor(),
     )
 
@@ -2321,9 +2334,14 @@ def _sdwire_mcp_read(
         if stage is Stage.SWITCH:
             # The power check may have taken a while (#91): someone may
             # have claimed the board from another process meanwhile.
-            refusal = _check_claim_only(manager, sbc_name)
-            if refusal:
-                raise _ReadRefused(refusal)
+            # Looked up by ID: it may also have renamed or rewired boards.
+            for sbc_id in [sbc.id, *(_boards_kept(manager, read) - {sbc.id})]:
+                board = manager.get_sbc(sbc_id)
+                refusal = board and _check_claim_only(
+                    manager, board.name, direct=sbc_id == sbc.id
+                )
+                if refusal:
+                    raise _ReadRefused(refusal)
         else:
             _refuse_if_claimed_meanwhile(manager, read)
 
@@ -2362,7 +2380,7 @@ def _refuse_if_claimed_meanwhile(manager, read) -> None:
     if not _get_config().claims.enabled:
         return
     try:
-        boards = [manager.get_sbc(i) for i in _card_read_boards(manager, read)]
+        boards = [manager.get_sbc(i) for i in _boards_kept(manager, read)]
         manager.check_claims_of([b.name for b in boards if b], _caller_actor())
     except ClaimConflict as e:
         raise RuntimeError(
@@ -2385,8 +2403,12 @@ def _sdwire_session_read(
     """_sdwire_mcp_read's round trip; ``session`` are CardSession's options."""
     from labctl.sdwire.session import CardFate, CardSession
 
-    start = (lambda: _claim_keepalive(manager, sbc_name).start()) if keepalive else None
-    with CardSession(ctrl, sbc, keepalive=start, **session) as card:
+    def start():
+        return _claim_keepalive(manager, sbc_name, sbc_id=sbc.id).start()
+
+    with CardSession(
+        ctrl, sbc, keepalive=start if keepalive else None, **session
+    ) as card:
         result = card.read(use)
         if result.refusal is not None:
             return _sdwire_read_power_refusal(sbc_name, sbc, result.refusal)
@@ -5270,6 +5292,7 @@ def _checked_boot_test(
         sbc_name=sbc_name,
         sbc_id=sbc.id,
         boards=[b.id for b in sharers if b is not None],
+        hardware=_card_and_outlet(sbc),
         runs=runs,
         owner=_caller_actor(),
         output_dir=output_dir or None,
@@ -6478,13 +6501,9 @@ def release_sbc(
         )
 
     manager = _get_manager()
-    user = _board_user(manager, sbc_name)
-    if (
-        user is not None
-        and user.sbc_id == manager.get_sbc_by_name(sbc_name).id
-        and _own(user)
-    ):
-        return _board_busy(user, sbc_name)
+    for user in _board_users(manager, sbc_name):
+        if user.sbc_id == manager.get_sbc_by_name(sbc_name).id and _own(user):
+            return _board_busy(user, sbc_name)
     try:
         released = manager.release_claim(
             sbc_name,

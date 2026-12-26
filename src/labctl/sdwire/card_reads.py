@@ -11,8 +11,8 @@ from typing import Any, Iterable
 
 class CardRead:
     """One read by the tool ``tool``. ``hardware`` is the SDWire and plug
-    outlet it uses, as ``ResourceManager.sbcs_sharing`` takes them: the
-    board can be given others meanwhile. ``boards`` are the IDs of the
+    outlet it uses (``mcp_server._card_and_outlet``): the board can be
+    given others meanwhile. ``boards`` are the IDs of the
     boards on them when it begins (names can change too). ``owner`` is the
     ``ClaimActor`` that called it."""
 

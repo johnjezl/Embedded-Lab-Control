@@ -330,6 +330,8 @@ agents.
   - A card whose board someone else claims during the read stays on the host
     (`cleanup_failed`, with the result in `prior_response`).
   - A server told to stop ends a hash and switches the card back first.
+  - A boot test also keeps boards to itself that another process wires to its
+    outlet or SDWire while it runs.
 - Every SD card command (`sdwire ls`/`cat`/`hash`/`info`/`flash`/`update`,
   `boot-test --image`, and their MCP tools) runs through one card session,
   `labctl.sdwire.session` (#80, part of #129, D034; no schema change):
