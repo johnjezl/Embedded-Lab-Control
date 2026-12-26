@@ -4,6 +4,7 @@ CLI tests for inventory listing, export/import, `log` and `user` (#48).
 
 import json
 import re
+import signal
 import socket
 import threading
 
@@ -273,6 +274,19 @@ def console(lab):
 
 
 class TestLog:
+    @pytest.fixture(autouse=True)
+    def _deadline(self):
+        """`log` loops until stopped; interrupt it wherever it is stuck."""
+
+        def expired(_signum, _frame):
+            raise AssertionError("log didn't finish in 30 s")
+
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.setitimer(signal.ITIMER_REAL, 30)
+        yield
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
     @pytest.fixture(autouse=True)
     def _no_endless_reconnect(self, monkeypatch):
         """`log` reconnects forever; fail at the first unexpected retry."""
