@@ -862,6 +862,7 @@ class TestCycleRuleAndOverlap:
         [
             (False, None),  # a timeout is reported so: it may have switched
             (PowerOutcomeUnknownError("timed out"), None),
+            (AttributeError("a reply without a state"), None),
             (True, RuntimeError("plug gone")),
             (True, sqlite3.OperationalError("database is locked")),
         ],

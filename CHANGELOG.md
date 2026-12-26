@@ -335,7 +335,8 @@ agents.
     cycle goes ahead with a warning.
   - `enter-recovery`/`exit-recovery` say that the board was left powered off
     when the recovery relay itself can't be set after the power-off; only
-    the other relays' failures said so.
+    the other relays' failures said so. A `recovery_mode` binding that is
+    momentary is refused before the power-off, not after it.
   - The 5 s between REST or web cycles of an outlet now also follows a
     failed cycle that switched the outlet, or may have.
 

@@ -74,7 +74,7 @@ class OutletBusyError(ActuationError):
     """Another power cycle of the board's outlet is running, in this
     process or another (#38, D036). Nothing was switched."""
 
-    def __init__(self, board: str):
+    def __init__(self, board: str) -> None:
         super().__init__(
             f"a power cycle of {board!r}'s power outlet is already in progress; "
             "nothing was switched"
@@ -1272,12 +1272,18 @@ class PowerTrace:
         """``command()``, which switches the outlet ``state``. One that
         reports failure may have switched it all the same (Tasmota and
         Shelly report a timeout so); a RuntimeError other than
-        PowerOutcomeUnknownError says that nothing was switched."""
+        PowerOutcomeUnknownError says that nothing was switched. Anything
+        else (a reply that can't be made sense of) says neither."""
         self.stage = step
         try:
             ok = command()
         except PowerOutcomeUnknownError as e:
             self.switched, self.state = True, e.state.value
+            raise
+        except RuntimeError:
+            raise
+        except BaseException:
+            self.switched, self.state = True, "unknown"
             raise
         self.switched, self.state = True, (state if ok else "unknown")
         return ok
@@ -1854,6 +1860,10 @@ def _recovery(
         binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
         if binding is None:
             raise ActuationError(f"no 'recovery_mode' binding on {sbc.name!r}")
+        try:
+            _require_shape(binding, ShapeMode.LATCH, action)
+        except BindingShapeError as e:  # set_strap would refuse it, too late
+            raise ActuationError(str(e)) from e
         actuator, _channel = _resolve(manager, binding)
 
         # 0. Pre-flight probe. Abort before any power transition.

@@ -133,6 +133,21 @@ class TestRefusedBeforeSwitching:
         assert summary(outcome) == ("refused", False, "unknown", "check")
         assert not lab.plug.method_calls
 
+    @pytest.mark.parametrize("verb", CYCLES[1:])
+    def test_momentary_recovery_relay(self, lab, verb):
+        """It can't be held through a boot: refused with the board on, not
+        found out after the power-off."""
+        binding = lab.manager.get_binding_by_target(lab.sbc.id, "recovery_mode")
+        lab.manager.db.execute_modify(
+            "UPDATE bindings SET shape_mode = 'momentary', "
+            "momentary_pulse_ms = 100, sample_phase = 'none' WHERE id = ?",
+            (binding.id,),
+        )
+        outcome = getattr(BoardPower(lab.manager, lab.sbc), verb)()
+        assert summary(outcome) == ("refused", False, "unknown", "check")
+        assert "requires a latch binding" in outcome.error
+        assert not lab.plug.method_calls
+
     @pytest.mark.parametrize("verb", CYCLES)
     @pytest.mark.parametrize("index", [2, 0])  # its outlet, the whole strip
     def test_outlet_being_cycled(self, lab, verb, index):
@@ -201,6 +216,16 @@ class TestPlugFailures:
         lab.plug.power_off.side_effect = RuntimeError("no such host")
         outcome = BoardPower(lab.manager, lab.sbc).off()
         assert summary(outcome) == ("failed", False, "unknown", "power_off")
+
+    @pytest.mark.parametrize("verb", ("on", "off") + CYCLES)
+    def test_reply_that_makes_no_sense(self, lab, verb):
+        """The controller fails on it after the command was sent."""
+        error = AttributeError("'NoneType' object has no attribute 'upper'")
+        lab.plug.power_on.side_effect = lab.plug.power_off.side_effect = error
+        power = BoardPower(lab.manager, lab.sbc)
+        with pytest.raises(AttributeError):
+            getattr(power, verb)()
+        assert (power.trace.switched, power.trace.state) == (True, "unknown")
 
     @pytest.mark.parametrize("verb", CYCLES)
     def test_off_reports_no_success(self, lab, verb):
