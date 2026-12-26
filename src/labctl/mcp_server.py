@@ -641,6 +641,7 @@ def _sbc_details(manager, sbc) -> dict:
     for entry, port in zip(data["serial_ports"], sbc.serial_ports):
         entry["port_name"] = _port_name(manager, sbc, port)
     for entry, addr in zip(data["network_addresses"], sbc.network_addresses):
+        entry["source"] = "registered"  # labctl has no other: it never probes
         entry["registered_at"] = timeutil.db_iso(addr.created_at)
         entry["last_set_at"] = timeutil.db_iso(
             manager.network_address_last_set(addr, sbc.name)
@@ -2499,9 +2500,10 @@ def sbc_info(sbc_name: str) -> str:
 
     Returns JSON:
     - primary_ip, and network_addresses: each with type (ethernet, wifi),
-      ip, mac, hostname, registered_at (when an address of this type was
-      first registered) and last_set_at (when it was last set; null when
-      labctl no longer has a record, which it keeps for 30 days).
+      ip, mac, hostname, source (always "registered"), registered_at (when
+      an address of this type was first registered) and last_set_at (when
+      it was last set; null when labctl no longer has a record, which it
+      keeps for 30 days).
       Addresses are as registered with set_network_address, NOT probed:
       labctl doesn't discover them or follow DHCP, so one may be stale,
       and the hostname may resolve to another interface's address.
@@ -2948,7 +2950,10 @@ def run_health_check(sbc_name: str = "") -> str:
             entry["power"] = summary.power_state.value
         if summary.recommended_status:
             entry["status"] = summary.recommended_status.value
-        # Why each check passed or failed, as lab://health gives it.
+        # The rest of what lab://health gives: whether the plug could be
+        # read, and why each check passed or failed.
+        if summary.power_result:
+            entry["power_success"] = summary.power_result.success
         entry["messages"] = {
             check: result.message
             for check, result in (

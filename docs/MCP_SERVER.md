@@ -408,12 +408,13 @@ All resources return JSON. Example for `lab://sbcs/{sbc_name}`:
 ```
 
 A section the board doesn't have (`power_plug`, `sdwire`, ...) is left out.
-The `sbc_info` tool returns the same data and more: `registered_at` and
-`last_set_at` on each address, `port_name` on each serial port, `bindings`,
+The `sbc_info` tool returns the same data and more: `source`,
+`registered_at` and `last_set_at` on each address, `port_name` on each serial port, `bindings`,
 `claimed` and `claim`; what the board doesn't have is null or empty.
 
 - **Addresses are as registered** with `set_network_address`, not probed:
-  labctl doesn't discover them or follow DHCP. `registered_at` is when an
+  labctl doesn't discover them or follow DHCP, so `source` is always
+  `registered`. `registered_at` is when an
   address of that type was first registered for the board; `last_set_at`
   is when it was last set, from the activity stream, so it is null once
   that event is pruned (after 30 days) or the board has been renamed. The
@@ -601,7 +602,7 @@ the board.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `run_health_check` | `sbc_name` (optional) | Run health checks; omit name for all SBCs. `messages` says why each check passed or failed |
+| `run_health_check` | `sbc_name` (optional) | Run health checks; omit name for all SBCs. `messages` says why each check passed or failed, `power_success` whether the plug could be read |
 
 ### SBC Management
 

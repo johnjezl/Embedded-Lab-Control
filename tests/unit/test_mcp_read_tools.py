@@ -199,6 +199,7 @@ class TestSbcInfo:
             "aa:bb:cc:dd:ee:ff",
             "pi.local",
         )
+        assert eth["source"] == wifi["source"] == "registered"
         assert (wifi["type"], wifi["ip"], wifi["mac"]) == ("wifi", "10.0.1.5", None)
         assert info["power_plug"] == {"type": "kasa", "address": "10.0.0.9", "index": 3}
         assert info["sdwire"]["name"] == "sd-1"
@@ -344,22 +345,37 @@ def test_removed_boards_activity_stays_readable(manager):
     assert isinstance(_call("activity_list", sbc_name="bare"), list)
 
 
-def test_health_check_gives_the_resources_messages(manager):
+def test_health_check_gives_all_the_resource_gives(manager):
     from labctl.health.checks import CheckResult, CheckType, HealthCheckSummary
+    from labctl.power.base import PowerState
 
-    summary = HealthCheckSummary(sbc_name="pi")
-    summary.ping_result = CheckResult(
+    def result(check, success, message):
+        return CheckResult("pi", check, success, message, duration_ms=1.0)
+
+    summary = HealthCheckSummary(
         sbc_name="pi",
-        check_type=CheckType.PING,
-        success=False,
-        message="no reply",
-        duration_ms=1.0,
+        ping_result=result(CheckType.PING, False, "no reply"),
+        serial_result=result(CheckType.SERIAL, True, "port open"),
+        power_result=result(CheckType.POWER, False, "plug timed out"),
+        power_state=PowerState.UNKNOWN,
     )
+    summary.recommended_status = summary.determine_status()
     with patch("labctl.health.checks.HealthChecker.check_sbc", return_value=summary):
         (entry,) = _call("run_health_check", sbc_name="pi")
-        assert entry["ping"] is False
-        assert entry["messages"] == {"ping": "no reply"}
-        assert _resource("lab://health/pi")["ping"]["message"] == "no reply"
+        resource = _resource("lab://health/pi")
+    messages = entry["messages"]
+    assert resource == {
+        "sbc": entry["sbc"],
+        "ping": {"success": entry["ping"], "message": messages["ping"]},
+        "serial": {"success": entry["serial"], "message": messages["serial"]},
+        "power": {
+            "state": entry["power"],
+            "success": entry["power_success"],
+            "message": messages["power"],
+        },
+        "recommended_status": entry["status"],
+    }
+    assert entry["power_success"] is False
 
 
 def test_prompts_name_tools_not_resources(manager):

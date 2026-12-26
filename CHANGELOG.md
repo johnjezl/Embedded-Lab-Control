@@ -31,7 +31,7 @@ agents.
   - `sbc_list`, `power_state`, `lab_status`, `serial_device_list`,
     `sdwire_list`, `claim_history`, `claim_metrics` and `activity_list`
     return the other resources' data; `run_health_check` results now have
-    each check's `messages`.
+    each check's `messages`, and `power_success`.
   - The `debug_sbc` and `lab_report` prompts name tools instead of
     resources.
 - Boot tests in the background, polled run by run (#137 item 4, D030; no
