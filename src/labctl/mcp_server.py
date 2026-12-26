@@ -4284,6 +4284,10 @@ def flash_image(
         return f"{result}\n\n{advisory}" if advisory else result
 
     except RuntimeError as e:  # after the write
+        try:
+            ctrl.switch_to_dut()  # again: the board must have its card
+        except Exception:
+            pass
         return f"Error: {e}"
     finally:
         card.close()

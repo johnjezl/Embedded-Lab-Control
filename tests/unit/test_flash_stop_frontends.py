@@ -134,6 +134,49 @@ class TestMCP:
         assert ("Post-flash copy error: no partprobe" in result) is partprobe_fails
         device.switch_dut.assert_called_once()
 
+    def test_failed_sync_after_a_flash_hands_the_card_back(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        """sync ran and failed: nothing is left writing, so the board gets
+        its card, and the copy error is only reported."""
+        from labctl.mcp_server import flash_image
+        from labctl.sdwire.controller import SDWireController
+
+        _, device, image = card
+        error = RuntimeError("sync failed: I/O error")
+        with patch.object(SDWireController, "update_files", side_effect=error):
+            result = flash_image(
+                sbc_name="test-sbc-1",
+                image_path=str(image),
+                post_flash_copies=[f"{image}:kernel.img"],
+            )
+        assert "Post-flash copy error: sync failed: I/O error" in result
+        device.switch_dut.assert_called_once()
+
+    def test_power_controller_error_after_a_flash(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+        from labctl.power.base import PowerController
+
+        _, device, image = card
+        power = PowerController.from_plug(None)  # the fixture's
+        used = []
+
+        def from_plug(plug):
+            used.append(plug)
+            if device.switch_dut.called:  # for the reboot
+                raise RuntimeError("no kasa extra")
+            return power
+
+        with patch.object(PowerController, "from_plug", side_effect=from_plug):
+            result = flash_image(
+                sbc_name="test-sbc-1", image_path=str(image), reboot=True
+            )
+        assert result == "Error: no kasa extra"
+        assert device.switch_dut.call_count == 2
+        assert not _keepalive_threads()
+
     def test_unconfirmed_stop_keeps_the_claim_until_dd_exits(
         self, keepalive_env, card  # noqa: F811
     ):
