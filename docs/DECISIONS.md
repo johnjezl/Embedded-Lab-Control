@@ -537,10 +537,11 @@ _Template for new decisions:_
 - **Decisions**:
   1. **`serial_expect_send`** (MCP) and `labctl serial expect-send`: a subscriber of the console's shared reader (D029) that writes when a line matches, ended or not. It returns JSON, since the caller needs the delay and why nothing was sent. The delay counts from the arrival of the match, so the checks before the send are part of it.
   2. **The hardware lock is held for the checks and for opening the console only**, not for the wait nor for the send: another board's flash could hold it for minutes, past any deadline. The reader already lets one writer at a time onto a console. So a `power_cycle` of the same board can run during the wait, which is how to catch an early prompt.
-  3. **The claim is checked every 5 s and right before the send**, there with everything a new call is asked (another's claim, a boot test on the board). If that check fails, nothing is sent.
+  3. **The claim is checked every 5 s and right before the send**, there with everything a new call is asked (another's claim, a boot test on the board), and once no other call is writing to the console. If that check fails, nothing is sent. The port must still be the board's too.
   4. **Past the deadline it sends all the same**, with `deadline_met: false`: the caller couldn't retry inside the window, and the window is often longer than the deadline.
   5. **A cancelled call sends nothing.** The SDK can't stop a tool's thread, so `call_tool` tells it (`_note_cancelled`); a client that hung up and a server that is exiting count too.
   6. **Recorded as `serial_send`**, so custody counts it, and only from the send on: a wait that ends without one did nothing to the board.
   7. **`capture_until` matches only what came after the send**; what came before it is `output_before_send`.
+  8. **A line cut by a lost connection ends there**, so two halves from before and after a power cycle can't make a match.
 - **Consequences**: the console is held for up to `expect_timeout`; other calls of the same server share it, other processes can't open it. A call that gives nothing to send is refused, where `serial_send` sends Enter.
 - **Rejected**: taking the lock for the send (above); a REST endpoint (a request that hangs for up to an hour, and no user for it); power cycle, wait and send under one token (a possible follow-up; the two calls in one message do it now).

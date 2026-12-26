@@ -4664,19 +4664,13 @@ def _capture_check(manager, port, keepalive):
     """What a running capture asks now and then: why it must end, or None.
     Its port may be removed or given to another board meanwhile, and its
     TCP number with it, and a capture mustn't record another board."""
+    from labctl.serial.capture import port_moved
 
     def check() -> str | None:
-        try:
-            now = manager.get_serial_port(port.sbc_id, port.port_type)
-        except Exception:  # a busy database: ask again next time
-            logger.debug("Reading serial port %s failed", port.id, exc_info=True)
-            now = port
-        if now is None or (now.tcp_port, now.device_path) != (
-            port.tcp_port,
-            port.device_path,
-        ):
-            return "the serial port was removed or reassigned"
-        return keepalive.checkpoint() if keepalive is not None else None
+        moved = port_moved(manager, port)
+        if moved or keepalive is None:
+            return moved
+        return keepalive.checkpoint()
 
     return check
 

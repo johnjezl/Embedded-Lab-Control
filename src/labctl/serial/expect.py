@@ -98,12 +98,49 @@ class ExpectSendResult:
         return result
 
 
-def listen(host: str, port: int) -> Subscription:
+class Listener(Subscription):
+    """The console's output, knowing when each piece came. A line that a
+    lost connection cut ends there: the next connection's output is no
+    part of it."""
+
+    def __init__(self) -> None:
+        super().__init__(None)  # listen() gives it its reader
+        self.arrived_at = 0.0  # of the last next_chunk (time.monotonic())
+        self._times: deque[float] = deque()
+        self._mid_line = False
+
+    def feed(self, data: bytes) -> None:
+        with self._ready:
+            self._times.append(time.monotonic())
+            self._mid_line = not data.endswith(b"\n")
+            super().feed(data)
+
+    def lost(self, at) -> None:
+        super().lost(at)
+        if self._mid_line:
+            self.feed(b"\n")
+
+    def next_chunk(self, seconds: float) -> Optional[bytes]:
+        """The oldest piece not read yet, waiting up to ``seconds``."""
+        with self._ready:
+            if not self._ready.wait_for(lambda: self._chunks, seconds):
+                return None
+            self.arrived_at = self._times.popleft()
+            return self._chunks.popleft()
+
+    def recv_within(self, seconds: float) -> Optional[bytes]:
+        with self._ready:
+            data = super().recv_within(seconds)
+            self._times.clear()
+            return data
+
+
+def listen(host: str, port: int) -> Listener:
     """The console's output from now on; end with :func:`stop_listening`.
     ConsoleInUseError if another program has the port. One that can't be
     opened yet isn't an error: a USB console may come up with its board."""
     # Subscribed before a new reader starts, so that nothing is missed
-    console = Subscription()
+    console = Listener()
     reader = open_console(host, port, must_connect=False, subscriber=console)
     console.reader = reader
     if reader.in_use and not reader.connected:
@@ -113,7 +150,7 @@ def listen(host: str, port: int) -> Subscription:
     return console
 
 
-def stop_listening(console: Subscription) -> None:
+def stop_listening(console: Listener) -> None:
     console.reader.remove(console)
     close_console(console.reader)
 
@@ -190,7 +227,7 @@ class ExpectSend:
 
     def run(
         self,
-        console: Subscription,
+        console: Listener,
         *,
         abandoned: Callable[[], Optional[str]] = lambda: None,
         refusal: Callable[[bool], None] = lambda sending: None,
@@ -202,50 +239,49 @@ class ExpectSend:
         ``abandoned()`` (cheap, asked often) gives a reason to do nothing
         more; ``refusal(sending)`` raises NotSentError if the caller may no
         longer act on the board, and is asked every CHECK_SECONDS and, with
-        ``sending`` true, right before the send. The send alone is recorded
-        against ``target``, as ``serial_send``.
+        ``sending`` true, right before the send, once no other call is
+        writing to the console. The write alone is recorded against
+        ``target``, as ``serial_send``.
 
         Raises NotSentError; ConsoleError when the console was not there;
         SendFailedError when it went away during the write."""
         start = time.monotonic()
         line, ended, rest = self._await_match(console, start, abandoned, refusal)
         matched_at = console.arrived_at
-        refusal(True)
-        reason = abandoned()
-        if reason:
-            raise NotSentError("cancelled", reason)
-
         early = b""
         sent_at = 0.0
 
-        def write(sock) -> None:
+        def send(sock) -> None:
+            """Under the reader's write lock, which another call may have
+            held for a while: so the last checks are made here."""
             nonlocal early, sent_at
+            refusal(True)
+            reason = abandoned()
+            if reason:
+                raise NotSentError("cancelled", reason)
             # What has come so far is no response to what is sent now.
             early = console.recv_within(0) or b""
             sent_at = time.monotonic()
-            _write(sock, self.parts)
 
-        def send(touching: Callable[[], None] = lambda: None) -> int:
-            def touch_and_write(sock) -> None:
+            def write(touching: Callable[[], None] = lambda: None) -> int:
                 touching()
-                write(sock)
+                _write(sock, self.parts)
+                return sent
 
-            try:
-                console.reader.write(touch_and_write)
-            except ConsoleError as e:
-                if not sent_at:
-                    raise
-                raise SendFailedError(
-                    f"{e}. Some of the data may have been sent"
-                ) from e
-            return _payload_len(self.parts)
+            if target is None:
+                write()
+            else:
+                target.run_shared(
+                    "serial_send", write, summary=lambda n: {"bytes_sent": n}
+                )
 
-        if target is None:
-            sent = send()
-        else:
-            sent = target.run_shared(
-                "serial_send", send, summary=lambda n: {"bytes_sent": n}
-            )
+        sent = _payload_len(self.parts)
+        try:
+            console.reader.write(send)
+        except ConsoleError as e:
+            if not sent_at:
+                raise
+            raise SendFailedError(f"{e}. Some of the data may have been sent") from e
         on_sent()
 
         rest += early
@@ -275,7 +311,7 @@ class ExpectSend:
 
     def _await_match(
         self,
-        console: Subscription,
+        console: Listener,
         start: float,
         abandoned: Callable[[], Optional[str]],
         refusal: Callable[[bool], None],
@@ -303,22 +339,24 @@ class ExpectSend:
                 raise ConsoleInUseError(reader.last_error)
 
             left = deadline - time.monotonic()
-            data = console.recv_within(max(0.0, min(left, POLL_SECONDS)))
-            if data:
-                *complete, buffer = (buffer + data).split(b"\n")
-                for i, line in enumerate(complete):
-                    if self.expect.search(_text(line)):
-                        rest = b"\n".join([*complete[i + 1 :], buffer])
-                        return line, True, rest
-                    self._seen.append(_text(line))
-                # A prompt has no newline
-                buffer = buffer[-MAX_LINE_BYTES:]
-                if buffer and self.expect.search(buffer.decode("utf-8", "replace")):
-                    return buffer, False, b""
-            if left <= 0:
+            data = console.next_chunk(max(0.0, min(left, POLL_SECONDS)))
+            # A check may have run past the deadline: what came before it
+            # still counts, what came after it doesn't.
+            if left <= 0 and (data is None or console.arrived_at > deadline):
                 raise self._timed_out(console, buffer)
+            if not data:
+                continue
+            *complete, buffer = (buffer + data).split(b"\n")
+            for i, line in enumerate(complete):
+                if self.expect.search(_text(line)):
+                    return line, True, b"\n".join([*complete[i + 1 :], buffer])
+                self._seen.append(_text(line))
+            # A prompt has no newline
+            buffer = buffer[-MAX_LINE_BYTES:]
+            if buffer and self.expect.search(buffer.decode("utf-8", "replace")):
+                return buffer, False, b""
 
-    def _timed_out(self, console: Subscription, partial: bytes) -> Exception:
+    def _timed_out(self, console: Listener, partial: bytes) -> Exception:
         reader = console.reader
         if not reader.connected and not (self._seen or partial):
             return ConsoleError(reader.last_error or "The console is not connected")

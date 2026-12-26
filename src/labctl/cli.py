@@ -3740,7 +3740,7 @@ def serial_expect_send_cmd(
       labctl serial expect-send pi-5-1 "stop autoboot" -k Ctrl-C
       labctl serial expect-send pi-5-1 "login:" root --capture 5 --until "Password"
     """
-    from labctl.serial.capture import port_target, resolve_port
+    from labctl.serial.capture import port_moved, port_target, resolve_port
     from labctl.serial.expect import ExpectSend, NotSentError, listen, stop_listening
 
     try:
@@ -3776,6 +3776,9 @@ def serial_expect_send_cmd(
     keepalive = _sdwire_read_keepalive(ctx, manager, sbc.name) if sbc else None
 
     def refusal(sending: bool) -> None:
+        moved = port_moved(manager, port)
+        if moved:
+            raise NotSentError("stopped", moved)
         reason = keepalive.checkpoint() if keepalive is not None else None
         if reason:
             raise NotSentError("claim_lost", str(reason))

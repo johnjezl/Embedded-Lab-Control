@@ -154,6 +154,60 @@ class TestExpectSend:
         result = self._run(board, [], expect="F11", expect_timeout=0.3, refusal=slow)
         assert result.bytes_sent == 5
 
+    def test_a_match_that_came_after_the_deadline_does_not(self, board):  # noqa: F811
+        def slow(sending):
+            if not sending:
+                time.sleep(0.5)
+                board.say(b"F11")
+                time.sleep(0.2)
+
+        with pytest.raises(NotSentError) as e:
+            self._run(board, [], expect="F11", expect_timeout=0.3, refusal=slow)
+        assert e.value.code == "expect_timeout"
+        assert board.received == b""
+
+    def test_a_line_cut_by_a_lost_connection_does_not_go_on(self, board):  # noqa: F811
+        listener = listen(HOST, board.port)
+        job = ExpectSend.build(expect="Press F11", keys=["F11"], expect_timeout=1)
+        try:
+            board.say(b"Press F")
+            _until(lambda: listener.pending)
+            board.drop()
+            _until(lambda: board.accepted == 2)
+            board.say(b"11 to enter\n")
+            with pytest.raises(NotSentError) as e:
+                job.run(listener)
+        finally:
+            stop_listening(listener)
+        assert e.value.details["last_output"] == "Press F\n11 to enter"
+        assert board.received == b""
+
+    def test_the_last_checks_come_after_waiting_to_write(self, board):  # noqa: F811
+        """Another call may be writing to the console meanwhile."""
+        cancelled = []
+        job = ExpectSend.build(expect="F11", keys=["F11"], expect_timeout=15)
+        listener = listen(HOST, board.port)
+
+        def run():
+            try:
+                return job.run(
+                    listener, abandoned=lambda: cancelled[0] if cancelled else None
+                )
+            except NotSentError as e:
+                return e.code
+
+        try:
+            with listener.reader._write_lock:
+                result = _in_background(run)
+                board.say(b"F11")
+                _until(lambda: listener.arrived_at)
+                time.sleep(0.1)  # it now waits for the lock
+                cancelled.append("cancelled")
+            assert result() == "cancelled"
+        finally:
+            stop_listening(listener)
+        assert board.received == b""
+
     def test_a_refusal_before_the_send(self, board):  # noqa: F811
         def refuse(sending):
             if sending:
@@ -409,6 +463,24 @@ class TestTool:
         assert (answer["sent"], answer["error"]) == (False, "console_unavailable")
         assert "in use" in answer["message"]
 
+    def test_a_console_gone_before_the_write_is_not_recorded(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        def gone(reader, send):
+            raise console.ConsoleError("The console is not connected")
+
+        monkeypatch.setattr(console.ConsoleReader, "write", gone)
+        result = waiting()
+        board.say(b"F11")
+        assert result()["error"] == "console_unavailable"
+        assert _sends(lab.manager) == []
+
+    def test_the_port_was_reassigned(self, lab, board, waiting):  # noqa: F811
+        result = waiting()
+        lab.manager.db.execute_modify("UPDATE serial_ports SET device_path = '/x'")
+        assert result()["error"] == "stopped"
+        assert board.received == b""
+
     def test_a_write_that_fails_part_way(
         self, board, waiting, monkeypatch  # noqa: F811
     ):
@@ -547,6 +619,18 @@ class TestCli:
         assert done.exit_code == 1
         assert "now claimed by 'other'" in done.output
         assert board.received == b""
+
+    def test_the_port_was_reassigned(self, run, board, monkeypatch):  # noqa: F811
+        """The match may be another board's by then."""
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = _in_background(lambda: run("login:", "root"))
+        _waiting(board)
+        run.manager.db.execute_modify("UPDATE serial_ports SET device_path = '/x'")
+        board.say(b"login:")
+        done = result()
+        assert done.exit_code == 1
+        assert "removed or reassigned" in done.output
+        assert board.received == b"" and _sends(run.manager) == []
 
     def test_nothing_to_send_is_a_usage_error(self, run, board):  # noqa: F811
         done = run("login:")
