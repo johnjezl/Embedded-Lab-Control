@@ -1543,6 +1543,16 @@ def discover_sdwire_devices(errors: Optional[list[str]] = None) -> list[dict]:
         if errors is not None:
             errors.append(str(e) or type(e).__name__)
 
+    # The library reports a failed USB enumeration (e.g. no libusb) as no
+    # devices: ask pyusb itself.
+    if errors is not None and not errors:
+        try:
+            import usb.core
+
+            list(usb.core.find(find_all=True) or [])
+        except Exception as e:
+            errors.append(str(e) or type(e).__name__)
+
     return results
 
 
@@ -1581,10 +1591,11 @@ def require_connected_serial(
     if serial_number in found:
         return found[serial_number]
     if name in found:
+        failed = f" (part of discovery failed: {'; '.join(errors)})" if errors else ""
         raise SDWireSerialError(
             f"The name and serial number look swapped: '{name}' is the serial "
-            f"number of a connected SDWire device and '{serial_number}' is "
-            f"not. Did you mean: {corrected}"
+            f"number of a connected SDWire device and '{serial_number}' was "
+            f"not found{failed}. Did you mean: {corrected}"
         )
     if errors:
         raise SDWireSerialError(

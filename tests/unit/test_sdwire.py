@@ -1093,8 +1093,31 @@ class TestDiscoverSDWireDevices:
                 found = require_connected_serial("a", "sd-wire_1", "fix", "--force")
                 with pytest.raises(SDWireSerialError, match="no USB access"):
                     require_connected_serial("a", "other", "fix", "--force")
+                with pytest.raises(
+                    SDWireSerialError, match=r"swapped.*no USB access.*mean: fix"
+                ):
+                    require_connected_serial("sd-wire_1", "other", "fix", "--force")
 
         assert found["device_type"] == "sdwire"
+
+    def test_require_connected_serial_without_usb_backend(self):
+        """The library hides a failed USB enumeration as no devices."""
+        import usb.core
+
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            discover_sdwire_devices,
+            require_connected_serial,
+        )
+
+        with patch(
+            "usb.core.find", side_effect=usb.core.NoBackendError("No backend available")
+        ):
+            assert discover_sdwire_devices() == []
+            with pytest.raises(
+                SDWireSerialError, match=r"failed \(No backend available\)"
+            ):
+                require_connected_serial("a", "sd-wire_1", "fix", "--force")
 
     def test_require_connected_serial_without_package(self, absent_packages):
         from labctl.sdwire.controller import (

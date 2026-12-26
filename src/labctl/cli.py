@@ -1682,9 +1682,12 @@ def sdwire_add_cmd(
             require_connected_serial,
         )
 
-        corrected = ["labctl", "sdwire", "add", serial_number, name]
+        corrected = ["labctl", "sdwire", "add"]
         if device_type:
             corrected += ["--type", device_type]
+        if serial_number.startswith("-") or name.startswith("-"):
+            corrected.append("--")
+        corrected += [serial_number, name]
         try:
             found = require_connected_serial(
                 name, serial_number, corrected=shlex.join(corrected), force="--force"

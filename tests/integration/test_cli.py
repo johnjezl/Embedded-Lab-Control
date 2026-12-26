@@ -2902,13 +2902,20 @@ class TestSdwireAdd:
         assert "No SDWire devices were found" in result.output
         assert devices == []
 
-    @pytest.mark.parametrize("extra", [(), ("--type", "sdwirec")])
-    def test_swapped_arguments(self, add, extra):
-        result, devices = add(self.SERIAL, "my wire", *extra)
+    @pytest.mark.parametrize(
+        "options, wrong, corrected",
+        [
+            ((), "my wire", "'my wire'"),
+            (("--type", "sdwirec"), "my-wire", "--type sdwirec my-wire"),
+            (("--type", "sdwirec", "--"), "-w", "--type sdwirec -- -w"),
+        ],
+    )
+    def test_swapped_arguments(self, add, options, wrong, corrected):
+        result, devices = add(*options, self.SERIAL, wrong)
 
         assert result.exit_code == 1
         assert "swapped" in result.output
-        command = " ".join(["labctl sdwire add 'my wire'", self.SERIAL, *extra])
+        command = f"labctl sdwire add {corrected} {self.SERIAL}"
         assert f"Did you mean: {command}\n" in result.output
         assert devices == []
 

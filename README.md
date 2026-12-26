@@ -296,7 +296,7 @@ rate; claim it for the whole test.
 | Command | Description |
 |---------|-------------|
 | `labctl sdwire discover` | Scan for connected SDWire devices |
-| `labctl sdwire add <name> <serial> [--type sdwire|sdwirec] [--force]` | Register an SDWire device. Refused when no connected device has that serial number, or when discovery isn't available to check (`--force` registers it anyway, e.g. a device that isn't plugged in) |
+| `labctl sdwire add <name> <serial> [--type sdwire\|sdwirec] [--force]` | Register an SDWire device. Refused when no connected device has that serial number, or when discovery isn't available to check (`--force` registers it anyway, e.g. a device that isn't plugged in) |
 | `labctl sdwire remove <name>` | Unregister an SDWire device |
 | `labctl sdwire list` | List all registered SDWire devices |
 | `labctl sdwire assign <sbc> <device>` | Assign SDWire to an SBC |
