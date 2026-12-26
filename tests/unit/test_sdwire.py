@@ -1121,6 +1121,22 @@ class TestDiscoverSDWireDevices:
             ):
                 require_connected_serial("a", "sd-wire_1", "fix", "--force")
 
+    def test_require_connected_serial_with_an_unreadable_device(self):
+        """A connected device whose serial can't be read may be the one."""
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        dev = MagicMock()
+        dev.serial_string = None
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[]):
+            with patch("sdwire.backend.detect.get_sdwire_devices", return_value=[dev]):
+                with pytest.raises(
+                    SDWireSerialError, match="serial number can't be read"
+                ):
+                    require_connected_serial("a", "other", "fix", "--force")
+
     def test_require_connected_serial_without_package(self, absent_packages):
         from labctl.sdwire.controller import (
             SDWireSerialError,

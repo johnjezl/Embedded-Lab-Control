@@ -1488,8 +1488,9 @@ def discover_sdwire_devices(errors: Optional[list[str]] = None) -> list[dict]:
     Returns a list of dicts with serial_number, device_type, and block_dev.
     Detects both SDWireC (Realtek) and legacy SDWire (FTDI) devices.
 
-    A scan that fails is skipped; its error is added to ``errors`` when
-    given, so a caller can tell "not connected" from "couldn't look".
+    A scan that fails, or a device whose serial can't be read, is skipped;
+    the error is added to ``errors`` when given, so a caller can tell "not
+    connected" from "couldn't look".
     """
     try:
         from sdwire.backend.detect import (
@@ -1528,6 +1529,8 @@ def discover_sdwire_devices(errors: Optional[list[str]] = None) -> list[dict]:
     try:
         for dev in get_sdwire_devices():
             serial = dev.serial_string
+            if not serial and errors is not None:
+                errors.append("a connected device's serial number can't be read")
             if serial and serial not in seen_serials:
                 seen_serials.add(serial)
                 results.append(

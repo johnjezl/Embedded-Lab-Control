@@ -314,8 +314,8 @@ An SDWireC's serial number, as `sdwire discover` prints it, is built from its
 USB port path (`20120501030900000.10.2`), because every SDWireC carries the
 same serial number. It changes when the device moves to another USB port, and
 labctl then no longer finds the registered device: move it back, or
-`sdwire remove` it, `sdwire add` it with the new serial number and
-`sdwire assign` it again.
+`sdwire unassign` its SBC, `sdwire remove` it, `sdwire add` it with the new
+serial number and `sdwire assign` it again.
 
 Partition numbers are 1-based (e.g., `-p 1` for the first partition, which maps to `/dev/sdb1`).
 `ls`, `cat` and `info` borrow the card: they switch it to the host and back,
