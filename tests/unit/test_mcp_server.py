@@ -6435,6 +6435,7 @@ class TestSdwireLargeFiles:
             algorithm="md5",
             offset=0,
             length=None,
+            check=ANY,
         )
         assert result["digest"] == "d41d8cd98f00b204e9800998ecf8427e"
         assert result["sbc_name"] == "test-sbc-1"
@@ -6464,7 +6465,7 @@ class TestSdwireLargeFiles:
 
         self._hash(path="/f")
 
-        self.keepalive.assert_called_once_with(ANY, "test-sbc-1")
+        self.keepalive.assert_called_once_with(ANY, "test-sbc-1", sbc_id=ANY)
         assert seen == [
             ("host", True, False),
             ("wait", True, False),
@@ -6493,7 +6494,7 @@ class TestSdwireLargeFiles:
 
         self._cat(path="/f")
 
-        self.keepalive.assert_called_once_with(ANY, "test-sbc-1")
+        self.keepalive.assert_called_once_with(ANY, "test-sbc-1", sbc_id=ANY)
         assert [s[1:] for s in seen] == [(True, False)] * 4
         stop.assert_called_once()
 

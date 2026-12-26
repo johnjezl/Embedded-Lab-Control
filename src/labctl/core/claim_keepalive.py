@@ -135,6 +135,7 @@ class ClaimKeepalive:
     def start(self) -> "ClaimKeepalive":
         if self.enabled:
             self._last_checked = time.monotonic()
+            self._follow_rename()  # since the caller looked the board up
             self._look_for_claim()
         return self
 

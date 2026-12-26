@@ -40,7 +40,9 @@ class OutputDirBusyError(RuntimeError):
 
 class BootTest:
     """One test. ``boards`` are the IDs of the board under test and of
-    those sharing its hardware (names can change meanwhile).
+    those sharing its hardware (names can change meanwhile), ``hardware``
+    the SDWire and outlet it uses (``mcp_server._card_and_outlet``): other
+    boards can be wired to them meanwhile.
 
     ``safe`` is set while the server may exit without leaving the board
     off: not from the start of a deploy or a power cycle until the board
@@ -52,6 +54,7 @@ class BootTest:
         sbc_name: str,
         sbc_id: int,
         boards: Iterable[int],
+        hardware: Optional[dict[str, Any]] = None,
         runs: int,
         owner: Any,
         output_dir: Optional[str] = None,
@@ -62,6 +65,7 @@ class BootTest:
         self.sbc_name = sbc_name
         self.sbc_id = sbc_id
         self.boards = frozenset(boards) | {sbc_id}
+        self.hardware = hardware or {}
         self.runs_requested = runs
         self.owner = owner
         self.output_dir = output_dir
@@ -230,13 +234,6 @@ class BootTests:
     def all(self) -> list[BootTest]:
         with self._lock:
             return list(self._all.values())
-
-    def running_on(self, sbc_id: int) -> Optional[BootTest]:
-        """The running test that has this board to itself."""
-        for test in self.all():
-            if test.running and sbc_id in test.boards:
-                return test
-        return None
 
     def unsafe(self) -> list[BootTest]:
         """The tests that would leave a board off if the server exited now.

@@ -1627,6 +1627,22 @@ class TestRangeReadAndHash:
         assert result["offset"] == 0
         assert result["size"] == len(data)
 
+    def test_check_ends_a_hash_between_chunks(self, card, monkeypatch):
+        """How the MCP server stops one when it exits (#91)."""
+        ctrl, root = card
+        (root / "f.bin").write_bytes(bytes(100))
+        monkeypatch.setattr("labctl.sdwire.controller._HASH_CHUNK", 10)
+        checks = []
+
+        def check():
+            checks.append(1)
+            if len(checks) == 3:
+                raise RuntimeError("stopped")
+
+        with pytest.raises(RuntimeError, match="stopped"):
+            ctrl.hash_file(partition=1, path="/f.bin", check=check)
+        assert len(checks) == 3
+
     def test_hash_crc32(self, card):
         import zlib
 

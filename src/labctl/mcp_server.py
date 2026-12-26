@@ -38,6 +38,7 @@ from labctl import __version__, build_id, mcp_processes
 from labctl.core import audit, timeutil
 from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
+from labctl.sdwire.card_reads import CardRead, CardReads
 from labctl.serial.boot_tests import BoardBusyError, BootTests, OutputDirBusyError
 from labctl.serial.file_capture import Captures
 
@@ -1060,30 +1061,76 @@ def _claimed_error(sbc_name: str, claim) -> str:
 
 def _check_claim(manager, sbc_name: str, mutating: bool = True, **how) -> str | None:
     """:func:`_check_claim_only`; a call that acts on the board is also
-    refused while a boot test of this server has the board (D030)."""
+    refused while a boot test (D030) or a long card read (D035) of this
+    server has the board."""
     err = _check_claim_only(manager, sbc_name, mutating, **how)
     if err or not mutating:
         return err
     if _CURRENT_TOOL.get() == "serial_capture_start":
         return None  # it only listens, beside the test
-    test = _boot_test_on(manager, sbc_name)
-    return _board_busy(test, how.get("for_sbc") or sbc_name) if test else None
+    user = _board_user(manager, sbc_name)
+    return _board_busy(user, how.get("for_sbc") or sbc_name) if user else None
 
 
-def _boot_test_on(manager, sbc_name: str):
-    """The running boot test that has this board to itself, or None."""
-    if not any(t.running for t in _BOOT_TESTS.all()):
-        return None
-    sbc = manager.get_sbc_by_name(sbc_name)
-    return _BOOT_TESTS.running_on(sbc.id) if sbc is not None else None
+def _board_user(manager, sbc_name: str):
+    """The running CardRead or BootTest that has this board to itself, or
+    None."""
+    return next(iter(_board_users(manager, sbc_name)), None)
+
+
+def _board_users(manager, sbc_name: str) -> list:
+    """All of them: two can each share other hardware with the board. The
+    reads come first, as claims must see those."""
+    users = [*_CARD_READS.running(), *(t for t in _BOOT_TESTS.all() if t.running)]
+    sbc = manager.get_sbc_by_name(sbc_name) if users else None
+    if sbc is None:
+        return []
+    return [u for u in users if sbc.id in _boards_kept(manager, u)]
+
+
+def _boards_kept(manager, user) -> set[int]:
+    """The boards a card read or boot test keeps to itself: those sharing
+    its hardware when it began, and those on its SDWire or plug outlet now
+    (another process may have wired one to them since)."""
+    hardware = dict(user.hardware)
+    serial = hardware.pop("sdwire_serial", None)
+    # By serial number: a device registered anew has another ID.
+    devices = manager.list_sdwire_devices() if serial else []
+    device_id = next((d.id for d in devices if d.serial_number == serial), None)
+    boards = manager.sbcs_sharing(sdwire_device_id=device_id, **hardware)
+    return user.boards | {b.id for b in boards}
+
+
+def _card_and_outlet(sbc) -> dict:
+    """The SDWire and plug outlet a call on ``sbc`` goes on using, whatever
+    the board is given meanwhile."""
+    plug = sbc.power_plug
+    return {
+        "sdwire_serial": sbc.sdwire.serial_number if sbc.sdwire else None,
+        "plug": plug and (plug.plug_type.value, plug.address, plug.plug_index),
+    }
 
 
 # The boot tests of this process (#137, D030).
 _BOOT_TESTS = BootTests()
 
+# Its card reads that let go of the hardware lock (#91, D035).
+_CARD_READS = CardReads()
 
-def _board_busy(test, sbc_name: str) -> str:
-    why = "" if test.sbc_name == sbc_name else f", whose hardware '{sbc_name}' shares"
+
+def _board_busy(user, sbc_name: str) -> str:
+    why = "" if user.sbc_name == sbc_name else f", whose hardware '{sbc_name}' shares"
+    if isinstance(user, CardRead):
+        return json.dumps(
+            {
+                "error": "board_busy",
+                "sbc_name": sbc_name,
+                "message": f"{user.tool} is reading the SD card of "
+                f"'{user.sbc_name}'{why}. Nothing was done.",
+                "hints": ["Call again once that read has returned"],
+            }
+        )
+    test = user
     return json.dumps(
         {
             "error": "board_busy",
@@ -1926,6 +1973,25 @@ def _noting_the_wait(lock):
         yield
 
 
+@contextmanager
+def _hardware_released():
+    """Lets go of _HARDWARE_LOCK, which this call holds, for a long part
+    that switches nothing (D035). The board must be reserved meanwhile."""
+    if not _HOLDS_HARDWARE_LOCK.get():
+        yield
+        return
+    _HARDWARE_LOCK.release()
+    try:
+        yield
+    finally:
+        note = _PROGRESS_NOTE.get()
+        if note is not None:
+            note.waiting = True
+        _HARDWARE_LOCK.acquire()
+        if note is not None:
+            note.waiting = False
+
+
 # True while this call holds _HARDWARE_LOCK (set by _with_mcp_activity).
 _HOLDS_HARDWARE_LOCK: ContextVar[bool] = ContextVar(
     "labctl_mcp_holds_hardware_lock", default=False
@@ -2226,7 +2292,9 @@ def _sdwire_read_power_refusal(sbc_name: str, sbc, check=None) -> str | None:
     )
 
 
-def _sdwire_mcp_read(manager, sbc_name: str, sbc, ctrl, use, failure, keepalive=True):
+def _sdwire_mcp_read(
+    manager, sbc_name: str, sbc, ctrl, use, failure, keepalive=True, unlocked=False
+):
     """Run ``use()``, a read of the SD card that returns the tool's result,
     through a CardSession (labctl.sdwire.session, shared with the CLI).
     Returns that result, the refusal, or an error result: ``failure(error)``
@@ -2235,11 +2303,121 @@ def _sdwire_mcp_read(manager, sbc_name: str, sbc, ctrl, use, failure, keepalive=
     Callers hold the hardware lock, so detection and switching aren't raced
     by other calls in this MCP server. Other processes (the CLI, another
     MCP server) are not covered; claims are the cross-process guard.
+
+    With ``unlocked``, the lock is let go during ``use()``, for a read that
+    can take minutes (#91, D035). The board, and those sharing its SDWire
+    or plug, are refused to other calls until the card is back.
     """
+    if not unlocked:
+        return _sdwire_session_read(
+            manager, sbc_name, sbc, ctrl, use, failure, keepalive
+        )
+
+    from labctl.sdwire.session import Stage
+
+    shared = manager.hardware_sharers(sbc_name)
+    sharers = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
+    read = CardRead(
+        tool=_CURRENT_TOOL.get() or "A read tool",
+        sbc_name=sbc_name,
+        sbc_id=sbc.id,
+        boards=[b.id for b in sharers if b is not None],
+        hardware=_card_and_outlet(sbc),
+        owner=_caller_actor(),
+    )
+
+    def use_unlocked() -> str:
+        with _hardware_released():
+            return use()
+
+    def before_switch(stage) -> None:
+        if stage is Stage.SWITCH:
+            # The power check may have taken a while (#91): someone may
+            # have claimed the board from another process meanwhile.
+            # Looked up by ID: it may also have renamed or rewired boards.
+            for sbc_id in [sbc.id, *(_boards_kept(manager, read) - {sbc.id})]:
+                for name in _names_until_settled(manager, sbc_id):
+                    refusal = _check_claim_only(manager, name, direct=sbc_id == sbc.id)
+                    if refusal:
+                        raise _ReadRefused(refusal)
+        else:
+            _refuse_if_claimed_meanwhile(manager, read)
+
+    _CARD_READS.add(read)
+    try:
+        # After adding it: a server about to exit either is seen here, or
+        # waits for this read.
+        if _BOOT_TESTS.stopping:
+            return _sdwire_read_error(
+                "read_failed", f"{_BOOT_TESTS.stopping}. Nothing was done."
+            )
+        return _sdwire_session_read(
+            manager,
+            sbc_name,
+            sbc,
+            ctrl,
+            use_unlocked,
+            lambda e: str(e) if isinstance(e, _ReadRefused) else failure(e),
+            keepalive,
+            before_switch=before_switch,
+        )
+    finally:
+        _CARD_READS.end(read)
+
+
+def _names_until_settled(manager, sbc_id: int):
+    """The board's name, and again its new one if it was renamed while the
+    caller checked its claims (which are looked up by name; a board of the
+    old name is then unknown, not free). No name if it was deleted."""
+    checked = None
+    while (board := manager.get_sbc(sbc_id)) and board.name != checked:
+        checked = board.name
+        yield checked
+
+
+class _ReadRefused(RuntimeError):
+    """Nothing was switched; the text is the tool's result."""
+
+
+def _refuse_if_claimed_meanwhile(manager, read) -> None:
+    """Before ``read``'s card is switched back: not while someone else has
+    claimed one of its boards since (the caller held no claim, or lost it).
+    They may have switched the board on, or use the card."""
+    from labctl.core.models import ClaimConflict
+
+    if not _get_config().claims.enabled:
+        return
+    try:
+        for sbc_id in _boards_kept(manager, read):
+            for name in _names_until_settled(manager, sbc_id):
+                manager.check_claims_of([name], _caller_actor())
+    except ClaimConflict as e:
+        raise RuntimeError(
+            f"{e}, claimed while the card was read; it stays on the host"
+        ) from e
+    except Exception:
+        # As the keepalive does: a database error doesn't strand the card.
+        logger.warning("Can't check the claims of %s", read.sbc_name, exc_info=True)
+
+
+def _refuse_if_exiting() -> None:
+    """Ends a long read of a server about to exit, which waits for it."""
+    if _BOOT_TESTS.stopping:
+        raise RuntimeError(f"The read was stopped: {_BOOT_TESTS.stopping}")
+
+
+def _sdwire_session_read(
+    manager, sbc_name: str, sbc, ctrl, use, failure, keepalive, **session
+):
+    """_sdwire_mcp_read's round trip; ``session`` are CardSession's options."""
     from labctl.sdwire.session import CardFate, CardSession
 
-    start = (lambda: _claim_keepalive(manager, sbc_name).start()) if keepalive else None
-    with CardSession(ctrl, sbc, keepalive=start) as card:
+    def start():
+        return _claim_keepalive(manager, sbc_name, sbc_id=sbc.id).start()
+
+    with CardSession(
+        ctrl, sbc, keepalive=start if keepalive else None, **session
+    ) as card:
         result = card.read(use)
         if result.refusal is not None:
             return _sdwire_read_power_refusal(sbc_name, sbc, result.refusal)
@@ -3960,7 +4138,7 @@ def sdwire_cat(
             return _sdwire_read_error("read_failed", str(e))
         return _sdwire_read_failure_mcp(e, path)
 
-    return _sdwire_mcp_read(manager, sbc_name, sbc, ctrl, use, failure)
+    return _sdwire_mcp_read(manager, sbc_name, sbc, ctrl, use, failure, unlocked=True)
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_hash"])
@@ -3993,9 +4171,9 @@ def sdwire_hash(
     ("algorithm_unavailable": the host's
     Python can't compute it, e.g. md5 in FIPS mode; use sha256). Your
     claim on the board is kept alive while it runs.
-    Like every tool here it holds the server's hardware lock, so other
-    tool calls wait until it finishes: a multi-GB file over a slow reader
-    takes minutes (hash a range with offset/length to keep it short).
+    A multi-GB file over a slow reader takes minutes. Calls on other
+    boards go on meanwhile; calls on this board, or one sharing its SDWire
+    or plug, are refused with error "board_busy" until it returns.
 
     Args:
         sbc_name: Name of the SBC with an assigned SDWire device
@@ -4035,6 +4213,7 @@ def sdwire_hash(
             algorithm=algorithm,
             offset=offset,
             length=length,
+            check=_refuse_if_exiting,
         )
         return json.dumps(
             {
@@ -4055,6 +4234,7 @@ def sdwire_hash(
         ctrl,
         use,
         lambda e: _sdwire_read_failure_mcp(e, path),
+        unlocked=True,
     )
 
 
@@ -4374,7 +4554,8 @@ def _capture_error(error: str, message: str) -> str:
 
 
 def _own(thing) -> bool:
-    """The caller started this capture or boot test, or is an operator."""
+    """The caller started this capture, boot test or read, or is an
+    operator."""
     caller = _caller_actor()
     return caller.operator or not caller.keys().isdisjoint(thing.owner.keys())
 
@@ -5120,6 +5301,7 @@ def _checked_boot_test(
         sbc_name=sbc_name,
         sbc_id=sbc.id,
         boards=[b.id for b in sharers if b is not None],
+        hardware=_card_and_outlet(sbc),
         runs=runs,
         owner=_caller_actor(),
         output_dir=output_dir or None,
@@ -5317,39 +5499,49 @@ _EXIT_GRACE_SECONDS = 80
 
 def _exit_after_grace() -> None:
     """End the process if the calls still running outlast the grace, but
-    not while a boot test has its board switched off."""
+    not while a boot test has its board switched off or a read has a card."""
     _time_mod.sleep(_EXIT_GRACE_SECONDS)
-    _BOOT_TESTS.wait_safe()
+    _wait_safe()
     logger.warning("Exiting with calls still running")
     os._exit(1)
 
 
 def _stop_boot_tests() -> None:
     """The server is about to exit, or its stdio client has gone: start no
-    further run. Safe in a signal handler."""
+    further run, and end the long card reads (D035). Safe in a signal
+    handler."""
     _BOOT_TESTS.stopping = _SERVER_EXITING
+
+
+def _wait_safe() -> None:
+    """Until no boot test has its board switched off, and no long read has
+    a board's card."""
+    _BOOT_TESTS.wait_safe()
+    _CARD_READS.wait_over()
 
 
 def _end_boot_tests() -> None:
     """_stop_boot_tests, and let a power cycle or deploy in progress
-    finish and switch its board on, so that no board is left off."""
+    finish and switch its board on, so that no board is left off, and a
+    read switch its card back."""
     _stop_boot_tests()
-    _BOOT_TESTS.wait_safe()
+    _wait_safe()
 
 
 def _on_exit_signal(signum, frame) -> None:
     """A signal that ends the server: as without a handler, but not while
-    a boot test has its board switched off. A second one isn't delayed."""
+    a boot test has its board switched off, or a read has a card. A second
+    one isn't delayed."""
     import signal
 
     _stop_boot_tests()
     signal.signal(signum, signal.SIG_DFL)
 
     def leave() -> None:
-        _BOOT_TESTS.wait_safe()
+        _wait_safe()
         os.kill(os.getpid(), signum)
 
-    if _BOOT_TESTS.unsafe():
+    if _BOOT_TESTS.unsafe() or _CARD_READS.running():
         threading.Thread(target=leave, daemon=True, name="exit-signal").start()
     else:
         os.kill(os.getpid(), signum)
@@ -6135,7 +6327,15 @@ def claim_sbc(
         claim = manager.new_claim_conflict(
             sbc_name, _caller_actor(), config.claims.grace_period_seconds
         )
-        return _claimed_error(sbc_name, claim) if claim is not None else None
+        if claim is not None:
+            return _claimed_error(sbc_name, claim)
+        # Not during a card read (D035): someone else's claim would keep
+        # the card from going back to the board, and nothing would renew
+        # the reader's own.
+        user = _board_user(manager, sbc_name)
+        if isinstance(user, CardRead):
+            return _board_busy(user, sbc_name)
+        return None
 
     def grant():
         refusal = shared_hardware_refusal()
@@ -6310,13 +6510,10 @@ def release_sbc(
         )
 
     manager = _get_manager()
-    test = _boot_test_on(manager, sbc_name)
-    if (
-        test is not None
-        and test.sbc_id == manager.get_sbc_by_name(sbc_name).id
-        and _own(test)
-    ):
-        return _board_busy(test, sbc_name)
+    sbc = manager.get_sbc_by_name(sbc_name)
+    for user in _board_users(manager, sbc_name) if sbc else ():
+        if user.sbc_id == sbc.id and _own(user):
+            return _board_busy(user, sbc_name)
     try:
         released = manager.release_claim(
             sbc_name,
