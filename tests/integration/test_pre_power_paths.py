@@ -2220,3 +2220,52 @@ class TestCycledByAnotherProcess:
     def test_view(self, lab, client):
         resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
         assert "already in progress" in resp.get_data(as_text=True)
+
+
+class TestClaimRenewalCannotStart:
+    """The thread that renews the caller's claim can't be started: the
+    usual error on each surface, nothing switched."""
+
+    @pytest.fixture(autouse=True)
+    def no_thread(self, lab):
+        with patch(
+            "labctl.core.claim_keepalive.ClaimKeepalive.start",
+            side_effect=RuntimeError("can't start new thread"),
+        ):
+            yield
+        lab.controller.power_off.assert_not_called()
+        lab.controller.power_on.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command",
+        [("power", "on"), ("power", "cycle"), ("enter-recovery",), ("exit-recovery",)],
+    )
+    def test_cli(self, lab, command):
+        yes = () if "on" in command else ("-y",)
+        result = lab.run(*command, "board", *yes)
+        assert result.exit_code == 1
+        assert "Error: can't start new thread" in result.output
+
+    @pytest.mark.parametrize(
+        "tool,prefix",
+        [
+            ("power_on", "Error: "),
+            ("power_cycle", "Error: "),
+            ("enter_recovery", "Error: enter_recovery failed: "),
+            ("exit_recovery", "Error: exit_recovery failed: "),
+        ],
+    )
+    def test_mcp(self, lab, tool, prefix):
+        from labctl import mcp_server
+
+        with (
+            patch("labctl.mcp_server._get_manager", return_value=lab.manager),
+            patch("labctl.mcp_server._confirmation_required", return_value=False),
+        ):
+            result = getattr(mcp_server, tool)("board")
+        assert result == f"{prefix}can't start new thread"
+
+    def test_api(self, lab, client):
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 500
+        assert resp.get_json() == {"error": "can't start new thread"}

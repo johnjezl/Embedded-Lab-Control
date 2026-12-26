@@ -95,6 +95,13 @@ class TestOk:
         assert outcome.ok and outcome.state == "off"
         assert outcome.boards == ["pi-1"]
 
+    def test_read_state(self, lab):
+        lab.plug.get_state.return_value = PowerState.OFF
+        power = BoardPower(lab.manager, lab.sbc)
+        assert power.read_state() is PowerState.OFF
+        lab.plug.get_state.side_effect = RuntimeError("timed out")
+        assert power.read_state() is PowerState.UNKNOWN
+
     def test_check_switches_nothing(self, lab):
         outcome = BoardPower(lab.manager, lab.sbc).check()
         assert outcome.ok and not outcome.switched

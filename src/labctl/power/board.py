@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Optional, Union
 
 from labctl.actuators import runtime
 from labctl.actuators.runtime import CycleDelay, OutletWait, PowerTrace
-from labctl.power.base import PowerController, PowerOutcomeUnknownError
+from labctl.power.base import PowerController, PowerOutcomeUnknownError, PowerState
 
 if TYPE_CHECKING:
     from labctl.core.manager import ResourceManager
@@ -106,6 +106,15 @@ class BoardPower:
         """The plug's controller. An operation reports a failure to make it
         as its outcome."""
         return PowerController.from_plug(self.sbc.power_plug)
+
+    def read_state(self) -> PowerState:
+        """What the outlet reads now, UNKNOWN if it can't be read. (An
+        outcome's ``state`` is what the operation left it at.)"""
+        try:
+            return self.controller.get_state()
+        except Exception as e:  # noqa: BLE001 - whatever switched it worked
+            logger.warning("reading %r's outlet failed: %s", self.sbc.name, e)
+            return PowerState.UNKNOWN
 
     def check(self) -> PowerOutcome:
         """Whether the relays that a power-on or cycle would set can be:

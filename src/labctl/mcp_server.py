@@ -2505,13 +2505,16 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
             raise ClaimLostDuringWait(sbc_name, err)
 
     # Renews the caller's claim through a long wait.
-    with _claim_keepalive(manager, sbc_name):
-        outcome = BoardPower(manager, sbc).on(
-            no_wait=no_wait,
-            reason=reason.strip() or None,
-            sleep_fn=_sleep_unlocked,
-            after_wait=claim_still_held,
-        )
+    try:
+        with _claim_keepalive(manager, sbc_name):
+            outcome = BoardPower(manager, sbc).on(
+                no_wait=no_wait,
+                reason=reason.strip() or None,
+                sleep_fn=_sleep_unlocked,
+                after_wait=claim_still_held,
+            )
+    except RuntimeError as e:  # the renewal couldn't be started
+        return f"Error: {e}"
     if not outcome.ok:
         return _power_failure(outcome, "power on")
     note = outcome.wait.note()
@@ -2591,10 +2594,13 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
         effective = board_cycle_delay(manager, sbc, delay)
     except ValueError as e:  # nothing switched
         return f"Error: {e}"
-    with _claim_keepalive(manager, sbc_name) as keepalive:
-        outcome = BoardPower(manager, sbc).cycle(
-            effective, claim_check=keepalive.confirm
-        )
+    try:
+        with _claim_keepalive(manager, sbc_name) as keepalive:
+            outcome = BoardPower(manager, sbc).cycle(
+                effective, claim_check=keepalive.confirm
+            )
+    except RuntimeError as e:  # the renewal couldn't be started
+        return f"Error: {e}"
     if not outcome.ok:
         return _power_failure(outcome, "power cycle")
     result = f"Power cycled: {sbc_name} (delay: {effective.seconds}s)"
@@ -7571,8 +7577,11 @@ def _run_recovery_composite(sbc_name: str, fn_name: str) -> str:
     except ValueError as e:  # an out-of-range stored delay; nothing touched
         return f"Error: {fn_name} refused: {e}"
     composite = getattr(BoardPower(manager, sbc), fn_name)
-    with _claim_keepalive(manager, sbc_name) as keepalive:
-        outcome = composite(delay, claim_check=keepalive.confirm)
+    try:
+        with _claim_keepalive(manager, sbc_name) as keepalive:
+            outcome = composite(delay, claim_check=keepalive.confirm)
+    except RuntimeError as e:  # the renewal couldn't be started
+        return f"Error: {fn_name} failed: {e}"
     if outcome.left_off:
         return _left_off_error(outcome)
     if not outcome.ok:

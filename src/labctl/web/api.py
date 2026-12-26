@@ -14,8 +14,8 @@ from labctl import __version__
 from labctl.actuators.runtime import ClaimLostDuringWait, board_cycle_delay
 from labctl.core import audit
 from labctl.core.manager import outlets_overlap, plug_outlet_key
-from labctl.core.models import PortType, Status
-from labctl.power import PowerController, PowerState
+from labctl.core.models import SBC, PortType, Status
+from labctl.power import PowerController
 from labctl.power import board as board_power
 from labctl.web import claims
 
@@ -69,7 +69,7 @@ def begin_power_cycle(sbc) -> str | None:
     return None
 
 
-def end_power_cycle(sbc, switched: bool) -> None:
+def end_power_cycle(sbc: SBC, switched: bool) -> None:
     """The cycle begun with :func:`begin_power_cycle` is over. One that
     switched the outlet, or may have, starts the rate-limit interval, also
     if it failed."""
@@ -510,16 +510,11 @@ def control_power(name: str):
                 outcome = power.cycle(delay, claim_check=keepalive.confirm)
 
         if outcome.ok:
-            try:
-                state = power.controller.get_state()
-            except Exception as e:  # noqa: BLE001 - the switch itself worked
-                logger.warning("%s: state after power %s: %s", name, action, e)
-                state = PowerState.UNKNOWN
             body = {
                 "name": name,
                 "action": action,
                 "success": True,
-                "state": state.value,
+                "state": power.read_state().value,
             }
             if action == "cycle":
                 body["delay_seconds"] = delay.seconds

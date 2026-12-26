@@ -4341,13 +4341,16 @@ def power_on_cmd(
     power = _get_board_power(manager, sbc_name)
 
     click.echo(f"Powering on {sbc_name}...")
-    with _cli_claim_keepalive(ctx, sbc_name):
-        outcome = power.on(
+    outcome = _with_claim_kept(
+        ctx,
+        sbc_name,
+        lambda _keepalive: power.on(
             no_wait=no_wait,
             reason=reason,
             on_wait=_echo_outlet_wait,
             after_wait=_claim_still_free(ctx, sbc_name),
-        )
+        ),
+    )
     _exit_unless_ok(outcome, "power on")
     note = outcome.wait.note()
     click.echo(f"Power ON: {sbc_name}" + (f" ({note})" if note else ""))
@@ -4432,6 +4435,18 @@ def _cli_claim_keepalive(ctx: click.Context, sbc_name: str):
         require_claim=False,
         allowed_claim_ids=ctx.obj.get("overridden_claims", ()),
     )
+
+
+def _with_claim_kept(ctx: click.Context, sbc_name: str, operation):
+    """``operation(keepalive)``, a BoardPower operation, with the user's claim
+    renewed meanwhile. Exits if that can't be started (no thread, say):
+    nothing was switched."""
+    try:
+        with _cli_claim_keepalive(ctx, sbc_name) as keepalive:
+            return operation(keepalive)
+    except RuntimeError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
 
 
 #: Exit code of a command that switched a board off and then left it so,
@@ -4603,8 +4618,11 @@ def power_cycle_cmd(
         return
 
     click.echo(f"Power cycling {sbc_name} (delay: {effective_delay.seconds}s)...")
-    with _cli_claim_keepalive(ctx, sbc_name) as keepalive:
-        outcome = power.cycle(effective_delay, claim_check=keepalive.confirm)
+    outcome = _with_claim_kept(
+        ctx,
+        sbc_name,
+        lambda keepalive: power.cycle(effective_delay, claim_check=keepalive.confirm),
+    )
     _exit_unless_ok(outcome, "power cycle")
     click.echo(f"Power cycled: {sbc_name}")
 
@@ -6144,8 +6162,12 @@ def _run_composite(ctx, sbc_name: str, action: str) -> None:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
 
-    with _cli_claim_keepalive(ctx, sbc_name) as keepalive:
-        outcome = getattr(power, action)(delay, claim_check=keepalive.confirm)
+    composite = getattr(power, action)
+    outcome = _with_claim_kept(
+        ctx,
+        sbc_name,
+        lambda keepalive: composite(delay, claim_check=keepalive.confirm),
+    )
     _exit_unless_ok(outcome, action.replace("_", " "))
 
 

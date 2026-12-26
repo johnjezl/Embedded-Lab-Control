@@ -26,7 +26,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from labctl.actuators import get_driver
 from labctl.actuators.base import (
@@ -1268,7 +1268,7 @@ class PowerTrace:
     #: The boards on the outlet, the target first, once read.
     boards: list = field(default_factory=list)
 
-    def switch(self, step: str, state: str, command) -> bool:
+    def switch(self, step: str, state: str, command: Callable[[], bool]) -> bool:
         """``command()``, which switches the outlet ``state``. One that
         reports failure may have switched it all the same (Tasmota and
         Shelly report a timeout so); a RuntimeError other than
