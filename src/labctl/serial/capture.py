@@ -167,12 +167,16 @@ def resolve_port(manager, port_name: str):
     raise ValueError(f"'{port_name}' is not a known port alias or SBC name")
 
 
-def port_moved(manager, port) -> Optional[str]:
+def port_moved(manager, port, *, strict: bool = False) -> Optional[str]:
     """Why a long call on ``port`` must end: it was removed or given to
-    another board meanwhile, and its TCP number with it."""
+    another board meanwhile, and its TCP number with it. When that can't
+    be read, the call may go on (None), or with ``strict`` the error is
+    raised."""
     try:
         now = manager.get_serial_port(port.sbc_id, port.port_type)
     except Exception:  # a busy database: ask again next time
+        if strict:
+            raise
         logger.debug("Reading serial port %s failed", port.id, exc_info=True)
         return None
     if now is None or (now.tcp_port, now.device_path) != (

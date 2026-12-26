@@ -5088,7 +5088,7 @@ def serial_expect_send(
         data_hex: Raw bytes as hex, e.g. "1b5b32337e" (spaces allowed);
             not combined with data or keys
     """
-    from labctl.serial.capture import port_target, resolve_port
+    from labctl.serial.capture import port_moved, port_target, resolve_port
     from labctl.serial.console import ConsoleError
     from labctl.serial.expect import (
         ExpectSend,
@@ -5154,19 +5154,20 @@ def serial_expect_send(
             reason = check()
             if not (sending or reason):
                 return
-            if sbc:
-                try:
-                    claim_err = _check_claim(manager, sbc.name, mutating=True)
-                except Exception as e:  # e.g. a busy database
-                    logger.warning("Claim check failed", exc_info=True)
-                    raise NotSentError(
-                        "claim_unchecked", f"The claim couldn't be checked: {e}"
-                    ) from e
-                if claim_err:
-                    details = json.loads(claim_err)
-                    raise NotSentError(
-                        details.pop("error"), details.pop("message"), **details
-                    )
+            try:
+                claim_err = sbc and _check_claim(manager, sbc.name, mutating=True)
+                moved = port_moved(manager, port, strict=True)
+            except Exception as e:  # e.g. a busy database: don't send
+                logger.warning("Check before the send failed", exc_info=True)
+                raise NotSentError(
+                    "claim_unchecked", f"The claim and port couldn't be checked: {e}"
+                ) from e
+            if claim_err:
+                details = json.loads(claim_err)
+                raise NotSentError(
+                    details.pop("error"), details.pop("message"), **details
+                )
+            reason = moved or reason
             if reason:
                 lost = getattr(reason, "kind", None) is not None
                 raise NotSentError("claim_lost" if lost else "stopped", str(reason))

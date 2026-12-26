@@ -3776,7 +3776,22 @@ def serial_expect_send_cmd(
     keepalive = _sdwire_read_keepalive(ctx, manager, sbc.name) if sbc else None
 
     def refusal(sending: bool) -> None:
-        moved = port_moved(manager, port)
+        override = bool(ctx.params.get("override_claim"))
+        try:
+            moved = port_moved(manager, port, strict=sending)
+            if sending and sbc and not override:  # this one can't be missed
+                claim = _cli_claim_conflict(ctx, sbc.name, probe=True)
+                if claim is not None:
+                    raise NotSentError(
+                        "sbc_claimed",
+                        f"'{claim.sbc_name}' is now claimed by '{_holder(claim)}'",
+                    )
+        except NotSentError:
+            raise
+        except Exception as e:  # e.g. a busy database: don't send
+            raise NotSentError(
+                "claim_unchecked", f"The claim and port couldn't be checked: {e}"
+            ) from e
         if moved:
             raise NotSentError("stopped", moved)
         reason = keepalive.checkpoint() if keepalive is not None else None

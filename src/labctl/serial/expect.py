@@ -128,6 +128,15 @@ class Listener(Subscription):
             self.arrived_at = self._times.popleft()
             return self._chunks.popleft()
 
+    def take_until(self, at: float) -> bytes:
+        """What came by ``at`` and wasn't read yet."""
+        taken = []
+        with self._ready:
+            while self._times and self._times[0] <= at:
+                self._times.popleft()
+                taken.append(self._chunks.popleft())
+        return b"".join(taken)
+
     def recv_within(self, seconds: float) -> Optional[bytes]:
         with self._ready:
             data = super().recv_within(seconds)
@@ -248,19 +257,18 @@ class ExpectSend:
         start = time.monotonic()
         line, ended, rest = self._await_match(console, start, abandoned, refusal)
         matched_at = console.arrived_at
-        early = b""
         sent_at = 0.0
 
         def send(sock) -> None:
             """Under the reader's write lock, which another call may have
             held for a while: so the last checks are made here."""
-            nonlocal early, sent_at
+            nonlocal sent_at
             refusal(True)
             reason = abandoned()
             if reason:
                 raise NotSentError("cancelled", reason)
-            # What has come so far is no response to what is sent now.
-            early = console.recv_within(0) or b""
+            if not console.reader.is_current(sock):  # lost during the checks
+                raise ConsoleError("The console connection was lost before the send")
             sent_at = time.monotonic()
 
             def write(touching: Callable[[], None] = lambda: None) -> int:
@@ -284,7 +292,8 @@ class ExpectSend:
             raise SendFailedError(f"{e}. Some of the data may have been sent") from e
         on_sent()
 
-        rest += early
+        # What had come by then is no response to what was sent.
+        rest += console.take_until(sent_at)
         if not ended:  # the rest of the matched line, as far as it came
             more, _, rest = rest.partition(b"\n")
             line += more
@@ -340,9 +349,9 @@ class ExpectSend:
 
             left = deadline - time.monotonic()
             data = console.next_chunk(max(0.0, min(left, POLL_SECONDS)))
-            # A check may have run past the deadline: what came before it
-            # still counts, what came after it doesn't.
-            if left <= 0 and (data is None or console.arrived_at > deadline):
+            # What came by the deadline counts, also when it is read later
+            # (a check took long); what came after it never does.
+            if console.arrived_at > deadline or (data is None and left <= 0):
                 raise self._timed_out(console, buffer)
             if not data:
                 continue

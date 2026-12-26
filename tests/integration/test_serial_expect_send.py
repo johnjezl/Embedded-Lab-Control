@@ -166,6 +166,36 @@ class TestExpectSend:
         assert e.value.code == "expect_timeout"
         assert board.received == b""
 
+    def test_a_match_read_in_time_but_come_too_late(
+        self, board, monkeypatch  # noqa: F811
+    ):
+        """The thread may be held up between looking at the clock and
+        reading."""
+        real = expect.Listener.next_chunk
+
+        def held_up(listener, seconds):
+            time.sleep(0.5)
+            board.say(b"F11")
+            _until(lambda: listener.pending)
+            return real(listener, seconds)
+
+        monkeypatch.setattr(expect.Listener, "next_chunk", held_up)
+        with pytest.raises(NotSentError) as e:
+            self._run(board, [], expect="F11", expect_timeout=0.3)
+        assert e.value.code == "expect_timeout"
+        assert board.received == b""
+
+    def test_output_is_sorted_by_when_it_came(self):
+        listener = expect.Listener()
+        listener.feed(b"before\n")
+        at = time.monotonic()
+        while time.monotonic() <= at:
+            pass
+        listener.feed(b"after\n")
+        assert listener.take_until(at) == b"before\n"
+        assert listener.recv_within(0) == b"after\n"
+        assert listener.take_until(time.monotonic()) == b""
+
     def test_a_line_cut_by_a_lost_connection_does_not_go_on(self, board):  # noqa: F811
         listener = listen(HOST, board.port)
         job = ExpectSend.build(expect="Press F11", keys=["F11"], expect_timeout=1)
@@ -475,6 +505,40 @@ class TestTool:
         assert result()["error"] == "console_unavailable"
         assert _sends(lab.manager) == []
 
+    def test_a_console_lost_during_the_last_check(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = waiting()
+        reader = console._CONSOLES[("localhost", board.port)]
+        real = mcp_server._check_claim
+
+        def check(*args, **kwargs):
+            sock = reader._sock
+            board.drop()
+            _until(lambda: reader._sock is not sock)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(mcp_server, "_check_claim", check)
+        board.say(b"F11")
+        answer = result()
+        assert (answer["sent"], answer["error"]) == (False, "console_unavailable")
+        assert _sends(lab.manager) == []
+
+    def test_a_port_that_cannot_be_read_sends_nothing(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = waiting()
+
+        def down(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(lab.manager, "get_serial_port", down)
+        board.say(b"F11")
+        assert result()["error"] == "claim_unchecked"
+        assert board.received == b""
+
     def test_the_port_was_reassigned(self, lab, board, waiting):  # noqa: F811
         result = waiting()
         lab.manager.db.execute_modify("UPDATE serial_ports SET device_path = '/x'")
@@ -631,6 +695,26 @@ class TestCli:
         assert done.exit_code == 1
         assert "removed or reassigned" in done.output
         assert board.received == b"" and _sends(run.manager) == []
+
+    @pytest.mark.parametrize("read", ["get_serial_port", "check_claim"])
+    def test_a_failed_last_check_sends_nothing(
+        self, run, board, monkeypatch, read  # noqa: F811
+    ):
+        from labctl.core.manager import ResourceManager
+
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = _in_background(lambda: run("login:", "root"))
+        _waiting(board)
+
+        def down(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(ResourceManager, read, down)
+        board.say(b"login:")
+        done = result()
+        assert done.exit_code == 1
+        assert "couldn't be checked" in done.output
+        assert board.received == b""
 
     def test_nothing_to_send_is_a_usage_error(self, run, board):  # noqa: F811
         done = run("login:")

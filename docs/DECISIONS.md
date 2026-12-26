@@ -543,5 +543,5 @@ _Template for new decisions:_
   6. **Recorded as `serial_send`**, so custody counts it, and only from the send on: a wait that ends without one did nothing to the board.
   7. **`capture_until` matches only what came after the send**; what came before it is `output_before_send`.
   8. **A line cut by a lost connection ends there**, so two halves from before and after a power cycle can't make a match.
-- **Consequences**: the console is held for up to `expect_timeout`; other calls of the same server share it, other processes can't open it. A call that gives nothing to send is refused, where `serial_send` sends Enter.
+- **Consequences**: the console is held for up to `expect_timeout` plus `capture_timeout`; other calls of the same server share it, other processes can't open it. A call that gives nothing to send is refused, where `serial_send` sends Enter.
 - **Rejected**: taking the lock for the send (above); a REST endpoint (a request that hangs for up to an hour, and no user for it); power cycle, wait and send under one token (a possible follow-up; the two calls in one message do it now).

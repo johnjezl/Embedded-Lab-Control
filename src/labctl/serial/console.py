@@ -238,6 +238,11 @@ class ConsoleReader:
             except OSError as e:
                 raise ConsoleError(f"Writing to the console failed: {e}") from e
 
+    def is_current(self, sock: socket.socket) -> bool:
+        """Whether ``sock`` (as :meth:`write` gave it) is still the
+        connection, not one lost since."""
+        return self._sock is sock
+
     # -- the reading thread --------------------------------------------------
 
     def _note_error(self, e: ConsoleError) -> None:

@@ -787,7 +787,7 @@ explains, and `error` is one of:
 | `expect_timeout` | No match in time. `last_output` has the last 20 lines |
 | `claim_lost` | Your claim was released or expired during the wait |
 | `sbc_claimed`, `claim_required`, `board_busy` | As for any call on the board, before the wait or right before the send |
-| `claim_unchecked` | The claim couldn't be read right before the send |
+| `claim_unchecked` | The claim or the port's assignment couldn't be read right before the send |
 | `cancelled` | The client cancelled the call or hung up, or the server is exiting |
 | `stopped` | The port was removed or reassigned during the wait |
 | `console_unavailable` | Another program has the port, or it wasn't connected |
