@@ -5154,6 +5154,9 @@ def serial_expect_send(
         check = _capture_check(manager, port, keepalive)
         target = port_target(manager, port)
 
+        def lost(strict: bool) -> str | None:
+            return check() or port_moved(manager, port, strict=strict)
+
         def claimed(name: str) -> str | None:
             target.sbc_name = name
             return _check_claim(manager, name, mutating=True)
@@ -5166,9 +5169,9 @@ def serial_expect_send(
             if not (sending or reason):
                 return
             try:
-                moved = port_moved(manager, port, strict=True)
-                # (A board that was deleted took its port with it.)
                 claim_err = check_board(manager, sbc.id, claimed) if sbc else None
+                # Last: a board that is deleted takes its port with it.
+                moved = port_moved(manager, port, strict=True)
             except Exception as e:  # e.g. a busy database: don't send
                 logger.warning("Check before the send failed", exc_info=True)
                 raise NotSentError(
@@ -5189,7 +5192,7 @@ def serial_expect_send(
             console,
             abandoned=_call_abandoned,
             refusal=refusal,
-            lost=check,
+            lost=lost,
             on_sent=lambda: _note_progress("sent; capturing the response"),
             target=target,
         )

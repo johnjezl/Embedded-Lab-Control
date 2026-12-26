@@ -216,7 +216,7 @@ class TestExpectSend:
     @pytest.mark.parametrize("hook", ["abandoned", "lost"])
     def test_the_capture_ends_with_the_right_to_it(self, board, hook):  # noqa: F811
         why = []
-        result = self._capturing(board, **{hook: lambda: why[0] if why else None})
+        result = self._capturing(board, **{hook: lambda *_: why[0] if why else None})
         board.say(b"ours\r\n")
         time.sleep(0.2)
         start = time.monotonic()
@@ -232,7 +232,9 @@ class TestExpectSend:
         """The TCP port may be another board's once the console is back."""
         monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
         moved = []
-        result = self._capturing(board, lost=lambda: "reassigned" if moved else None)
+        result = self._capturing(
+            board, lost=lambda strict: "reassigned" if moved else None
+        )
         board.say(b"ours\r\n")
         time.sleep(0.2)
         moved.append(1)
@@ -247,7 +249,8 @@ class TestExpectSend:
         listener = expect.Listener()
         checks = []
 
-        def lost():
+        def lost(strict):
+            assert strict
             checks.append(1)
             if len(checks) == 1:  # it drops once more meanwhile
                 listener.lost(None)
@@ -258,8 +261,28 @@ class TestExpectSend:
         listener.lost(None)  # since the send
         listener.read_while(lambda: None, lost, gaps=0)
         assert listener.recv_within(0) is None
+        assert not checks  # nothing to check yet: it may still be reassigned
+        listener.feed(b"ours")
+        assert listener.recv_within(0) == b"ours\n"  # cut by the next drop
         assert listener.recv_within(0) == b""
         assert listener.ended == "reassigned"
+
+    def test_output_is_held_back_while_the_port_cannot_be_checked(self):
+        listener = expect.Listener()
+        answers = [sqlite3.OperationalError("locked"), None]
+
+        def lost(strict):
+            answer = answers.pop(0)
+            if answer:
+                raise answer
+
+        listener.lost(None)
+        listener.feed(b"whose?")
+        listener.read_while(lambda: None, lost, gaps=0)
+        assert listener.recv_within(0) is None
+        assert "couldn't be checked" in listener.ended
+        assert listener.recv_within(0) == b"whose?"
+        assert listener.ended == ""
 
     def test_a_line_cut_by_a_lost_connection_does_not_go_on(self, board):  # noqa: F811
         listener = listen(HOST, board.port)
@@ -649,6 +672,23 @@ class TestTool:
         board.say(b"F11")
         assert result()["error"] == "board_busy"
         assert checked == ["test-sbc-1", "renamed"]
+        assert board.received == b""
+
+    def test_deleted_during_the_last_check(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        lab.config.claims.enabled = False
+        result = waiting()
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        monkeypatch.setattr(
+            mcp_server,
+            "_check_claim",
+            lambda m, name, **k: m.delete_sbc(sbc.id) and None,
+        )
+        board.say(b"F11")
+        answer = result()
+        assert (answer["sent"], answer["error"]) == (False, "stopped")
         assert board.received == b""
 
     def test_a_check_that_fails_sends_nothing(

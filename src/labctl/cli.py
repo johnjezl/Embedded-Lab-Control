@@ -3790,15 +3790,14 @@ def serial_expect_send_cmd(
             return None  # the keepalive knows which claims were overridden
         return _cli_claim_conflict(ctx, name, probe=True)
 
-    def lost() -> str | None:
-        moved = port_moved(manager, port)
+    def lost(strict: bool) -> str | None:
+        moved = port_moved(manager, port, strict=strict)
         if moved or keepalive is None:
             return moved
         return keepalive.checkpoint()
 
     def refusal(sending: bool) -> None:
         try:
-            moved = port_moved(manager, port, strict=sending)
             if sending and sbc:  # this one can't be missed
                 claim = check_board(manager, sbc.id, conflict)
                 if claim is not None:
@@ -3806,6 +3805,8 @@ def serial_expect_send_cmd(
                         "sbc_claimed",
                         f"'{claim.sbc_name}' is now claimed by '{_holder(claim)}'",
                     )
+            # Last: a board that is deleted takes its port with it.
+            moved = port_moved(manager, port, strict=sending)
         except NotSentError:
             raise
         except Exception as e:  # e.g. a busy database: don't send

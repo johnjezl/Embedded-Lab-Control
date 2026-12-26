@@ -118,34 +118,47 @@ class Listener(Subscription):
         self._ends: Callable[[], Optional[str]] = lambda: None
         # Output from after more gaps than this isn't handed out yet
         self._checked_gaps = math.inf
-        #: Why :meth:`read_while` ended the reading, once it has.
+        #: Why :meth:`read_while` ended the reading, or holds output back.
         self.ended = ""
 
     def read_while(
         self,
         abandoned: Callable[[], Optional[str]],
-        lost: Callable[[], Optional[str]],
+        lost: Callable[[bool], Optional[str]],
         gaps: int,
     ) -> None:
         """From now on :meth:`recv_within` reports the end of the stream
-        once one of these gives a reason: ``abandoned`` is asked each time,
-        ``lost`` every CHECK_SECONDS and after each lost connection, before
-        anything of the next one is handed out. ``gaps``: how many there
-        were on the connection last checked."""
+        once one of these gives a reason: ``abandoned()`` is asked each
+        time, ``lost(False)`` every CHECK_SECONDS. What a new connection
+        brings is held back until ``lost(True)``, asked after it came, finds
+        nothing wrong; it raises if it can't tell, and is asked again.
+        ``gaps``: how many there were on the connection last checked."""
         checked_at = time.monotonic()
         self._checked_gaps = gaps
 
         def ends() -> Optional[str]:
             nonlocal checked_at
             reason = abandoned()
-            gaps = self.gaps
-            if reason or (
-                gaps == self._checked_gaps
-                and time.monotonic() - checked_at < CHECK_SECONDS
-            ):
+            if reason:
                 return reason
-            reason = lost()
-            checked_at, self._checked_gaps = time.monotonic(), gaps
+            with self._ready:
+                gaps = self._times[0][1] if self._times else 0
+            new = gaps > self._checked_gaps
+            if not new and time.monotonic() - checked_at < CHECK_SECONDS:
+                return None
+            try:
+                reason = lost(new)
+            except Exception as e:  # e.g. a busy database
+                self.ended = (
+                    "the port couldn't be checked after the console connection "
+                    f"was lost: {e}"
+                )
+                time.sleep(POLL_SECONDS)
+                return None
+            checked_at = time.monotonic()
+            if new:
+                self._checked_gaps = gaps
+                self.ended = ""
             return reason
 
         self._ends = ends
@@ -291,7 +304,7 @@ class ExpectSend:
         *,
         abandoned: Callable[[], Optional[str]] = lambda: None,
         refusal: Callable[[bool], None] = lambda sending: None,
-        lost: Callable[[], Optional[str]] = lambda: None,
+        lost: Callable[[bool], Optional[str]] = lambda strict: None,
         on_sent: Callable[[], None] = lambda: None,
         target=None,
     ) -> ExpectSendResult:
@@ -301,10 +314,10 @@ class ExpectSend:
         more; ``refusal(sending)`` raises NotSentError if the caller may no
         longer act on the board, and is asked every CHECK_SECONDS and, with
         ``sending`` true, right before the send, once no other call is
-        writing to the console. ``lost()`` gives a reason to end the capture
-        early: the board or its console is no longer the caller's. The write
-        alone is recorded against
-        ``target``, as ``serial_send``.
+        writing to the console. ``lost(strict)`` gives a reason to end the
+        capture early (see :meth:`Listener.read_while`): the board or its
+        console is no longer the caller's. The write alone is recorded
+        against ``target``, as ``serial_send``.
 
         Raises NotSentError; ConsoleError when the console was not there;
         SendFailedError when it went away during the write."""
