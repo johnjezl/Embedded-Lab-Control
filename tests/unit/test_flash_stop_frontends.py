@@ -752,6 +752,42 @@ def test_cli_ls_keeps_the_claim_while_waiting_for_an_unconfirmed_umount(cli_lab)
     device.switch_dut.assert_not_called()
 
 
+@pytest.mark.parametrize("command", ["ls", "cat", "hash"])
+def test_cli_read_interrupted_while_it_waits_for_the_card(cli_lab, command):
+    """Ctrl-C while a media probe runs that can't be confirmed stopped: the
+    claim is renewed until the probe has exited."""
+    from labctl.power.base import PowerState
+
+    config, (_, device, _) = cli_lab
+    event = threading.Event()
+    interrupt = KeyboardInterrupt()
+    interrupt.card_write_error = writer.CardWriteError(
+        "the probe was interrupted, and could not be confirmed stopped",
+        kind=writer.INTERRUPTED,
+        writer_stopped=False,
+        writer_exited=event,
+    )
+    threading.Timer(0.3, event.set).start()
+    exited_first = []
+    keepalive = MagicMock(held=True)
+    keepalive.stop.side_effect = lambda: exited_first.append(event.is_set())
+    args = ["-p", "1"] if command == "ls" else ["-p", "1", "--path", "/f"]
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.wait_for_host",
+            side_effect=interrupt,
+        ),
+        patch("labctl.cli._sdwire_read_keepalive", return_value=keepalive),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = _cli(config, "sdwire", command, "pi-1", *args)
+    assert result.exit_code == 1, result.output
+    assert "your claim on 'pi-1' is renewed until then" in result.output
+    assert exited_first == [True]
+    device.switch_dut.assert_not_called()
+
+
 def test_mcp_ls_hands_its_claim_keepalive_to_a_held_card(
     keepalive_env, card  # noqa: F811
 ):
