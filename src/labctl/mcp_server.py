@@ -40,6 +40,7 @@ from labctl.core.manager import LAPSE_NOTICE_SECONDS
 from labctl.core.models import ChangeCategory
 from labctl.serial.boot_tests import BoardBusyError, BootTests, OutputDirBusyError
 from labctl.serial.file_capture import Captures
+from labctl.serial.keys import send_parts
 
 if TYPE_CHECKING:
     from labctl.core.models import Claim
@@ -130,6 +131,7 @@ class _LabctlMCPServer(MCPServer):
         try:
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(_send_progress, context, name, note)
+                tasks.start_soon(_note_cancelled, note)
                 try:
                     return await super().call_tool(name, arguments, context)
                 except Exception as e:
@@ -154,6 +156,7 @@ class _ProgressNote:
     def __init__(self):
         self.text = ""
         self.waiting = False  # for the hardware lock
+        self.cancelled = False  # the client gave the call up
 
 
 _PROGRESS_NOTE: ContextVar[Optional[_ProgressNote]] = ContextVar(
@@ -166,6 +169,25 @@ def _note_progress(text: str) -> None:
     note = _PROGRESS_NOTE.get()
     if note is not None:
         note.text = text
+
+
+async def _note_cancelled(note: _ProgressNote) -> None:
+    """Tell the tool's thread that its call was cancelled: the SDK can't
+    stop a thread, and one that has yet to act must not do so for a client
+    that gave up. (Also set, to no effect, once the call is done.)"""
+    try:
+        await anyio.sleep_forever()
+    finally:
+        note.cancelled = True
+
+
+def _call_abandoned() -> str | None:
+    """Why this call should do nothing more: its client cancelled it or
+    hung up, or the server is exiting."""
+    note = _PROGRESS_NOTE.get()
+    if note is not None and note.cancelled:
+        return "the call was cancelled"
+    return _BOOT_TESTS.stopping
 
 
 def _note_boot_run(number: int, total: int, run) -> None:
@@ -295,6 +317,7 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "serial_capture_stop": ("Stop capture to file", False, False, True, False),
     "serial_capture_status": ("Capture to file status", True, False, True, False),
     "serial_send": ("Send to serial console", False, True, False, True),
+    "serial_expect_send": ("Send on a console pattern", False, True, False, True),
     "boot_test_status": ("Boot test status", True, False, True, False),
     "boot_test_stop": ("Stop a boot test", False, False, True, False),
     "boot_test": ("Run boot reliability test", False, True, False, True),
@@ -1888,9 +1911,10 @@ def _hardware(give_up=None):
 
 
 def _with_mcp_self_locked_activity(func):
-    """_with_mcp_activity for boot_test, which takes the hardware lock
-    itself, for its checks, its deploy and each power cycle, and leaves it
-    to other boards' calls while a board boots (D030)."""
+    """_with_mcp_activity for the tools that take the hardware lock
+    themselves, and leave it to other calls while they wait for a board:
+    boot_test (for its checks, its deploy and each power cycle, D030) and
+    serial_expect_send (for its checks and opening the console, D032)."""
     return _attributed(func, _with_confirmation(func))
 
 
@@ -4832,35 +4856,10 @@ def serial_capture_status(capture_id: str = "") -> str:
     return json.dumps({"captures": [c.to_dict() for c in _CAPTURES.all() if _own(c)]})
 
 
-def _serial_send_payload(
-    data: str, newline: bool | None, keys: list[str] | None, data_hex: str | None
-) -> list[bytes]:
-    """The parts serial_send writes (one per named key, with a short pause
-    between them); ValueError for bad keys or hex."""
-    from labctl.serial.keys import decode_hex, encode_keys
-
-    if data_hex is not None:
-        if data or keys:
-            raise ValueError("data_hex can't be combined with data or keys")
-        parts = [decode_hex(data_hex)]
-    else:
-        parts = ([data.encode("utf-8")] if data else []) + encode_keys(keys or [])
-    text_only = data_hex is None and keys is None
-    if newline is None:
-        newline = text_only
-    parts = [p for p in parts if p]
-    if newline:
-        if parts and text_only:
-            parts[-1] += b"\r\n"  # text and its line end in one write
-        else:
-            parts.append(b"\r\n")
-    return parts
-
-
 def _serial_send_preview(arguments: dict) -> dict:
     """The exact bytes a serial_send call will write, for its confirmation."""
     raw = b"".join(
-        _serial_send_payload(
+        send_parts(
             arguments.get("data", ""),
             arguments.get("newline"),
             arguments.get("keys"),
@@ -4998,7 +4997,7 @@ def serial_send(
     )
 
     try:
-        payload = _serial_send_payload(data, newline, keys, data_hex)
+        payload = send_parts(data, newline, keys, data_hex)
     except ValueError as e:
         return f"Error: {e}"
 
@@ -5036,6 +5035,197 @@ def serial_send(
         return result_str
     except RuntimeError as e:
         return f"Error: {e}"
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["serial_expect_send"])
+@_with_mcp_self_locked_activity
+def serial_expect_send(
+    port_name: str,
+    expect: str,
+    data: str = "",
+    newline: Optional[StrictBool] = None,
+    within_ms: float = 500.0,
+    expect_timeout: float = 90.0,
+    capture_timeout: float | None = None,
+    capture_until: str = "",
+    keys: list[str] | None = None,
+    data_hex: _TextOrOmittedArg = None,
+) -> str:
+    """Wait for a pattern on a serial console, then send at once.
+
+    For prompts that take input only for a moment (UEFI "press F11", U-Boot
+    autoboot, GRUB): the server sends as soon as the pattern appears, with
+    no round trip to you in between. E.g. expect="F11 +to enter Boot
+    Manager", keys=["F11", "F11", "F11"], capture_timeout=8.
+
+    Only output from the start of the wait on counts. To catch a boot,
+    start this call before the power cycle: the wait leaves other tools
+    free to run, power_cycle on the same board included (issue both calls
+    in one message). A power cycle just before it works too when the
+    prompt comes seconds after power-on.
+
+    Returns JSON: ``sent``, ``matched_line``, ``waited_seconds``,
+    ``send_delay_ms`` (from the match to the first byte) and
+    ``deadline_met``; with capture_timeout, ``capture``. Past the deadline
+    the data is sent all the same, with deadline_met false. When nothing
+    was sent, ``sent`` is false and ``error`` says why: expect_timeout (with
+    ``last_output``), claim_lost, sbc_claimed, board_busy, cancelled,
+    console_unavailable, ... (``sent`` is null for send_failed: the console
+    went away during the write). Your claim on the board is kept alive meanwhile
+    and checked again right before the send.
+
+    Args:
+        port_name: Port alias or SBC name (SBC defaults to console port)
+        expect: Regex to wait for, matched per line; also on a line that
+            hasn't ended yet, as a prompt's
+        data: Text to send
+        newline: Append \\r\\n at the end (default: True for data alone,
+            False when keys or data_hex is given)
+        within_ms: Deadline from the match to the first byte sent
+            (default 500)
+        expect_timeout: Give up after this many seconds without a match,
+            sending nothing (default 90, at most 3600)
+        capture_timeout: If set, capture the response for this many
+            seconds (at most 3600)
+        capture_until: Stop that capture when this regex matches a line
+            received after the send; needs capture_timeout
+        keys: Named keys sent after data, as in serial_send: ESC, Enter,
+            Tab, Up, Down, F1-F12, Ctrl-A..Ctrl-Z, ...
+        data_hex: Raw bytes as hex, e.g. "1b5b32337e" (spaces allowed);
+            not combined with data or keys
+    """
+    from labctl.serial.capture import port_target, resolve_port
+    from labctl.serial.console import ConsoleError
+    from labctl.serial.expect import (
+        ExpectSend,
+        NotSentError,
+        SendFailedError,
+        listen,
+        stop_listening,
+    )
+
+    try:
+        job = ExpectSend.build(
+            expect=expect,
+            data=data,
+            newline=newline,
+            keys=keys,
+            data_hex=data_hex,
+            within_ms=within_ms,
+            expect_timeout=expect_timeout,
+            capture_timeout=capture_timeout,
+            capture_until=capture_until,
+        )
+    except ValueError as e:
+        return _not_sent("bad_arguments", str(e))
+
+    manager = _get_manager()
+    # The lock for the checks and for opening the console, so that no other
+    # call is using the port; not for the wait, nor for the send: another
+    # board's flash would hold it past any deadline. Writes to one console
+    # are serialized by its reader (D032).
+    with _hardware():
+        try:
+            port = resolve_port(manager, port_name)
+        except ValueError as e:
+            return _not_sent("unknown_port", str(e))
+        sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
+        if sbc:
+            claim_err = _check_claim(manager, sbc.name, mutating=True)
+            if claim_err:
+                return json.dumps({**json.loads(claim_err), "sent": False})
+        if not port.tcp_port:
+            return _not_sent(
+                "no_tcp_port", f"Port '{port_name}' has no TCP port configured"
+            )
+        abandoned = _call_abandoned()  # while it waited for the lock
+        if abandoned:
+            return _not_sent("cancelled", abandoned)
+        try:
+            console = listen("localhost", port.tcp_port)
+        except ConsoleError as e:
+            return _not_sent("console_unavailable", str(e))
+
+    keepalive = None
+    try:
+        if sbc:
+            keepalive = _claim_keepalive(manager, sbc.name, adopt=True, sbc_id=sbc.id)
+            keepalive.start()
+        check = _capture_check(manager, port, keepalive)
+
+        def refusal(sending: bool) -> None:
+            """Raise NotSentError if the call may not go on. While it waits
+            only the claim is asked about; before the send, everything a
+            new call would be asked (a boot test may have taken the board)."""
+            reason = check()
+            if not (sending or reason):
+                return
+            if sbc:
+                try:
+                    claim_err = _check_claim(manager, sbc.name, mutating=True)
+                except Exception as e:  # e.g. a busy database
+                    logger.warning("Claim check failed", exc_info=True)
+                    raise NotSentError(
+                        "claim_unchecked", f"The claim couldn't be checked: {e}"
+                    ) from e
+                if claim_err:
+                    details = json.loads(claim_err)
+                    raise NotSentError(
+                        details.pop("error"), details.pop("message"), **details
+                    )
+            if reason:
+                lost = getattr(reason, "kind", None) is not None
+                raise NotSentError("claim_lost" if lost else "stopped", str(reason))
+
+        _note_progress(f"waiting for {expect!r} on {port_name}")
+        result = job.run(
+            console,
+            abandoned=_call_abandoned,
+            refusal=refusal,
+            on_sent=lambda: _note_progress("sent; capturing the response"),
+            target=port_target(manager, port),
+        )
+        return json.dumps(result.to_dict())
+    except NotSentError as e:
+        return _not_sent(e.code, str(e), **e.details)
+    except SendFailedError as e:
+        return json.dumps({"sent": None, "error": "send_failed", "message": f"{e}."})
+    except ConsoleError as e:
+        return _not_sent("console_unavailable", str(e))
+    finally:
+        stop_listening(console)
+        if keepalive is not None:
+            keepalive.stop()
+
+
+def _not_sent(error: str, message: str, **details) -> str:
+    """serial_expect_send's answer when it sent nothing."""
+    return json.dumps(
+        {
+            "sent": False,
+            "error": error,
+            "message": f"{message.rstrip('.')}. Nothing was sent.",
+            **details,
+        }
+    )
+
+
+def _serial_expect_send_preview(arguments: dict) -> dict:
+    """The exact bytes a serial_expect_send call will write, and when."""
+    from labctl.serial.expect import ExpectSend
+
+    names = set(arguments) - {"port_name"}
+    job = ExpectSend.build(**{name: arguments[name] for name in names})
+    raw = b"".join(job.parts)
+    return {
+        "bytes_hex": raw.hex(" "),
+        "byte_count": len(raw),
+        "when": f"once a line matches {job.expect.pattern!r}, within "
+        f"{job.expect_timeout:g} s; nothing is sent if none does",
+    }
+
+
+_CONFIRM_PREVIEWS["serial_expect_send"] = _serial_expect_send_preview
 
 
 # ---------------------------------------------------------------------------

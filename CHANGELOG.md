@@ -21,6 +21,19 @@ agents.
 
 ### Added
 
+- Send keys the moment a console prompt appears (#83, D032; no schema
+  change): MCP `serial_expect_send` and `labctl serial expect-send` wait for
+  a pattern on a board's console and then send, for prompts that take input
+  only for a few seconds (UEFI's F11, U-Boot's autoboot).
+  - The pattern also matches a line that hasn't ended yet. The result has
+    the measured delay from the match to the first byte (`send_delay_ms`)
+    and `deadline_met` (`within_ms`, default 500).
+  - Nothing is sent if the pattern doesn't appear within `expect_timeout`,
+    the call is cancelled, or the claim is lost during the wait. The claim
+    is checked again right before the send.
+  - The wait doesn't hold the server's hardware lock, so a `power_cycle` of
+    the board can run during it. One confirmation covers wait and send.
+  - It is recorded as a `serial_send`, once something is sent.
 - Boot tests in the background, polled run by run (#137 item 4, D030; no
   schema change):
   - MCP `boot_test(background=true)` returns a `test_id` at once;

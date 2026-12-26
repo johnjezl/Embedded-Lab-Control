@@ -1,0 +1,337 @@
+"""
+Wait for a pattern on a console, then send at once (#83, D032).
+
+Firmware takes some keys only for a moment after its prompt (UEFI's F11,
+U-Boot's autoboot countdown), too short for a caller who reads the output
+and then decides to send. Here one call listens through this process's
+shared reader (:mod:`labctl.serial.console`) and writes as soon as the
+pattern appears.
+"""
+
+import math
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from labctl.serial.capture import CaptureResult, _payload_len, _read_lines
+from labctl.serial.capture import _write_payload as _write
+from labctl.serial.console import (
+    ConsoleError,
+    ConsoleInUseError,
+    Subscription,
+    close_console,
+    open_console,
+)
+from labctl.serial.keys import send_parts
+
+#: The longest wait, and the longest capture after it: both keep the
+#: console and the caller's claim.
+MAX_SECONDS = 3600.0
+#: How soon a cancelled call is noticed.
+POLL_SECONDS = 0.25
+#: How often the caller's right to go on is checked during the wait.
+CHECK_SECONDS = 5.0
+#: A console that came back "in use" for this long was taken by another
+#: program; right after a drop, ser2net may not have freed it yet.
+TAKEN_SECONDS = 2.0
+#: Lines of output reported when the pattern never came.
+LAST_LINES = 20
+#: What is kept of a line without an end (a screen drawn with escape
+#: sequences): each read tries the pattern on all of it.
+MAX_LINE_BYTES = 64 * 1024
+
+
+class NotSentError(RuntimeError):
+    """The wait ended with nothing sent: ``code`` says why."""
+
+    def __init__(self, code: str, message: str, **details: Any):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+class SendFailedError(ConsoleError):
+    """The write failed after it began: some of the data may be out."""
+
+
+@dataclass
+class ExpectSendResult:
+    """What was sent, and how soon after the match."""
+
+    matched_line: str
+    waited_seconds: float
+    bytes_sent: int
+    send_delay_ms: float
+    within_ms: float
+    # Came after the matched line but before the first byte was sent
+    output_before_send: str = ""
+    # Times the console connection was lost and made again meanwhile
+    gaps: int = 0
+    capture: Optional[CaptureResult] = None
+
+    @property
+    def deadline_met(self) -> bool:
+        return self.send_delay_ms <= self.within_ms
+
+    def to_dict(self) -> dict:
+        result = {
+            "sent": True,
+            "bytes_sent": self.bytes_sent,
+            "matched_line": self.matched_line,
+            "waited_seconds": round(self.waited_seconds, 1),
+            "send_delay_ms": round(self.send_delay_ms, 1),
+            "within_ms": self.within_ms,
+            "deadline_met": self.deadline_met,
+            "console_gaps": self.gaps,
+        }
+        if self.output_before_send:
+            result["output_before_send"] = self.output_before_send
+        if self.capture is not None:
+            result["capture"] = {
+                "output": self.capture.output,
+                "lines": self.capture.lines,
+                "pattern_matched": self.capture.pattern_matched,
+                "elapsed_seconds": self.capture.elapsed_seconds,
+            }
+        return result
+
+
+def listen(host: str, port: int) -> Subscription:
+    """The console's output from now on; end with :func:`stop_listening`.
+    ConsoleInUseError if another program has the port. One that can't be
+    opened yet isn't an error: a USB console may come up with its board."""
+    # Subscribed before a new reader starts, so that nothing is missed
+    console = Subscription()
+    reader = open_console(host, port, must_connect=False, subscriber=console)
+    console.reader = reader
+    if reader.in_use and not reader.connected:
+        error = reader.last_error
+        stop_listening(console)
+        raise ConsoleInUseError(error)
+    return console
+
+
+def stop_listening(console: Subscription) -> None:
+    console.reader.remove(console)
+    close_console(console.reader)
+
+
+def _text(raw: bytes) -> str:
+    return raw.decode("utf-8", errors="replace").rstrip()
+
+
+def _regex(name: str, pattern: str) -> re.Pattern:
+    try:
+        return re.compile(pattern)
+    except re.error as e:
+        raise ValueError(f"{name} is not a valid regex: {e}") from None
+
+
+def _in_bounds(name: str, value: float, most: float) -> None:
+    if not (math.isfinite(value) and 0 < value <= most):
+        raise ValueError(f"{name} must be over 0 and at most {most:g} (got {value:g})")
+
+
+@dataclass
+class ExpectSend:
+    """One wait and its send. Make it with :meth:`build`."""
+
+    expect: re.Pattern
+    parts: list[bytes]
+    within_ms: float
+    expect_timeout: float
+    capture_timeout: Optional[float]
+    capture_until: Optional[re.Pattern]
+    # The last lines before the match, for a wait that found none
+    _seen: deque = field(default_factory=lambda: deque(maxlen=LAST_LINES))
+
+    @classmethod
+    def build(
+        cls,
+        *,
+        expect: str,
+        data: str = "",
+        newline: Optional[bool] = None,
+        keys: Optional[list[str]] = None,
+        data_hex: Optional[str] = None,
+        within_ms: float = 500.0,
+        expect_timeout: float = 90.0,
+        capture_timeout: Optional[float] = None,
+        capture_until: Optional[str] = None,
+    ) -> "ExpectSend":
+        """Checks the arguments (:func:`send_parts` for what to send);
+        ValueError if they make no sense."""
+        if not expect:
+            raise ValueError("expect can't be empty: it would match anything")
+        _in_bounds("within_ms", within_ms, MAX_SECONDS * 1000)
+        _in_bounds("expect_timeout", expect_timeout, MAX_SECONDS)
+        if capture_timeout is not None:
+            _in_bounds("capture_timeout", capture_timeout, MAX_SECONDS)
+        elif capture_until:
+            raise ValueError("capture_until needs capture_timeout")
+        # serial_send with nothing given sends Enter; here that is more
+        # likely a forgotten argument, and Enter picks a menu's default.
+        given = data or keys is not None or data_hex is not None or newline
+        parts = send_parts(data, newline, keys, data_hex) if given else []
+        if not parts:
+            raise ValueError("nothing to send: give data, keys or data_hex")
+        return cls(
+            expect=_regex("expect", expect),
+            parts=parts,
+            within_ms=within_ms,
+            expect_timeout=expect_timeout,
+            capture_timeout=capture_timeout,
+            capture_until=(
+                _regex("capture_until", capture_until) if capture_until else None
+            ),
+        )
+
+    def run(
+        self,
+        console: Subscription,
+        *,
+        abandoned: Callable[[], Optional[str]] = lambda: None,
+        refusal: Callable[[bool], None] = lambda sending: None,
+        on_sent: Callable[[], None] = lambda: None,
+        target=None,
+    ) -> ExpectSendResult:
+        """Wait, send, and capture the response if asked.
+
+        ``abandoned()`` (cheap, asked often) gives a reason to do nothing
+        more; ``refusal(sending)`` raises NotSentError if the caller may no
+        longer act on the board, and is asked every CHECK_SECONDS and, with
+        ``sending`` true, right before the send. The send alone is recorded
+        against ``target``, as ``serial_send``.
+
+        Raises NotSentError; ConsoleError when the console was not there;
+        SendFailedError when it went away during the write."""
+        start = time.monotonic()
+        line, ended, rest = self._await_match(console, start, abandoned, refusal)
+        matched_at = console.arrived_at
+        refusal(True)
+        reason = abandoned()
+        if reason:
+            raise NotSentError("cancelled", reason)
+
+        early = b""
+        sent_at = 0.0
+
+        def write(sock) -> None:
+            nonlocal early, sent_at
+            # What has come so far is no response to what is sent now.
+            early = console.recv_within(0) or b""
+            sent_at = time.monotonic()
+            _write(sock, self.parts)
+
+        def send(touching: Callable[[], None] = lambda: None) -> int:
+            def touch_and_write(sock) -> None:
+                touching()
+                write(sock)
+
+            try:
+                console.reader.write(touch_and_write)
+            except ConsoleError as e:
+                if not sent_at:
+                    raise
+                raise SendFailedError(
+                    f"{e}. Some of the data may have been sent"
+                ) from e
+            return _payload_len(self.parts)
+
+        if target is None:
+            sent = send()
+        else:
+            sent = target.run_shared(
+                "serial_send", send, summary=lambda n: {"bytes_sent": n}
+            )
+        on_sent()
+
+        rest += early
+        if not ended:  # the rest of the matched line, as far as it came
+            more, _, rest = rest.partition(b"\n")
+            line += more
+        result = ExpectSendResult(
+            matched_line=_text(line),
+            waited_seconds=matched_at - start,
+            bytes_sent=sent,
+            send_delay_ms=(sent_at - matched_at) * 1000,
+            within_ms=self.within_ms,
+            output_before_send=_text(rest).replace("\r\n", "\n"),
+        )
+        if self.capture_timeout is not None:
+            lines, matched, elapsed = _read_lines(
+                console, time.monotonic(), self.capture_timeout, self.capture_until
+            )
+            result.capture = CaptureResult(
+                output="\n".join(lines),
+                lines=len(lines),
+                pattern_matched=matched is not None,
+                elapsed_seconds=round(elapsed, 1),
+            )
+        result.gaps = console.gaps
+        return result
+
+    def _await_match(
+        self,
+        console: Subscription,
+        start: float,
+        abandoned: Callable[[], Optional[str]],
+        refusal: Callable[[bool], None],
+    ) -> tuple[bytes, bool, bytes]:
+        """The line that matched (so far), whether it has ended, and what
+        came with it after its end."""
+        reader = console.reader
+        deadline = start + self.expect_timeout
+        next_check = start + CHECK_SECONDS
+        taken_since: Optional[float] = None
+        buffer = b""
+        while True:
+            reason = abandoned()
+            if reason:
+                raise NotSentError("cancelled", reason)
+            now = time.monotonic()
+            if now >= next_check:
+                refusal(False)
+                next_check = time.monotonic() + CHECK_SECONDS
+            if reader.connected or not reader.in_use:
+                taken_since = None
+            elif taken_since is None:
+                taken_since = now
+            elif now - taken_since >= TAKEN_SECONDS:
+                raise ConsoleInUseError(reader.last_error)
+
+            left = deadline - time.monotonic()
+            data = console.recv_within(max(0.0, min(left, POLL_SECONDS)))
+            if data:
+                *complete, buffer = (buffer + data).split(b"\n")
+                for i, line in enumerate(complete):
+                    if self.expect.search(_text(line)):
+                        rest = b"\n".join([*complete[i + 1 :], buffer])
+                        return line, True, rest
+                    self._seen.append(_text(line))
+                # A prompt has no newline
+                buffer = buffer[-MAX_LINE_BYTES:]
+                if buffer and self.expect.search(buffer.decode("utf-8", "replace")):
+                    return buffer, False, b""
+            if left <= 0:
+                raise self._timed_out(console, buffer)
+
+    def _timed_out(self, console: Subscription, partial: bytes) -> Exception:
+        reader = console.reader
+        if not reader.connected and not (self._seen or partial):
+            return ConsoleError(reader.last_error or "The console is not connected")
+        message = (
+            f"No line matched {self.expect.pattern!r} within "
+            f"{self.expect_timeout:g} s"
+        )
+        if not reader.connected:
+            message += f"; the console is not connected now ({reader.last_error})"
+        last = [*self._seen, *([_text(partial)] if partial else [])]
+        return NotSentError(
+            "expect_timeout",
+            message,
+            last_output="\n".join(last[-LAST_LINES:]),
+            console_gaps=console.gaps,
+        )

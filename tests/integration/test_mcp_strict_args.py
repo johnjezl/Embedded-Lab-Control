@@ -147,6 +147,7 @@ class TestTheRule:
             ("sdwire_update", "no_plug_ok"),
             ("sdwire_update", "reboot"),
             ("serial_capture_start", "append"),
+            ("serial_expect_send", "newline"),
             ("serial_send", "newline"),
             ("update_sbc", "custody_ack_required"),
         ]
@@ -296,6 +297,7 @@ class TestEveryText:
 
 class TestEveryBoolean:
     NULL_MEANS_OMITTED = {
+        ("serial_expect_send", "newline"),
         ("serial_send", "newline"),
         ("update_sbc", "custody_ack_required"),
     }
@@ -349,6 +351,7 @@ class TestSchemas:
             ("update_sbc", "project"),
             ("update_sbc", "description"),
             ("serial_send", "data_hex"),
+            ("serial_expect_send", "data_hex"),
         ):
             prop = tools[tool].input_schema["properties"][arg]
             assert prop["type"] == "string" and "default" not in prop
@@ -493,6 +496,7 @@ class TestOtherTools:
             ("update_sbc", "project"),
             ("update_sbc", "description"),
             ("serial_send", "data_hex"),
+            ("serial_expect_send", "data_hex"),
         ],
     )
     def test_empty_stays_distinct_from_omitted(self, received, tool, arg):

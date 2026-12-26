@@ -55,15 +55,21 @@ class Subscription:
     read like a socket (:meth:`recv_within`); a reader that reconnects
     never ends it."""
 
-    def __init__(self, reader: "ConsoleReader"):
-        self.reader = reader
+    def __init__(self, reader: Optional["ConsoleReader"] = None):
+        self.reader = reader  # None until it is given to one
         self.gaps = 0
         self._away = False
+        # When the oldest byte the last recv_within returned had come
+        # (time.monotonic())
+        self.arrived_at = 0.0
+        self._pending_since = 0.0
         self._chunks: deque[bytes] = deque()
         self._ready = threading.Condition()
 
     def feed(self, data: bytes) -> None:
         with self._ready:
+            if not self._chunks:
+                self._pending_since = time.monotonic()
             self._chunks.append(data)
             self._ready.notify_all()
 
@@ -92,6 +98,7 @@ class Subscription:
                 return None
             data = b"".join(self._chunks)
             self._chunks.clear()
+            self.arrived_at = self._pending_since
             return data
 
 

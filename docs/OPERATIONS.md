@@ -103,6 +103,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `serial_capture_status` | read |  | In memory; skips the MCP hardware lock |
 | `serial_capture_stop` | shared-resource |  | Ends the caller's own capture (operators: any); skips the MCP hardware lock; recorded as `serial_capture_end` |
 | `serial_discover` | read |  |  |
+| `serial_expect_send` | destructive | yes | Holds a ser2net session while it waits, without the MCP hardware lock (D032); recorded as `serial_send` |
 | `serial_send` | destructive | yes |  |
 | `set_network_address` | db-write |  |  |
 | `unbind` | destructive | yes |  |
@@ -180,7 +181,7 @@ failed one. (`boot-test` needs a plug anyway, so it has no such flag.)
 **Claims (D013):** commands that change a board refuse when another user
 has claimed it, naming the holder: those that operate it (`power
 on/off/cycle`, `power-all`, `sdwire dut/host/flash/update/ls/cat/hash/info`,
-`serial send`, `bindings actuate/release/press`,
+`serial send`, `serial expect-send`, `bindings actuate/release/press`,
 `enter-/exit-recovery`, `boot-test`), those that change its records
 (`edit`, `remove`, `port`/`plug`/`network` assign/set/remove,
 `sdwire assign/unassign`, `bind`/`unbind`), `actuator set`/`remove` on
@@ -219,7 +220,7 @@ of a pass rate) once another user claims the board or one sharing its
 hardware, or that claim is lost. Claims overridden with
 `--override-claim` at the start don't stop it; a claim taken after the
 start does. MCP `boot_test`,
-`serial_capture`, `sdwire_update` and `flash_image` keep the caller's
+`serial_capture`, `serial_expect_send`, `sdwire_update` and `flash_image` keep the caller's
 claim alive the same way (docs/MCP_SERVER.md). `claims.require_claim` doesn't
 apply to the CLI, and with `claims.enabled: false` nothing is checked or
 logged (`remove` still refuses a board with an open claim unless
@@ -327,6 +328,7 @@ exactly like the commands they stand for.
 | `serial remove` | destructive | yes | Deletes a record |
 | `serial rename` | db-write |  |  |
 | `serial repair` | db-write |  | Dry run unless `--apply` |
+| `serial expect-send` | destructive | yes | Waits for a console pattern, then types; exits 1 if nothing was sent |
 | `serial send` | destructive | yes | Types into a running board's console (no proxy guard) |
 | `serial udev` | system-write |  | Writes udev rules only with `--install`; `--reload` reloads udev, and only together with `--install` |
 | `services status` | read |  |  |
