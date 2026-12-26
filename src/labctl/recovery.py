@@ -100,8 +100,8 @@ class UsbDevice:
 
 def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
     """The USB devices in the sysfs directory ``root`` (default
-    :data:`SYSFS_USB_DEVICES`), by port path. A device unplugged during the
-    scan is left out. OSError when ``root`` itself can't be read."""
+    :data:`SYSFS_USB_DEVICES`), by port path. A device unplugged (or replaced)
+    while it is read is left out. OSError when ``root`` itself can't be read."""
     root = Path(root or SYSFS_USB_DEVICES)
     devices = {}
     for entry in root.iterdir():
@@ -109,12 +109,14 @@ def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
         # The rest are interfaces ("1-5:1.0").
         if not (_USB_PATH.fullmatch(name) or _ROOT_HUB.fullmatch(name)):
             continue
+        directory = _inode(entry)
         vid = _attribute(entry, "idVendor")
         pid = _attribute(entry, "idProduct")
         product = _attribute(entry, "product")
         ports = _attribute(entry, "maxchild")
-        # Checked last: an unplug at any point above leaves no directory.
-        if not entry.exists():
+        # Checked last: an unplug above leaves no directory, and another
+        # device in the same port since has a new one.
+        if directory is None or _inode(entry) != directory:
             continue
         devices[name] = UsbDevice(
             path=name,
@@ -124,6 +126,13 @@ def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
             ports=int(ports) if ports and ports.isdecimal() else None,
         )
     return devices
+
+
+def _inode(entry: Path) -> Optional[int]:
+    try:
+        return entry.stat().st_ino
+    except OSError:
+        return None
 
 
 def _attribute(entry: Path, name: str) -> Optional[str]:
@@ -185,12 +194,15 @@ class _Strap:
 
 
 def _strap(manager, sbc) -> _Strap:
-    from labctl.actuators.runtime import binding_status
+    from labctl.actuators.runtime import ActuationError, binding_status
 
     binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
     if binding is None:
         return _Strap()
-    channel = binding_status(manager, binding)["channel"]
+    try:
+        channel = binding_status(manager, binding)["channel"]
+    except ActuationError:  # its relay was removed since, and it with it
+        return _Strap()
     relay = channel["last_state"]
     if relay is None:
         return _Strap(binding.desired_state.value)
@@ -307,6 +319,7 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     in_recovery: Optional[bool] = None
     if not steady:
         state, device = "changing", None
+        power = "unknown"  # what was read may be of another outlet
         message = (
             f"unknown: {sbc.name}'s port, strap or power kept changing while "
             "it was looked at (another labctl call is switching it). Ask again"

@@ -289,6 +289,22 @@ class TestScanUsb:
         monkeypatch.setattr(recovery, "_attribute", unplug_after)
         assert set(recovery.scan_usb(usb.root)) == {"usb1", "1-6"}
 
+    def test_a_device_replaced_mid_scan(self, usb, monkeypatch):
+        """One device's VID with the next one's PID is neither."""
+        usb.add("1-5", **L4T)
+        read = recovery._attribute
+
+        def replace_after_vid(entry, name):
+            value = read(entry, name)
+            if entry.name == "1-5" and name == "idVendor":
+                # Kept aside, so its inode isn't used again (sysfs doesn't).
+                (usb.root / "1-5").rename(usb.root / "gone")
+                usb.add("1-5", **RELAY)
+            return value
+
+        monkeypatch.setattr(recovery, "_attribute", replace_after_vid)
+        assert set(recovery.scan_usb(usb.root)) == {"usb1"}
+
     def test_no_sysfs(self, tmp_path):
         with pytest.raises(OSError):
             recovery.scan_usb(tmp_path / "missing")
@@ -470,6 +486,23 @@ class TestRecoveryStatus:
         assert (status["in_recovery"], status["strap"]) == (True, "asserted")
         assert status["warnings"] == []
 
+    def test_the_relay_is_removed_meanwhile(self, lab, usb, monkeypatch):
+        """Between reading the binding and its relay."""
+        from labctl.actuators import runtime
+
+        usb.add("1-5", **APX)
+        real = runtime.binding_status
+
+        def removed(manager, binding):
+            relay = manager.get_actuator_by_name("relay")
+            if relay is not None:
+                manager.delete_actuator(relay.id)
+            return real(manager, binding)
+
+        monkeypatch.setattr(runtime, "binding_status", removed)
+        status = _status(lab)
+        assert (status["in_recovery"], status["strap"]) == (True, None)
+
     def test_half_way_through_enter_recovery(self, lab, usb, plug, monkeypatch):
         """The plug read "on" just before the power-off: not a board that
         ignores its strap."""
@@ -529,7 +562,7 @@ class TestRecoveryStatus:
         )
         status = recovery.recovery_status(lab, jetson)
         assert (status["in_recovery"], status["state"]) == (None, "changing")
-        assert status["vid"] is None
+        assert (status["vid"], status["power"]) == (None, "unknown")
         assert "strap_asserted_no_apx" not in _codes(status)
 
     def test_a_board_removed_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
