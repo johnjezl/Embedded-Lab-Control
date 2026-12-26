@@ -3,6 +3,7 @@
 opened."""
 
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,7 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
+from labctl.power.base import PowerOutcomeUnknownError
 
 STRAP_CLOSED = (1, True, WriteOutcome.OK)
 # The board's plug outlet, as the REST/web cycle guard keys it.
@@ -850,8 +852,40 @@ class TestCycleRuleAndOverlap:
         resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
         assert resp.status_code == 500
         assert OUTLET not in api._power_cycles_in_progress
-        # A failed cycle doesn't start the rate-limit interval.
+        # One that switched nothing doesn't start the rate-limit interval.
         assert OUTLET not in api._power_cycle_times
+
+    @pytest.mark.parametrize("surface", ["api", "view"])
+    @pytest.mark.parametrize(
+        "off,on",
+        [
+            (False, None),  # a timeout is reported so: it may have switched
+            (PowerOutcomeUnknownError("timed out"), None),
+            (True, RuntimeError("plug gone")),
+            (True, sqlite3.OperationalError("database is locked")),
+        ],
+    )
+    def test_failed_cycle_that_switched_is_rate_limited(
+        self, lab, client, surface, off, on
+    ):
+        """#38: the outlet was cycled as far as the hardware is concerned."""
+
+        def step(result):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        lab.controller.power_off.side_effect = lambda: step(off)
+        lab.controller.power_on.side_effect = lambda: step(on)
+        if surface == "api":
+            resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+            assert resp.status_code == 500
+        else:
+            client.post("/sbc/board/power/cycle")
+        lab.controller.power_off.assert_called_once()
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 429
+        assert "Rate limited" in resp.get_json()["error"]
 
     def test_view_overlapping_cycle_refused(self, lab, client, monkeypatch):
         from labctl.web import api

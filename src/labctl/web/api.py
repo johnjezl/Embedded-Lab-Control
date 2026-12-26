@@ -11,21 +11,12 @@ from flask import Blueprint, Response, current_app, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from labctl import __version__
-from labctl.actuators.runtime import (
-    ActuationError,
-    ClaimLostDuringWait,
-    OutletWait,
-    PowerLeftOffError,
-    PrePowerCheckError,
-    board_cycle_delay,
-    power_cycle_with_bindings,
-    power_off_board,
-    power_on_with_bindings,
-)
+from labctl.actuators.runtime import ClaimLostDuringWait, board_cycle_delay
 from labctl.core import audit
 from labctl.core.manager import outlets_overlap, plug_outlet_key
 from labctl.core.models import PortType, Status
-from labctl.power import PowerController, PowerOutcomeUnknownError, PowerState
+from labctl.power import PowerController, PowerState
+from labctl.power import board as board_power
 from labctl.web import claims
 
 api_bp = Blueprint("api", __name__)
@@ -78,18 +69,19 @@ def begin_power_cycle(sbc) -> str | None:
     return None
 
 
-def end_power_cycle(sbc, success: bool) -> None:
-    """The cycle begun with :func:`begin_power_cycle` is over; a
-    successful one starts the rate-limit interval."""
+def end_power_cycle(sbc, switched: bool) -> None:
+    """The cycle begun with :func:`begin_power_cycle` is over. One that
+    switched the outlet, or may have, starts the rate-limit interval, also
+    if it failed."""
     key = _outlet_key(sbc)
     with _power_cycle_lock:
         _power_cycles_in_progress.discard(key)
-        if success:
+        if switched:
             _power_cycle_times[key] = time.monotonic()
 
 
 def claim_still_free(sbc_name: str):
-    """An ``after_wait`` for power_on_with_bindings: after a power-on's wait
+    """An ``after_wait`` for BoardPower.on: after a power-on's wait
     (#141), refuse as the claim check before it would if the board was
     claimed meanwhile (#143)."""
 
@@ -503,36 +495,23 @@ def control_power(name: str):
             409,
         )
 
-    success = False
-    wait = OutletWait()
+    power = board_power.BoardPower(g.manager, sbc)
     try:
-        controller = PowerController.from_plug(sbc.power_plug)
-
         if action == "on":
-            success = power_on_with_bindings(
-                g.manager,
-                sbc,
-                controller,
+            outcome = power.on(
                 no_wait=no_wait,
                 reason=reason,
-                wait=wait,
                 after_wait=claim_still_free(sbc.name),
             )
         elif action == "off":
-            success = power_off_board(g.manager, sbc, controller)
+            outcome = power.off()
         else:
             with claims.keepalive(sbc.name) as keepalive:
-                success = power_cycle_with_bindings(
-                    g.manager,
-                    sbc,
-                    controller,
-                    delay,
-                    claim_check=keepalive.confirm,
-                )
+                outcome = power.cycle(delay, claim_check=keepalive.confirm)
 
-        if success:
+        if outcome.ok:
             try:
-                state = controller.get_state()
+                state = power.controller.get_state()
             except Exception as e:  # noqa: BLE001 - the switch itself worked
                 logger.warning("%s: state after power %s: %s", name, action, e)
                 state = PowerState.UNKNOWN
@@ -548,6 +527,7 @@ def control_power(name: str):
             elif action == "on":
                 # The wait for the outlet's cycle delay (#141): 0 when the
                 # outlet had been off long enough (or wasn't switched off).
+                wait = outcome.wait
                 body["wait_seconds"] = round(wait.waited, 3)
                 if wait.delay is not None:
                     body["delay_seconds"] = wait.delay.seconds
@@ -555,50 +535,49 @@ def control_power(name: str):
                 if no_wait:
                     body["wait_skipped_seconds"] = round(wait.skipped or 0.0, 3)
             return jsonify(body)
-        else:
-            return (
-                jsonify(
-                    {
-                        "name": name,
-                        "action": action,
-                        "success": False,
-                        "error": "Power operation failed",
-                    }
-                ),
-                500,
-            )
-    except ClaimLostDuringWait as e:
-        # Claimed by someone else while the power-on waited (#143).
-        return _refused(e.refusal)
-    except PowerLeftOffError as e:
-        # The caller lost the board while the cycle had it off (#143, D033).
-        # Not 409, which promises that nothing was switched.
-        body = {
-            "error": "left_off",
-            "sbc_name": e.board,
-            "boards_left_off": e.boards,
-            "switched": True,
-            "state": e.state,
-            "reason": e.reason,
-            "message": str(e),
-        }
-        return jsonify(body), 423
-    except ActuationError as e:
-        # Refused before anything was switched (the pre-check, or a strap
-        # that failed before power-on): the board is as it was. A strap
-        # failure after a cycle's power-off is a 500.
-        if isinstance(e, PrePowerCheckError) or action == "on":
-            return jsonify({"error": str(e), "switched": False}), 409
-        return jsonify({"error": str(e)}), 500
-    except PowerOutcomeUnknownError as e:
-        # The command was sent: not a plain failure (#104).
-        body = {"error": str(e), "outcome": "unknown", "state": e.state.value}
-        return jsonify(body), 500
+        return _power_failed(outcome, action)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
     finally:
         if action == "cycle":
-            end_power_cycle(sbc, success)
+            end_power_cycle(sbc, power.trace.switched)
+
+
+def _power_failed(outcome, action: str):
+    """The response for a PowerOutcome that isn't ok."""
+    if outcome.code == board_power.CLAIM_LOST:
+        # Claimed by someone else while the power-on waited (#143).
+        return _refused(outcome.refusal)
+    if outcome.left_off:
+        # The caller lost the board while the cycle had it off (#143, D033).
+        # Not 409, which promises that nothing was switched.
+        body = {
+            "error": "left_off",
+            "sbc_name": outcome.board,
+            "boards_left_off": outcome.boards_left_off,
+            "switched": True,
+            "state": outcome.state,
+            "reason": outcome.reason,
+            "message": outcome.error,
+        }
+        return jsonify(body), 423
+    body = {"error": outcome.error}
+    if outcome.code == board_power.REFUSED:
+        # The pre-check, or a strap that failed before power-on: the board
+        # is as it was. A strap failure after a cycle's power-off is a 500.
+        body["switched"] = False
+        return jsonify(body), 409
+    if outcome.code == board_power.UNCONFIRMED:
+        # The command was sent: not a plain failure (#104).
+        body.update(outcome="unknown", state=outcome.state)
+    elif outcome.code == board_power.NOT_DONE:
+        body = {
+            "name": outcome.board,
+            "action": action,
+            "success": False,
+            "error": "Power operation failed",
+        }
+    return jsonify(body), 500
 
 
 # --- Port Endpoints ---
