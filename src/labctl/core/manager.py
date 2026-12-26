@@ -411,6 +411,8 @@ class ResourceManager:
         status: Optional[Status] = None,
         power_cycle_delay_seconds: Optional[float] = None,
         custody_ack_required: Optional[bool] = None,
+        recovery_usb_path: Optional[str] = None,
+        recovery_usb_vid_pid: Optional[str] = None,
     ) -> Optional[SBC]:
         """Update SBC fields.
 
@@ -425,7 +427,19 @@ class ResourceManager:
         truthy string or 1 is refused, not read as on). None leaves it.
         Like every field, it is written and audited whether or not it
         differs from the stored value.
+
+        ``recovery_usb_path`` and ``recovery_usb_vid_pid`` (#72): the USB
+        port of the board's recovery cable and its VID:PID filter; "" clears
+        (the filter back to its default). ValueError, before anything is
+        written, for one of the wrong shape or a port another board has.
         """
+        from labctl.recovery import validate_usb_path, validate_vid_pid
+
+        if recovery_usb_path:
+            validate_usb_path(recovery_usb_path)
+            self._check_recovery_port_free(sbc_id, recovery_usb_path)
+        if recovery_usb_vid_pid:
+            recovery_usb_vid_pid = validate_vid_pid(recovery_usb_vid_pid)
         if custody_ack_required is not None and not isinstance(
             custody_ack_required, bool
         ):
@@ -496,11 +510,26 @@ class ResourceManager:
                 f"custody_ack_required={'true' if custody_ack_required else 'false'}"
             )
 
+        for column, value in (
+            ("recovery_usb_path", recovery_usb_path),
+            ("recovery_usb_vid_pid", recovery_usb_vid_pid),
+        ):
+            if value is not None:
+                updates.append(f"{column} = ?")
+                params.append(value or None)
+                changes.append(f"{column}={value or 'cleared'}")
+
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
             sql = f"UPDATE sbcs SET {', '.join(updates)} WHERE id = ?"
             params.append(sbc_id)
-            self.db.execute_modify(sql, tuple(params))
+            try:
+                self.db.execute_modify(sql, tuple(params))
+            except sqlite3.IntegrityError:
+                # Another process may have given the port away since the check.
+                if recovery_usb_path:
+                    self._check_recovery_port_free(sbc_id, recovery_usb_path)
+                raise
             new_name = name if name else sbc.name
             detail = f"Updated SBC {sbc.name}: " + ", ".join(changes)
             self._audit_log("update", "sbc", sbc_id, new_name, detail)
@@ -509,6 +538,18 @@ class ResourceManager:
                 self.log_status(sbc_id, status, "set by hand")
 
         return self.get_sbc(sbc_id)
+
+    def _check_recovery_port_free(self, sbc_id: int, path: str) -> None:
+        """ValueError if another board has the USB port ``path``."""
+        other = self.db.execute_one(
+            "SELECT name FROM sbcs WHERE recovery_usb_path = ? AND id != ?",
+            (path, sbc_id),
+        )
+        if other:
+            raise ValueError(
+                f"USB port {path} is {other['name']}'s recovery_usb_path; "
+                "clear it there first if the cable moved"
+            )
 
     def delete_sbc(self, sbc_id: int, force: bool = False) -> bool:
         """

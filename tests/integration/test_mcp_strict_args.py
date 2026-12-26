@@ -138,6 +138,7 @@ class TestTheRule:
             ("boot_test", "background"),
             ("boot_test", "stop_on_failure"),
             ("claim_sbc", "acknowledge_nonfunctional"),
+            ("enter_recovery", "verify"),
             ("flash_image", "no_plug_ok"),
             ("flash_image", "reboot"),
             ("power_on", "no_wait"),

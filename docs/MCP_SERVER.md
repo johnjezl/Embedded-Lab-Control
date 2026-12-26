@@ -552,7 +552,7 @@ the board.
 |------|------------|-------------|
 | `add_sbc` | `name`, `project`, `description`, `ssh_user` | Create a new SBC record |
 | `remove_sbc` | `name` | Delete an SBC and all its assignments |
-| `update_sbc` | `name`, `rename`, `project`, `description`, `ssh_user`, `status`, `custody_ack_required` | Edit SBC properties. `custody_ack_required` (a boolean, default off) makes a claim after a release that said `functional: no` need `acknowledge_nonfunctional` ([below](#custody)). It is a strict boolean: anything else (`"yes"`, `"on"`, `1`, `"1"`, the strings `"true"`/`"false"`) is refused by the SDK's argument validation before the tool runs (an error result, "Input should be a valid boolean"; nothing changed); `null` or the string `"null"` leaves it |
+| `update_sbc` | `name`, `rename`, `project`, `description`, `ssh_user`, `status`, `custody_ack_required`, `recovery_usb_path`, `recovery_usb_vid_pid` | Edit SBC properties. `recovery_usb_path` is the lab host's USB port the board's recovery cable is in (`1-5`, or `1-2.3` through a hub) and `recovery_usb_vid_pid` what it shows there (default `0955:*`); `""` clears either ([Recovery](#recovery)). `custody_ack_required` (a boolean, default off) makes a claim after a release that said `functional: no` need `acknowledge_nonfunctional` ([below](#custody)). It is a strict boolean: anything else (`"yes"`, `"on"`, `1`, `"1"`, the strings `"true"`/`"false"`) is refused by the SDK's argument validation before the tool runs (an error result, "Input should be a valid boolean"; nothing changed); `null` or the string `"null"` leaves it |
 
 ### Resource Assignment
 
@@ -890,13 +890,44 @@ set in the config (default off).
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `enter_recovery` | `sbc_name` | Probe the `recovery_mode` actuator, then power off, wait, assert the strap, power on. Aborts before any power change if the actuator is unreachable |
+| `enter_recovery` | `sbc_name`, `verify` (default false) | Probe the `recovery_mode` actuator, then power off, wait, assert the strap, power on. Aborts before any power change if the actuator is unreachable. `verify=true` then waits up to 10 s for the board's recovery device on USB, and fails, saying what state the board is left in, if it doesn't appear |
 | `exit_recovery` | `sbc_name` | The same sequence, releasing the strap (normal boot) |
+| `recovery_status` | `sbc_name` | Whether the board is in USB recovery, with its strap and power state. Read-only: no claim needed |
 
-Both need a `recovery_mode` binding and a power plug on the SBC. The wait
+`enter_recovery` and `exit_recovery` need a `recovery_mode` binding and a power plug on the SBC. The wait
 is the same minimum as `power_cycle`'s: the largest stored power-cycle
 delay among the boards on the SBC's plug outlet, each counting as 3.0 s if
 it has none. The result names the board it came from.
+
+`recovery_status` looks for the board at its `recovery_usb_path` (set with
+`update_sbc` or `labctl edit --recovery-usb-path`), the name of the port's
+directory in the lab host's `/sys/bus/usb/devices`. Boards of one module
+type show the same VID:PID in recovery, so the port is what tells them
+apart. To find a new board's port, put it in recovery and look at
+`unregistered_devices`. `in_recovery` is true, false, or null when it can't
+be told; `state` says why:
+
+| `state` | `in_recovery` | Meaning |
+|---|---|---|
+| `in_recovery` | true | The board's recovery device is at the port |
+| `no_device` | false | The port is there and empty: not in recovery, or not cabled |
+| `not_apx` | false | An NVIDIA device, but not a recovery ("APX") one, e.g. the USB gadget of a booted L4T (`0955:7020`) |
+| `other_device` | false | A device that doesn't match the VID:PID filter |
+| `path_not_present` | null | No cable / path not present: the host has no such port now (a wrong path, or its hub is gone) |
+| `not_configured` | null | The board has no `recovery_usb_path` |
+| `device_unreadable` | null | The device's VID, PID or product string is missing or can't be read |
+| `usb_unreadable` | null | The host's USB devices can't be read (e.g. in a container without sysfs) |
+
+`warnings` lists what doesn't add up: `strap_asserted_no_apx` (strap
+asserted and power on, but no recovery device), `apx_strap_released` (in
+recovery with the strap released) and `unregistered_apx` (a recovery device
+at a port no board has). `strap` is what labctl last set the relay to.
+With the default filter `0955:*` a device counts when its product string is
+`APX`; an exact `recovery_usb_vid_pid` needs no product string, and is
+required for other vendors.
+
+`enter_recovery`'s verify needs `recovery_usb_path`; without it, nothing is
+switched. Other boards' calls go on while it waits.
 
 ### Claims (Exclusive Access Coordination)
 

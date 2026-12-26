@@ -215,6 +215,7 @@ Every command has `--help`. This section lists the commands; see
 | `labctl info <name>` | Show SBC details |
 | `labctl edit <name>` | Edit SBC properties (--rename, --project, etc.) |
 | `labctl edit <name> --custody-ack-required` / `--no-custody-ack-required` | Require (or stop requiring) an acknowledgement to claim the board after a release that said it was left not functional (default off) |
+| `labctl edit <name> --recovery-usb-path 1-5` | USB port of this host the board's recovery cable is in, as named in `/sys/bus/usb/devices` (`1-2.3` through a hub; `''` clears it), for `recovery-status`. `--recovery-usb-vid-pid` sets the VID:PID to expect (default `0955:*`, any NVIDIA recovery device) |
 | `labctl edit <name> --cycle-delay N` | Per-SBC off→on delay in seconds (0–86400); the default and minimum for every power cycle of the board: `power cycle`, the reboot after `sdwire flash`/`update`, `boot-test`, recovery, and MCP/REST/web cycles. It also holds between a separate power-off and power-on: `power on` (every surface) waits out the rest of it. Without one, 3 s is the default and minimum. Boards sharing a plug outlet are cycled together, so the largest of their minimums applies, a board without a stored delay counting as 3 s (negative clears it) |
 | `labctl network set <sbc> ethernet\|wifi <ip>` | Set an SBC's IP address (`-m` MAC, `-h` hostname); `network remove` deletes it |
 | `labctl ssh <sbc>` | SSH to the SBC's configured IP (`-u` user) |
@@ -455,8 +456,9 @@ Only the `lcus1_serial` driver is implemented so far; it needs the
 | `labctl bindings list [--target <sbc>]` / `status <sbc> <purpose>` | Show bindings and their desired vs. last state |
 | `labctl bindings actuate\|release <sbc> <purpose>` | Assert or release a latch binding |
 | `labctl bindings press <sbc> <purpose>` | Pulse a momentary binding |
-| `labctl enter-recovery <sbc>` | Power off, wait, assert the `recovery_mode` binding, power on |
+| `labctl enter-recovery <sbc> [--verify]` | Power off, wait, assert the `recovery_mode` binding, power on; `--verify` then waits up to 10 s for the board's recovery device on USB and fails if it doesn't appear |
 | `labctl exit-recovery <sbc>` | Same, releasing the strap for a normal boot |
+| `labctl recovery-status <sbc> [--json]` | Whether the board is in USB recovery (its device at `recovery_usb_path`), with its strap and power, and what doesn't add up (read-only) |
 
 **pre_power bindings** (`--phase pre-power`) are straps that must be in place
 before the board gets power. Every power-on (`power on`, `power cycle`,

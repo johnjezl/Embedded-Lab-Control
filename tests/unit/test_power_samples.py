@@ -765,7 +765,7 @@ class TestMigration:
         assert (
             upgraded.execute_one("SELECT MAX(version) AS v FROM schema_version")["v"]
             == SCHEMA_VERSION
-            == 19
+            == 20
         )
         with pytest.raises(sqlite3.IntegrityError):
             with upgraded.connect() as conn:

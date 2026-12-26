@@ -6,21 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-**Upgrading**: the database migrates itself to schema v19 (v15 adds
+**Upgrading**: the database migrates itself to schema v20 (v15 adds
 `claims.hold`; v16 adds the custody columns `claims.custody_id`,
 `release_summary`, `release_functional_state`, `release_functional`,
 `release_fingerprint` and `release_observed`, three indexes, and a
 backfill of `custody_id` for existing claims; v17 adds the
 `power_samples`, `power_watches` and `power_poller` tables; v18 adds the
 `custody_changes` table and `sbcs.custody_ack_required`, off on every
-existing board; v19 adds the `outlet_switches` table) on first use. After that an
-older labctl refuses the database, so rolling back means restoring a
+existing board; v19 adds the `outlet_switches` table; v20 adds
+`sbcs.recovery_usb_path` and `recovery_usb_vid_pid`, unset on every
+existing board, and a unique index) on first use. After that an older labctl refuses the database, so rolling back means restoring a
 backup taken before the upgrade. Upgrade and restart every labctl that
 shares it together (CLI, web, MCP services), and reconnect stdio MCP
 agents.
 
 ### Added
 
+- USB recovery status (#72 parts 1 and 2, D038; schema v20):
+  - A board can have the USB port its recovery cable is in,
+    `recovery_usb_path` (`1-5`, or `1-2.3` through a hub), and the VID:PID
+    it shows there, `recovery_usb_vid_pid` (default `0955:*`): set with MCP
+    `update_sbc` or `labctl edit --recovery-usb-path` /
+    `--recovery-usb-vid-pid`, shown by `labctl info`, the MCP board
+    resources and REST `GET /api/sbcs/<name>`.
+  - MCP `recovery_status` and `labctl recovery-status` say whether the
+    board is in recovery, with its strap and power, and warn about
+    mismatches and unknown boards in recovery on the bus. Read-only.
+  - `enter_recovery(verify=true)` / `enter-recovery --verify` waits up to
+    10 s for the board's recovery device and fails if it doesn't appear.
+    Off by default.
 - Boot tests in the background, polled run by run (#137 item 4, D030; no
   schema change):
   - MCP `boot_test(background=true)` returns a `test_id` at once;

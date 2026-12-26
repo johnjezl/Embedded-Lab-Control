@@ -915,6 +915,9 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
 - ✅ `pre_power` bindings applied on every power-on path (CLI, MCP, web,
   REST, boot-test, post-flash reboots, recovery), including boards sharing
   the outlet; relays checked before switching (#36, PR #37)
+- ✅ #72 parts 1 and 2: per-board recovery USB port (schema v20),
+  `recovery_status`, `enter_recovery` verify (D038)
+- ☐ #72 part 3: `recovery_flash`
 - ⏸️ Phase 8 live hardware validation on a Jetson Orin Nano + LCUS-1
 - ⏸️ `post_power` phase (new bindings refused; stored ones shown inactive), relay probes in health
   checks, other drivers, web UI
