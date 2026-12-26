@@ -33,7 +33,8 @@
 #                                   (only there: it replaces any inherited
 #                                   value; #112)
 #   LABCTL_RUNTIME_DIR=DIR/run      where MCP servers record their build for
-#                                   `labctl mcp ps`, instead of /run (#138)
+#                                   `labctl mcp ps`, instead of /run (#138),
+#                                   and where the locks of power cycles are
 #   LABCTL_SCRATCH_DIR, LABCTL_SCRATCH_WEB_PORT, LABCTL_SCRATCH_MCP_PORT
 #                                   for `labctl web --port` / `labctl mcp
 #                                   --http`, which take ports as options
