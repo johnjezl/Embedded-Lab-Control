@@ -3,7 +3,9 @@
 import json
 import os
 import subprocess
+import sys
 import threading
+import types
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -1102,24 +1104,37 @@ class TestDiscoverSDWireDevices:
 
         assert found["device_type"] == "sdwire"
 
-    def test_require_connected_serial_without_usb_backend(self):
+    def test_require_connected_serial_without_usb_backend(self, monkeypatch):
         """The library hides a failed USB enumeration as no devices."""
-        import usb.core
-
         from labctl.sdwire.controller import (
             SDWireSerialError,
             discover_sdwire_devices,
             require_connected_serial,
         )
 
-        with patch(
-            "usb.core.find", side_effect=usb.core.NoBackendError("No backend available")
+        # A stand-in: pyusb comes with the sdwire extra, so not on 3.10/3.11.
+        usb = types.ModuleType("usb")
+        usb.core = types.ModuleType("usb.core")
+        usb.core.find = MagicMock(side_effect=ValueError("No backend available"))
+        monkeypatch.setitem(sys.modules, "usb", usb)
+        monkeypatch.setitem(sys.modules, "usb.core", usb.core)
+
+        assert discover_sdwire_devices() == []
+        usb.core.find.assert_not_called()
+        with pytest.raises(SDWireSerialError, match=r"failed \(No backend available\)"):
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
+
+    def test_require_connected_serial_without_pyusb(self, absent_packages):
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        absent_packages("usb")
+        with pytest.raises(
+            SDWireSerialError, match=r"failed \(No module named 'usb'\)"
         ):
-            assert discover_sdwire_devices() == []
-            with pytest.raises(
-                SDWireSerialError, match=r"failed \(No backend available\)"
-            ):
-                require_connected_serial("a", "sd-wire_1", "fix", "--force")
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
 
     def test_require_connected_serial_with_an_unreadable_device(self):
         """A connected device whose serial can't be read may be the one."""
