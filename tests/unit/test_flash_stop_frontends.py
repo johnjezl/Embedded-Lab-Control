@@ -106,6 +106,93 @@ class TestMCP:
         assert result.startswith("Error: Flash timed out after 1s, and was stopped")
         device.switch_dut.assert_not_called()
 
+    @pytest.mark.parametrize("partprobe_fails", [False, True])
+    def test_malformed_post_flash_copy(
+        self, keepalive_env, card, partprobe_fails  # noqa: F811
+    ):
+        """Skipped, and said so once its turn comes: not after a partition
+        table that couldn't be read again."""
+        from labctl.mcp_server import flash_image
+
+        _, device, image = card
+        run = writer.run_root_bounded
+
+        def root(argv, **options):
+            if "partprobe" not in argv:
+                return run(argv, **options)
+            if partprobe_fails:
+                raise RuntimeError("no partprobe")
+
+        with patch("labctl.sdwire.writer.run_root_bounded", root):
+            result = flash_image(
+                sbc_name="test-sbc-1",
+                image_path=str(image),
+                post_flash_copies=["no-destination"],
+            )
+        skipped = "Skipped invalid copy: no-destination"
+        assert (skipped in result) is not partprobe_fails
+        assert ("Post-flash copy error: no partprobe" in result) is partprobe_fails
+        device.switch_dut.assert_called_once()
+
+    def test_failed_sync_after_a_flash_hands_the_card_back(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        """sync ran and failed: nothing is left writing, so the board gets
+        its card, and the copy error is only reported."""
+        from labctl.mcp_server import flash_image
+        from labctl.sdwire.controller import SDWireController
+
+        _, device, image = card
+        error = RuntimeError("sync failed: I/O error")
+        with patch.object(SDWireController, "update_files", side_effect=error):
+            result = flash_image(
+                sbc_name="test-sbc-1",
+                image_path=str(image),
+                post_flash_copies=[f"{image}:kernel.img"],
+            )
+        assert "Post-flash copy error: sync failed: I/O error" in result
+        device.switch_dut.assert_called_once()
+
+    def test_keepalive_that_cannot_start_moves_nothing(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        """Before the power-off: the card must not go to a running board."""
+        from labctl.mcp_server import flash_image
+
+        _, device, image = card
+        error = RuntimeError("can't start new thread")
+        with patch("labctl.mcp_server._claim_keepalive", side_effect=error):
+            result = flash_image(sbc_name="test-sbc-1", image_path=str(image))
+        assert result == (
+            "Error: can't start new thread. SD card left on host for inspection."
+        )
+        device.switch_dut.assert_not_called()
+        device.switch_host.assert_not_called()
+
+    def test_power_controller_error_after_a_flash(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        from labctl.mcp_server import flash_image
+        from labctl.power.base import PowerController
+
+        _, device, image = card
+        power = PowerController.from_plug(None)  # the fixture's
+        used = []
+
+        def from_plug(plug):
+            used.append(plug)
+            if device.switch_dut.called:  # for the reboot
+                raise RuntimeError("no kasa extra")
+            return power
+
+        with patch.object(PowerController, "from_plug", side_effect=from_plug):
+            result = flash_image(
+                sbc_name="test-sbc-1", image_path=str(image), reboot=True
+            )
+        assert result == "Error: no kasa extra"
+        assert device.switch_dut.call_count == 2
+        assert not _keepalive_threads()
+
     def test_unconfirmed_stop_keeps_the_claim_until_dd_exits(
         self, keepalive_env, card  # noqa: F811
     ):
@@ -196,6 +283,18 @@ def _cli(config, *args):
 
 
 class TestCLI:
+    def test_keepalive_that_cannot_start_moves_nothing(self, cli_lab):
+        config, (_, device, image) = cli_lab
+        error = RuntimeError("can't start new thread")
+        with patch("labctl.cli._sdwire_read_keepalive", side_effect=error):
+            result = _cli(config, "sdwire", "flash", "pi-1", str(image))
+        assert result.exit_code == 1
+        assert result.output == (
+            "Error: can't start new thread\nSD card left on host for inspection.\n"
+        )
+        device.switch_dut.assert_not_called()
+        device.switch_host.assert_not_called()
+
     def test_stall_is_stopped_and_reported(self, cli_lab):
         config, (fk, device, image) = cli_lab
         fk.configure(dd={"stall_after": 4096})
@@ -650,6 +749,42 @@ def test_cli_ls_keeps_the_claim_while_waiting_for_an_unconfirmed_umount(cli_lab)
     assert result.exit_code == 1, result.output
     assert "your claim on 'pi-1' is renewed until then" in result.output
     assert renewals and renewals[0].held
+    device.switch_dut.assert_not_called()
+
+
+@pytest.mark.parametrize("command", ["ls", "cat", "hash"])
+def test_cli_read_interrupted_while_it_waits_for_the_card(cli_lab, command):
+    """Ctrl-C while a media probe runs that can't be confirmed stopped: the
+    claim is renewed until the probe has exited."""
+    from labctl.power.base import PowerState
+
+    config, (_, device, _) = cli_lab
+    event = threading.Event()
+    interrupt = KeyboardInterrupt()
+    interrupt.card_write_error = writer.CardWriteError(
+        "the probe was interrupted, and could not be confirmed stopped",
+        kind=writer.INTERRUPTED,
+        writer_stopped=False,
+        writer_exited=event,
+    )
+    threading.Timer(0.3, event.set).start()
+    exited_first = []
+    keepalive = MagicMock(held=True)
+    keepalive.stop.side_effect = lambda: exited_first.append(event.is_set())
+    args = ["-p", "1"] if command == "ls" else ["-p", "1", "--path", "/f"]
+    with (
+        patch("labctl.power.base.PowerController.from_plug") as from_plug,
+        patch(
+            "labctl.sdwire.controller.SDWireController.wait_for_host",
+            side_effect=interrupt,
+        ),
+        patch("labctl.cli._sdwire_read_keepalive", return_value=keepalive),
+    ):
+        from_plug.return_value.get_state.return_value = PowerState.OFF
+        result = _cli(config, "sdwire", command, "pi-1", *args)
+    assert result.exit_code == 1, result.output
+    assert "your claim on 'pi-1' is renewed until then" in result.output
+    assert exited_first == [True]
     device.switch_dut.assert_not_called()
 
 

@@ -1552,14 +1552,13 @@ class TestRangeReadAndHash:
         assert (part["content"], part["truncated"]) == ("234", True)
         assert (last["content"], last["truncated"]) == ("789", False)
 
-    def test_length_over_max_bytes_refused(self, card):
-        ctrl, root = card
-        (root / "f.bin").write_bytes(b"0123456789")
-
-        from labctl.sdwire.controller import SDWireArgumentError
+    # The arguments are checked once, before the card is switched (#80); the
+    # controller then trusts them.
+    def test_length_over_max_bytes_refused(self):
+        from labctl.sdwire.controller import SDWireArgumentError, validate_read_args
 
         with pytest.raises(SDWireArgumentError, match="length exceeds max_bytes") as e:
-            ctrl.read_file(partition=1, path="/f.bin", max_bytes=4, length=5)
+            validate_read_args(4, "text", 0, 5)
         assert e.value.code == "size_limit_exceeded"
 
     def test_whole_file_read_unchanged(self, card):
@@ -1598,14 +1597,11 @@ class TestRangeReadAndHash:
         "kwargs",
         [{"offset": -1}, {"length": -1}, {"max_bytes": 0}, {"encoding": "utf16"}],
     )
-    def test_bad_read_arguments(self, card, kwargs):
-        from labctl.sdwire.controller import SDWireArgumentError
-
-        ctrl, root = card
-        (root / "f.bin").write_bytes(b"abc")
+    def test_bad_read_arguments(self, kwargs):
+        from labctl.sdwire.controller import SDWireArgumentError, validate_read_args
 
         with pytest.raises(SDWireArgumentError) as e:
-            ctrl.read_file(partition=1, path="/f.bin", **kwargs)
+            validate_read_args(**{"max_bytes": 9, "encoding": "text", **kwargs})
         assert e.value.code == "invalid_argument"
 
     def test_range_inside_utf8_character_is_binary(self, card):
@@ -1750,14 +1746,11 @@ class TestRangeReadAndHash:
         assert result["digest"] == hashlib.sha256(b"ef").hexdigest()
         assert result["bytes_hashed"] == 2
 
-    def test_hash_unknown_algorithm(self, card):
-        from labctl.sdwire.controller import SDWireArgumentError
-
-        ctrl, root = card
-        (root / "f.bin").write_bytes(b"abc")
+    def test_hash_unknown_algorithm(self):
+        from labctl.sdwire.controller import SDWireArgumentError, validate_hash_args
 
         with pytest.raises(SDWireArgumentError, match="algorithm"):
-            ctrl.hash_file(partition=1, path="/f.bin", algorithm="sha3")
+            validate_hash_args("sha3")
 
     def test_hash_algorithm_blocked_by_host(self, card):
         # e.g. md5 on a FIPS-mode host whose Python refuses it
@@ -2058,11 +2051,11 @@ class TestLeftoverReviewFixes:
         import inspect
 
         from labctl import cli, mcp_server
+        from labctl.sdwire import session
 
-        for module in (cli, mcp_server):
-            src = inspect.getsource(module)
-            assert '["sudo", "-n", "partprobe", block_dev]' in src
-            assert '["sudo", "partprobe"' not in src
+        assert '["sudo", "-n", "partprobe", block_dev]' in inspect.getsource(session)
+        for module in (cli, mcp_server, session):
+            assert '["sudo", "partprobe"' not in inspect.getsource(module)
 
 
 def test_parent_disk():

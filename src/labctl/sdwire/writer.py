@@ -30,6 +30,7 @@ exits. Callers keep the claim renewed until then
 
 from __future__ import annotations
 
+import enum
 import logging
 import os
 import re
@@ -37,6 +38,7 @@ import select
 import signal
 import subprocess
 import threading
+from dataclasses import dataclass
 from time import monotonic, sleep
 from typing import Optional
 
@@ -78,12 +80,59 @@ SYNC_TIMEOUT_SECONDS = 120
 _CHUNK = 1024 * 1024
 _TICK = 0.25
 
+
+class Cause(str, enum.Enum):
+    """Why a write or flush of the card didn't finish."""
+
+    TIMED_OUT = "timed_out"
+    STALLED = "stalled"  # the card took no data for the stall timeout
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"  # Ctrl-C, or the process is about to exit
+    BUSY = "busy"  # refused: the card is in use, or still mounted
+
+
+class WriterState(enum.Enum):
+    """What became of the process that writes (or flushes) the card."""
+
+    #: It never ran, so nothing was written.
+    NEVER_RAN = "never_ran"
+    #: Confirmed exited: nothing writes the card any more.
+    STOPPED = "stopped"
+    #: Told to stop, but not confirmed to have: it may still be writing.
+    UNCONFIRMED = "unconfirmed"
+    #: Not ours: another write holds the card, and ours didn't start.
+    ANOTHER = "another"
+
+
+@dataclass(frozen=True)
+class CardOutcome:
+    """How a card write or flush that didn't succeed ended (#129)."""
+
+    cause: Cause
+    writer: WriterState = WriterState.STOPPED
+    #: What dd reported written; 0 when it never said.
+    bytes_written: int = 0
+    #: Stopping the writer was itself interrupted (a second Ctrl-C).
+    stop_cut_short: bool = False
+
+    @property
+    def refused(self) -> bool:
+        """The card was in use before this command touched it."""
+        return self.cause is Cause.BUSY
+
+    @property
+    def still_writing(self) -> bool:
+        """Something may be writing the card now: don't switch or pull it,
+        and keep it reserved until ``CardWriteError.wait_for_writer``."""
+        return self.writer in (WriterState.UNCONFIRMED, WriterState.ANOTHER)
+
+
 # CardWriteError.kind
-TIMED_OUT = "timed_out"
-STALLED = "stalled"
-FAILED = "failed"
-INTERRUPTED = "interrupted"
-BUSY = "busy"
+TIMED_OUT = Cause.TIMED_OUT
+STALLED = Cause.STALLED
+FAILED = Cause.FAILED
+INTERRUPTED = Cause.INTERRUPTED
+BUSY = Cause.BUSY
 
 #: Set (by a signal handler) when this process is about to exit: why
 #: write_image stops the write in progress and starts no other.
@@ -93,10 +142,11 @@ BUSY_ADVICE = "the card may still be being written; don't switch or pull it"
 
 
 class CardWriteError(RuntimeError):
-    """A card write failed or was stopped.
+    """A card write or flush failed, was stopped, or was refused.
 
-    ``kind`` is one of ``timed_out``, ``stalled``, ``failed``,
-    ``interrupted`` or ``busy``. ``writer_stopped`` is False when the
+    ``outcome`` says how it ended; the message is for people. ``kind``,
+    ``writer_stopped`` and ``bytes_written`` are read from the outcome, and
+    may be given in place of one. ``writer_stopped`` is False when a
     writing process could not be confirmed to have exited: the card may
     still be being written, and :meth:`wait_for_writer` returns once it has.
     """
@@ -105,7 +155,8 @@ class CardWriteError(RuntimeError):
         self,
         message: str,
         *,
-        kind: str,
+        outcome: Optional[CardOutcome] = None,
+        kind: Optional[str] = None,
         writer_stopped: bool = True,
         bytes_written: int = 0,
         writer_exited: Optional[threading.Event] = None,
@@ -113,9 +164,16 @@ class CardWriteError(RuntimeError):
         still_busy=None,
     ):
         super().__init__(message)
-        self.kind = kind
-        self.writer_stopped = writer_stopped
-        self.bytes_written = bytes_written
+        if outcome is None:
+            cause = Cause(kind)
+            if cause is Cause.BUSY:
+                state = WriterState.NEVER_RAN if writer_stopped else WriterState.ANOTHER
+            else:
+                state = (
+                    WriterState.STOPPED if writer_stopped else WriterState.UNCONFIRMED
+                )
+            outcome = CardOutcome(cause, state, bytes_written)
+        self.outcome = outcome
         self._writer_exited = writer_exited
         self._watch_dev = watch_dev
         # Polled by wait_for_writer when there is no event: a dd seen in
@@ -124,13 +182,23 @@ class CardWriteError(RuntimeError):
             still_busy = lambda: bool(dd_writers_on(watch_dev))  # noqa: E731
         self._still_busy = still_busy
 
+    @property
+    def kind(self) -> Cause:
+        return self.outcome.cause
+
+    @property
+    def writer_stopped(self) -> bool:
+        return not self.outcome.still_writing
+
+    @property
+    def bytes_written(self) -> int:
+        return self.outcome.bytes_written
+
     def with_message(self, message: str) -> "CardWriteError":
         """The same outcome, told with ``message`` (a caller's context)."""
         return CardWriteError(
             message,
-            kind=self.kind,
-            writer_stopped=self.writer_stopped,
-            bytes_written=self.bytes_written,
+            outcome=self.outcome,
             writer_exited=self._writer_exited,
             watch_dev=self._watch_dev,
             still_busy=self._still_busy,
@@ -166,8 +234,7 @@ class CardBusyError(CardWriteError):
     ):
         super().__init__(
             message,
-            kind=BUSY,
-            writer_stopped=False,
+            outcome=CardOutcome(Cause.BUSY, WriterState.ANOTHER),
             writer_exited=writer_exited,
             watch_dev=watch_dev,
             still_busy=still_busy,
@@ -760,7 +827,7 @@ def write_image(
     if stopping:
         raise CardWriteError(
             f"Flash refused: {stopping}; nothing was written to the card",
-            kind=INTERRUPTED,
+            outcome=CardOutcome(Cause.INTERRUPTED, WriterState.NEVER_RAN),
         )
     w = _Writer(block_dev, (block_dev, *busy_keys))
     try:
@@ -915,12 +982,15 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
     if never_ran:
         message = f"Flash {text}; nothing was written to the card"
         written = 0
+        state = WriterState.NEVER_RAN
     elif stopped:
+        state = WriterState.STOPPED
         joint = "; " if kind == FAILED else ", and was stopped: "
         message = f"Flash {text}{joint}dd has exited {amount}; the card is incomplete"
         if kind == FAILED and w.decomp_err:
             message += f" ({w.decomp_err.decode('utf-8', 'replace').strip()})"
     else:
+        state = WriterState.UNCONFIRMED
         how = (
             " (sudo ran dd directly, so labctl can't signal it)"
             if w.signal_refused
@@ -938,9 +1008,7 @@ def _finish(w: _Writer, reason: tuple, fed: int) -> CardWriteError:
         event = w.exited
     return CardWriteError(
         message,
-        kind=kind,
-        writer_stopped=stopped,
-        bytes_written=written,
+        outcome=CardOutcome(Cause(kind), state, written, stop_cut_short=cut_short),
         writer_exited=event,
     )
 
@@ -1056,8 +1124,11 @@ def run_root_bounded(
             kind = INTERRUPTED
         err = CardWriteError(
             message,
-            kind=kind,
-            writer_stopped=stopped,
+            outcome=CardOutcome(
+                kind,
+                WriterState.STOPPED if stopped else WriterState.UNCONFIRMED,
+                stop_cut_short=again is not None,
+            ),
             writer_exited=None if stopped else event,
         )
         if again is not None:

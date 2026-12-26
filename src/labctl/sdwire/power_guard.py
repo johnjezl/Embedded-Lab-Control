@@ -177,48 +177,49 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
     says it was left off, and whether the card is still on the host.
     """
     from labctl.actuators.runtime import _left_off, boards_on_plug
+    from labctl.sdwire.session import CardFate, CardSession, Stage
 
     # A missing SDWire must not cost a running board its power.
     try:
         ctrl.ensure_present()
     except Exception as e:
         raise RuntimeError(f"{e}; nothing changed") from e
-    refuse_busy_card(ctrl)
-    power_off_before_host_switch(manager, sbc)
-    try:
-        ctrl.switch_to_host()
-        time.sleep(2)
-        write()
-    except Exception as e:
-        from labctl.sdwire.writer import BUSY, CardWriteError
 
-        if isinstance(e, CardWriteError) and e.kind == BUSY:
-            # Refused: another write holds the card; this deploy didn't
-            # switch it (#71).
-            card = " (its SD card wasn't switched: another write is still on it)"
-        elif isinstance(e, CardWriteError):
-            # Never switch a card that may still be written, or still be
-            # mounted after a stopped umount (#71).
-            card = " (its SD card stays on the host)"
-        else:
-            try:
-                ctrl.switch_to_dut()
-                card = ""
-            except Exception:
-                card = " (its SD card may still be on the host)"
-        message = (
-            f"deploy to {sbc.name!r} failed: {e}; "
-            f"{_left_off(sbc, boards_on_plug(manager, sbc))}{card}"
-        )
-        if isinstance(e, CardWriteError):
-            # Keep what became of the writer for the caller (claim, wait).
-            raise e.with_message(message) from e
-        raise RuntimeError(message) from e
-    try:
-        ctrl.switch_to_dut()
-    except Exception as e:
+    # The caller keeps the claim alive, for the whole boot test.
+    card = CardSession(ctrl, sbc)
+    card.hand_back_on_error = True
+
+    def put() -> None:
+        write()
+        # A failed switch back is not tried twice.
+        card.hand_back_on_error = False
+
+    result = card.write(put, manager=manager, catching=Exception)
+    e = result.error
+    if e is None:
+        return
+    if result.stage in (Stage.CHECK, Stage.POWER_OFF):
+        raise e
+    left_off = _left_off(sbc, boards_on_plug(manager, sbc))
+    if result.stage is Stage.RESTORE:
         raise RuntimeError(
             f"deployed to {sbc.name!r}, but its SD card could not be switched "
             f"back to the board: {e}; the card is still on the host and "
-            f"{_left_off(sbc, boards_on_plug(manager, sbc))}"
+            f"{left_off}"
         ) from e
+    if result.outcome is not None and result.outcome.refused:
+        # Another write holds the card; this deploy didn't switch it (#71).
+        where = " (its SD card wasn't switched: another write is still on it)"
+    elif result.fate is CardFate.KEPT:
+        # It may still be written, or still be mounted after a stopped
+        # umount (#71).
+        where = " (its SD card stays on the host)"
+    elif result.fate is CardFate.STUCK:
+        where = " (its SD card may still be on the host)"
+    else:
+        where = ""
+    message = f"deploy to {sbc.name!r} failed: {e}; {left_off}{where}"
+    if result.outcome is not None:
+        # Keep what became of the writer for the caller (claim, wait).
+        raise e.with_message(message) from e
+    raise RuntimeError(message) from e

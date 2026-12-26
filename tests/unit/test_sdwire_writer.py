@@ -552,6 +552,7 @@ def test_sudo_refusal_says_nothing_was_written(fakes):
         "Flash failed (dd: sudo: a password is required); nothing was written"
     )
     assert "incomplete" not in str(err)
+    assert err.outcome.writer is writer.WriterState.NEVER_RAN
 
 
 def test_reaper_survives_errors_and_clears_the_card(fakes, monkeypatch):
@@ -961,6 +962,8 @@ def test_second_interrupt_while_stopping_a_sync_keeps_the_report(fakes, monkeypa
     err = info.value.card_write_error
     assert err.kind == writer.TIMED_OUT and not err.writer_stopped
     assert "(stopping it was interrupted)" in str(err)
+    assert err.outcome.stop_cut_short
+    assert err.outcome.writer is writer.WriterState.UNCONFIRMED
     assert writer.busy_reason("sdw-2") is not None
     fakes.kill_all()
     assert err.wait_for_writer(timeout=10)

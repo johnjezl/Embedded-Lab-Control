@@ -663,6 +663,14 @@ escaped twice on the way (in its own JSON, then again inside the
 JSON-RPC message), so a newline or tab costs 3 bytes, a quote 4 and a
 non-ASCII or control character up to 7; text dense in those can be
 refused below `max_bytes`. An I/O error from the card reader is `read_failed`.
+
+When the SDWire itself fails while a read tool switches the card to the
+host (a USB error, say), the error is `switch_failed`, not one about the
+file (#89). The card is switched back to the board; if that fails too, the
+message says that the card may be on the host. If the card had reached the
+host and can't be switched back, the error is `cleanup_failed`, with
+`switch_failed` in its `prior_response`.
+
 If unmounting the partition after a read (`sdwire_ls`, `sdwire_cat`,
 `sdwire_hash`) doesn't finish in 120 s and is stopped, the result is
 `card_left_on_host`: the card stays on the host, since the partition may
@@ -1424,10 +1432,10 @@ system-write / hardware / destructive) in
   counterparts use it to decide whether to read the card in place or
   borrow it; when the first probe finds no card they probe again 1 s
   later, since a card switched moments ago may still be initialising.
-  After switching a card to the host, the MCP tools, `sdwire host` and
-  the CLI `cat`/`hash` wait for it to become readable, probing every
-  0.5 s for up to 10 s (the CLI warns when it doesn't show up, then reads
-  anyway); the CLI `ls`/`info` wait a fixed 2 s. When a probe can't tell (no sudo
+  After switching a card to the host, the read tools, their CLI
+  counterparts, `sdwire_to_host` and `sdwire host` wait for it to become
+  readable, probing every 0.5 s for up to 10 s (the CLI reads warn when it
+  doesn't show up, then read anyway). When a probe can't tell (no sudo
   rule for `dd`, a timeout), labctl falls back to the kernel's cached
   size, which is only refreshed when the kernel next checks the reader:
   every couple of seconds if removable-disk polling is on, otherwise not
