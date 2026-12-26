@@ -3741,7 +3741,12 @@ def serial_expect_send_cmd(
       labctl serial expect-send pi-5-1 "stop autoboot" -k Ctrl-C
       labctl serial expect-send pi-5-1 "login:" root --capture 5 --until "Password"
     """
-    from labctl.serial.capture import port_moved, port_target, resolve_port
+    from labctl.serial.capture import (
+        check_board,
+        port_moved,
+        port_target,
+        resolve_port,
+    )
     from labctl.serial.expect import ExpectSend, NotSentError, listen, stop_listening
 
     try:
@@ -3779,16 +3784,23 @@ def serial_expect_send_cmd(
     )
     target = port_target(manager, port)
 
+    def conflict(name: str):
+        target.sbc_name = name
+        if ctx.params.get("override_claim"):
+            return None  # the keepalive knows which claims were overridden
+        return _cli_claim_conflict(ctx, name, probe=True)
+
+    def lost() -> str | None:
+        moved = port_moved(manager, port)
+        if moved or keepalive is None:
+            return moved
+        return keepalive.checkpoint()
+
     def refusal(sending: bool) -> None:
-        override = bool(ctx.params.get("override_claim"))
         try:
             moved = port_moved(manager, port, strict=sending)
-            # By ID: it may have been renamed since
-            board = manager.get_sbc(sbc.id) if sending and sbc else None
-            if board:
-                target.sbc_name = board.name
-            if board and not override:  # this one can't be missed
-                claim = _cli_claim_conflict(ctx, board.name, probe=True)
+            if sending and sbc:  # this one can't be missed
+                claim = check_board(manager, sbc.id, conflict)
                 if claim is not None:
                     raise NotSentError(
                         "sbc_claimed",
@@ -3809,7 +3821,7 @@ def serial_expect_send_cmd(
     try:
         console = listen("localhost", port.tcp_port)
         try:
-            result = job.run(console, refusal=refusal, target=target)
+            result = job.run(console, refusal=refusal, lost=lost, target=target)
         finally:
             stop_listening(console)
     except NotSentError as e:
@@ -3842,6 +3854,10 @@ def serial_expect_send_cmd(
             f"{result.capture.elapsed_seconds:.1f}s, {status}]",
             err=True,
         )
+        if result.capture_ended:
+            click.echo(
+                f"Warning: the capture ended early: {result.capture_ended}", err=True
+            )
 
 
 @main.group("port")

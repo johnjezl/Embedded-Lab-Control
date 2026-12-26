@@ -197,6 +197,70 @@ class TestExpectSend:
         assert listener.recv_within(0) == b"after\n"
         assert listener.take_until(time.monotonic()) == b""
 
+    def _capturing(self, board, **hooks):  # noqa: F811
+        """A call that has sent and captures for up to 15 s."""
+        job = ExpectSend.build(expect="F11", keys=["F11"], capture_timeout=15)
+        listener = listen(HOST, board.port)
+
+        def run():
+            try:
+                return job.run(listener, **hooks)
+            finally:
+                stop_listening(listener)
+
+        result = _in_background(run)
+        board.say(b"F11\r\n")
+        _until(lambda: board.received == F11)
+        return result
+
+    @pytest.mark.parametrize("hook", ["abandoned", "lost"])
+    def test_the_capture_ends_with_the_right_to_it(self, board, hook):  # noqa: F811
+        why = []
+        result = self._capturing(board, **{hook: lambda: why[0] if why else None})
+        board.say(b"ours\r\n")
+        time.sleep(0.2)
+        start = time.monotonic()
+        why.append("gone")
+        done = result()
+        assert time.monotonic() - start < 10
+        assert done.capture.output == "ours"
+        assert done.to_dict()["capture"]["ended_early"] == "gone"
+
+    def test_another_boards_output_is_not_captured(
+        self, board, monkeypatch  # noqa: F811
+    ):
+        """The TCP port may be another board's once the console is back."""
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        moved = []
+        result = self._capturing(board, lost=lambda: "reassigned" if moved else None)
+        board.say(b"ours\r\n")
+        time.sleep(0.2)
+        moved.append(1)
+        board.drop()
+        _until(lambda: board.accepted == 2)
+        board.say(b"theirs\r\n")
+        done = result()
+        assert done.capture.output == "ours"
+        assert done.capture_ended == "reassigned"
+
+    def test_a_connection_lost_during_a_check_waits_for_the_next(self):
+        listener = expect.Listener()
+        checks = []
+
+        def lost():
+            checks.append(1)
+            if len(checks) == 1:  # it drops once more meanwhile
+                listener.lost(None)
+                listener.feed(b"theirs")
+                return None
+            return "reassigned"
+
+        listener.lost(None)  # since the send
+        listener.read_while(lambda: None, lost, gaps=0)
+        assert listener.recv_within(0) is None
+        assert listener.recv_within(0) == b""
+        assert listener.ended == "reassigned"
+
     def test_a_line_cut_by_a_lost_connection_does_not_go_on(self, board):  # noqa: F811
         listener = listen(HOST, board.port)
         job = ExpectSend.build(expect="Press F11", keys=["F11"], expect_timeout=1)
@@ -563,6 +627,28 @@ class TestTool:
         board.say(b"F11")
         answer = result()
         assert (answer["error"], answer["sbc_name"]) == ("sbc_claimed", "renamed")
+        assert board.received == b""
+
+    def test_renamed_during_the_last_check(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        """Between looking up its name and checking that name."""
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = waiting()
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        checked = []
+
+        def check(manager, name, **kwargs):  # noqa: F811
+            checked.append(name)
+            if len(checked) == 1:
+                manager.update_sbc(sbc.id, name="renamed")
+                return None
+            return json.dumps({"error": "board_busy", "message": "Boot test"})
+
+        monkeypatch.setattr(mcp_server, "_check_claim", check)
+        board.say(b"F11")
+        assert result()["error"] == "board_busy"
+        assert checked == ["test-sbc-1", "renamed"]
         assert board.received == b""
 
     def test_a_check_that_fails_sends_nothing(

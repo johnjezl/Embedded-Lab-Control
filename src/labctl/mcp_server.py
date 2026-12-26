@@ -5060,7 +5060,8 @@ def serial_expect_send(
 
     Returns JSON: ``sent``, ``matched_line``, ``waited_seconds``,
     ``send_delay_ms`` (from the match to the first byte) and
-    ``deadline_met``; with capture_timeout, ``capture``. Past the deadline
+    ``deadline_met``; with capture_timeout, ``capture`` (with
+    ``ended_early`` if the claim or the port was lost during it). Past the deadline
     the data is sent all the same, with deadline_met false. When nothing
     was sent, ``sent`` is false and ``error`` says why: expect_timeout (with
     ``last_output``), claim_lost, sbc_claimed, board_busy, cancelled,
@@ -5088,7 +5089,12 @@ def serial_expect_send(
         data_hex: Raw bytes as hex, e.g. "1b5b32337e" (spaces allowed);
             not combined with data or keys
     """
-    from labctl.serial.capture import port_moved, port_target, resolve_port
+    from labctl.serial.capture import (
+        check_board,
+        port_moved,
+        port_target,
+        resolve_port,
+    )
     from labctl.serial.console import ConsoleError
     from labctl.serial.expect import (
         ExpectSend,
@@ -5148,6 +5154,10 @@ def serial_expect_send(
         check = _capture_check(manager, port, keepalive)
         target = port_target(manager, port)
 
+        def claimed(name: str) -> str | None:
+            target.sbc_name = name
+            return _check_claim(manager, name, mutating=True)
+
         def refusal(sending: bool) -> None:
             """Raise NotSentError if the call may not go on. While it waits
             only the claim is asked about; before the send, everything a
@@ -5157,13 +5167,8 @@ def serial_expect_send(
                 return
             try:
                 moved = port_moved(manager, port, strict=True)
-                # By ID: it may have been renamed since. (A board that was
-                # deleted took its port with it.)
-                board = manager.get_sbc(sbc.id) if sbc else None
-                claim_err = None
-                if board:
-                    target.sbc_name = board.name
-                    claim_err = _check_claim(manager, board.name, mutating=True)
+                # (A board that was deleted took its port with it.)
+                claim_err = check_board(manager, sbc.id, claimed) if sbc else None
             except Exception as e:  # e.g. a busy database: don't send
                 logger.warning("Check before the send failed", exc_info=True)
                 raise NotSentError(
@@ -5184,6 +5189,7 @@ def serial_expect_send(
             console,
             abandoned=_call_abandoned,
             refusal=refusal,
+            lost=check,
             on_sent=lambda: _note_progress("sent; capturing the response"),
             target=target,
         )

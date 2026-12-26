@@ -757,7 +757,9 @@ serial_expect_send(port_name="jetson-nano-2", expect="F11 +to enter Boot Manager
 - **`expect_timeout`** (default 90 s, at most 3600): without a match by then,
   nothing is sent.
 - **`capture_timeout`, `capture_until`** capture the response. Only output
-  received after the send can match `capture_until`.
+  received after the send can match `capture_until`. The capture ends early,
+  with `capture.ended_early` saying why, when the claim is lost or the port
+  is reassigned, and when the call is cancelled.
 - **With a power cycle:** the wait holds the console but not the server's
   hardware lock, so other tools run meanwhile, `power_cycle` on the same
   board included. Get the confirm tokens of both calls first, then send

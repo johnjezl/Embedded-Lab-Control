@@ -187,6 +187,21 @@ def port_moved(manager, port, *, strict: bool = False) -> Optional[str]:
     return None
 
 
+def check_board(manager, sbc_id: int, check: Callable[[str], Any]) -> Any:
+    """``check(name)`` for the board with this ID, by the name it has: made
+    again if it is renamed meanwhile, since a check of a name that is gone
+    finds nothing. None if there is no such board."""
+    for _ in range(5):
+        board = manager.get_sbc(sbc_id)
+        if board is None:
+            return None
+        result = check(board.name)
+        now = manager.get_sbc(sbc_id)
+        if result or now is None or now.name == board.name:
+            return result
+    raise RuntimeError(f"board {sbc_id} is being renamed again and again")
+
+
 def port_target(manager, port):
     """The activity-stream target for a serial port: its SBC, or the port
     itself if it has none (#57). Its sharers are the boards with a port on

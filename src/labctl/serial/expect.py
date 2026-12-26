@@ -70,6 +70,8 @@ class ExpectSendResult:
     # Times the console connection was lost and made again meanwhile
     gaps: int = 0
     capture: Optional[CaptureResult] = None
+    # Why the capture ended before its time, if it did
+    capture_ended: str = ""
 
     @property
     def deadline_met(self) -> bool:
@@ -95,6 +97,8 @@ class ExpectSendResult:
                 "pattern_matched": self.capture.pattern_matched,
                 "elapsed_seconds": self.capture.elapsed_seconds,
             }
+            if self.capture_ended:
+                result["capture"]["ended_early"] = self.capture_ended
         return result
 
 
@@ -111,6 +115,40 @@ class Listener(Subscription):
         self.arrived_gaps = 0
         self._times: deque[tuple[float, int]] = deque()
         self._mid_line = False
+        self._ends: Callable[[], Optional[str]] = lambda: None
+        # Output from after more gaps than this isn't handed out yet
+        self._checked_gaps = math.inf
+        #: Why :meth:`read_while` ended the reading, once it has.
+        self.ended = ""
+
+    def read_while(
+        self,
+        abandoned: Callable[[], Optional[str]],
+        lost: Callable[[], Optional[str]],
+        gaps: int,
+    ) -> None:
+        """From now on :meth:`recv_within` reports the end of the stream
+        once one of these gives a reason: ``abandoned`` is asked each time,
+        ``lost`` every CHECK_SECONDS and after each lost connection, before
+        anything of the next one is handed out. ``gaps``: how many there
+        were on the connection last checked."""
+        checked_at = time.monotonic()
+        self._checked_gaps = gaps
+
+        def ends() -> Optional[str]:
+            nonlocal checked_at
+            reason = abandoned()
+            gaps = self.gaps
+            if reason or (
+                gaps == self._checked_gaps
+                and time.monotonic() - checked_at < CHECK_SECONDS
+            ):
+                return reason
+            reason = lost()
+            checked_at, self._checked_gaps = time.monotonic(), gaps
+            return reason
+
+        self._ends = ends
 
     def feed(self, data: bytes) -> None:
         with self._ready:
@@ -141,10 +179,20 @@ class Listener(Subscription):
         return b"".join(taken)
 
     def recv_within(self, seconds: float) -> Optional[bytes]:
+        # Without holding _ready: the checks take a while, and the reader
+        # mustn't wait for them.
         with self._ready:
-            data = super().recv_within(seconds)
-            self._times.clear()
-            return data
+            self._ready.wait_for(lambda: self._chunks, seconds)
+        reason = self._ends()
+        if reason:
+            self.ended = reason
+            return b""
+        with self._ready:
+            taken = []
+            while self._times and self._times[0][1] <= self._checked_gaps:
+                self._times.popleft()
+                taken.append(self._chunks.popleft())
+        return b"".join(taken) or None
 
 
 def listen(host: str, port: int) -> Listener:
@@ -243,6 +291,7 @@ class ExpectSend:
         *,
         abandoned: Callable[[], Optional[str]] = lambda: None,
         refusal: Callable[[bool], None] = lambda sending: None,
+        lost: Callable[[], Optional[str]] = lambda: None,
         on_sent: Callable[[], None] = lambda: None,
         target=None,
     ) -> ExpectSendResult:
@@ -252,7 +301,9 @@ class ExpectSend:
         more; ``refusal(sending)`` raises NotSentError if the caller may no
         longer act on the board, and is asked every CHECK_SECONDS and, with
         ``sending`` true, right before the send, once no other call is
-        writing to the console. The write alone is recorded against
+        writing to the console. ``lost()`` gives a reason to end the capture
+        early: the board or its console is no longer the caller's. The write
+        alone is recorded against
         ``target``, as ``serial_send``.
 
         Raises NotSentError; ConsoleError when the console was not there;
@@ -315,6 +366,7 @@ class ExpectSend:
             output_before_send=_text(rest).replace("\r\n", "\n"),
         )
         if self.capture_timeout is not None:
+            console.read_while(abandoned, lost, gaps_then)
             lines, matched, elapsed = _read_lines(
                 console, time.monotonic(), self.capture_timeout, self.capture_until
             )
@@ -324,6 +376,7 @@ class ExpectSend:
                 pattern_matched=matched is not None,
                 elapsed_seconds=round(elapsed, 1),
             )
+            result.capture_ended = console.ended
         result.gaps = console.gaps
         return result
 
