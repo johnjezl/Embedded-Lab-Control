@@ -400,7 +400,7 @@ Tools perform mutations — the AI assistant calls these to take action.
 |------|------------|-------------|
 | `power_on` | `sbc_name`, `no_wait` (bool, default false), `reason` (required with `no_wait`) | Turn on power to an SBC, after setting its `pre_power` relay bindings. If labctl switched the outlet off less than its cycle delay ago (the delay `power_cycle` uses), it first waits for the rest, and the result says how long. `no_wait` skips that; it is refused without a `reason`, which goes in the activity stream with how much of the delay was left (#141) |
 | `power_off` | `sbc_name` | Turn off power to an SBC |
-| `power_cycle` | `sbc_name`, `delay` (seconds, 0-86400; default the board's minimum, see below) | Power cycle (off, wait, set `pre_power` bindings, on); refuses before power-off if a relay can't be opened. Each board's minimum is its stored cycle delay, or 3.0 without one; boards sharing the outlet are cycled too, so the largest of their minimums is the default and the minimum: a smaller `delay` is raised to it, and the result names the board it came from |
+| `power_cycle` | `sbc_name`, `delay` (seconds, 0-86400; default the board's minimum, see below) | Power cycle (off, wait, set `pre_power` bindings, on); refuses before power-off if a relay can't be opened. Each board's minimum is its stored cycle delay, or 3.0 without one; boards sharing the outlet are cycled too, so the largest of their minimums is the default and the minimum: a smaller `delay` is raised to it, and the result names the board it came from. If your claim is lost during the delay, or someone else claims the board, it is left off: `"error": "left_off"` ([below](#long-calls)) |
 
 Power tools switch the plug outlet, so boards sharing the SBC's outlet are
 switched too, and a claim someone else holds on one of them refuses the
@@ -950,10 +950,12 @@ earlier session) returns `"status": "already_claimed"` and renews it for
 the requested duration (without re-checking boards it shares hardware
 with).
 
+<a id="long-calls"></a>
 **Long calls keep the caller's claim alive** (issue #2). A claim's
 deadline otherwise moves only when a call starts, so one long call could
 outlast it. While `boot_test`, `serial_capture`, `sdwire_update`,
-`flash_image` or a capture to a file run, a claim the caller already holds on the board is
+`flash_image`, `power_on`, `power_cycle`, `enter_recovery`,
+`exit_recovery` or a capture to a file run, a claim the caller already holds on the board is
 heartbeated in the background (every quarter of the claim's current
 duration, between 5 and 60 s). Nothing is claimed for a caller who holds no claim.
 Between steps they check again and stop rather than act on a board the
@@ -974,6 +976,18 @@ caller no longer holds:
   claim was lost, or `<board> is left off (not power cycled) because
   '<other board>' is now claimed by '<agent>'` when someone else claimed
   it or a board sharing its hardware.
+
+- Every power cycle (`power_cycle`, `enter_recovery`, `exit_recovery`, the
+  cycles of `boot_test` and the reboot of `sdwire_update`), and the
+  power-on of `flash_image` when it had to wait, checks the same once
+  more after the delay, before a relay or the power is switched (#143,
+  D033). If the check fails the board is **left off** and nothing more is
+  switched. The first three return JSON: `"error": "left_off"`,
+  `sbc_name`, `boards_left_off` (with the boards sharing the outlet),
+  `state` (`off`), `reason`, `message` and `hints`. `sdwire_update` and
+  `flash_image` start their result with `Error: left_off: ...`, since the
+  card was written. `boot_test` stops, as above, with `left_off: true` on
+  the run. Unlike `sbc_claimed`, `left_off` means the board was switched.
 
 These checks follow the claim the call started with: if it was released
 and the same user claimed the board again (say from another session),

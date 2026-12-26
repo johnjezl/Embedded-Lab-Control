@@ -80,6 +80,24 @@ class ClaimLostDuringWait(ActuationError):
         self.refusal = refusal
 
 
+class PowerLeftOffError(ActuationError):
+    """The caller lost the board while an operation had it switched off
+    (its claim lapsed or was released, or someone else claimed the board
+    or one sharing its hardware), so it was left off and nothing more was
+    switched: powering it on would act under someone else's claim (#143,
+    D033). ``board`` is the board, ``boards`` every board left off (it
+    first, then those sharing its outlet), ``reason`` why."""
+
+    def __init__(self, what: str, boards: list[str], reason: str):
+        self.board = boards[0]
+        self.boards = list(boards)
+        self.reason = str(reason)
+        super().__init__(
+            f"{what} stopped after the power-off: {self.reason}; "
+            f"{_names_left_off(self.boards)} (nothing more was switched)"
+        )
+
+
 class PrePowerCheckError(ActuationError):
     """A pre_power actuator can't be used; power was not switched."""
 
@@ -1343,14 +1361,28 @@ def check_power_on(manager, sbc) -> list:
     return boards
 
 
-def _left_off(sbc, boards) -> str:
-    others = [b.name for b in boards if b is not sbc]
+def _names_left_off(names: list[str]) -> str:
+    board, *others = names
     if not others:
-        return f"{sbc.name!r} was left powered off"
+        return f"{board!r} was left powered off"
     return (
-        f"{sbc.name!r} and the boards sharing its outlet "
+        f"{board!r} and the boards sharing its outlet "
         f"({', '.join(repr(n) for n in others)}) were left powered off"
     )
+
+
+def _left_off(sbc, boards) -> str:
+    return _names_left_off([sbc.name] + [b.name for b in boards if b is not sbc])
+
+
+def _check_claim_mid_cycle(what: str, sbc, boards, claim_check) -> None:
+    """After a cycle's delay, before anything more is driven or switched:
+    raise :class:`PowerLeftOffError` if ``claim_check()`` gives a reason
+    why the caller may no longer change the board."""
+    reason = claim_check() if claim_check is not None else None
+    if reason:
+        names = [sbc.name] + [b.name for b in boards if b is not sbc]
+        raise PowerLeftOffError(what, names, reason)
 
 
 def _apply_pre_power(manager, boards) -> None:
@@ -1418,7 +1450,8 @@ def power_on_with_bindings(
     happened; the activity-stream event carries it too. After a wait,
     the relays are checked again (they may have changed meanwhile), and
     ``after_wait()`` is called, which may raise to stop the power-on (a
-    surface's claim check: the caller may have lost the board meanwhile).
+    surface's claim check: the caller may have lost the board meanwhile;
+    :class:`PowerLeftOffError` if the caller had switched it off itself).
     """
     wait = wait if wait is not None else OutletWait()
     wait.no_wait = bool(no_wait)
@@ -1484,17 +1517,30 @@ def _run_on_outlet(
     from then on the boards sharing the outlet were switched too, so
     each gets the same result as ``sharer_action`` (default ``action``)
     with ``via=<sbc>`` (#57, :meth:`Target.run_shared`). A refusal before
-    that records nothing on them: their power was never touched."""
+    that records nothing on them: their power was never touched. When
+    ``fn`` raises :class:`PowerLeftOffError` the events carry
+    ``left_off`` (and why), which custody counts as such (#143)."""
+    left_off: dict = {}
 
     def sharers() -> list[SBC]:
         return [b for b in boards_on_plug(manager, sbc) if b.name not in skip_sharers]
 
+    def run(switching):
+        try:
+            return fn(switching)
+        except PowerLeftOffError as e:
+            left_off.update(left_off=True, left_off_reason=e.reason)
+            raise
+
+    def late() -> dict:
+        return {**(late_details() if late_details else {}), **left_off}
+
     return _target(manager, sbc).run_shared(
         action,
-        fn,
+        run,
         sharers,
         sharer_action=sharer_action,
-        late_details=late_details,
+        late_details=late,
         **details,
     )
 
@@ -1506,6 +1552,7 @@ def power_cycle_with_bindings(
     delay_s=None,
     *,
     sleep_fn=None,
+    claim_check=None,
 ) -> bool:
     """Power-cycle ``sbc``: off, wait, drive pre_power bindings (its own
     and those of any board sharing its plug outlet), on.
@@ -1523,6 +1570,12 @@ def power_cycle_with_bindings(
     saying the board was left off (it is not powered on without its
     strap). A plug failure raises RuntimeError. Returns the result of
     power_on.
+
+    ``claim_check()`` is called after the delay, before a strap is driven
+    or power comes back; it returns None to go on, or the reason why the
+    caller may no longer change the board
+    (:meth:`ClaimKeepalive.checkpoint`). With a reason the board is left
+    off and :class:`PowerLeftOffError` raised (#143, D033).
     """
     delay_s = _resolved_delay(manager, sbc, delay_s)
     what = f"power cycle of {sbc.name!r}"
@@ -1535,6 +1588,7 @@ def power_cycle_with_bindings(
                 if not _switch_off(manager, sbc, controller, hold):
                     raise PowerOffFailedError(f"power_off failed on {sbc.name!r}")
             (sleep_fn or time.sleep)(delay_s)
+            _check_claim_mid_cycle(what, sbc, boards, claim_check)
             _apply_after_power_off(manager, sbc, boards)
             with cycle_step(what, "on"):
                 return _switch_on(manager, sbc, controller)
@@ -1544,9 +1598,12 @@ def power_cycle_with_bindings(
     )
 
 
-def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
-    """The recovery composites: probe, off, wait, ``set_strap`` the
-    recovery_mode binding, on. Recorded once as ``action`` on ``sbc``,
+def _recovery(
+    manager, sbc, controller, delay_s, sleep_fn, action, set_strap, claim_check
+):
+    """The recovery composites: probe, off, wait, ``claim_check`` (as in
+    :func:`power_cycle_with_bindings`), ``set_strap`` the recovery_mode
+    binding, on. Recorded once as ``action`` on ``sbc``,
     and as a ``power_cycle`` on boards sharing its outlet."""
     # The board's stored delay is the minimum; an out-of-range one raises
     # ValueError before anything is touched.
@@ -1579,6 +1636,7 @@ def _recovery(manager, sbc, controller, delay_s, sleep_fn, action, set_strap):
                 raise ActuationError(f"power_off failed on {sbc.name!r}")
             # 2. Settling delay.
             (sleep_fn or time.sleep)(delay_s)
+            _check_claim_mid_cycle(what, sbc, boards, claim_check)
             # 3. Engage or release the recovery strap.
             set_strap(manager, binding)
             # 4. Power on (re-applies the strap via apply_pre_power_bindings).
@@ -1605,6 +1663,7 @@ def enter_recovery(
     *,
     delay_s=None,
     sleep_fn=None,
+    claim_check=None,
 ) -> None:
     """Power-aware "enter USB Force Recovery (or equivalent)" composite.
 
@@ -1616,13 +1675,22 @@ def enter_recovery(
       2. sleep the delay: ``delay_s`` as for
          :func:`power_cycle_with_bindings` (the largest floor among the
          boards on the outlet is the minimum; ValueError before step 0 if a
-         stored delay or ``delay_s`` is out of range)
+         stored delay or ``delay_s`` is out of range), then
+         ``claim_check`` as there: a reason leaves the board off, the
+         strap untouched, and raises :class:`PowerLeftOffError`
       3. actuate recovery_mode  → desired=asserted, strap engaged
       4. power_on (consults pre_power bindings; idempotent for the
          strap we just engaged)
     """
     _recovery(
-        manager, sbc, controller, delay_s, sleep_fn, "enter_recovery", actuate_binding
+        manager,
+        sbc,
+        controller,
+        delay_s,
+        sleep_fn,
+        "enter_recovery",
+        actuate_binding,
+        claim_check,
     )
 
 
@@ -1633,13 +1701,21 @@ def exit_recovery(
     *,
     delay_s=None,
     sleep_fn=None,
+    claim_check=None,
 ) -> None:
     """Power-aware "leave recovery" composite.
 
     Same shape as :func:`enter_recovery` but releases the strap.
     """
     _recovery(
-        manager, sbc, controller, delay_s, sleep_fn, "exit_recovery", release_binding
+        manager,
+        sbc,
+        controller,
+        delay_s,
+        sleep_fn,
+        "exit_recovery",
+        release_binding,
+        claim_check,
     )
 
 

@@ -184,6 +184,9 @@ class BootRunResult:
     # The next run is to switch the board on again, whatever else is asked
     # for meanwhile: not after FAILED_CYCLES in a row that left it off.
     owes_power_on: bool = False
+    # The caller lost the board during the power cycle's off-time, so the
+    # cycle left it off (#143): nothing more is switched.
+    left_off: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -203,6 +206,7 @@ class BootRunResult:
             "error": self.error,
             "cycle_failed": self.cycle_failed,
             "board_may_be_off": self.board_may_be_off,
+            "left_off": self.left_off,
             "console_gaps": self.console_gaps,
         }
 
@@ -363,6 +367,8 @@ class BootTestResult:
 
         if self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
+        elif self.runs and self.runs[-1].left_off:
+            pass  # stopped_reason says so
         elif self.runs and self.runs[-1].board_may_be_off:
             lines.append(
                 f"The last power cycle failed: {self.sbc_name} may be switched off."
@@ -739,7 +745,11 @@ def _run_boot_test(
                         live.close()
                 board_off = run_result.board_may_be_off
                 failed_cycles = failed_cycles + 1 if board_off else 0
-                run_result.owes_power_on = board_off and failed_cycles < FAILED_CYCLES
+                run_result.owes_power_on = (
+                    board_off
+                    and failed_cycles < FAILED_CYCLES
+                    and not run_result.left_off
+                )
                 if run_result.owes_power_on and i < runs and not stop_on_failure:
                     deploying, carried = held.pop_all(), True
             run_result.started_at, run_result.ended_at = started_at, timeutil.now()
@@ -776,6 +786,13 @@ def _run_boot_test(
 
             if progress_fn:
                 progress_fn(i, runs, run_result)
+
+            if run_result.left_off:
+                logger.warning(
+                    "Boot test of %s stopped: %s", sbc_name, run_result.error
+                )
+                result.stopped_reason = run_result.error
+                break
 
             if stop_on_failure and not run_result.passed:
                 logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
@@ -820,6 +837,8 @@ def _run_single_boot(
     all the same.
 
     ``cycle_done`` is called once the board has been switched on."""
+    from labctl.actuators.runtime import PowerLeftOffError
+
     cycling = cycled = booting = False
     off_time = off_time or OffTime()
     reader = open_console(tcp_host, tcp_port, must_connect=False)
@@ -898,6 +917,7 @@ def _run_single_boot(
             board_may_be_off=(
                 cycling and not cycled and (board_off or off_time.may_be_off(e))
             ),
+            left_off=isinstance(e.__cause__, PowerLeftOffError),
             console_gaps=console.gaps if booting else 0,
         )
     finally:

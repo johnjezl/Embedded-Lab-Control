@@ -558,7 +558,12 @@ def sbc_power_action(name: str, action: str):
             success = power_off_board(g.manager, sbc, controller)
             msg = "Power OFF" if success else "Failed to power off"
         else:
-            success = power_cycle_with_bindings(g.manager, sbc, controller)
+            # A claim lost while the board is off leaves it off, and the
+            # error below says so (#143).
+            with claims.keepalive(name) as keepalive:
+                success = power_cycle_with_bindings(
+                    g.manager, sbc, controller, claim_check=keepalive.checkpoint
+                )
             msg = "Power cycled" if success else "Failed to power cycle"
 
         flash(msg, "success" if success else "error")

@@ -3610,13 +3610,15 @@ class ResourceManager:
         row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)
         candidates = []
         if row is not None:
+            if row["result"] == "ok":
+                after_it = _POWER_AFTER[row["action"]]
+            elif (json_object(row["details"]) or {}).get("left_off") is True:
+                after_it = "off"  # a cycle whose claim was lost (#143)
+            else:
+                after_it = "unknown"
             candidates.append(
                 {
-                    "state": (
-                        _POWER_AFTER[row["action"]]
-                        if row["result"] == "ok"
-                        else "unknown"
-                    ),
+                    "state": after_it,
                     "at": timeutil.from_db(row["logged_at"]),
                     "source": "action",
                 }

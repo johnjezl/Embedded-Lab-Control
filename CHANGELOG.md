@@ -396,6 +396,19 @@ agents.
 
 ### Fixed
 
+- A power cycle whose claim is lost during its delay (lapsed, released,
+  force-released, or someone else claimed the board) leaves the board off
+  and says so, instead of switching it on under the next holder's claim
+  (#143, D033). On every path with a cycle: CLI, MCP, REST, the web button,
+  the recovery commands, boot tests and the reboot after a card write.
+  - CLI: exit code 4. MCP: JSON `"error": "left_off"`
+    (`sdwire_update`/`flash_image`: `Error: left_off: ...`). REST: `423`
+    with `"error": "left_off"`. The activity event has `left_off`, and
+    custody counts it under who left the board off.
+  - The caller's own claim is renewed while a cycle has the board off.
+  - `sdwire flash` and `sdwire update --reboot` don't reboot a board that
+    was lost during the write; nor does the power-on of MCP `flash_image`
+    after its wait.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

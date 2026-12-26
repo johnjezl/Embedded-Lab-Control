@@ -2131,13 +2131,23 @@ def sdwire_flash_cmd(
             click.echo(f"Power cycling {sbc_name}...")
             from labctl.actuators.runtime import (
                 ActuationError,
+                PowerLeftOffError,
                 power_cycle_with_bindings,
             )
             from labctl.power import PowerController
 
+            _check_claim_before_reboot(keepalive, sbc_name, "flashed, but ")
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             try:
-                ok = power_cycle_with_bindings(manager, sbc, power_ctrl, reboot_delay)
+                ok = power_cycle_with_bindings(
+                    manager,
+                    sbc,
+                    power_ctrl,
+                    reboot_delay,
+                    claim_check=keepalive.checkpoint,
+                )
+            except PowerLeftOffError as e:
+                _exit_left_off(e, "flashed, but the ")
             except (ActuationError, RuntimeError) as e:
                 raise RuntimeError(
                     f"flashed, but the power cycle failed and {sbc_name} may be "
@@ -2526,13 +2536,23 @@ def sdwire_update_cmd(
             click.echo(f"Power cycling {sbc_name}...")
             from labctl.actuators.runtime import (
                 ActuationError,
+                PowerLeftOffError,
                 power_cycle_with_bindings,
             )
             from labctl.power import PowerController
 
+            _check_claim_before_reboot(keepalive, sbc_name, "files updated, but ")
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             try:
-                ok = power_cycle_with_bindings(manager, sbc, power_ctrl, reboot_delay)
+                ok = power_cycle_with_bindings(
+                    manager,
+                    sbc,
+                    power_ctrl,
+                    reboot_delay,
+                    claim_check=keepalive.checkpoint,
+                )
+            except PowerLeftOffError as e:
+                _exit_left_off(e, "files updated, but the ")
             except (ActuationError, RuntimeError) as e:
                 raise RuntimeError(
                     f"files updated, but the power cycle failed and {sbc_name} "
@@ -4425,7 +4445,8 @@ def _claim_still_free(ctx: click.Context, sbc_name: str, override: bool | None =
 
 def _cli_claim_keepalive(ctx: click.Context, sbc_name: str):
     """Renews this CLI user's own claim on ``sbc_name`` while a power-on
-    waits (#141); does nothing when they hold none."""
+    waits (#141) or a cycle has the board off (#143, whose ``checkpoint``
+    then says whether to go on); renews nothing when they hold none."""
     from labctl.core.claim_keepalive import ClaimKeepalive
 
     config: Config = ctx.obj["config"]
@@ -4435,7 +4456,34 @@ def _cli_claim_keepalive(ctx: click.Context, sbc_name: str):
         _cli_claim_actor(),
         enabled=config.claims.enabled,
         require_claim=False,
+        allowed_claim_ids=ctx.obj.get("overridden_claims", ()),
     )
+
+
+#: Exit code of a command that switched a board off and then left it so,
+#: its user having lost the claim meanwhile (#143, D033). Ordinary failures
+#: are 1.
+EXIT_LEFT_OFF = 4
+
+
+def _exit_left_off(error, done: str = "") -> None:
+    """Exit for a runtime PowerLeftOffError; ``done`` says what the command
+    had finished before the power cycle."""
+    click.echo(f"Error: {done}{error}", err=True)
+    sys.exit(EXIT_LEFT_OFF)
+
+
+def _check_claim_before_reboot(keepalive, sbc_name: str, done: str) -> None:
+    """Before the reboot that ends a card write, which switched the board
+    off: if the board was lost during the write, someone else may have it
+    running by now, so nothing is switched (as in MCP)."""
+    reason = keepalive.checkpoint()
+    if reason:
+        _exit_left_off(
+            f"{sbc_name} was not power cycled because {reason}; "
+            "this command had switched it off",
+            done,
+        )
 
 
 def _echo_outlet_wait(seconds: float, delay) -> None:
@@ -4557,13 +4605,16 @@ def power_cycle_cmd(
 
     The pre_power relays (see `power on`) are checked before power-off, so
     a relay that can't be reached leaves the board running. A strap that
-    fails after power-off leaves the board off.
+    fails after power-off leaves the board off. So does losing the board
+    during the delay (your claim was released or expired, or someone else
+    claimed it): exit code 4.
     """
     manager = _get_manager(ctx)
     controller, sbc = _get_power_controller(manager, sbc_name)
 
     from labctl.actuators.runtime import (
         ActuationError,
+        PowerLeftOffError,
         PrePowerCheckError,
         power_cycle_with_bindings,
     )
@@ -4588,7 +4639,16 @@ def power_cycle_cmd(
 
     click.echo(f"Power cycling {sbc_name} (delay: {effective_delay.seconds}s)...")
     try:
-        ok = power_cycle_with_bindings(manager, sbc, controller, effective_delay)
+        with _cli_claim_keepalive(ctx, sbc_name) as keepalive:
+            ok = power_cycle_with_bindings(
+                manager,
+                sbc,
+                controller,
+                effective_delay,
+                claim_check=keepalive.checkpoint,
+            )
+    except PowerLeftOffError as e:
+        _exit_left_off(e)
     except PrePowerCheckError as e:
         # Refused before power-off: nothing switched (recorded as an error).
         click.echo(f"Error: {e}", err=True)
@@ -6130,7 +6190,7 @@ def bindings_press_cmd(ctx: click.Context, sbc_name: str, purpose: str) -> None:
 
 def _run_composite(ctx, sbc_name: str, fn_name: str, fn) -> None:
     """Wrap a composite (enter_recovery / exit_recovery) with shared setup."""
-    from labctl.actuators.runtime import ActuationError
+    from labctl.actuators.runtime import ActuationError, PowerLeftOffError
 
     manager = _get_manager(ctx)
     sbc = manager.get_sbc_by_name(sbc_name)
@@ -6149,7 +6209,16 @@ def _run_composite(ctx, sbc_name: str, fn_name: str, fn) -> None:
         sys.exit(1)
 
     try:
-        fn(manager, sbc, controller, delay_s=delay)
+        with _cli_claim_keepalive(ctx, sbc_name) as keepalive:
+            fn(
+                manager,
+                sbc,
+                controller,
+                delay_s=delay,
+                claim_check=keepalive.checkpoint,
+            )
+    except PowerLeftOffError as e:
+        _exit_left_off(e)
     except ActuationError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
@@ -6178,6 +6247,10 @@ def enter_recovery_cmd(ctx: click.Context, sbc_name: str) -> None:
          counting as 3 s
       4. Engage the recovery_mode strap (desired=asserted).
       5. Set the pre_power relays, then power_on.
+
+    If you lose the board during the sleep (your claim was released or
+    expired, or someone else claimed it), it is left off and nothing more
+    is switched: exit code 4.
     """
     from labctl.actuators.runtime import enter_recovery
 
@@ -9038,7 +9111,12 @@ def boot_test_cmd(
         off_time.controller = power_ctrl
         try:
             ok = power_cycle_with_bindings(
-                manager, sbc, power_ctrl, cycle_delay, sleep_fn=off_time
+                manager,
+                sbc,
+                power_ctrl,
+                cycle_delay,
+                sleep_fn=off_time,
+                claim_check=keepalive.checkpoint,
             )
         except ActuationError as e:
             # Recorded as a failed run, like a plug failure.
@@ -9106,6 +9184,8 @@ def boot_test_cmd(
 
         click.echo("")
         click.echo(result.format_summary())
+        if result.runs and result.runs[-1].left_off:
+            sys.exit(EXIT_LEFT_OFF)
         if result.stopped_reason or (stop_on_failure and result.failed_count):
             sys.exit(1)
 

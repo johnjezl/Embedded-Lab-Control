@@ -12,6 +12,7 @@ from typing import Optional
 from flask import g, render_template, request, session, url_for
 
 from labctl.core import timeutil
+from labctl.core.claim_keepalive import ClaimKeepalive
 from labctl.core.models import (
     ClaimActor,
     ClaimConflict,
@@ -212,6 +213,35 @@ def check(
     except (ClaimConflict, NotOperatorError, ClaimRequiredError) as exc:
         return _refusal(exc, sbc_name, None)
     return None
+
+
+def keepalive(sbc_name: str) -> ClaimKeepalive:
+    """A :class:`ClaimKeepalive` for this caller's claim on ``sbc_name``,
+    around a power cycle (#143): it renews the claim while the board is
+    off, and its ``checkpoint`` says whether the cycle may go on. Build it
+    after :func:`check` passed. The claims this request overrides don't
+    stop the cycle; one made meanwhile does."""
+    actor = web_actor()
+    override = override_requested()
+    overridden = []
+    if g.config.claims.enabled and override:
+        for name in [sbc_name, *g.manager.sbcs_sharing_hardware_with(sbc_name)]:
+            try:
+                claim = g.manager.get_active_claim(name)
+            except UnknownSBCError:
+                continue
+            if claim is not None and not actor.holds(claim):
+                overridden.append(claim.id)
+    return ClaimKeepalive(
+        g.manager,
+        sbc_name,
+        actor,
+        enabled=g.config.claims.enabled,
+        require_claim=(
+            is_api_request() and g.config.claims.require_claim and not override
+        ),
+        allowed_claim_ids=overridden,
+    )
 
 
 def refusal_page(refusal: Refusal, sbc_name: str):
