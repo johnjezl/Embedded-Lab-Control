@@ -2079,6 +2079,7 @@ def sdwire_flash_cmd(
         keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
         interrupts=_hangup_as_interrupt,
     )
+    flashed = False
 
     try:
         # The relays the reboot will need are checked before the board is
@@ -2107,6 +2108,7 @@ def sdwire_flash_cmd(
         if result.error is not None:
             _report_card_write_failed(result, card.keepalive, sbc_name, whole=True)
             sys.exit(1)
+        flashed = True
 
         # Optional power cycle
         if not no_reboot and sbc.power_plug:
@@ -2131,8 +2133,10 @@ def sdwire_flash_cmd(
 
         click.echo(f"Done! {sbc_name} should boot from the new image.")
 
-    except RuntimeError as e:  # the reboot
+    except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
+        if not flashed:
+            click.echo("SD card left on host for inspection.", err=True)
         sys.exit(1)
     finally:
         card.close()

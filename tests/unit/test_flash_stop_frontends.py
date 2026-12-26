@@ -153,6 +153,22 @@ class TestMCP:
         assert "Post-flash copy error: sync failed: I/O error" in result
         device.switch_dut.assert_called_once()
 
+    def test_keepalive_that_cannot_start_moves_nothing(
+        self, keepalive_env, card  # noqa: F811
+    ):
+        """Before the power-off: the card must not go to a running board."""
+        from labctl.mcp_server import flash_image
+
+        _, device, image = card
+        error = RuntimeError("can't start new thread")
+        with patch("labctl.mcp_server._claim_keepalive", side_effect=error):
+            result = flash_image(sbc_name="test-sbc-1", image_path=str(image))
+        assert result == (
+            "Error: can't start new thread. SD card left on host for inspection."
+        )
+        device.switch_dut.assert_not_called()
+        device.switch_host.assert_not_called()
+
     def test_power_controller_error_after_a_flash(
         self, keepalive_env, card  # noqa: F811
     ):
@@ -267,6 +283,18 @@ def _cli(config, *args):
 
 
 class TestCLI:
+    def test_keepalive_that_cannot_start_moves_nothing(self, cli_lab):
+        config, (_, device, image) = cli_lab
+        error = RuntimeError("can't start new thread")
+        with patch("labctl.cli._sdwire_read_keepalive", side_effect=error):
+            result = _cli(config, "sdwire", "flash", "pi-1", str(image))
+        assert result.exit_code == 1
+        assert result.output == (
+            "Error: can't start new thread\nSD card left on host for inspection.\n"
+        )
+        device.switch_dut.assert_not_called()
+        device.switch_host.assert_not_called()
+
     def test_stall_is_stopped_and_reported(self, cli_lab):
         config, (fk, device, image) = cli_lab
         fk.configure(dd={"stall_after": 4096})

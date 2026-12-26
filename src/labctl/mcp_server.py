@@ -4088,11 +4088,12 @@ def sdwire_info(sbc_name: str) -> str:
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
 
     def use() -> str:
+        result = ctrl.get_disk_info()
         return json.dumps(
             {
                 "sbc_name": sbc_name,
                 "claim_advisory": _structured_claim_advisory(manager, sbc_name),
-                **ctrl.get_disk_info(),
+                **result,
             }
         )
 
@@ -4199,6 +4200,7 @@ def flash_image(
     card = CardSession(
         ctrl, sbc, keepalive=lambda: _claim_keepalive(manager, sbc_name).start()
     )
+    flashed = False
 
     try:
         from labctl.sdwire import writer
@@ -4236,6 +4238,7 @@ def flash_image(
             return _card_write_failure(
                 written, card, sbc_name, "SD card left on host for inspection."
             )
+        flashed = True
         report = written.value
         result = report.image
 
@@ -4283,7 +4286,9 @@ def flash_image(
         advisory = _claim_advisory(manager, sbc_name)
         return f"{result}\n\n{advisory}" if advisory else result
 
-    except RuntimeError as e:  # after the write
+    except RuntimeError as e:
+        if not flashed:  # nothing was switched off or moved
+            return f"Error: {e}. SD card left on host for inspection."
         try:
             ctrl.switch_to_dut()  # again: the board must have its card
         except Exception:
