@@ -48,20 +48,21 @@ def write_config(tmp_path):
 class TestAllowlistCheck:
     """Step 3b: exit status says whether an allowlist key is set."""
 
-    SNIPPET_MARKER = 'if ! "$LABCTL_VENV/bin/python" -I - "$cfg" "$key"'
+    SNIPPET_MARKER = 'if ! "$LABCTL_VENV/bin/python" -I - "$cfg" "$key" "$SAFETY"'
 
-    def test_set_and_missing(self, write_config):
+    @pytest.mark.parametrize("safety", ["trusted", "checked"])
+    def test_set_and_missing(self, write_config, safety):
         config = write_config("mcp:\n  allowed_read_paths: [/var/lib/labctl/images]\n")
         snippet = _snippet(self.SNIPPET_MARKER)
-        assert _run(snippet, str(config), "allowed_read_paths").returncode == 0
-        assert _run(snippet, str(config), "allowed_write_paths").returncode == 1
+        assert _run(snippet, str(config), "allowed_read_paths", safety).returncode == 0
+        assert _run(snippet, str(config), "allowed_write_paths", safety).returncode == 1
 
     def test_upload_dir(self, write_config):
         snippet = _snippet(self.SNIPPET_MARKER)
         config = write_config("mcp:\n  upload_dir: /var/lib/labctl/images\n")
-        assert _run(snippet, str(config), "upload_dir").returncode == 0
+        assert _run(snippet, str(config), "upload_dir", "checked").returncode == 0
         config = write_config("mcp: {}\n", name="off.yaml")
-        assert _run(snippet, str(config), "upload_dir").returncode == 1
+        assert _run(snippet, str(config), "upload_dir", "checked").returncode == 1
 
 
 # ---------------------------------------------------------------------------
@@ -504,15 +505,16 @@ class TestPreInstallConfigCheck:
     @staticmethod
     def _script() -> str:
         text = UPDATE_SH.read_text()
-        start = text.index('YAML_ERR=$("$LABCTL_VENV/bin/python" -I -c \'\n') + len(
-            'YAML_ERR=$("$LABCTL_VENV/bin/python" -I -c \'\n'
-        )
-        return text[start : text.index('\n\' "$cfg"', start)]
+        prelude = text.split("CHECKOUT_PY='", 1)[1].split("\n'\n", 1)[0]
+        call = 'YAML_ERR=$("$LABCTL_VENV/bin/python" -I -B -c "$CHECKOUT_PY"\'\n'
+        body = text.split(call, 1)[1].split('\n\' "$CHECKOUT_LABCTL"', 1)[0]
+        return f"{prelude}\n{body}"
 
-    def run(self, cfg, loader=None):
-        loader = loader or (UPDATE_SH.parents[1] / "src/labctl/core/config.py")
+    def run(self, cfg, loader=None, safety="trusted"):
+        loader = loader or (UPDATE_SH.parents[1] / "src/labctl")
+        script = [self._script(), str(loader), str(cfg), safety]
         return subprocess.run(
-            [sys.executable, "-I", "-c", self._script(), str(cfg), str(loader)],
+            [sys.executable, "-I", "-B", "-c", *script],
             capture_output=True,
             text=True,
             cwd="/",
@@ -527,15 +529,16 @@ class TestPreInstallConfigCheck:
             ("database:\n  timeout_seconds: 10s\n", 1),
         ],
     )
-    def test_results(self, tmp_path, body, rc):
+    @pytest.mark.parametrize("safety", ["trusted", "checked"])
+    def test_results(self, tmp_path, body, rc, safety):
         cfg = tmp_path / "c.yaml"
         cfg.write_text(body)
-        assert self.run(cfg).returncode == rc
+        assert self.run(cfg, safety=safety).returncode == rc
 
     def test_check_failure_is_not_a_config_error(self, tmp_path):
         cfg = tmp_path / "c.yaml"
         cfg.write_text("log_level: INFO\n")
-        assert self.run(cfg, loader=tmp_path / "missing.py").returncode == 3
+        assert self.run(cfg, loader=tmp_path / "missing").returncode == 3
 
 
 class TestScriptsShareDatabaseSetup:
@@ -633,12 +636,35 @@ class TestNoDevelopmentCodeOnTheDatabase:
         assert all(flag.strip() == "-I" for flag in calls), calls
         assert "PYTHONPATH" not in text
 
-    def test_only_config_py_is_loaded_from_the_checkout(self):
-        """The pre-install config check execs config.py alone (by file
-        path, not as the labctl package), which opens no database."""
+    def test_no_database_code_is_loaded_from_the_checkout(self):
+        """The pre-install checks import config.py and admin_files.py
+        through stand-in packages, so nothing that opens a database."""
         text = UPDATE_SH.read_text()
         sources = re.findall(r"\$PROJECT_DIR/src/\S*", text)
-        assert sources == ['$PROJECT_DIR/src/labctl/core/config.py"']
+        assert sources == ['$PROJECT_DIR/src/labctl"']
+        prelude = text.split("CHECKOUT_PY='", 1)[1].split("\n'\n", 1)[0]
+        code = (
+            f"{prelude}\nimport labctl.core.admin_files, labctl.core.config\n"
+            "print(sorted(m for m in sys.modules if m.startswith('labctl')"
+            " or m == 'sqlite3'))\n"
+            "print(sys.modules['labctl.core.config'].__file__)"
+        )
+        src = UPDATE_SH.parents[1] / "src" / "labctl"
+        out = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code, str(src)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        modules, path = out.stdout.splitlines()
+        assert eval(modules) == [
+            "labctl",
+            "labctl.core",
+            "labctl.core.admin_files",
+            "labctl.core.config",
+            "labctl.core.safe_open",
+        ]
+        assert path == str(src / "core" / "config.py")
         config_py = (
             UPDATE_SH.parents[1] / "src" / "labctl" / "core" / "config.py"
         ).read_text()

@@ -457,3 +457,327 @@ class TestSharedDbResolvedPaths:
         other.mkdir()
         (other / "labctl.db").symlink_to(db_dir / "labctl.db")
         assert not admin_files._is_db_in(str(other / "labctl.db"), str(db_dir))
+
+
+@pytest.fixture
+def swap_after_open(monkeypatch):
+    """Replace a path right after admin_files opened and checked it, as an
+    attacker racing the script would."""
+
+    def arm(replace):
+        real = admin_files.open_regular
+
+        def opened(path, *args):
+            fd = real(path, *args)
+            os.unlink(path)
+            replace(path)
+            return fd
+
+        monkeypatch.setattr(admin_files, "open_regular", opened)
+
+    return arm
+
+
+SWAPS = {
+    "fifo": lambda victim: os.mkfifo,
+    "symlink": lambda victim: lambda path: os.symlink(victim, path),
+}
+
+
+class TestUnlinkedHardLink:
+    """A planted hard link that is removed right after root opened it: the
+    victim's link count is 1 again, but it isn't our file."""
+
+    @pytest.mark.parametrize("relink", [False, True])
+    def test_refused(self, managed, victim, monkeypatch, relink):
+        path = managed / "config.yaml"
+        os.link(victim, path)
+        real = admin_files.open_regular_nonblocking
+
+        def opened(*args, **kwargs):
+            fd = real(*args, **kwargs)
+            path.unlink()
+            if relink:
+                path.write_text("harmless\n")
+            return fd
+
+        monkeypatch.setattr(admin_files, "open_regular_nonblocking", opened)
+        with pytest.raises(admin_files.UnsafeFileError):
+            admin_files.secure(str(path), USER, GROUP, 0o644)
+        assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+
+
+class TestEnsureDir:
+    def test_creates_with_mode(self, managed):
+        admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
+        assert stat.S_IMODE((managed / ".config").stat().st_mode) == 0o755
+
+    def test_existing_mode_kept(self, managed):
+        path = managed / ".config"
+        path.mkdir()
+        path.chmod(0o700)
+        assert admin_files.main(["ensure-dir", str(path), USER, GROUP, "755"]) == 0
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+
+    def test_symlink_refused_and_nothing_created(self, managed, tmp_path, capsys):
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        (managed / ".config").symlink_to(elsewhere)
+        for path in (managed / ".config", managed / ".config" / "labctl"):
+            args = ["ensure-dir", str(path), USER, GROUP, "755"]
+            assert admin_files.main(args) == 2
+            assert "symlink" in capsys.readouterr().err
+        assert list(elsewhere.iterdir()) == []
+
+    def test_dangling_symlink_refused(self, managed, tmp_path):
+        (managed / ".config").symlink_to(tmp_path / "nowhere")
+        with pytest.raises(admin_files.UnsafeFileError):
+            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
+        assert not (tmp_path / "nowhere").exists()
+
+    def test_file_refused(self, managed):
+        (managed / ".config").write_text("x")
+        with pytest.raises(admin_files.UnsafeFileError):
+            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
+
+
+class TestChownTree:
+    """Tests don't run as root: the chown is recorded instead, by the inode
+    it would have changed."""
+
+    @pytest.fixture
+    def chowned(self, monkeypatch):
+        done = set()
+
+        def chown(path, uid, gid):
+            assert (uid, gid) == (12345, 12345)
+            st = os.stat(path)  # follows, as chown does
+            done.add((st.st_dev, st.st_ino))
+
+        monkeypatch.setattr(admin_files, "_ids", lambda user, group: (12345, 12345))
+        monkeypatch.setattr(admin_files.os, "chown", chown)
+        return lambda path: (os.lstat(path).st_dev, os.lstat(path).st_ino) in done
+
+    def test_whole_tree(self, managed, chowned):
+        (managed / "a" / "b").mkdir(parents=True)
+        (managed / "a" / "b" / "file").write_text("x")
+        os.mkfifo(managed / "a" / "pipe")  # must not block
+        assert admin_files.chown_tree(str(managed), "u", "g") == []
+        for path in (managed, *managed.rglob("*")):
+            assert chowned(path), path
+
+    def test_planted_hard_link_left_alone(self, managed, victim, chowned):
+        (managed / "images").mkdir()
+        os.link(victim, managed / "images" / "x")
+        (managed / "images" / "y").write_text("y")
+        notes = admin_files.chown_tree(str(managed), "u", "g")
+        assert not chowned(victim)
+        assert chowned(managed / "images" / "y")
+        assert len(notes) == 1 and "images/x" in notes[0]
+
+    def test_hard_link_unlinked_during_the_check(
+        self, managed, victim, chowned, monkeypatch
+    ):
+        os.link(victim, managed / "x")
+        real = admin_files._is_only_link
+
+        def check(fd, name, parent):
+            os.unlink(name, dir_fd=parent)
+            assert os.fstat(fd).st_nlink == 1  # the count alone would pass
+            return real(fd, name, parent)
+
+        monkeypatch.setattr(admin_files, "_is_only_link", check)
+        admin_files.chown_tree(str(managed), "u", "g")
+        assert not chowned(victim)
+
+    def test_symlinks_left_alone(self, managed, tmp_path, victim, chowned):
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "file").write_text("x")
+        (managed / "dir").symlink_to(outside)
+        (managed / "file").symlink_to(victim)
+        assert admin_files.chown_tree(str(managed), "u", "g") == []
+        for path in (outside, outside / "file", victim):
+            assert not chowned(path)
+
+    def test_file_swapped_for_symlink_after_open(
+        self, managed, victim, chowned, monkeypatch
+    ):
+        (managed / "x").write_text("mine")
+        real = admin_files._chown_fd
+
+        def swapped(fd, uid, gid):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                (managed / "x").rename(managed / "moved")
+                (managed / "x").symlink_to(victim)
+            real(fd, uid, gid)
+
+        monkeypatch.setattr(admin_files, "_chown_fd", swapped)
+        admin_files.chown_tree(str(managed), "u", "g")
+        assert not chowned(victim)
+        assert chowned(managed / "moved")
+
+    def test_symlinked_root_refused(self, managed, tmp_path, chowned):
+        (tmp_path / "link").symlink_to(managed)
+        with pytest.raises(admin_files.UnsafeFileError):
+            admin_files.chown_tree(str(tmp_path / "link"), "u", "g")
+
+    def test_other_mount_not_entered(self, managed, chowned, monkeypatch):
+        (managed / "disk").mkdir()
+        (managed / "disk" / "file").write_text("x")
+        disk = (managed / "disk").stat().st_ino
+        monkeypatch.setattr(
+            admin_files,
+            "_mount_id",
+            lambda fd: "2" if os.fstat(fd).st_ino == disk else "1",
+        )
+        notes = admin_files.chown_tree(str(managed), "u", "g")
+        assert len(notes) == 1 and "disk: on another mount" in notes[0]
+        assert not chowned(managed / "disk")
+        assert not chowned(managed / "disk" / "file")
+
+    def test_mount_id_tells_mounts_apart(self, managed):
+        ids = []
+        for path in ("/proc", managed, managed.parent):
+            fd = os.open(path, os.O_RDONLY)
+            ids.append(admin_files._mount_id(fd))
+            os.close(fd)
+        assert ids[0] != ids[1] == ids[2]
+
+    def test_deep_nesting_is_bounded(self, managed, chowned):
+        path = managed
+        for _ in range(admin_files.MAX_DEPTH + 5):
+            path = path / "d"
+        path.mkdir(parents=True)
+        (managed / "file").write_text("x")
+        notes = admin_files.chown_tree(str(managed), "u", "g")
+        assert len(notes) == 1 and "nested too deep" in notes[0]
+        assert chowned(managed / "file")
+
+    def test_vanished_file_ignored(self, managed, chowned, monkeypatch):
+        """SQLite removes -wal/-shm while the services run."""
+        (managed / "file").write_text("x")
+        real = os.listdir
+        monkeypatch.setattr(
+            admin_files.os, "listdir", lambda fd: ["gone-wal", *real(fd)]
+        )
+        assert admin_files.chown_tree(str(managed), "u", "g") == []
+        assert chowned(managed / "file")
+
+    def test_right_owner_not_touched(self, managed, monkeypatch):
+        (managed / "file").write_text("x")
+
+        def chown(*args):
+            raise AssertionError(args)
+
+        monkeypatch.setattr(admin_files.os, "chown", chown)
+        st = managed.stat()
+        monkeypatch.setattr(admin_files, "_ids", lambda *a: (st.st_uid, st.st_gid))
+        assert admin_files.chown_tree(str(managed), "u", "g") == []
+
+    def test_cli_failure_reported_after_the_rest(self, managed, monkeypatch, capsys):
+        """As chown -R: go on, then fail. Hostile names are escaped."""
+        (managed / "a\x1b[2J\nb").write_text("x")
+        (managed / "c").write_text("x")
+        tried = []
+
+        def chown_fd(fd, uid, gid):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                tried.append(fd)
+                raise PermissionError(1, "Operation not permitted")
+
+        monkeypatch.setattr(admin_files, "_chown_fd", chown_fd)
+        assert admin_files.main(["chown-tree", str(managed), USER, GROUP]) == 2
+        out, err = capsys.readouterr()
+        assert len(tried) == 2
+        assert len(out.splitlines()) == 2 and "\x1b" not in out
+        assert "Operation not permitted" in err
+
+    def test_cli_note_list_is_capped(self, managed, victim, capsys):
+        for i in range(25):
+            os.link(victim, managed / f"x{i}")
+        assert admin_files.main(["chown-tree", str(managed), USER, GROUP]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        assert len(lines) == 21 and "and 5 more" in lines[-1]
+
+
+class TestCompare:
+    @pytest.fixture
+    def trusted(self, tmp_path):
+        path = tmp_path / "system.yaml"
+        path.write_text("log_level: INFO\n")
+        return path
+
+    @pytest.mark.parametrize(
+        "body,expected",
+        [
+            ("log_level: INFO\n", "same"),
+            ("log_level: INF\n", "differ"),
+            ("log_level: INFO\nx", "differ"),
+            ("", "differ"),
+            (None, "missing"),
+        ],
+    )
+    def test_results(self, managed, trusted, capsys, body, expected):
+        path = managed / "config.yaml"
+        if body is not None:
+            path.write_text(body)
+        assert admin_files.main(["cmp", str(trusted), str(path)]) == 0
+        assert capsys.readouterr().out == expected + "\n"
+
+    def test_trusted_side_may_be_a_symlink(self, managed, trusted, tmp_path):
+        """/etc/labctl is root's: an admin may link its config elsewhere."""
+        (tmp_path / "link.yaml").symlink_to(trusted)
+        (managed / "config.yaml").write_text(trusted.read_text())
+        result = admin_files.compare(
+            str(tmp_path / "link.yaml"), str(managed / "config.yaml")
+        )
+        assert result == "same"
+
+    @pytest.mark.parametrize("plant", [*SWAPS, "hard link"])
+    def test_planted_file_refused(self, managed, trusted, victim, capsys, plant):
+        path = managed / "config.yaml"
+        if plant == "hard link":
+            os.link(victim, path)
+        else:
+            SWAPS[plant](victim)(path)
+        assert admin_files.main(["cmp", str(trusted), str(path)]) == 2
+        assert capsys.readouterr().out.startswith("refusing: ")
+
+    @pytest.mark.parametrize("swap", SWAPS)
+    def test_swapped_after_the_check(
+        self, managed, trusted, victim, swap_after_open, swap
+    ):
+        path = managed / "config.yaml"
+        path.write_text(trusted.read_text())
+        swap_after_open(SWAPS[swap](victim))
+        assert admin_files.compare(str(trusted), str(path)) == "same"
+
+
+class TestLoadCheckedConfig:
+    def test_loads_and_names_the_real_path(self, managed):
+        path = managed / "config.yaml"
+        path.write_text("mcp:\n  upload_dir: /srv/images\n")
+        config = admin_files.load_checked_config(str(path))
+        assert str(config.mcp.upload_dir) == "/srv/images"
+        assert config.source_path == path and config.load_errors == []
+
+    def test_errors_name_the_real_path(self, managed):
+        path = managed / "config.yaml"
+        path.write_text("auth: [unclosed\n")
+        errors = admin_files.load_checked_config(str(path)).load_errors
+        assert str(path) in errors[0] and "/proc/self" not in "".join(errors)
+
+    @pytest.mark.parametrize("swap", SWAPS)
+    def test_planted_refused(self, managed, victim, swap):
+        SWAPS[swap](victim)(managed / "config.yaml")
+        with pytest.raises(admin_files.UnsafeFileError):
+            admin_files.load_checked_config(str(managed / "config.yaml"))
+
+    @pytest.mark.parametrize("swap", SWAPS)
+    def test_swapped_after_the_check(self, managed, victim, swap_after_open, swap):
+        path = managed / "config.yaml"
+        path.write_text("mcp:\n  upload_dir: /srv/images\n")
+        swap_after_open(SWAPS[swap](victim))
+        config = admin_files.load_checked_config(str(path))
+        assert str(config.mcp.upload_dir) == "/srv/images"

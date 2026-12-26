@@ -55,6 +55,8 @@ fi
 # it anyway (race-free, via admin_files), and stopping there would leave
 # a new venv with the old services still running.
 # Every component below the labctl home counts, as in admin_files.
+# These tests only name the problem; they read no file and nothing relies
+# on them (the path can change right after): the reads below check again.
 for rel in .config .config/labctl .config/labctl/config.yaml; do
     if [ -L "$LABCTL_HOME/$rel" ]; then
         echo "Error: $LABCTL_HOME/$rel is a symlink; the service config path"
@@ -74,12 +76,34 @@ if [ -e "$SERVICE_CONFIG_FILE" ] && { [ ! -f "$SERVICE_CONFIG_FILE" ] ||
     echo "replace it with a regular file, then rerun."
     exit 1
 fi
-# Same for config drift (step 3 checks again; the by-path read is #19).
-if [ -f "$SYSTEM_CONFIG_FILE" ] && [ -f "$SERVICE_CONFIG_FILE" ] &&
-    ! cmp -s "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"; then
-    echo "Error: $SYSTEM_CONFIG_FILE differs from $SERVICE_CONFIG_FILE."
-    echo "Sync the files intentionally, then rerun scripts/update.sh."
-    exit 1
+# This checkout's admin_files.py and config.py, run by the installed venv's
+# Python before anything is installed (the installed release may not have
+# what is used here). The stand-in packages keep labctl/core/__init__.py,
+# and with it the database code, from being imported. -B: no root-owned
+# __pycache__ in the checkout.
+CHECKOUT_PY='
+import sys, types
+src = sys.argv.pop(1)
+for name, sub in (("labctl", ""), ("labctl.core", "/core")):
+    sys.modules[name] = types.ModuleType(name)
+    sys.modules[name].__path__ = [src + sub]
+'
+CHECKOUT_LABCTL="$PROJECT_DIR/src/labctl"
+# Same for config drift (step 3 checks again).
+if [ -f "$SYSTEM_CONFIG_FILE" ]; then
+    if ! CONFIG_CMP=$("$LABCTL_VENV/bin/python" -I -B -c "$CHECKOUT_PY"'
+from labctl.core.admin_files import main
+sys.exit(main(sys.argv[1:]))
+' "$CHECKOUT_LABCTL" cmp "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"); then
+        echo "Error: could not compare $SYSTEM_CONFIG_FILE with $SERVICE_CONFIG_FILE:"
+        echo "$CONFIG_CMP"
+        exit 1
+    fi
+    if [ "$CONFIG_CMP" = differ ]; then
+        echo "Error: $SYSTEM_CONFIG_FILE differs from $SERVICE_CONFIG_FILE."
+        echo "Sync the files intentionally, then rerun scripts/update.sh."
+        exit 1
+    fi
 fi
 # And a config that doesn't load (YAML error, or a value labctl rejects,
 # e.g. `timeout_seconds: 10s`): the services would fall back to defaults
@@ -88,26 +112,33 @@ fi
 # PyYAML), before anything changes.
 for cfg in "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"; do
     [ -f "$cfg" ] || continue
+    # The service copy is opened once, checked, and parsed from there.
+    SAFETY=trusted
+    if [ "$cfg" = "$SERVICE_CONFIG_FILE" ]; then SAFETY=checked; fi
     # Exit 3: the check itself couldn't run (warn, don't block updates).
     YAML_RC=0
-    YAML_ERR=$("$LABCTL_VENV/bin/python" -I -c '
-import importlib.util, logging, sys
+    YAML_ERR=$("$LABCTL_VENV/bin/python" -I -B -c "$CHECKOUT_PY"'
+import logging
 from pathlib import Path
 logging.disable(logging.WARNING)
+cfg, safety = sys.argv[1:]
 try:
-    # config.py alone (stdlib + PyYAML), not the labctl.core package.
-    spec = importlib.util.spec_from_file_location("labctl_config_check", sys.argv[2])
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod  # dataclasses look the module up
-    spec.loader.exec_module(mod)
-    errors = mod.load_config(Path(sys.argv[1])).load_errors
+    from labctl.core.admin_files import UnsafeFileError, load_checked_config
+    from labctl.core.config import load_config
+    try:
+        if safety == "checked":
+            errors = load_checked_config(cfg).load_errors
+        else:
+            errors = load_config(Path(cfg)).load_errors
+    except UnsafeFileError as e:
+        errors = [f"refusing: {e.strerror}"]
 except Exception as e:
     print(f"{type(e).__name__}: {e}")
     sys.exit(3)
 if errors:
     print("\n".join(errors))
     sys.exit(1)
-' "$cfg" "$PROJECT_DIR/src/labctl/core/config.py" 2>&1) || YAML_RC=$?
+' "$CHECKOUT_LABCTL" "$cfg" "$SAFETY" 2>&1) || YAML_RC=$?
     if [ "$YAML_RC" -eq 3 ]; then
         echo "[!!] Could not check $cfg with the new release's loader:"
         tail -n 2 <<<"$YAML_ERR" | sed 's/^/     /'
@@ -157,12 +188,19 @@ if [ ! -f "$SYSTEM_CONFIG_FILE" ]; then
         echo "Run scripts/install-services.sh for first-time setup."
         exit 1
     fi
-elif [ "$SERVICE_CONFIG_STATE" = regular ] && ! cmp -s "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"; then
-    echo "[!!] Shared config drift detected:"
-    echo "     $SYSTEM_CONFIG_FILE differs from $SERVICE_CONFIG_FILE"
-    echo "Refusing to restart services onto a stale /etc config."
-    echo "Sync the files intentionally, then rerun scripts/update.sh."
-    exit 1
+elif [ "$SERVICE_CONFIG_STATE" = regular ]; then
+    if ! CONFIG_CMP=$("${ADMIN_FILES[@]}" cmp "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"); then
+        echo "[!!] $CONFIG_CMP"
+        echo "     Not touching $SERVICE_CONFIG_FILE; replace it with a regular file."
+        exit 1
+    fi
+    if [ "$CONFIG_CMP" != same ]; then
+        echo "[!!] Shared config drift detected:"
+        echo "     $SYSTEM_CONFIG_FILE differs from $SERVICE_CONFIG_FILE"
+        echo "Refusing to restart services onto a stale /etc config."
+        echo "Sync the files intentionally, then rerun scripts/update.sh."
+        exit 1
+    fi
 fi
 chown root:labctl "$SYSTEM_CONFIG_DIR" "$SYSTEM_CONFIG_FILE"
 chmod 750 "$SYSTEM_CONFIG_DIR"
@@ -193,16 +231,24 @@ done
 # under the wrong section are judged exactly as the server will.
 MISSING_ALLOWLIST=""
 MISSING_UPLOAD=""
+# The service copy is opened once per key, checked, and parsed from there;
+# if it is refused or gone by now, its keys show as missing.
 for cfg in "$SYSTEM_CONFIG_FILE" "$SERVICE_CONFIG_FILE"; do
     [ -f "$cfg" ] || continue
+    SAFETY=trusted
+    if [ "$cfg" = "$SERVICE_CONFIG_FILE" ]; then SAFETY=checked; fi
     for key in allowed_read_paths allowed_write_paths upload_dir; do
-        if ! "$LABCTL_VENV/bin/python" -I - "$cfg" "$key" 2>/dev/null <<'PY'
+        if ! "$LABCTL_VENV/bin/python" -I - "$cfg" "$key" "$SAFETY" 2>/dev/null <<'PY'
 import sys
 from pathlib import Path
 
+from labctl.core.admin_files import load_checked_config
 from labctl.core.config import load_config
 
-config = load_config(Path(sys.argv[1]))
+if sys.argv[3] == "checked":
+    config = load_checked_config(sys.argv[1])
+else:
+    config = load_config(Path(sys.argv[1]))
 sys.exit(0 if getattr(config.mcp, sys.argv[2]) else 1)
 PY
         then

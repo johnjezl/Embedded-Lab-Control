@@ -95,7 +95,6 @@ LABCTL_HOME=$(realpath -e "$LABCTL_HOME")
 LABCTL_CONFIG="$LABCTL_HOME/.config/labctl"
 LABCTL_DB_DIR="$LABCTL_HOME/db"
 echo "[+] Setting up config in $LABCTL_CONFIG..."
-mkdir -p "$LABCTL_CONFIG"
 mkdir -p "$SYSTEM_CONFIG_DIR"
 SYSTEM_CONFIG_DIR=$(realpath -e "$SYSTEM_CONFIG_DIR")  # an admin symlink is fine
 SYSTEM_CONFIG_FILE="$SYSTEM_CONFIG_DIR/config.yaml"
@@ -105,6 +104,12 @@ SYSTEM_CONFIG_FILE="$SYSTEM_CONFIG_DIR/config.yaml"
 # labctl.core.admin_files: no symlinks or hard links followed, descriptor-
 # based chown/chmod, O_EXCL creation.
 ADMIN_FILES=("$LABCTL_VENV/bin/python" -I -m labctl.core.admin_files)
+for dir in "$LABCTL_HOME/.config" "$LABCTL_CONFIG"; do
+    if ! "${ADMIN_FILES[@]}" ensure-dir "$dir" labctl labctl 755; then
+        echo "[!!] Can't use $dir: replace it with a real directory and rerun."
+        exit 1
+    fi
+done
 if ! SERVICE_CONFIG_STATE=$("${ADMIN_FILES[@]}" state "$LABCTL_CONFIG/config.yaml"); then
     echo "[!!] $SERVICE_CONFIG_STATE"
     echo "     Replace $LABCTL_CONFIG/config.yaml with a regular file and rerun."
@@ -149,8 +154,9 @@ for spec in images:2775 output:3775; do
 done
 echo "[ok] MCP image/output directories: $LABCTL_HOME/{images,output}"
 
-# -R without -L doesn't follow symlinks.
-chown -R labctl:labctl "$LABCTL_HOME"
+# Not `chown -R`: it would hand labctl whatever file a hard link planted
+# there leads to. This leaves those, and other mounts, alone and lists them.
+"${ADMIN_FILES[@]}" chown-tree "$LABCTL_HOME" labctl labctl || exit 1
 # The service copy of the config holds the same secrets (API keys, Kasa
 # credentials) as /etc/labctl/config.yaml, and $LABCTL_HOME may be
 # traversable by others (its mode comes from useradd's HOME_MODE, or an
@@ -223,7 +229,9 @@ echo ""
 echo "System config: $SYSTEM_CONFIG_FILE"
 echo "Service config: $LABCTL_CONFIG/config.yaml"
 
-if ! cmp -s "$LABCTL_CONFIG/config.yaml" "$SYSTEM_CONFIG_FILE"; then
+CONFIG_CMP=$("${ADMIN_FILES[@]}" cmp "$SYSTEM_CONFIG_FILE" "$LABCTL_CONFIG/config.yaml") ||
+    echo "[!!] $CONFIG_CMP"
+if [ "$CONFIG_CMP" != same ]; then
     echo "[!] $LABCTL_CONFIG/config.yaml and $SYSTEM_CONFIG_FILE differ"
     echo "    Update /etc/labctl/config.yaml if CLI users should share the service database"
 fi

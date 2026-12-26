@@ -396,6 +396,17 @@ agents.
 
 ### Fixed
 
+- Hardened what `install-services.sh` and `update.sh` do as root in
+  `/var/lib/labctl`, which the `labctl` service user can write (#19, D037):
+  - `chown -R` is replaced by a walk that leaves hard-linked files, symlinks
+    and other mounts alone, and names what it left (`[!!] Owner not
+    changed: ...`). It no longer changes files on a disk or bind mount
+    inside `/var/lib/labctl`; chown those by hand if they need it.
+  - `.config/labctl` is created without following a symlinked `.config`.
+  - The service config is compared and parsed through the file that was
+    checked, so replacing it with a symlink or FIFO in between no longer
+    redirects or hangs the script.
+  - A planted hard link removed right after root opened it is now refused.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it
