@@ -338,6 +338,55 @@ def test_boot_test_of_a_sharer_is_refused(lab):
     assert refused["error"] == "board_busy"
 
 
+def test_boot_test_beside_a_read_does_not_hide_it(lab, monkeypatch):
+    """One on a board sharing only a console has the read board to itself
+    too, but claims must still see the read."""
+    from labctl.serial.boot_tests import BootTest, BootTests
+
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    boards = {n: lab.manager.get_sbc_by_name(n).id for n in ("pi", "other")}
+    tests = BootTests()
+    tests.add(
+        BootTest(
+            sbc_name="other",
+            sbc_id=boards["other"],
+            boards=[boards["pi"]],
+            runs=1,
+            owner=MagicMock(),
+        )
+    )
+    monkeypatch.setattr(mcp_server, "_BOOT_TESTS", tests)
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        refused = json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    assert refused["error"] == "board_busy" and "test_id" not in refused
+    assert "test_id" not in json.loads(mcp_server.release_sbc("pi"))
+    assert "test_id" in json.loads(mcp_server.power_off(sbc_name="other"))
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
+
+
+@pytest.mark.parametrize("wired", ["plug", "sdwire"])
+def test_board_wired_to_the_same_hardware_meanwhile_is_refused(lab, wired):
+    """By another process, which this server's checks don't cover."""
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    other = lab.manager.get_sbc_by_name("other")
+    if wired == "plug":
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 1)
+    else:
+        (device,) = lab.manager.list_sdwire_devices()
+        lab.manager.assign_sdwire(other.id, device.id)
+    for call in (mcp_server.power_on, mcp_server.sdwire_to_dut):
+        assert json.loads(call(sbc_name="other"))["error"] == "board_busy"
+    lab.plug.power_on.assert_not_called()
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
+
+
 def test_ls_and_info_keep_the_lock(lab):
     held = []
     lab.ctrl.list_files.side_effect = lambda **kw: held.append(LOCK.locked()) or {}

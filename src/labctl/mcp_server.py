@@ -1080,7 +1080,29 @@ def _board_user(manager, sbc_name: str):
     sbc = manager.get_sbc_by_name(sbc_name)
     if sbc is None:
         return None
-    return _BOOT_TESTS.running_on(sbc.id) or _CARD_READS.running_on(sbc.id)
+    # A read first: a boot test on a board sharing only a console with the
+    # read one has that one to itself too, and claims must see the read.
+    for read in _CARD_READS.running():
+        if sbc.id in _card_read_boards(manager, read):
+            return read
+    return _BOOT_TESTS.running_on(sbc.id)
+
+
+def _card_read_boards(manager, read) -> set[int]:
+    """The boards a card read keeps to itself: those that shared its
+    board's SDWire or plug when it began, and those that do now (another
+    process may have wired one to them since)."""
+    return read.boards | _card_sharers(manager, read.sbc_id)
+
+
+def _card_sharers(manager, sbc_id: int) -> set[int]:
+    """The other boards on this one's SDWire or plug outlet."""
+    sbc = manager.get_sbc(sbc_id)
+    if sbc is None:
+        return set()
+    shared = manager.hardware_sharers(sbc.name)
+    boards = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
+    return {b.id for b in boards if b is not None}
 
 
 # The boot tests of this process (#137, D030).
@@ -2287,13 +2309,11 @@ def _sdwire_mcp_read(
 
     from labctl.sdwire.session import Stage
 
-    shared = manager.hardware_sharers(sbc_name)
-    sharers = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
     read = CardRead(
         tool=_CURRENT_TOOL.get() or "A read tool",
         sbc_name=sbc_name,
         sbc_id=sbc.id,
-        boards=[b.id for b in sharers if b is not None],
+        boards=_card_sharers(manager, sbc.id),
         owner=_caller_actor(),
     )
 
@@ -2346,7 +2366,7 @@ def _refuse_if_claimed_meanwhile(manager, read) -> None:
     if not _get_config().claims.enabled:
         return
     try:
-        boards = [manager.get_sbc(sbc_id) for sbc_id in read.boards]
+        boards = [manager.get_sbc(i) for i in _card_read_boards(manager, read)]
         manager.check_claims_of([b.name for b in boards if b], _caller_actor())
     except ClaimConflict as e:
         raise RuntimeError(

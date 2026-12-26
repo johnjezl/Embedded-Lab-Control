@@ -6,12 +6,13 @@ as a running boot test keeps its boards (D030): other calls look it up here.
 """
 
 import threading
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable
 
 
 class CardRead:
     """One read by the tool ``tool``. ``boards`` are the IDs of the boards
-    sharing the read one's SDWire or plug (names can change meanwhile)."""
+    sharing the read one's SDWire or plug when it begins (names can change
+    meanwhile)."""
 
     def __init__(
         self, *, tool: str, sbc_name: str, sbc_id: int, boards: Iterable[int], owner
@@ -42,13 +43,6 @@ class CardReads:
     def running(self) -> list[CardRead]:
         """Takes no lock (a signal handler asks)."""
         return list(self._running)
-
-    def running_on(self, sbc_id: int) -> Optional[CardRead]:
-        """The read that has this board to itself."""
-        for read in self.running():
-            if sbc_id in read.boards:
-                return read
-        return None
 
     def wait_over(self) -> None:
         for read in self.running():
