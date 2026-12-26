@@ -3759,7 +3759,9 @@ class ResourceManager:
     def _last_row_before_sdwire(self, sbc_id: int) -> int:
         """The activity row recorded last before the board was first given
         the SDWire assignment it has (its row's creation; giving it another
-        device keeps the row); 0 without one."""
+        device keeps the row); 0 without one. The creation time is to the
+        second, so rows in that second are taken as before it: a card moved
+        then is at an unknown position, not at the old card's."""
         given = self.db.execute_one(
             "SELECT created_at FROM sdwire_assignments WHERE sbc_id = ?", (sbc_id,)
         )
@@ -3769,7 +3771,7 @@ class ResourceManager:
         rows = self.db.execute(
             "SELECT id, logged_at FROM audit_log WHERE logged_at < ?"
             " ORDER BY logged_at DESC, id DESC LIMIT 100",
-            (timeutil.to_db_ms(at),),
+            (timeutil.to_db_ms(at + timedelta(seconds=1)),),
         )
         # The first whose time can be read (#101).
         return next((r["id"] for r in rows if timeutil.from_db(r["logged_at"])), 0)
@@ -4232,30 +4234,28 @@ class ResourceManager:
         # The board's own pre_power straps don't count on it (its power
         # action does: counted_rows), and a busy board has one per power-on
         # per strap: left out here rather than read and dropped.
-        # Its own: its bindings by id, and (a deleted binding) its
-        # "<board>:" name range, unless another board's name starts with
-        # that, as row_boards places a deleted binding by the longest name.
+        not_strap = " AND NOT (action = 'pre_power_apply' AND {})"
         board = board_map.board
-        own = sorted(i for i, n in board_map.bindings.items() if n == board)
-        lo, hi = f"{board}:", f"{board};"
-        mine, values = [], []
-        if own:
-            mine.append(f"COALESCE(entity_id, 0) IN ({marks(own)})")
-            values.extend(own)
-        if not any(n.startswith(lo) for n in board_map.boards | set(names)):
-            mine.append("(entity_name >= ? AND entity_name < ?)")
-            values.extend([lo, hi])
-        straps = ""
-        if mine:
-            straps = f" AND NOT (action = 'pre_power_apply' AND ({' OR '.join(mine)}))"
-        where = "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)"
         # The boards' bindings by id: their rows are found whatever the
         # board was called then (#96), and left out of those by name.
         known = sorted(i for i, n in board_map.bindings.items() if n in names)
+        own = [i for i in known if board_map.bindings[i] == board]
         if known:
-            lookup("binding", f"entity_id IN ({marks(known)}){straps}", known + values)
+            where = f"entity_id IN ({marks(known)})"
+            if own:
+                where += not_strap.format(f"entity_id IN ({marks(own)})")
+            lookup("binding", where, known + own)
+        # Other (deleted) bindings by name. The board's own straps are those
+        # in its "<board>:" name range, unless another board's name starts
+        # with that, as row_boards places them by the longest name.
+        where = "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)"
+        values = list(known)
+        if known:
             where += f" AND (entity_id IS NULL OR entity_id NOT IN ({marks(known)}))"
-        lookup("binding", where + straps, known + values)
+        if not any(n.startswith(f"{board}:") for n in board_map.boards | set(names)):
+            where += not_strap.format("entity_name >= ? AND entity_name < ?")
+            values.extend([f"{board}:", f"{board};"])
+        lookup("binding", where, values)
         # "<board>:" <= name < "<board>;" (";" follows ":"): the board's
         # binding names, whatever the purpose.
         ranges = [v for n in names for v in (f"{n}:", f"{n};")]

@@ -821,7 +821,7 @@ class TestSharedBootTestEchoes:
             m.create_sbc(name=name)
         return m
 
-    def _run(self, manager, power_cycles=True, deploy_fn=None):
+    def _run(self, manager, power_cycles=True, deploy_fn=None, after=None):
         from labctl.core import audit
 
         def fake(**kwargs):
@@ -830,6 +830,8 @@ class TestSharedBootTestEchoes:
             if kwargs["deploy_fn"]:
                 kwargs["deploy_fn"]()
             kwargs["power_cycle_fn"]()
+            if after:
+                after()
             return BootTestResult(
                 sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
             )
@@ -878,6 +880,37 @@ class TestSharedBootTestEchoes:
         sw = manager.create_sdwire_device(name="sw", serial_number="sn")
         for name in ("pi-1", "pi-2"):
             manager.assign_sdwire(manager.get_sbc_by_name(name).id, sw.id)
+
+    @pytest.mark.parametrize("change", ["moved", "renamed", "lookup fails"])
+    def test_the_boards_sharing_when_it_power_cycled(self, manager, change):
+        """pi-2 is rewired, or renamed, while its boot is awaited: pi-1's
+        outlet was cycled all the same. A lookup that fails then is made
+        again at the end."""
+        from labctl.core.manager import ResourceManager
+        from labctl.core.models import PlugType
+
+        for name in ("pi-1", "pi-2"):
+            manager.assign_power_plug(
+                manager.get_sbc_by_name(name).id, PlugType.KASA, "10.0.0.5", 3
+            )
+        self._share_sdwire(manager)
+        pi2 = manager.get_sbc_by_name("pi-2").id
+        if change == "moved":
+            self._run(manager, after=lambda: manager.remove_power_plug(pi2))
+        elif change == "renamed":
+            self._run(manager, after=lambda: manager.update_sbc(pi2, name="new"))
+        else:
+            real = ResourceManager.hardware_sharers
+            answers = iter([RuntimeError("database is locked"), None])
+
+            def sharers(m, name):
+                if error := next(answers):
+                    raise error
+                return real(m, name)
+
+            with patch.object(ResourceManager, "hardware_sharers", sharers):
+                self._run(manager)
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
 
     def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):
         self._share_sdwire(manager)

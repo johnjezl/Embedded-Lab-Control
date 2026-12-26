@@ -176,6 +176,25 @@ class TestActivityUnderTheOldName:
         m.delete_binding(binding.id)
         assert _eve(m, "new") == {}
 
+    def test_sharers_strap_counts_after_the_board_took_its_name(
+        self, manager, clock  # noqa: F811
+    ):
+        """pi-2's strap drove the shared channel. pi-2 is renamed and pi-1
+        takes its name: the strap is still pi-2's, by its binding."""
+        _bind(manager, "pi-1", "relay-a")
+        theirs = _bind(manager, "pi-2", "relay-b")
+        _claim(manager, custody="me")
+        clock.advance(1)
+        _release(manager)
+        clock.advance(1)
+        with audit.activity_context("cli:eve", "cli"):
+            _press(manager, theirs.id, action="pre_power_apply")
+        clock.advance(1)
+        assert _eve(manager, "pi-1") == {"pre_power_apply": 1}
+        _rename(manager, "pi-2", "other")
+        _rename(manager, "pi-1", "pi-2")
+        assert _eve(manager, "pi-2") == {"pre_power_apply": 1}
+
     def test_renamed_sharers_relay_verb_counts_once(self, manager, clock):  # noqa: F811
         """pi-2 presses the shared channel, then is renamed: its own row
         (by the binding's id) and pi-1's echo are one action."""
@@ -236,3 +255,18 @@ class TestCardPositionAfterARename:
         clock.advance(5)
         _act(manager, "pi-1", MCP_A, "sdwire_to_host")
         assert self._position(manager, "pi-1") == "host"
+
+    def test_moved_in_the_second_of_the_assignment(self, manager, clock):  # noqa: F811
+        """The creation time is to the second: a move earlier in it, of
+        the old card, isn't taken for the new card's position."""
+        clock.advance(1 - clock.now.microsecond / 1e6 + 0.1)  # hh:mm:ss.1
+        _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
+        clock.advance(0.6)
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
+        manager.db.execute_modify("DELETE FROM audit_log WHERE entity_type = 'sdwire'")
+        manager.db.execute_modify(
+            "UPDATE sdwire_assignments SET created_at = ?",
+            (timeutil.to_db_s(timeutil.now()),),
+        )
+        assert self._position(manager, "pi-1") is None

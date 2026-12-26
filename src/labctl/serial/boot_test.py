@@ -14,7 +14,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ContextManager, Optional
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterable, Optional
 
 from labctl.core import timeutil
 from labctl.serial.capture import capture_serial_output
@@ -453,17 +453,17 @@ class BootTestResult:
 def _touching(
     fn: Optional[Callable[..., Any]],
     touched: list[Callable[[], None]],
-    used: set[str],
+    note: Callable[..., None],
     *kinds: str,
 ) -> Optional[Callable[..., Any]]:
     """``fn`` (None stays None), calling the boot test's ``touching()``
-    (the first item of ``touched`` once it runs) before each call, and
-    adding ``kinds``, the shared hardware ``fn`` touches, to ``used``."""
+    (the first item of ``touched`` once it runs) and ``note(*kinds)``, the
+    shared hardware ``fn`` touches, before each call."""
     if fn is None:
         return None
 
     def wrapped(*args: Any, **kwargs: Any) -> Any:
-        used.update(kinds)
+        note(*kinds)
         if touched:
             touched[0]()
         return fn(*args, **kwargs)
@@ -471,17 +471,48 @@ def _touching(
     return wrapped
 
 
-def _boot_test_sharers(target: "Target", used: set[str]) -> list:
-    """The boards sharing the hardware a boot test touched (``used``:
-    ``plug``, ``sdwire``) with ``target``'s board. It only reads the
-    console, so a board sharing just the serial device isn't affected."""
-    from labctl.core.manager import ResourceManager
+class _Affected:
+    """The boards a boot test affected: those sharing, at the time, the
+    hardware it touched (``used``: ``plug``, ``sdwire``) with ``target``'s
+    board. A test can take long, and a board may be rewired or renamed
+    before it ends (#97). It only reads the console, so a board sharing
+    just the serial device isn't affected."""
 
-    manager = ResourceManager(target.db)
-    shared = manager.hardware_sharers(target.sbc_name)
-    names = sorted(set().union(*(shared[kind] for kind in used)))
-    boards = (manager.get_sbc_by_name(n) for n in names)
-    return [b for b in boards if b is not None]
+    def __init__(self, target: "Target"):
+        self.target = target
+        self.used: set[str] = set()
+        self._boards: dict[int, Any] = {}
+        self._missed: set[str] = set()
+
+    def note(self, *kinds: str) -> None:
+        """The test is about to touch this hardware. Never raises: a lookup
+        that fails is made again at the end."""
+        self.used.update(kinds)
+        try:
+            self._look_up(kinds)
+        except Exception:  # noqa: BLE001 - recording must not break the test
+            logger.debug("boards sharing %s unknown", kinds, exc_info=True)
+            self._missed.update(kinds)
+
+    def _look_up(self, kinds: Iterable[str]) -> None:
+        from labctl.core.manager import ResourceManager
+
+        if self.target.db is None:
+            return
+        manager = ResourceManager(self.target.db)
+        sbc = manager.get_sbc(self.target.sbc_id)
+        if sbc is None:
+            return
+        shared = manager.hardware_sharers(sbc.name)
+        for name in set().union(*(shared[kind] for kind in kinds)):
+            board = manager.get_sbc_by_name(name)
+            if board is not None:
+                self._boards[board.id] = board
+
+    def boards(self) -> list:
+        if self._missed:
+            self._look_up(self._missed)
+        return sorted(self._boards.values(), key=lambda b: b.name)
 
 
 def run_boot_test(
@@ -521,9 +552,9 @@ def run_boot_test(
     says which it touched, for custody (``touched``, #97)."""
     if target is not None:
         touched = []
-        used: set[str] = set()
-        power_cycle_fn = _touching(power_cycle_fn, touched, used, "plug")
-        deploy_fn = _touching(deploy_fn, touched, used, "plug", "sdwire")
+        affected = _Affected(target)
+        power_cycle_fn = _touching(power_cycle_fn, touched, affected.note, "plug")
+        deploy_fn = _touching(deploy_fn, touched, affected.note, "plug", "sdwire")
     kwargs = dict(
         sbc_name=sbc_name,
         expect_pattern=expect_pattern,
@@ -556,7 +587,7 @@ def run_boot_test(
     return target.run_shared(
         "boot_test",
         run,
-        target.sharers or (lambda: _boot_test_sharers(target, used)),
+        target.sharers or affected.boards,
         summary=lambda r: {
             "completed_runs": len(r.runs),
             "passed": r.passed_count,
@@ -564,7 +595,7 @@ def run_boot_test(
             **({"stopped_early": True} if r.stopped_early else {}),
         },
         failed=lambda r: r.stopped_reason is not None,
-        late_details=lambda: {"touched": sorted(used)},
+        late_details=lambda: {"touched": sorted(affected.used)},
         runs=runs,
         image=os.path.basename(image) if image else None,
     )
