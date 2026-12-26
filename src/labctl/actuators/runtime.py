@@ -1253,10 +1253,27 @@ def _switch_off(manager, sbc, controller, hold=None) -> bool:
         _note_switch(manager, sbc, "off", hold)
 
 
+def _stored_outlet(manager, sbc) -> Optional[tuple]:
+    """The outlet ``sbc`` is on in the database now (``()``: none); None if
+    that can't be read, or the board was deleted (which stops a caller
+    whose claim is checked)."""
+    from labctl.core.manager import plug_outlet_key
+
+    try:
+        fresh = manager.get_sbc_by_name(sbc.name)
+        if fresh is None:
+            return None
+        return plug_outlet_key(fresh.power_plug) if fresh.power_plug else ()
+    except Exception:  # noqa: BLE001 - the claim check decides then
+        logger.warning("reading %r's power plug failed", sbc.name, exc_info=True)
+        return None
+
+
 @dataclass
 class _Hold:
     seconds: float
     at: Optional[datetime] = None
+    outlet: Optional[tuple] = None  # _stored_outlet before the power-off
 
 
 @contextmanager
@@ -1268,7 +1285,7 @@ def _cycle_hold(manager, sbc, seconds: float):
     outlet's cycle delay. It ends only the hold of this cycle's own off: a
     newer off (another cycle) keeps its own. A failure to end it is
     logged, never raised."""
-    hold = _Hold(float(seconds))
+    hold = _Hold(float(seconds), outlet=_stored_outlet(manager, sbc))
     try:
         yield hold
     finally:
@@ -1396,14 +1413,11 @@ def _left_off(sbc, boards) -> str:
     return _names_left_off([sbc.name] + [b.name for b in boards if b is not sbc])
 
 
-#: A monitor reading this soon after a power-off may be of a probe made
-#: before it: reading a slow Kasa strip takes up to 36 s (D024).
-MONITOR_LAG_SECONDS = 40.0
-
-
 def _monitor_saw_on(manager, sbc, off_at: datetime) -> bool:
     """Whether the health monitor has seen ``sbc`` on since its power-off at
     ``off_at`` and any recorded since: switched on without labctl."""
+    from labctl.core.manager import MONITOR_LAG_SECONDS
+
     pending = manager.outlet_pending_off(sbc.power_plug)
     if pending is not None:
         off_at = max(off_at, pending[0])
@@ -1476,9 +1490,18 @@ def left_off_before_reboot(
 def _check_claim_mid_cycle(manager, what: str, sbc, claim_check, hold, boards):
     """After a cycle's delay, before anything more is driven or switched:
     raise :class:`PowerLeftOffError` if ``claim_check()`` gives a reason
-    why the caller may no longer change the board. ``hold`` has the time of
-    the cycle's power-off, ``boards`` those it switched off."""
+    why the caller may no longer change the board, or if its power plug was
+    changed meanwhile: the claims checked are then those on the new outlet,
+    but the cycle would switch the old one. ``hold`` has the time of the
+    cycle's power-off, ``boards`` those it switched off."""
     reason = claim_check() if claim_check is not None else None
+    if not reason:
+        now = _stored_outlet(manager, sbc)
+        if now != hold.outlet and None not in (now, hold.outlet):
+            reason = (
+                f"the power plug of {sbc.name!r} was changed meanwhile, and the "
+                "outlet it was on may be another board's now"
+            )
     if reason:
         raise left_off_error(manager, sbc, what, reason, hold.at, boards)
 

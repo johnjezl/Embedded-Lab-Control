@@ -1602,10 +1602,13 @@ class TestClaimLostMidCycle:
         state = lab.manager.observed_state(sbc)["power"]["state"]
         assert state == ("off" if then_off else "on")
 
+    @pytest.mark.parametrize("seconds, seen", [(39, False), (41, True)])
     def test_monitor_reading_newer_than_the_power_off_wins(
-        self, lab, mcp, during_delay
+        self, lab, mcp, during_delay, seconds, seen
     ):
-        """Though the stopped cycle's event is logged after the reading."""
+        """Though the stopped cycle's event is logged after the reading; but
+        a reading so soon that it may be of a probe from before the off
+        doesn't. The result and custody agree."""
         import sqlite3
         from datetime import timedelta
 
@@ -1615,18 +1618,42 @@ class TestClaimLostMidCycle:
             lab.manager.claim_sbc("board", *OTHER)
             with sqlite3.connect(lab.db_path) as db:
                 off_at = db.execute("SELECT off_at FROM outlet_switches").fetchone()[0]
-                # Between the off and the event, at a time that can't tie.
-                at = timeutil.from_db(off_at) + timedelta(microseconds=1)
+                at = timeutil.from_db(off_at) + timedelta(seconds=seconds)
                 db.execute(
                     "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?",
                     (timeutil.to_db(at),),
                 )
 
         during_delay(seen_on)
-        assert json.loads(mcp.power_cycle(sbc_name="board"))["error"] == "left_off"
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["error"] == "left_off"
         sbc = lab.manager.get_sbc_by_name("board")
         power = lab.manager.observed_state(sbc)["power"]
-        assert (power["state"], power["source"]) == ("on", "monitor")
+        expected = ("on", "monitor") if seen else ("off", "action")
+        assert (power["state"], power["source"]) == expected
+        assert result["state"] == power["state"]
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "enter_recovery", "exit_recovery"])
+    @pytest.mark.parametrize("change", ["moved", "removed"])
+    def test_plug_changed_during_the_delay(self, lab, mcp, during_delay, tool, change):
+        """The old outlet may be another holder's board's by now."""
+
+        def change_plug(lab):
+            sbc = lab.manager.get_sbc_by_name("board")
+            lab.manager.remove_power_plug(sbc.id)
+            if change == "moved":
+                lab.manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.9", 1)
+            other = lab.manager.create_sbc(name="mate", project="test")
+            lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+            lab.manager.claim_sbc("mate", *OTHER)
+
+        during_delay(change_plug)
+        result = json.loads(getattr(mcp, tool)(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert "power plug of 'board' was changed" in result["reason"]
+        self._stays_off(lab)
+        (row,) = [r for r in self._events(lab, tool) if r[1] == "board"]
+        assert (row[2], row[3]["left_off"]) == ("error", True)
 
     @pytest.mark.parametrize("surface", ["mcp", "cli", "api", "view"])
     def test_claim_that_cant_be_checked_leaves_it_off(
