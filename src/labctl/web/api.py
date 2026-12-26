@@ -15,6 +15,7 @@ from labctl.actuators.runtime import (
     ActuationError,
     ClaimLostDuringWait,
     OutletWait,
+    PowerLeftOffError,
     PrePowerCheckError,
     board_cycle_delay,
     power_cycle_with_bindings,
@@ -520,7 +521,14 @@ def control_power(name: str):
         elif action == "off":
             success = power_off_board(g.manager, sbc, controller)
         else:
-            success = power_cycle_with_bindings(g.manager, sbc, controller, delay)
+            with claims.keepalive(sbc.name) as keepalive:
+                success = power_cycle_with_bindings(
+                    g.manager,
+                    sbc,
+                    controller,
+                    delay,
+                    claim_check=keepalive.confirm,
+                )
 
         if success:
             try:
@@ -562,6 +570,19 @@ def control_power(name: str):
     except ClaimLostDuringWait as e:
         # Claimed by someone else while the power-on waited (#143).
         return _refused(e.refusal)
+    except PowerLeftOffError as e:
+        # The caller lost the board while the cycle had it off (#143, D033).
+        # Not 409, which promises that nothing was switched.
+        body = {
+            "error": "left_off",
+            "sbc_name": e.board,
+            "boards_left_off": e.boards,
+            "switched": True,
+            "state": e.state,
+            "reason": e.reason,
+            "message": str(e),
+        }
+        return jsonify(body), 423
     except ActuationError as e:
         # Refused before anything was switched (the pre-check, or a strap
         # that failed before power-on): the board is as it was. A strap

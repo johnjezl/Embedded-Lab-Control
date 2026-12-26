@@ -465,7 +465,9 @@ REST) first checks those relays on the board and on every board sharing its
 outlet. If a relay can't be reached, nothing is switched. labctl then drives
 each relay to its desired state and only then applies power. If a strap fails
 after a cycle's power-off, the boards are left off rather than booting
-without it. There is no `--phase post-power` yet (bindings stored with it
+without it. They are also left off if you lose the board while it is off
+(your claim was released or expired, or someone else claimed it): nothing
+more is switched, and the CLI exits with 4 instead of 1. There is no `--phase post-power` yet (bindings stored with it
 by older versions are listed as inactive). When the
 monitor daemon starts, it returns unheld relay channels to their default
 state and leaves asserted bindings alone.
@@ -755,6 +757,7 @@ Power-on and cycle set the pre_power relays first
 | 403 | An `agent`-role user tried `override_claim` (`not_operator`) |
 | 404 | No such SBC |
 | 409 | Refused with nothing switched: the board is claimed (`sbc_claimed`) or must be claimed first (`claim_required`), `on`/`off` while a cycle of the board's outlet is running, or a pre_power relay couldn't be checked or set before power-on (`{"error": ..., "switched": false}`) |
+| 423 | A cycle left the board off: your claim was lost, or someone else claimed the board, during its delay (`left_off`; #143) |
 | 429 | A cycle requested while another cycle of the same outlet is running, or within 5 s of the outlet's last one |
 | 500 | The plug failed, or a strap failed after a cycle's power-off (the board may be off) |
 

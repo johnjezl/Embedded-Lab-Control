@@ -1149,3 +1149,989 @@ class TestNoPlugWrites:
         assert plan["will_do"] == {
             "power_off": "not switched off: no power plug (no_plug_ok)"
         }
+
+
+# --- The claim is lost while a cycle has the board off (#143, D033) ---
+
+
+DELAY = 47.0  # the stored cycle delay, to tell its sleep from other waits
+OTHER = ("other-agent", "other-session", "mcp", 600, "taking over")
+
+
+def _expire(lab):
+    import sqlite3
+
+    with sqlite3.connect(lab.db_path) as db:
+        db.execute("UPDATE claims SET expires_at = '2020-01-01 00:00:00.000000'")
+
+
+LOSSES = {
+    "lapsed": (_expire, "no longer held by this caller"),
+    "force-released": (
+        lambda lab: lab.manager.force_release_claim("board", "op", "needed"),
+        "no longer held by this caller",
+    ),
+    "taken over": (
+        lambda lab: (
+            lab.manager.force_release_claim("board", "op", "needed"),
+            lab.manager.claim_sbc("board", *OTHER),
+        ),
+        "now claimed by 'other-agent'",
+    ),
+}
+
+
+class TestClaimLostMidCycle:
+    """The board is left off, no strap is driven, nothing more is
+    switched, and each surface says so in its own way."""
+
+    @pytest.fixture(autouse=True)
+    def _stored_delay(self, lab):
+        import sqlite3
+
+        with sqlite3.connect(lab.db_path) as db:
+            db.execute("UPDATE sbcs SET power_cycle_delay_seconds = ?", (DELAY,))
+
+    @pytest.fixture
+    def during_delay(self, lab, monkeypatch):
+        """Run a function once, in the first sleep of the cycle delay."""
+
+        def arrange(fn):
+            pending = [fn]
+
+            def sleep(seconds):
+                # A power-on waits for what is left of the delay instead.
+                if pending and DELAY - 5 < seconds <= DELAY:
+                    pending.pop()(lab)
+
+            monkeypatch.setattr("time.sleep", sleep)
+            return pending
+
+        return arrange
+
+    @pytest.fixture(params=LOSSES)
+    def lost(self, request, during_delay):
+        lose, why = LOSSES[request.param]
+        during_delay(lose)
+        return why
+
+    @pytest.fixture
+    def taken(self, during_delay):
+        during_delay(lambda lab: lab.manager.claim_sbc("board", *OTHER))
+        return "'board' is now claimed by 'other-agent'"
+
+    @pytest.fixture
+    def card(self, lab, tmp_path):
+        device = lab.manager.create_sdwire_device("sdw-1", "bdgrd_sdwirec_001")
+        lab.manager.assign_sdwire(lab.manager.get_sbc_by_name("board").id, device.id)
+        ctrl = MagicMock()
+        ctrl.get_block_device.return_value = "/dev/sdb"
+        ctrl.flash_image.return_value = {
+            "bytes_written": 3,
+            "elapsed_seconds": 0.1,
+            "block_device": "/dev/sdb",
+        }
+        ctrl.update_files.return_value = {"copied": [], "renamed": [], "deleted": ["x"]}
+        ctrl.image = tmp_path / "image.img"
+        ctrl.image.write_bytes(b"img")
+        with (
+            patch("labctl.sdwire.controller.SDWireController", return_value=ctrl),
+            patch("labctl.sdwire.SDWireController", return_value=ctrl),
+        ):
+            yield ctrl
+
+    @pytest.fixture
+    def console(self):
+        from labctl.serial.capture import CaptureResult
+
+        with patch(
+            "labctl.serial.boot_test.capture_serial_output",
+            return_value=CaptureResult(output="login:", lines=1, pattern_matched=True),
+        ):
+            yield
+
+    @pytest.fixture
+    def mcp(self, lab):
+        config = Config(database_path=lab.db_path)
+        config.mcp.allowed_read_paths = [str(lab.db_path.parent)]
+        with (
+            patch("labctl.mcp_server._get_manager", return_value=lab.manager),
+            patch("labctl.mcp_server._get_config", return_value=config),
+            patch("labctl.mcp_server._confirmation_required", return_value=False),
+        ):
+            from labctl import mcp_server
+
+            yield mcp_server
+
+    @staticmethod
+    def _claim_cli(lab):
+        from labctl.cli import _cli_session_id
+
+        lab.manager.claim_sbc("board", "me", _cli_session_id(), "cli", 600, "mine")
+
+    @staticmethod
+    def _claim_mcp(mcp):
+        assert "error" not in json.loads(mcp.claim_sbc(sbc_name="board", reason="r"))
+
+    @staticmethod
+    def _events(lab, *actions):
+        import sqlite3
+
+        marks = ", ".join("?" * len(actions))
+        with sqlite3.connect(lab.db_path) as db:
+            rows = db.execute(
+                "SELECT action, entity_name, result, details, actor FROM audit_log"
+                f" WHERE action IN ({marks}) ORDER BY id",
+                actions,
+            ).fetchall()
+        return [(a, n, r, json.loads(d or "{}"), who) for a, n, r, d, who in rows]
+
+    def _left_off(self, lab, action, offs=1):
+        """Off, and nothing after it: no strap, no power; and on record."""
+        assert lab.events == ["off"] * offs
+        assert lab.driver.write_log == []
+        (_, name, result, details, _), *_ = self._events(lab, action)[-1:]
+        assert (name, result) == ("board", "error")
+        assert details["left_off"] is True
+        assert details["left_off_reason"]
+
+    # CLI
+
+    @pytest.mark.parametrize("command", ["power cycle", "enter-recovery"])
+    def test_cli(self, lab, lost, command):
+        self._claim_cli(lab)
+        result = lab.run(*command.split(), "board", "--yes")
+        assert result.exit_code == 4, result.output
+        assert lost in result.output
+        assert "'board' was left powered off (nothing more was switched)" in (
+            result.output
+        )
+        action = command.replace("power cycle", "power_cycle").replace("-", "_")
+        self._left_off(lab, action)
+
+    def test_cli_exit_recovery_keeps_the_strap(self, lab, taken):
+        result = lab.run("exit-recovery", "board", "--yes")
+        assert result.exit_code == 4, result.output
+        assert taken in result.output
+        self._left_off(lab, "exit_recovery")
+        binding = lab.manager.get_binding_by_target(
+            lab.manager.get_sbc_by_name("board").id, "recovery_mode"
+        )
+        assert binding.desired_state is DesiredState.ASSERTED
+
+    def test_cli_ordinary_failure_still_exits_1(self, lab):
+        lab.controller.power_on.side_effect = lambda: False
+        assert lab.run("power", "cycle", "board", "--yes").exit_code == 1
+
+    def test_cli_claim_kept_goes_on(self, lab, during_delay):
+        self._claim_cli(lab)
+        during_delay(lambda lab: None)
+        result = lab.run("power", "cycle", "board", "--yes")
+        assert result.exit_code == 0, result.output
+        _strap_closed_before_on(lab)
+
+    def test_cli_overridden_claim_doesnt_stop_it(self, lab):
+        lab.manager.claim_sbc("board", *OTHER)
+        result = lab.run("power", "cycle", "board", "--yes", "--override-claim")
+        assert result.exit_code == 0, result.output
+        _strap_closed_before_on(lab)
+
+    def test_cli_a_claim_made_after_an_override_does(self, lab, during_delay):
+        lab.manager.claim_sbc("board", *OTHER)
+
+        def newcomer(lab):
+            lab.manager.force_release_claim("board", "op", "needed")
+            lab.manager.claim_sbc("board", "third", "third-session", "mcp", 600, "r")
+
+        during_delay(newcomer)
+        result = lab.run("power", "cycle", "board", "--yes", "--override-claim")
+        assert result.exit_code == 4, result.output
+        assert "now claimed by 'third'" in result.output
+
+    @pytest.mark.parametrize("command", ["flash", "update"])
+    def test_cli_card_reboot(self, lab, card, taken, command):
+        args = {
+            "flash": ["flash", "board", str(card.image)],
+            "update": ["update", "board", "-p", "1", "-d", "x", "--reboot"],
+        }[command]
+        result = lab.run("sdwire", *args, "--yes")
+        assert result.exit_code == 4, result.output
+        done = {"flash": "flashed", "update": "files updated"}[command]
+        assert f"Error: {done}, but the power cycle of 'board' stopped" in (
+            result.output
+        )
+        assert taken in result.output
+        self._left_off(lab, "power_cycle", offs=2)  # before the write, and the cycle's
+
+    @pytest.mark.parametrize("command", ["flash", "update"])
+    def test_cli_board_lost_during_the_card_write(self, lab, card, command):
+        """Someone else may have it running by the time of the reboot."""
+        self._claim_cli(lab)
+
+        def write(*args, **kwargs):
+            LOSSES["taken over"][0](lab)
+            return {
+                "bytes_written": 3,
+                "elapsed_seconds": 0.1,
+                "copied": [],
+                "renamed": [],
+                "deleted": ["x"],
+            }
+
+        card.flash_image.side_effect = card.update_files.side_effect = write
+        args = {
+            "flash": ["flash", "board", str(card.image)],
+            "update": ["update", "board", "-p", "1", "-d", "x", "--reboot"],
+        }[command]
+        result = lab.run("sdwire", *args, "--yes")
+        assert result.exit_code == 4, result.output
+        assert "board was not power cycled because" in result.output
+        assert "it was left powered off" in result.output
+        self._left_off(lab, "power_cycle")  # the off is the one before the write
+
+    @pytest.mark.parametrize("command", ["flash", "update"])
+    def test_cli_claim_lost_during_the_card_commands_power_off(
+        self, lab, card, monkeypatch, command
+    ):
+        """A slow plug takes a while; nobody else has claimed it yet."""
+        self._claim_cli(lab)
+        real = lab.controller.power_off
+
+        def power_off(*args, **kwargs):
+            LOSSES["force-released"][0](lab)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(lab.controller, "power_off", power_off)
+        args = {
+            "flash": ["flash", "board", str(card.image)],
+            "update": ["update", "board", "-p", "1", "-d", "x", "--reboot"],
+        }[command]
+        result = lab.run("sdwire", *args, "--yes")
+        assert result.exit_code == 4, result.output
+        assert "no longer held by this caller" in result.output
+        self._left_off(lab, "power_cycle")
+
+    @pytest.mark.parametrize("runs", ["1", "3"])
+    @pytest.mark.parametrize("stop", [[], ["--stop-on-failure"]])
+    def test_cli_boot_test(self, lab, console, taken, runs, stop):
+        """No later run may switch the board on, as one does after a cycle
+        that failed with the board off."""
+        result = lab.run(
+            "boot-test", "board", "-e", "login", "--no-deploy", "-r", runs, *stop
+        )
+        assert result.exit_code == 4, result.output
+        assert f"STOPPED after 1 of {runs} runs" in result.output
+        assert taken in result.output
+        # Not the end that --stop-on-failure asks for, nor a failed cycle.
+        assert "STOPPED at the first failure" not in result.output
+        assert "stopped_early" not in result.output
+        assert "board may be" not in result.output
+        self._left_off(lab, "power_cycle")
+
+    # MCP
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "enter_recovery", "exit_recovery"])
+    def test_mcp(self, lab, mcp, lost, tool):
+        self._claim_mcp(mcp)
+        result = json.loads(getattr(mcp, tool)(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert result["sbc_name"] == "board"
+        assert result["boards_left_off"] == ["board"]
+        assert result["state"] == "off"
+        assert lost in result["reason"]
+        assert "'board' was left powered off" in result["message"]
+        self._left_off(lab, tool)
+
+    def test_mcp_names_the_boards_sharing_the_outlet(self, lab, mcp, taken):
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["boards_left_off"] == ["board", "mate"]
+        rows = self._events(lab, "power_cycle")
+        assert {name for _, name, *_ in rows} == {"board", "mate"}
+        assert all(details["left_off"] is True for *_, details, _ in rows)
+
+    def test_mcp_claim_on_a_sharing_board_stops_it(self, lab, mcp, during_delay):
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        during_delay(lambda lab: lab.manager.claim_sbc("mate", *OTHER))
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert "'mate' is now claimed by 'other-agent'" in result["reason"]
+
+    def test_mcp_sdwire_update(self, lab, mcp, card, taken):
+        result = mcp.sdwire_update(
+            sbc_name="board", partition=1, deletes=["x"], reboot=True
+        )
+        assert result.startswith("Error: left_off: power cycle of 'board' stopped")
+        assert taken in result
+        assert "Deleted: x, done." in result
+        self._left_off(lab, "power_cycle", offs=2)
+
+    def test_mcp_flash_image(self, lab, mcp, card, taken):
+        """It switches on after waiting out the delay since its power-off."""
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: power-on of 'board' stopped")
+        assert taken in result
+        assert "Flashed" in result
+        self._left_off(lab, "power_on")
+
+    def test_mcp_boot_test(self, lab, mcp, console, taken):
+        result = mcp.boot_test(sbc_name="board", expect_pattern="login", runs=3)
+        assert result.startswith("Stopped: "), result
+        assert "STOPPED after 1 of 3 runs" in result
+        assert taken in result
+        self._left_off(lab, "power_cycle")
+        (test,) = [t for t in mcp._BOOT_TESTS.all() if t.runs_requested == 3][-1:]
+        assert test.to_dict()["runs"][0]["left_off"] is True
+        assert test.safe.is_set()
+
+    # REST and web
+
+    def test_api(self, lab, client, taken):
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 423
+        body = resp.get_json()
+        assert body["error"] == "left_off"
+        assert body["switched"] is True
+        assert body["state"] == "off"
+        assert body["boards_left_off"] == ["board"]
+        assert body["reason"] == taken
+        assert "'board' was left powered off" in body["message"]
+        self._left_off(lab, "power_cycle")
+
+    @pytest.mark.parametrize("how", ["lapsed", "force-released"])
+    def test_api_own_claim_lost(self, lab, client, during_delay, how):
+        lab.manager.claim_sbc("board", "me", "web:anonymous", "web", 600, "mine")
+        during_delay(LOSSES[how][0])
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 423
+        assert LOSSES[how][1] in resp.get_json()["reason"]
+
+    @pytest.mark.parametrize("url", ["/api/sbcs/board/power", "/sbc/board/power/cycle"])
+    def test_web_overridden_claim_doesnt_stop_it(self, lab, client, url):
+        lab.manager.claim_sbc("board", *OTHER)
+        body = {"action": "cycle", "override_claim": True}
+        kwargs = {"json": body} if "api" in url else {"data": {"override_claim": "1"}}
+        assert client.post(url, **kwargs).status_code in (200, 302)
+        _strap_closed_before_on(lab)
+
+    def test_view(self, lab, client, taken):
+        resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
+        assert b"was left powered off" in resp.data
+        assert b"other-agent" in resp.data
+        self._left_off(lab, "power_cycle")
+
+    # Custody
+
+    def test_custody_says_left_off_and_by_whom(self, lab, during_delay):
+        """The next holder sees who left the board off, on the board and on
+        one sharing its outlet, instead of a power cycle."""
+        from labctl.cli import _cli_user
+
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        during_delay(LOSSES["taken over"][0])
+        self._claim_cli(lab)
+        lab.run("power", "cycle", "board", "--yes")
+        for name in ("board", "mate"):
+            block = lab.manager.get_custody(name, "someone-else", full=True)
+            counts = {
+                a["actor"]: a["counts"]
+                for a in block["actions_since"]
+                if "left_off" in a["counts"]
+            }
+            assert counts == {f"cli:{_cli_user()}": {"left_off": 1}}, name
+            sbc = lab.manager.get_sbc_by_name(name)
+            assert lab.manager.observed_state(sbc)["power"]["state"] == "off", name
+
+    def test_the_new_holder_may_have_switched_it_on(self, lab, mcp, during_delay):
+        """The stopped cycle is logged last, and must not make a board that
+        is running look off."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        def take_over(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            sbc = lab.manager.get_sbc_by_name("board")
+            power_on_with_bindings(
+                lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+            )
+
+        during_delay(take_over)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert result["state"] == "on"
+        assert result["boards_left_off"] == []
+        assert "'board' has been switched on by someone else since" in (
+            result["message"]
+        )
+        sbc = lab.manager.get_sbc_by_name("board")
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "on"
+        block = lab.manager.get_custody("board", "someone-else", full=True)
+        assert not [a for a in block["actions_since"] if "left_off" in a["counts"]]
+
+    @pytest.mark.parametrize("then_off", [False, True])
+    def test_switched_on_while_the_stopped_cycle_is_being_logged(
+        self, lab, mcp, taken, monkeypatch, then_off
+    ):
+        """The new holder's power-on is logged after the stopped cycle read
+        the outlet as off, and before the cycle's own event."""
+        from labctl.actuators import runtime
+
+        real = runtime.left_off_error
+
+        def left_off_error(*args):
+            error = real(*args)
+            sbc = lab.manager.get_sbc_by_name("board")
+            runtime.power_on_with_bindings(
+                lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+            )
+            if then_off:
+                runtime.power_off_board(lab.manager, sbc, lab.controller)
+            return error
+
+        monkeypatch.setattr(runtime, "left_off_error", left_off_error)
+        assert json.loads(mcp.power_cycle(sbc_name="board"))["state"] == "off"
+        *_, (action, _, _, details, _) = self._events(
+            lab, "power_on", "power_off", "power_cycle"
+        )
+        assert (action, details["power_state"]) == ("power_cycle", "off")
+        sbc = lab.manager.get_sbc_by_name("board")
+        state = lab.manager.observed_state(sbc)["power"]["state"]
+        assert state == ("off" if then_off else "on")
+
+    @pytest.mark.parametrize("seconds, seen", [(39, False), (41, True)])
+    def test_monitor_reading_newer_than_the_power_off_wins(
+        self, lab, mcp, during_delay, seconds, seen
+    ):
+        """Though the stopped cycle's event is logged after the reading; but
+        a reading so soon that it may be of a probe from before the off
+        doesn't. The result and custody agree."""
+        import sqlite3
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        def seen_on(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            with sqlite3.connect(lab.db_path) as db:
+                off_at = db.execute("SELECT off_at FROM outlet_switches").fetchone()[0]
+                at = timeutil.from_db(off_at) + timedelta(seconds=seconds)
+                db.execute(
+                    "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?",
+                    (timeutil.to_db(at),),
+                )
+
+        during_delay(seen_on)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["error"] == "left_off"
+        sbc = lab.manager.get_sbc_by_name("board")
+        power = lab.manager.observed_state(sbc)["power"]
+        expected = ("on", "monitor") if seen else ("off", "action")
+        assert (power["state"], power["source"]) == expected
+        assert result["state"] == power["state"]
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "enter_recovery", "exit_recovery"])
+    @pytest.mark.parametrize("change", ["moved", "removed"])
+    def test_plug_changed_during_the_delay(self, lab, mcp, during_delay, tool, change):
+        """The old outlet may be another holder's board's by now."""
+
+        def change_plug(lab):
+            sbc = lab.manager.get_sbc_by_name("board")
+            lab.manager.remove_power_plug(sbc.id)
+            if change == "moved":
+                lab.manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.9", 1)
+            other = lab.manager.create_sbc(name="mate", project="test")
+            lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+            lab.manager.claim_sbc("mate", *OTHER)
+
+        during_delay(change_plug)
+        result = json.loads(getattr(mcp, tool)(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert "power plug of 'board' was changed" in result["reason"]
+        self._stays_off(lab)
+        (row,) = [r for r in self._events(lab, tool) if r[1] == "board"]
+        assert (row[2], row[3]["left_off"]) == ("error", True)
+
+    @pytest.mark.parametrize("surface", ["mcp", "cli", "api", "view"])
+    def test_claim_that_cant_be_checked_leaves_it_off(
+        self, lab, mcp, client, during_delay, monkeypatch, surface
+    ):
+        """It may be someone else's by now, so it isn't switched on."""
+        import sqlite3
+
+        from labctl.core.manager import ResourceManager
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr("labctl.core.claim_keepalive.CONFIRM_RETRY_SECONDS", 0)
+        during_delay(
+            lambda lab: monkeypatch.setattr(ResourceManager, "check_claim", fails)
+        )
+        if surface == "mcp":
+            assert json.loads(mcp.power_cycle(sbc_name="board"))["error"] == "left_off"
+        elif surface == "cli":
+            assert lab.run("power", "cycle", "board", "--yes").exit_code == 4
+        elif surface == "api":
+            result = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+            assert result.status_code == 423
+        else:
+            client.post("/sbc/board/power/cycle")
+        self._left_off(lab, "power_cycle")
+
+    @pytest.fixture
+    def db_down(self, during_delay, monkeypatch):
+        """The whole database is unreadable from the cycle's delay on."""
+        import sqlite3
+
+        from labctl.core.database import Database
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        def lose(lab):
+            for name in ("execute", "execute_one", "execute_insert", "execute_modify"):
+                monkeypatch.setattr(Database, name, fails)
+
+        monkeypatch.setattr("labctl.core.claim_keepalive.CONFIRM_RETRY_SECONDS", 0)
+        during_delay(lose)
+
+    def _stays_off(self, lab, offs=1):
+        assert lab.events == ["off"] * offs
+        assert lab.driver.write_log == []
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "enter_recovery", "exit_recovery"])
+    def test_mcp_database_down(self, lab, mcp, db_down, tool):
+        result = json.loads(getattr(mcp, tool)(sbc_name="board"))
+        assert (result["error"], result["state"]) == ("left_off", "off")
+        assert result["boards_left_off"] == ["board"]
+        assert "couldn't be checked" in result["reason"]
+        self._stays_off(lab)
+
+    def test_mcp_flash_image_database_down(self, lab, mcp, card, db_down):
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        self._stays_off(lab)
+
+    def test_mcp_sdwire_update_database_down(self, lab, mcp, card, db_down):
+        result = mcp.sdwire_update(
+            sbc_name="board", partition=1, deletes=["x"], reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        self._stays_off(lab, 2)
+
+    @pytest.mark.parametrize(
+        "command", ["power cycle", "enter-recovery", "exit-recovery"]
+    )
+    def test_cli_database_down(self, lab, db_down, command):
+        result = lab.run(*command.split(), "board", "--yes")
+        assert result.exit_code == 4, result.output
+        assert "'board' was left powered off" in result.output
+        self._stays_off(lab)
+
+    def test_cli_boot_test_database_down(self, lab, console, db_down):
+        """No later run switches it on."""
+        result = lab.run("boot-test", "board", "-e", "login", "--no-deploy", "-r", "3")
+        assert result.exit_code == 4, result.output
+        self._stays_off(lab)
+
+    def test_mcp_boot_test_database_down(self, lab, mcp, console, db_down):
+        result = mcp.boot_test(sbc_name="board", expect_pattern="login", runs=3)
+        assert result.startswith("Stopped: "), result
+        assert "STOPPED after 1 of 3 runs" in result
+        self._stays_off(lab)
+        (test,) = [t for t in mcp._BOOT_TESTS.all() if t.runs_requested == 3][-1:]
+        assert test.to_dict()["runs"][0]["left_off"] is True
+
+    def test_api_database_down(self, lab, client, db_down):
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 423
+        assert resp.get_json()["error"] == "left_off"
+        self._stays_off(lab)
+
+    def test_view_database_down(self, lab, client, db_down):
+        client.post("/sbc/board/power/cycle")
+        with client.session_transaction() as session:
+            flashed = dict(session["_flashes"])
+        assert "'board' was left powered off" in flashed["error"]
+        self._stays_off(lab)
+
+    def test_view_message_outlasts_a_page_that_cant_be_shown(
+        self, lab, client, db_down, monkeypatch
+    ):
+        """The page after the cycle needs the database too: the message
+        waits for the first page that can be shown."""
+        client.application.config["PROPAGATE_EXCEPTIONS"] = False
+        with monkeypatch.context():
+            resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
+            assert resp.status_code == 500
+        monkeypatch.undo()
+        with patch("labctl.power.base.PowerController.from_plug"):
+            resp = client.get("/sbc/board")
+        assert b"was left powered off" in resp.data
+
+    @pytest.mark.parametrize("switched_on", [False, True])
+    @pytest.mark.parametrize("surface", ["cli", "mcp"])
+    def test_boot_test_board_lost_during_the_deploy(
+        self, lab, mcp, console, card, surface, switched_on
+    ):
+        """No run follows: the board stays as it is, on record."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        done = card.update_files.return_value
+
+        def lose(*args, **kwargs):
+            lab.manager.claim_sbc("board", *OTHER)
+            if switched_on:
+                sbc = lab.manager.get_sbc_by_name("board")
+                power_on_with_bindings(
+                    lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+                )
+            return done
+
+        card.update_files.side_effect = lose
+        if surface == "cli":
+            result = lab.run(
+                "boot-test", "board", "-e", "login", "-r", "2",
+                "--image", str(card.image), "--dest", "kernel.img",
+            )  # fmt: skip
+            assert result.exit_code == 4, result.output
+            text = result.output
+        else:
+            text = mcp.boot_test(
+                sbc_name="board",
+                expect_pattern="login",
+                runs=2,
+                image=str(card.image),
+                dest="kernel.img",
+            )
+            assert text.startswith("Stopped: "), text
+        assert "STOPPED before the first run" in text
+        assert ("is left off" in text) is (not switched_on)
+        assert ("has been switched on by someone else" in text) is switched_on
+        assert len(lab.events) == 1 + switched_on
+        *_, (_, _, outcome, details, _) = self._events(lab, "power_cycle")
+        assert (outcome, details["left_off"]) == ("error", not switched_on)
+
+    @pytest.mark.parametrize("surface", ["cli", "mcp"])
+    def test_boot_test_claim_unreadable_after_the_deploy(
+        self, lab, mcp, console, card, monkeypatch, surface
+    ):
+        """Not even the first run's power-off: the board may be someone
+        else's, and running."""
+        import sqlite3
+
+        from labctl.core.manager import ResourceManager
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        done = card.update_files.return_value
+
+        def lose(*args, **kwargs):
+            monkeypatch.setattr(ResourceManager, "check_claim", fails)
+            return done
+
+        monkeypatch.setattr("labctl.core.claim_keepalive.CONFIRM_RETRY_SECONDS", 0)
+        card.update_files.side_effect = lose
+        if surface == "cli":
+            result = lab.run(
+                "boot-test", "board", "-e", "login", "-r", "2",
+                "--image", str(card.image), "--dest", "kernel.img",
+            )  # fmt: skip
+            assert result.exit_code == 4, result.output
+        else:
+            mcp.boot_test(
+                sbc_name="board",
+                expect_pattern="login",
+                runs=2,
+                image=str(card.image),
+                dest="kernel.img",
+            )
+            (test,) = [t for t in mcp._BOOT_TESTS.all() if t.runs_requested == 2][-1:]
+            assert test.to_dict()["runs"] == []
+            assert test.to_dict()["left_off"] is True
+        assert lab.events == ["off"]  # the deploy's
+
+    @pytest.mark.parametrize("tool", ["power_cycle", "flash_image"])
+    @pytest.mark.parametrize("seconds, state", [(30, "off"), (60, "on")])
+    def test_monitor_saw_it_on_during_the_delay(
+        self, lab, mcp, card, during_delay, tool, seconds, state
+    ):
+        """A reading just after the off may be of a probe from before it."""
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        def seen_on(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            at = timeutil.to_db(timeutil.now() + timedelta(seconds=seconds))
+            lab.manager.db.execute_modify(
+                "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
+            )
+
+        during_delay(seen_on)
+        args = {}
+        if tool == "flash_image":
+            args = {"image_path": str(card.image), "reboot": True}
+        result = getattr(mcp, tool)(sbc_name="board", **args)
+        assert "left_off" in result
+        assert ("was left powered off" in result) is (state == "off")
+        action = "power_on" if tool == "flash_image" else "power_cycle"
+        *_, (_, _, _, details, _) = self._events(lab, action)
+        assert details["power_state"] == state
+
+    def test_switched_on_while_the_card_commands_power_off_is_recorded(
+        self, lab, card, monkeypatch
+    ):
+        """The new holder's power-on comes before the guard returns."""
+        from labctl.actuators import runtime
+
+        real = runtime.power_off_board
+
+        def power_off_board(manager, sbc, controller, **kwargs):
+            result = real(manager, sbc, controller, **kwargs)
+            manager.claim_sbc("board", *OTHER)
+            runtime.power_on_with_bindings(
+                manager, sbc, controller, no_wait=True, reason="mine"
+            )
+            return result
+
+        monkeypatch.setattr(runtime, "power_off_board", power_off_board)
+        result = lab.run("sdwire", "flash", "board", str(card.image), "--yes")
+        assert result.exit_code == 4, result.output
+        assert "someone else has switched it on since" in result.output
+        sbc = lab.manager.get_sbc_by_name("board")
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "on"
+
+    @pytest.mark.parametrize("command", ["flash", "update"])
+    def test_switched_on_right_after_the_card_commands_power_off(
+        self, lab, card, monkeypatch, command
+    ):
+        """In the second the command waits after it."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        pending = [1]
+
+        def sleep(seconds):
+            if pending and lab.events == ["off"]:
+                pending.pop()
+                lab.manager.claim_sbc("board", *OTHER)
+                sbc = lab.manager.get_sbc_by_name("board")
+                power_on_with_bindings(
+                    lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+                )
+
+        monkeypatch.setattr("time.sleep", sleep)
+        args = {
+            "flash": ["flash", "board", str(card.image)],
+            "update": ["update", "board", "-p", "1", "-d", "x", "--reboot"],
+        }[command]
+        result = lab.run("sdwire", *args, "--yes")
+        assert result.exit_code == 4, result.output
+        assert "someone else has switched it on since" in result.output
+        *_, (_, _, _, details, _) = self._events(lab, "power_cycle")
+        assert details["left_off"] is False
+
+    @pytest.mark.parametrize("unreadable", ["everything", "claims"])
+    @pytest.mark.parametrize("surface", ["cli", "mcp", "api"])
+    def test_power_on_with_the_database_down_after_its_wait(
+        self, lab, mcp, client, monkeypatch, surface, unreadable
+    ):
+        """Refused as before, nothing switched: not a raw database error."""
+        import sqlite3
+
+        from labctl.actuators.runtime import power_off_board
+        from labctl.core.database import Database
+        from labctl.core.manager import ResourceManager
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        def sleep(seconds):
+            if seconds < DELAY - 5:
+                return
+            if unreadable == "claims":
+                monkeypatch.setattr(ResourceManager, "check_claim", fails)
+                return
+            for name in ("execute", "execute_one", "execute_insert", "execute_modify"):
+                monkeypatch.setattr(Database, name, fails)
+
+        sbc = lab.manager.get_sbc_by_name("board")
+        power_off_board(lab.manager, sbc, lab.controller)
+        monkeypatch.setattr("time.sleep", sleep)
+        if surface == "cli":
+            result = lab.run("power", "on", "board")
+            assert result.exit_code == 1
+            text = result.output
+            assert not isinstance(result.exception, sqlite3.Error)
+        elif surface == "mcp":
+            text = mcp.power_on(sbc_name="board")
+        else:
+            resp = client.post("/api/sbcs/board/power", json={"action": "on"})
+            assert (resp.status_code, resp.get_json()["switched"]) == (409, False)
+            text = resp.get_json()["error"]
+        assert "database is locked" in text
+        assert lab.events == ["off"]
+
+    def test_observed_state_reads_the_switches_once(self, lab, mcp, taken, monkeypatch):
+        """A power-on between two reads would pair "on" with an old time."""
+        from labctl.core.manager import ResourceManager
+
+        mcp.power_cycle(sbc_name="board")
+        reads = []
+        real = ResourceManager._last_outlet_switches
+
+        def read(self, plug):
+            result = real(self, plug)
+            reads.append(1)
+            self.record_outlet_switch(plug, "on")
+            return result
+
+        monkeypatch.setattr(ResourceManager, "_last_outlet_switches", read)
+        sbc = lab.manager.get_sbc_by_name("board")
+        power = lab.manager.observed_state(sbc)["power"]
+        assert (power["state"], len(reads)) == ("off", 1)
+        assert power["at"]
+
+    @pytest.mark.parametrize(
+        "switched_on", [False, True, "seen by the monitor", "seen, then off"]
+    )
+    @pytest.mark.parametrize("tool", ["flash_image", "sdwire_update"])
+    def test_mcp_board_lost_during_the_card_write(
+        self, lab, mcp, card, tool, switched_on
+    ):
+        """The reboot is left out, on record, and the result says how the
+        board is now."""
+        from datetime import timedelta
+
+        from labctl.actuators.runtime import power_on_with_bindings
+        from labctl.core import timeutil
+
+        self._claim_mcp(mcp)
+        write = card.flash_image if tool == "flash_image" else card.update_files
+        done = write.return_value
+
+        def lose(*args, **kwargs):
+            LOSSES["taken over"][0](lab)
+            if str(switched_on).startswith("seen"):  # not through labctl
+                at = timeutil.to_db(timeutil.now() + timedelta(seconds=60))
+                lab.manager.db.execute_modify(
+                    "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
+                )
+                if switched_on == "seen, then off":  # by the new holder
+                    plug = lab.manager.get_sbc_by_name("board").power_plug
+                    later = timeutil.now() + timedelta(seconds=61)
+                    lab.manager.record_outlet_switch(plug, "off", at=later)
+            elif switched_on:
+                sbc = lab.manager.get_sbc_by_name("board")
+                power_on_with_bindings(
+                    lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+                )
+            return done
+
+        write.side_effect = lose
+        now_on = switched_on in (True, "seen by the monitor")
+        if tool == "flash_image":
+            args, action = {"image_path": str(card.image)}, "power_on"
+        else:
+            args, action = {"partition": 1, "deletes": ["x"]}, "power_cycle"
+        result = getattr(mcp, tool)(sbc_name="board", reboot=True, **args)
+        assert result.startswith("Error: left_off: Not " if now_on else "Error: left_")
+        *_, (_, _, outcome, details, _) = self._events(lab, action)
+        assert (outcome, details["left_off"]) == ("error", not now_on)
+        assert ("is left off" in result) is (not now_on)
+        assert ("someone else has switched board on" in result) is now_on
+        assert lab.events[0] == "off"  # and nothing but the holder's power-on
+        assert len(lab.events) == 1 + (switched_on is True)
+        sbc = lab.manager.get_sbc_by_name("board")
+        state = lab.manager.observed_state(sbc)["power"]["state"]
+        assert state == ("on" if now_on else "off")
+
+    @pytest.mark.parametrize("earlier_on", [False, True])
+    def test_power_off_that_couldnt_be_recorded_is_still_off(
+        self, lab, mcp, taken, monkeypatch, earlier_on
+    ):
+        """No record of the off isn't a power-on by someone else."""
+        from labctl.core.manager import ResourceManager
+
+        sbc = lab.manager.get_sbc_by_name("board")
+        if earlier_on:
+            lab.manager.record_outlet_switch(sbc.power_plug, "on")
+
+        def fails(*args, **kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(ResourceManager, "record_outlet_switch", fails)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert (result["error"], result["state"]) == ("left_off", "off")
+        assert result["boards_left_off"] == ["board"]
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "off"
+
+    def test_mcp_flash_image_new_holder_switches_it_off_again(
+        self, lab, mcp, card, during_delay
+    ):
+        """The wait ends in a refusal of its own; the lost claim is why."""
+        from labctl.actuators.runtime import power_off_board
+
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+
+        def take_over(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            sbc = lab.manager.get_sbc_by_name("board")
+            power_off_board(lab.manager, sbc, lab.controller)
+
+        during_delay(take_over)
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        assert "'board' is now claimed by 'other-agent'" in result
+        rows = self._events(lab, "power_on")
+        assert {name for _, name, *_ in rows} == {"board", "mate"}
+        assert all(details["left_off"] is True for *_, details, _ in rows)
+
+    def test_mcp_flash_image_is_recorded_on_the_sharing_board(
+        self, lab, mcp, card, taken
+    ):
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        rows = self._events(lab, "power_on")
+        assert {name for _, name, *_ in rows} == {"board", "mate"}
+        assert all(details["left_off"] is True for *_, details, _ in rows)
+
+    @pytest.mark.parametrize("url", ["/api/sbcs/board/power", "/sbc/board/power/cycle"])
+    def test_web_override_covers_only_the_claim_it_was_for(
+        self, lab, client, monkeypatch, url
+    ):
+        """One that replaces it while the override is being checked is new."""
+        from labctl.core.manager import ResourceManager
+
+        lab.manager.claim_sbc("board", *OTHER)
+        real = ResourceManager.check_claim
+        replaced = []
+
+        def check_claim(self, name, actor, **kwargs):
+            result = real(self, name, actor, **kwargs)
+            if kwargs.get("override") and not replaced:
+                replaced.append(True)
+                self.force_release_claim("board", "op", "needed")
+                self.claim_sbc("board", "third", "third-session", "mcp", 600, "r")
+            return result
+
+        monkeypatch.setattr(ResourceManager, "check_claim", check_claim)
+        body = {"action": "cycle", "override_claim": True}
+        kwargs = {"json": body} if "api" in url else {"data": {"override_claim": "1"}}
+        client.post(url, **kwargs)
+        assert replaced
+        assert lab.events == ["off"]

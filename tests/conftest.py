@@ -76,6 +76,15 @@ def _no_real_config(_isolated_home, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
 
 
+@pytest.hookimpl(trylast=True)
+def pytest_warning_recorded(warning_message):
+    """Let go of the object a ResourceWarning is about. pytest keeps every
+    warning to the end of the run, and on Python 3.13 pytest-cov asks for
+    those about unclosed databases: each kept its connection open, until a
+    worker had 1024 descriptors and tests that use select() failed."""
+    warning_message.source = None
+
+
 _LOCAL_NAMES = {"localhost", "ip6-localhost", "ip6-loopback", "localhost.localdomain"}
 _INET_FAMILIES = (socket.AF_INET, socket.AF_INET6)
 

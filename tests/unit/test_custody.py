@@ -24,6 +24,7 @@ from labctl.core.custody import (
     CUSTODY_IGNORED_ACTIONS,
     CUSTODY_UNCHANGED_MAX_CHARS,
     HARDWARE_USED,
+    LEFT_OFF,
     Row,
     compact_block,
     custody_identity,
@@ -4135,7 +4136,7 @@ class TestCustodyAllowlist:
             for pair, label in CUSTODY_ACTIONS.items()
             if pair not in CUSTODY_CONFIG_ACTIONS
         }
-        assert set(HARDWARE_USED) == hardware
+        assert set(HARDWARE_USED) == hardware | {LEFT_OFF}
         kinds = set(manager.hardware_sharers("pi-1"))
         assert set().union(*HARDWARE_USED.values()) == kinds
 

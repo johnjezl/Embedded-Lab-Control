@@ -123,6 +123,10 @@ def plug_outlet_key(plug) -> tuple:
     return outlet_key(plug.plug_type, plug.address, plug.plug_index)
 
 
+#: A monitor reading of "on" this soon after a power-off may be of a probe
+#: made before it: reading a slow Kasa strip takes up to 36 s (D024, #143).
+MONITOR_LAG_SECONDS = 40.0
+
 # What a recorded action leaves the board's power at (observed state).
 _POWER_AFTER = {
     "power_on": "on",
@@ -1233,6 +1237,30 @@ class ResourceManager:
         an index below 1 is the whole device). An on counts if it switched
         this outlet on: one of this outlet, or of the whole device (an on of
         one outlet doesn't switch on the whole device)."""
+        last_off, off_for, last_on = self._last_outlet_switches(plug)
+        if last_off is None or (last_on is not None and last_on >= last_off):
+            return None
+        return last_off, off_for
+
+    def outlet_on_since(self, plug, off_at: datetime) -> bool:
+        """Whether a power-on of ``plug``'s outlet was confirmed after the
+        power-off at ``off_at``, with no power-off recorded after it (#143).
+        Unlike :meth:`outlet_pending_off` it needs no record of that
+        power-off, which may have failed to be written."""
+        return self._on_since(plug, off_at)[0]
+
+    def _on_since(self, plug, off_at: datetime) -> tuple[bool, datetime]:
+        """:meth:`outlet_on_since`, and when the outlet was last switched
+        (the power-on, or the latest power-off), from one read."""
+        last_off, _, last_on = self._last_outlet_switches(plug)
+        off_at = max(off_at, last_off or off_at)
+        if last_on is not None and last_on >= off_at:
+            return True, last_on
+        return False, off_at
+
+    def _last_outlet_switches(self, plug) -> tuple:
+        """``(last off, its off_for, last on)`` that switched ``plug``'s
+        outlet, as :meth:`outlet_pending_off` counts them."""
         wanted = plug_outlet_key(plug)
         rows = self.db.execute(
             "SELECT plug_index, off_at, off_for, on_at FROM outlet_switches"
@@ -1250,9 +1278,7 @@ class ResourceManager:
             on = timeutil.from_db(r["on_at"])
             if on is not None and (r["plug_index"] == wanted[2] or r["plug_index"] < 1):
                 last_on = on if last_on is None else max(last_on, on)
-        if last_off is None or (last_on is not None and last_on >= last_off):
-            return None
-        return last_off, off_for
+        return last_off, off_for, last_on
 
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
@@ -3606,24 +3632,55 @@ class ResourceManager:
         before = nearest("id < ? ORDER BY id DESC")
         return before or _EARLIEST, nearest("id > ? ORDER BY id")
 
+    def _power_after_left_off(self, sbc: SBC, row) -> Optional[tuple]:
+        """``(state, since when)`` after an operation that stopped with the
+        board off, its claim lost (#143); None for any other failed event.
+        The new holder's power-on may be recorded before this event although
+        it came after the power-off, so it is looked up, not read off the
+        order; and the state dates from the switch, not from this event, so
+        that a monitor reading in between is the newer one."""
+        details = json_object(row["details"]) or {}
+        state = details.get("power_state")
+        if state not in ("on", "off"):
+            return None
+        off_at = timeutil.from_db(details.get("off_at"))
+        if off_at is None:
+            return state, timeutil.from_db(row["logged_at"])
+        if sbc.power_plug is None:
+            return state, off_at
+        on, at = self._on_since(sbc.power_plug, off_at)
+        return "on" if on else "off", at
+
     def _observed_power(self, sbc: SBC) -> Optional[dict]:
         row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)
         candidates = []
+        left_off = False
         if row is not None:
+            logged_at = timeutil.from_db(row["logged_at"])
+            if row["result"] == "ok":
+                after_it, at = _POWER_AFTER[row["action"]], logged_at
+            else:
+                after_it, at = self._power_after_left_off(sbc, row) or (
+                    "unknown",
+                    logged_at,
+                )
+                left_off = after_it == "off" and at is not None
             candidates.append(
                 {
-                    "state": (
-                        _POWER_AFTER[row["action"]]
-                        if row["result"] == "ok"
-                        else "unknown"
-                    ),
-                    "at": timeutil.from_db(row["logged_at"]),
+                    "state": after_it,
+                    "at": at,
                     "source": "action",
                 }
             )
         monitor_at = timeutil.from_db(sbc.last_power_at)
         if sbc.last_power_state and monitor_at is not None:
             state = sbc.last_power_state.lower()
+            if (
+                state == "on"
+                and left_off
+                and 0 <= (monitor_at - at).total_seconds() <= MONITOR_LAG_SECONDS
+            ):
+                return {**candidates[0], "at": timeutil.iso(at)}
             candidates.append(
                 {
                     "state": state if state in ("on", "off") else "unknown",

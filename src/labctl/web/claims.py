@@ -12,6 +12,7 @@ from typing import Optional
 from flask import g, render_template, request, session, url_for
 
 from labctl.core import timeutil
+from labctl.core.claim_keepalive import ClaimKeepalive
 from labctl.core.models import (
     ClaimActor,
     ClaimConflict,
@@ -190,6 +191,10 @@ def check(
             manager.check_claims_of(others, actor, override=override)
         except (ClaimConflict, NotOperatorError) as exc:
             return _refusal(exc, sbc_name, sbc_name)
+    if override:
+        # For keepalive(). Read before the override: a claim that replaces
+        # one of these in between isn't among them, so it stops the cycle.
+        g.overridden_claims = _others_claims(sbc_name, actor)
     try:
         manager.check_claim(
             sbc_name,
@@ -212,6 +217,44 @@ def check(
     except (ClaimConflict, NotOperatorError, ClaimRequiredError) as exc:
         return _refusal(exc, sbc_name, None)
     return None
+
+
+def keepalive(sbc_name: str) -> ClaimKeepalive:
+    """A :class:`ClaimKeepalive` for this caller's claim on ``sbc_name``,
+    around a power cycle (#143): it renews the claim while the board is
+    off, and its ``confirm`` says whether the cycle may go on. Build it
+    after :func:`check` passed. The claims this request overrides don't
+    stop the cycle; one made meanwhile does."""
+    return ClaimKeepalive(
+        g.manager,
+        sbc_name,
+        web_actor(),
+        enabled=g.config.claims.enabled,
+        require_claim=(
+            is_api_request()
+            and g.config.claims.require_claim
+            and not override_requested()
+        ),
+        allowed_claim_ids=getattr(g, "overridden_claims", ()),
+    )
+
+
+def _others_claims(sbc_name: str, actor: ClaimActor) -> list[int]:
+    """The ids of others' active claims on ``sbc_name`` and the boards
+    sharing its hardware."""
+    found = []
+    try:
+        names = [sbc_name, *g.manager.sbcs_sharing_hardware_with(sbc_name)]
+    except UnknownSBCError:
+        return found  # check() reports it
+    for name in names:
+        try:
+            claim = g.manager.get_active_claim(name)
+        except UnknownSBCError:
+            continue
+        if claim is not None and not actor.holds(claim):
+            found.append(claim.id)
+    return found
 
 
 def refusal_page(refusal: Refusal, sbc_name: str):
