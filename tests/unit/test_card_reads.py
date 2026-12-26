@@ -204,15 +204,16 @@ def test_exiting_server_starts_no_read(lab):
     assert "Nothing was done" in result["message"] and lab.steps == []
 
 
-def test_exiting_server_does_not_wait_for_another_boards_flash(lab, monkeypatch):
-    monkeypatch.setattr(mcp_server, "_EXIT_LOCK_WAIT_SECONDS", 0.05)
+def test_exiting_server_switches_the_card_back_in_its_turn(lab):
     join = lab.start(*READS["hash"])
     assert lab.reading.wait(10)
     with LOCK:  # a flash of another board
-        mcp_server._end_boot_tests()
-        assert lab.steps == ["host", "dut"]
-        assert LOCK.locked()  # the flash's: not released by the read
+        mcp_server._stop_boot_tests()
+        time.sleep(0.1)
+        assert lab.steps == ["host"]
+        assert mcp_server._CARD_READS.running()  # so the exit waits for it
     join()
+    assert lab.steps == ["host", "dut"] and lab.unlocked == []
 
 
 def _claim(manager, session, sbc_name="pi"):
@@ -236,6 +237,61 @@ def test_board_claimed_by_someone_else_meanwhile_keeps_its_card(lab, reading):
     assert "stays on the host" in result["message"]
     assert result["prior_response"]["digest"] == "00"
     assert lab.steps == ["host"]
+
+
+def test_board_claimed_during_the_power_check_is_not_touched(lab):
+    """From another process: they may switch it on right away."""
+
+    def get_state():
+        _claim(lab.manager, "bob")
+        return PowerState.OFF
+
+    lab.plug.get_state.side_effect = get_state
+    result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
+    assert result["error"] == "sbc_claimed", result
+    assert lab.steps == []
+    lab.ctrl.hash_file.assert_not_called()
+
+
+@pytest.mark.parametrize("board", ["pi", "twin-plug", "twin-card"])
+def test_someone_elses_claim_waits_for_an_unclaimed_read(
+    lab, reading, monkeypatch, board
+):
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        refused = json.loads(mcp_server.claim_sbc(sbc_name=board, reason="r"))
+        assert refused["error"] == "board_busy"
+    lab.finish.set()
+    assert "error" not in reading()
+    assert lab.steps == ["host", "dut"]
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        assert "error" not in json.loads(
+            mcp_server.claim_sbc(sbc_name=board, reason="r")
+        )
+
+
+def test_the_reader_may_claim_the_board_meanwhile(lab, reading):
+    assert "error" not in json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    lab.finish.set()
+    assert "error" not in reading()
+    assert lab.steps == ["host", "dut"]
+
+
+@pytest.mark.parametrize("board", ["pi", "twin-plug", "twin-card"])
+def test_others_are_refused_by_the_readers_claim(lab, monkeypatch, board):
+    """As during a boot test: whose board it is comes first."""
+    mcp_server.claim_sbc(sbc_name="pi", reason="r")
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        for call in (mcp_server.power_on, mcp_server.sdwire_to_dut):
+            assert json.loads(call(sbc_name=board))["error"] == "sbc_claimed"
+    lab.plug.power_on.assert_not_called()
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
 
 
 def test_unreadable_claims_do_not_strand_the_card(lab, reading):

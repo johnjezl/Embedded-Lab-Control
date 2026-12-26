@@ -1945,51 +1945,23 @@ def _noting_the_wait(lock):
         yield
 
 
-class _LockPause:
-    """Lets go of _HARDWARE_LOCK, which this call holds, for its long part
-    (D035), and takes it again. The board must be reserved meanwhile."""
-
-    def __init__(self) -> None:
-        self._released = False
-
-    def release(self) -> None:
-        if _HOLDS_HARDWARE_LOCK.get():
-            _HARDWARE_LOCK.release()
-            self._released = True
-
-    def retake(self) -> None:
-        """Wait for the lock. A server about to exit waits for this call,
-        so it goes on without the lock then, after a while: what it does
-        next is on a board nobody else may touch. :meth:`settle` makes up
-        for it."""
-        if not self._released:
-            return
+@contextmanager
+def _hardware_released():
+    """Lets go of _HARDWARE_LOCK, which this call holds, for a long part
+    that switches nothing (D035). The board must be reserved meanwhile."""
+    if not _HOLDS_HARDWARE_LOCK.get():
+        yield
+        return
+    _HARDWARE_LOCK.release()
+    try:
+        yield
+    finally:
         note = _PROGRESS_NOTE.get()
         if note is not None:
             note.waiting = True
-        give_up = None
-        try:
-            while not _HARDWARE_LOCK.acquire(timeout=0.25):
-                if give_up is None and _BOOT_TESTS.stopping:
-                    give_up = _time_mod.monotonic() + _EXIT_LOCK_WAIT_SECONDS
-                if give_up is not None and _time_mod.monotonic() >= give_up:
-                    return
-            self._released = False
-        finally:
-            if note is not None:
-                note.waiting = False
-
-    def settle(self) -> None:
-        """The call is over: hold the lock again, as its wrapper releases
-        it."""
-        if self._released:
-            _HARDWARE_LOCK.acquire()
-            self._released = False
-
-
-# How long a card read of a server about to exit waits for its turn to
-# switch the card back, e.g. behind another board's flash.
-_EXIT_LOCK_WAIT_SECONDS = 10.0
+        _HARDWARE_LOCK.acquire()
+        if note is not None:
+            note.waiting = False
 
 
 # True while this call holds _HARDWARE_LOCK (set by _with_mcp_activity).
@@ -2313,6 +2285,8 @@ def _sdwire_mcp_read(
             manager, sbc_name, sbc, ctrl, use, failure, keepalive
         )
 
+    from labctl.sdwire.session import Stage
+
     shared = manager.hardware_sharers(sbc_name)
     sharers = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
     read = CardRead(
@@ -2322,14 +2296,20 @@ def _sdwire_mcp_read(
         boards=[b.id for b in sharers if b is not None],
         owner=_caller_actor(),
     )
-    pause = _LockPause()
 
     def use_unlocked() -> str:
-        pause.release()
-        try:
+        with _hardware_released():
             return use()
-        finally:
-            pause.retake()
+
+    def before_switch(stage) -> None:
+        if stage is Stage.SWITCH:
+            # The power check may have taken a while (#91): someone may
+            # have claimed the board from another process meanwhile.
+            refusal = _check_claim_only(manager, sbc_name)
+            if refusal:
+                raise _ReadRefused(refusal)
+        else:
+            _refuse_if_claimed_meanwhile(manager, read)
 
     _CARD_READS.add(read)
     try:
@@ -2345,13 +2325,16 @@ def _sdwire_mcp_read(
             sbc,
             ctrl,
             use_unlocked,
-            failure,
+            lambda e: str(e) if isinstance(e, _ReadRefused) else failure(e),
             keepalive,
-            before_hand_back=lambda: _refuse_if_claimed_meanwhile(manager, read),
+            before_switch=before_switch,
         )
     finally:
         _CARD_READS.end(read)
-        pause.settle()
+
+
+class _ReadRefused(RuntimeError):
+    """Nothing was switched; the text is the tool's result."""
 
 
 def _refuse_if_claimed_meanwhile(manager, read) -> None:
@@ -6296,7 +6279,16 @@ def claim_sbc(
         claim = manager.new_claim_conflict(
             sbc_name, _caller_actor(), config.claims.grace_period_seconds
         )
-        return _claimed_error(sbc_name, claim) if claim is not None else None
+        if claim is not None:
+            return _claimed_error(sbc_name, claim)
+        # A read by someone without a claim: the new one would keep the
+        # card from going back to the board (D035).
+        user = _board_user(manager, sbc_name)
+        if isinstance(user, CardRead) and _caller_actor().keys().isdisjoint(
+            user.owner.keys()
+        ):
+            return _board_busy(user, sbc_name)
+        return None
 
     def grant():
         refusal = shared_hardware_refusal()
