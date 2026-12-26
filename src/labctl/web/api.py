@@ -527,7 +527,7 @@ def control_power(name: str):
                     sbc,
                     controller,
                     delay,
-                    claim_check=keepalive.checkpoint,
+                    claim_check=keepalive.confirm,
                 )
 
         if success:

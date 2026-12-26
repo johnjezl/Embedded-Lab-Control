@@ -1631,7 +1631,7 @@ def power_cycle_with_bindings(
     ``claim_check()`` is called after the delay, before a strap is driven
     or power comes back; it returns None to go on, or the reason why the
     caller may no longer change the board
-    (:meth:`ClaimKeepalive.checkpoint`). With a reason the board is left
+    (:meth:`ClaimKeepalive.confirm`). With a reason the board is left
     off and :class:`PowerLeftOffError` raised (#143, D033).
     """
     delay_s = _resolved_delay(manager, sbc, delay_s)

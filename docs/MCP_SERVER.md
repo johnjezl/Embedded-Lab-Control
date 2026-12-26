@@ -998,7 +998,9 @@ one does it count as lost. A caller holding no claim has no deadline,
 so its call stops once the checks have failed for 60 s in a row
 (`claims on '<sbc>' couldn't be checked for 60 s`). If the claim can't
 be read when the call starts, the call goes on without keeping it alive
-(logged).
+(logged). Just before a board that was switched off is powered on again, the
+rule is stricter: a check that fails three times in a row leaves the
+board off (`left_off`), as someone else may have claimed it.
 
 A fixed claim still has to cover the gaps between calls: size it for the
 whole workflow and `renew_sbc_claim` between long steps, or claim with

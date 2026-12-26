@@ -562,7 +562,7 @@ def sbc_power_action(name: str, action: str):
             # error below says so (#143).
             with claims.keepalive(name) as keepalive:
                 success = power_cycle_with_bindings(
-                    g.manager, sbc, controller, claim_check=keepalive.checkpoint
+                    g.manager, sbc, controller, claim_check=keepalive.confirm
                 )
             msg = "Power cycled" if success else "Failed to power cycle"
 

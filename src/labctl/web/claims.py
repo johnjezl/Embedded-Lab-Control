@@ -222,7 +222,7 @@ def check(
 def keepalive(sbc_name: str) -> ClaimKeepalive:
     """A :class:`ClaimKeepalive` for this caller's claim on ``sbc_name``,
     around a power cycle (#143): it renews the claim while the board is
-    off, and its ``checkpoint`` says whether the cycle may go on. Build it
+    off, and its ``confirm`` says whether the cycle may go on. Build it
     after :func:`check` passed. The claims this request overrides don't
     stop the cycle; one made meanwhile does."""
     return ClaimKeepalive(

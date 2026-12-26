@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from labctl.core import claim_keepalive
-from labctl.core.claim_keepalive import CLAIMED, LOST, ClaimKeepalive
+from labctl.core.claim_keepalive import CLAIMED, LOST, UNCHECKED, ClaimKeepalive
 from labctl.core.database import get_database
 from labctl.core.manager import ResourceManager
 from labctl.core.models import ClaimActor, PlugType
@@ -434,6 +434,40 @@ class TestCheckpoint:
             ka._deadline = 0.0
             reason = ka.checkpoint()
         assert reason.kind == LOST and "database error" in reason
+
+    @pytest.mark.parametrize("held", [True, False])
+    def test_confirm_stops_when_it_cant_check(self, manager, monkeypatch, held):
+        if held:
+            _claim(manager)
+        monkeypatch.setattr(claim_keepalive, "CONFIRM_RETRY_SECONDS", 0)
+        with ClaimKeepalive(manager, "pi-1", ALICE, interval=3600) as ka:
+            assert ka.confirm() is None
+            monkeypatch.setattr(manager, "check_claim", _db_down)
+            assert ka.checkpoint() is None
+            reason = ka.confirm()
+        assert reason.kind == UNCHECKED and "database error" in reason
+
+    @pytest.mark.parametrize("taken", [True, False])
+    def test_confirm_tries_again(self, manager, monkeypatch, taken):
+        monkeypatch.setattr(claim_keepalive, "CONFIRM_RETRY_SECONDS", 0)
+        real, tries = manager.check_claim, []
+
+        def once_down(*args, **kwargs):
+            tries.append(1)
+            return _db_down() if len(tries) == 1 else real(*args, **kwargs)
+
+        with ClaimKeepalive(manager, "pi-1", ALICE) as ka:
+            if taken:
+                _claim(manager, BOB)
+            monkeypatch.setattr(manager, "check_claim", once_down)
+            reason = ka.confirm()
+        assert len(tries) == 2
+        assert (reason.kind == CLAIMED) if taken else (reason is None)
+
+    def test_confirm_with_claims_off(self, manager, monkeypatch):
+        monkeypatch.setattr(manager, "check_claim", _db_down)
+        with ClaimKeepalive(manager, "pi-1", ALICE, enabled=False) as ka:
+            assert ka.confirm() is None
 
 
 class TestRoundThree:

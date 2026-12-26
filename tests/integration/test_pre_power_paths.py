@@ -1575,6 +1575,59 @@ class TestClaimLostMidCycle:
         state = lab.manager.observed_state(sbc)["power"]["state"]
         assert state == ("off" if then_off else "on")
 
+    def test_monitor_reading_newer_than_the_power_off_wins(
+        self, lab, mcp, during_delay
+    ):
+        """Though the stopped cycle's event is logged after the reading."""
+        import sqlite3
+        from datetime import timedelta
+
+        from labctl.core import timeutil
+
+        def seen_on(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            with sqlite3.connect(lab.db_path) as db:
+                off_at = db.execute("SELECT off_at FROM outlet_switches").fetchone()[0]
+                # Between the off and the event, at a time that can't tie.
+                at = timeutil.from_db(off_at) + timedelta(microseconds=1)
+                db.execute(
+                    "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?",
+                    (timeutil.to_db(at),),
+                )
+
+        during_delay(seen_on)
+        assert json.loads(mcp.power_cycle(sbc_name="board"))["error"] == "left_off"
+        sbc = lab.manager.get_sbc_by_name("board")
+        power = lab.manager.observed_state(sbc)["power"]
+        assert (power["state"], power["source"]) == ("on", "monitor")
+
+    @pytest.mark.parametrize("surface", ["mcp", "cli", "api", "view"])
+    def test_claim_that_cant_be_checked_leaves_it_off(
+        self, lab, mcp, client, during_delay, monkeypatch, surface
+    ):
+        """It may be someone else's by now, so it isn't switched on."""
+        import sqlite3
+
+        from labctl.core.manager import ResourceManager
+
+        def fails(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr("labctl.core.claim_keepalive.CONFIRM_RETRY_SECONDS", 0)
+        during_delay(
+            lambda lab: monkeypatch.setattr(ResourceManager, "check_claim", fails)
+        )
+        if surface == "mcp":
+            assert json.loads(mcp.power_cycle(sbc_name="board"))["error"] == "left_off"
+        elif surface == "cli":
+            assert lab.run("power", "cycle", "board", "--yes").exit_code == 4
+        elif surface == "api":
+            result = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+            assert result.status_code == 423
+        else:
+            client.post("/sbc/board/power/cycle")
+        self._left_off(lab, "power_cycle")
+
     @pytest.mark.parametrize("earlier_on", [False, True])
     def test_power_off_that_couldnt_be_recorded_is_still_off(
         self, lab, mcp, taken, monkeypatch, earlier_on

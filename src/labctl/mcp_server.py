@@ -2600,7 +2600,7 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
                 sbc,
                 controller,
                 effective,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
         if switched:
             result = f"Power cycled: {sbc_name} (delay: {effective.seconds}s)"
@@ -3667,7 +3667,7 @@ def sdwire_update(
             parts.append(f"Deleted: {', '.join(result['deleted'])}")
         summary = f"Partition {partition}: {'; '.join(parts)}"
 
-        stop_reason = keepalive.checkpoint() if reboot and sbc.power_plug else None
+        stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
             summary = (
                 f"{summary}. {_left_off_text(sbc_name, stop_reason, 'power cycled')}"
@@ -3688,7 +3688,7 @@ def sdwire_update(
                     sbc,
                     power_ctrl,
                     reboot_delay,
-                    claim_check=keepalive.checkpoint,
+                    claim_check=keepalive.confirm,
                 )
                 failure = None if ok else f"power_on failed on {sbc_name!r}"
             except PowerLeftOffError as e:
@@ -4466,7 +4466,7 @@ def flash_image(
         ctrl.switch_to_dut()
 
         # Reboot
-        stop_reason = keepalive.checkpoint() if reboot and sbc.power_plug else None
+        stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
             parts.append(_left_off_text(sbc_name, stop_reason, "powered on"))
         elif reboot and sbc.power_plug:
@@ -4482,7 +4482,7 @@ def flash_image(
             def claim_still_held():
                 # The claim may be lost while it waits out the cycle delay
                 # (#143). The flash switched the board off: it is left off.
-                reason = keepalive.checkpoint()
+                reason = keepalive.confirm()
                 if reason:
                     what = f"power-on of {sbc_name!r}"
                     raise left_off_error(manager, sbc, what, reason, wait.off_at)
@@ -5341,7 +5341,7 @@ def _checked_boot_test(
                 power_ctrl,
                 cycle_delay,
                 sleep_fn=off_time,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
         except ActuationError as e:
             # Recorded as a failed run, like a plug failure.
@@ -7648,7 +7648,7 @@ def _run_recovery_composite(sbc_name: str, fn_name: str, fn) -> str:
                 sbc,
                 controller,
                 delay_s=delay,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
     except PowerLeftOffError as e:
         return _left_off_error(e)

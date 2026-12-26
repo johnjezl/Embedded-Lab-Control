@@ -2144,7 +2144,7 @@ def sdwire_flash_cmd(
                     sbc,
                     power_ctrl,
                     reboot_delay,
-                    claim_check=keepalive.checkpoint,
+                    claim_check=keepalive.confirm,
                 )
             except PowerLeftOffError as e:
                 _exit_left_off(e, "flashed, but the ")
@@ -2549,7 +2549,7 @@ def sdwire_update_cmd(
                     sbc,
                     power_ctrl,
                     reboot_delay,
-                    claim_check=keepalive.checkpoint,
+                    claim_check=keepalive.confirm,
                 )
             except PowerLeftOffError as e:
                 _exit_left_off(e, "files updated, but the ")
@@ -4445,7 +4445,7 @@ def _claim_still_free(ctx: click.Context, sbc_name: str, override: bool | None =
 
 def _cli_claim_keepalive(ctx: click.Context, sbc_name: str):
     """Renews this CLI user's own claim on ``sbc_name`` while a power-on
-    waits (#141) or a cycle has the board off (#143, whose ``checkpoint``
+    waits (#141) or a cycle has the board off (#143, whose ``confirm``
     then says whether to go on); renews nothing when they hold none."""
     from labctl.core.claim_keepalive import ClaimKeepalive
 
@@ -4477,7 +4477,7 @@ def _check_claim_before_reboot(keepalive, sbc_name: str, done: str) -> None:
     """Before the reboot that ends a card write, which switched the board
     off: if the board was lost during the write, someone else may have it
     running by now, so nothing is switched (as in MCP)."""
-    reason = keepalive.checkpoint()
+    reason = keepalive.confirm()
     if reason:
         _exit_left_off(
             f"{sbc_name} was not power cycled because {reason}; "
@@ -4645,7 +4645,7 @@ def power_cycle_cmd(
                 sbc,
                 controller,
                 effective_delay,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
     except PowerLeftOffError as e:
         _exit_left_off(e)
@@ -6215,7 +6215,7 @@ def _run_composite(ctx, sbc_name: str, fn_name: str, fn) -> None:
                 sbc,
                 controller,
                 delay_s=delay,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
     except PowerLeftOffError as e:
         _exit_left_off(e)
@@ -9116,7 +9116,7 @@ def boot_test_cmd(
                 power_ctrl,
                 cycle_delay,
                 sleep_fn=off_time,
-                claim_check=keepalive.checkpoint,
+                claim_check=keepalive.confirm,
             )
         except ActuationError as e:
             # Recorded as a failed run, like a plug failure.
