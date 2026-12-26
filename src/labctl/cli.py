@@ -38,8 +38,8 @@ from labctl.core.models import (
     Status,
 )
 from labctl.extras import is_missing, missing_extra_message
+from labctl.hash_algorithms import HASH_ALGORITHMS
 from labctl.power import PowerController, PowerState
-from labctl.sdwire.controller import HASH_ALGORITHMS
 from labctl.serial.ser2net import (
     Ser2NetPort,
     check_ser2net_config_writable,
@@ -752,19 +752,63 @@ def _sdwire_host_switch_guard_cli(
     return None if check.is_off else _sdwire_off_refusal_cli(sbc_name, check)
 
 
-def _sdwire_read_needs_switch(sbc_name: str, sbc, ctrl, force: bool) -> bool:
-    """How ``sdwire ls``/``cat``/``info`` reach the card
-    (power_guard.read_access, shared with the MCP read tools): a card on
-    the host is read in place; otherwise it is switched to the host and
-    back only when the board is confirmed off (or --force). Exits with the
-    refusal."""
-    from labctl.sdwire.power_guard import read_access
+def _sdwire_cli_read(
+    sbc_name: str, sbc, ctrl, use, failure, *, force: bool, keepalive=None
+) -> None:
+    """Run ``use()``, a read of the SD card that returns the output to
+    print, through a CardSession, and print it. Exits with the refusal, or
+    with ``failure(error)``, which words an exception of the read (and
+    raises one it doesn't know)."""
+    from labctl.sdwire.session import CardFate, CardSession
 
-    needs_switch, check = read_access(sbc, ctrl, force=force)
-    if check is not None:
-        click.echo(_sdwire_off_refusal_cli(sbc_name, check, read=True), err=True)
+    def not_ready() -> None:
+        click.echo(
+            "Warning: SD card not readable on the host within 10 s of "
+            "switching; trying anyway",
+            err=True,
+        )
+
+    with CardSession(ctrl, sbc, keepalive=keepalive) as card:
+        result = card.read(use, force=force, not_ready=not_ready)
+        if result.refusal is not None:
+            click.echo(
+                _sdwire_off_refusal_cli(sbc_name, result.refusal, read=True), err=True
+            )
+            sys.exit(1)
+        if result.outcome is not None:  # refused, or an umount cut short (#71)
+            _report_card_held(result.error, card.keepalive, sbc_name)
+            sys.exit(1)
+        if result.error is not None:
+            message = failure(result.error)
+            click.echo(f"Error: {message}", err=True)
+            sys.exit(1)
+    if result.fate is CardFate.STUCK:
+        click.echo(
+            f"Error: Failed to restore SD card to DUT mode: {result.restore_error}",
+            err=True,
+        )
         sys.exit(1)
-    return needs_switch
+    click.echo(result.value)
+
+
+def _sdwire_read_failure_cli(e: Exception, path: str) -> str:
+    """What to print for a failed ``sdwire cat``/``hash`` of ``path``;
+    raises an exception that isn't one a read is known to end with."""
+    from labctl.sdwire.controller import SDWireArgumentError, SDWireSymlinkError
+
+    if isinstance(e, FileNotFoundError):
+        return f"Path not found: {path}"
+    if isinstance(e, PermissionError):
+        return f"Permission denied: {path}"
+    if isinstance(e, IsADirectoryError):
+        return f"Not a file: {path}"
+    if isinstance(e, SDWireSymlinkError):
+        return f"Refusing to follow symlink: {path} -> {e.target}"
+    if isinstance(e, (SDWireArgumentError, RuntimeError)):
+        return str(e)
+    if isinstance(e, OSError):  # e.g. EIO from the card reader
+        return f"Read failed: {path}: {e}"
+    raise e
 
 
 class _CliState(dict):
@@ -2618,29 +2662,15 @@ def sdwire_ls_cmd(
         sys.exit(1)
     # A read: not recorded (its host round trip restores the card).
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
-    needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
-    host_switched = False
-    card_held = False  # a cut-short umount: never switch the card back
-    from labctl.sdwire.writer import CardWriteError
 
-    cleanup_error: RuntimeError | None = None
-    output: str
-    # Renews the user's claim while the card is held (also while waiting
-    # for an umount that couldn't be confirmed stopped, #71).
-    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
-
-    try:
-        if needs_switch:
-            ctrl.switch_to_host()
-            host_switched = True
-            time.sleep(2)
+    def use() -> str:
         result = ctrl.list_files(
             partition=partition,
             path=target_path,
             recursive=recursive,
             max_entries=max_entries,
         )
-        output = json.dumps(
+        return json.dumps(
             {
                 "sbc_name": sbc_name,
                 "partition": partition,
@@ -2649,43 +2679,27 @@ def sdwire_ls_cmd(
             },
             indent=2,
         )
-    except FileNotFoundError:
-        click.echo(f"Error: Path not found: {target_path}", err=True)
-        sys.exit(1)
-    except PermissionError:
-        click.echo(f"Error: Permission denied: {target_path}", err=True)
-        sys.exit(1)
-    except NotADirectoryError:
-        click.echo(f"Error: Not a directory: {target_path}", err=True)
-        sys.exit(1)
-    except CardWriteError as e:  # a bounded umount cut short (#71)
-        card_held = _report_card_held(e, keepalive, sbc_name)
-        sys.exit(1)
-    except KeyboardInterrupt as e:  # Ctrl-C during the bounded umount
-        if getattr(e, "card_write_error", None) is None:
-            raise
-        card_held = _report_card_held(e.card_write_error, keepalive, sbc_name)
-        sys.exit(1)
-    except RuntimeError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    finally:
-        try:
-            if host_switched and not card_held:
-                try:
-                    ctrl.switch_to_dut()
-                except RuntimeError as e:
-                    cleanup_error = e
-        finally:
-            keepalive.stop()
 
-    if cleanup_error:
-        click.echo(
-            f"Error: Failed to restore SD card to DUT mode: {cleanup_error}",
-            err=True,
-        )
-        sys.exit(1)
-    click.echo(output)
+    def failure(e: Exception) -> str:
+        if isinstance(e, FileNotFoundError):
+            return f"Path not found: {target_path}"
+        if isinstance(e, PermissionError):
+            return f"Permission denied: {target_path}"
+        if isinstance(e, NotADirectoryError):
+            return f"Not a directory: {target_path}"
+        if isinstance(e, RuntimeError):
+            return str(e)
+        raise e
+
+    _sdwire_cli_read(
+        sbc_name,
+        sbc,
+        ctrl,
+        use,
+        failure,
+        force=force,
+        keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
+    )
 
 
 @sdwire_group.command("cat")
@@ -2755,7 +2769,6 @@ def sdwire_cat_cmd(
     from labctl.sdwire.controller import (
         SDWireArgumentError,
         SDWireController,
-        SDWireSymlinkError,
         validate_read_args,
     )
 
@@ -2775,22 +2788,8 @@ def sdwire_cat_cmd(
         sys.exit(1)
     # A read: not recorded (its host round trip restores the card).
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
-    needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
-    host_switched = False
-    card_held = False  # a cut-short umount: never switch the card back
-    from labctl.sdwire.writer import CardWriteError
 
-    cleanup_error: Exception | None = None
-    output: str
-    # A large file can take long enough to outlast the user's claim: keep
-    # it alive until the card is back (#79 review 6).
-    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
-
-    try:
-        if needs_switch:
-            ctrl.switch_to_host()
-            host_switched = True
-            _sdwire_cli_wait_for_host(ctrl)
+    def use() -> str:
         result = ctrl.read_file(
             partition=partition,
             path=target_path,
@@ -2799,7 +2798,7 @@ def sdwire_cat_cmd(
             offset=offset,
             length=length,
         )
-        output = json.dumps(
+        return json.dumps(
             {
                 "sbc_name": sbc_name,
                 "partition": partition,
@@ -2808,85 +2807,35 @@ def sdwire_cat_cmd(
             },
             indent=2,
         )
-    except FileNotFoundError:
-        click.echo(f"Error: Path not found: {target_path}", err=True)
-        sys.exit(1)
-    except PermissionError:
-        click.echo(f"Error: Permission denied: {target_path}", err=True)
-        sys.exit(1)
-    except IsADirectoryError:
-        click.echo(f"Error: Not a file: {target_path}", err=True)
-        sys.exit(1)
-    except SDWireArgumentError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except ValueError as e:
-        if str(e) == "binary_content":
-            click.echo(
-                (
-                    f"Error: File is not valid UTF-8: {target_path}. "
+
+    def failure(e: Exception) -> str:
+        if isinstance(e, ValueError) and str(e) == "binary_content":
+            if offset == 0 and length is None:
+                return (
+                    f"File is not valid UTF-8: {target_path}. "
                     "Retry with --encoding base64."
-                    if offset == 0 and length is None
-                    else f"Error: Range is not valid UTF-8: {target_path}. "
-                    "The file may be text: a range that starts or ends inside "
-                    "a UTF-8 character fails this way. Read it in parts with "
-                    "--encoding base64."
-                ),
-                err=True,
+                )
+            return (
+                f"Range is not valid UTF-8: {target_path}. "
+                "The file may be text: a range that starts or ends inside "
+                "a UTF-8 character fails this way. Read it in parts with "
+                "--encoding base64."
             )
-        else:
-            click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except SDWireSymlinkError as e:
-        click.echo(
-            f"Error: Refusing to follow symlink: {target_path} -> {e.target}",
-            err=True,
-        )
-        sys.exit(1)
-    except CardWriteError as e:  # a bounded umount cut short (#71)
-        card_held = _report_card_held(e, keepalive, sbc_name)
-        sys.exit(1)
-    except KeyboardInterrupt as e:  # Ctrl-C during the bounded umount
-        if getattr(e, "card_write_error", None) is None:
-            raise
-        card_held = _report_card_held(e.card_write_error, keepalive, sbc_name)
-        sys.exit(1)
-    except RuntimeError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except OSError as e:  # e.g. EIO from the card reader
-        click.echo(f"Error: Read failed: {target_path}: {e}", err=True)
-        sys.exit(1)
-    finally:
-        try:
-            if host_switched and not card_held:
-                try:
-                    ctrl.switch_to_dut()
-                except (RuntimeError, OSError) as e:  # OSError: a USBError
-                    cleanup_error = e
-        finally:
-            keepalive.stop()
+        if isinstance(e, ValueError):
+            return str(e)
+        return _sdwire_read_failure_cli(e, target_path)
 
-    if cleanup_error:
-        click.echo(
-            f"Error: Failed to restore SD card to DUT mode: {cleanup_error}",
-            err=True,
-        )
-        sys.exit(1)
-    click.echo(output)
-
-
-def _sdwire_cli_wait_for_host(ctrl) -> None:
-    """Wait for a card just switched to the host. When it doesn't show up
-    in time, warn and read anyway: without the sudo dd rule the probe can
-    miss a card that reads fine, and a failure that follows then points
-    at the switch (#79 review 8)."""
-    if ctrl.wait_for_host() is None:
-        click.echo(
-            "Warning: SD card not readable on the host within 10 s of "
-            "switching; trying anyway",
-            err=True,
-        )
+    # A large file can take long enough to outlast the user's claim: keep
+    # it alive until the card is back (#79 review 6).
+    _sdwire_cli_read(
+        sbc_name,
+        sbc,
+        ctrl,
+        use,
+        failure,
+        force=force,
+        keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
+    )
 
 
 def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
@@ -2963,7 +2912,6 @@ def sdwire_hash_cmd(
     from labctl.sdwire.controller import (
         SDWireArgumentError,
         SDWireController,
-        SDWireSymlinkError,
         validate_hash_args,
     )
 
@@ -2982,22 +2930,8 @@ def sdwire_hash_cmd(
         sys.exit(1)
     # A read: not recorded (its host round trip restores the card).
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
-    needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
-    host_switched = False
-    card_held = False  # a cut-short umount: never switch the card back
-    from labctl.sdwire.writer import CardWriteError
 
-    cleanup_error: Exception | None = None
-    output: str
-    # A large file can take long enough to outlast the user's claim: keep
-    # it alive until the card is back (#79 review 6).
-    keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
-
-    try:
-        if needs_switch:
-            ctrl.switch_to_host()
-            host_switched = True
-            _sdwire_cli_wait_for_host(ctrl)
+    def use() -> str:
         result = ctrl.hash_file(
             partition=partition,
             path=target_path,
@@ -3005,7 +2939,7 @@ def sdwire_hash_cmd(
             offset=offset,
             length=length,
         )
-        output = json.dumps(
+        return json.dumps(
             {
                 "sbc_name": sbc_name,
                 "partition": partition,
@@ -3014,55 +2948,16 @@ def sdwire_hash_cmd(
             },
             indent=2,
         )
-    except FileNotFoundError:
-        click.echo(f"Error: Path not found: {target_path}", err=True)
-        sys.exit(1)
-    except PermissionError:
-        click.echo(f"Error: Permission denied: {target_path}", err=True)
-        sys.exit(1)
-    except IsADirectoryError:
-        click.echo(f"Error: Not a file: {target_path}", err=True)
-        sys.exit(1)
-    except SDWireArgumentError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except SDWireSymlinkError as e:
-        click.echo(
-            f"Error: Refusing to follow symlink: {target_path} -> {e.target}",
-            err=True,
-        )
-        sys.exit(1)
-    except CardWriteError as e:  # a bounded umount cut short (#71)
-        card_held = _report_card_held(e, keepalive, sbc_name)
-        sys.exit(1)
-    except KeyboardInterrupt as e:  # Ctrl-C during the bounded umount
-        if getattr(e, "card_write_error", None) is None:
-            raise
-        card_held = _report_card_held(e.card_write_error, keepalive, sbc_name)
-        sys.exit(1)
-    except RuntimeError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    except OSError as e:  # e.g. EIO from the card reader
-        click.echo(f"Error: Read failed: {target_path}: {e}", err=True)
-        sys.exit(1)
-    finally:
-        try:
-            if host_switched and not card_held:
-                try:
-                    ctrl.switch_to_dut()
-                except (RuntimeError, OSError) as e:  # OSError: a USBError
-                    cleanup_error = e
-        finally:
-            keepalive.stop()
 
-    if cleanup_error:
-        click.echo(
-            f"Error: Failed to restore SD card to DUT mode: {cleanup_error}",
-            err=True,
-        )
-        sys.exit(1)
-    click.echo(output)
+    _sdwire_cli_read(
+        sbc_name,
+        sbc,
+        ctrl,
+        use,
+        lambda e: _sdwire_read_failure_cli(e, target_path),
+        force=force,
+        keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
+    )
 
 
 @sdwire_group.command("info")
@@ -3095,35 +2990,16 @@ def sdwire_info_cmd(ctx: click.Context, sbc_name: str, force: bool) -> None:
         sys.exit(1)
     # A read: not recorded (its host round trip restores the card).
     ctrl = SDWireController(sbc.sdwire.serial_number, sbc.sdwire.device_type)
-    needs_switch = _sdwire_read_needs_switch(sbc_name, sbc, ctrl, force)
-    host_switched = False
-    cleanup_error: RuntimeError | None = None
-    output: str
 
-    try:
-        if needs_switch:
-            ctrl.switch_to_host()
-            host_switched = True
-            time.sleep(2)
-        result = ctrl.get_disk_info()
-        output = json.dumps({"sbc_name": sbc_name, **result}, indent=2)
-    except RuntimeError as e:
-        click.echo(f"Error: {e}", err=True)
-        sys.exit(1)
-    finally:
-        if host_switched:
-            try:
-                ctrl.switch_to_dut()
-            except RuntimeError as e:
-                cleanup_error = e
+    def use() -> str:
+        return json.dumps({"sbc_name": sbc_name, **ctrl.get_disk_info()}, indent=2)
 
-    if cleanup_error:
-        click.echo(
-            f"Error: Failed to restore SD card to DUT mode: {cleanup_error}",
-            err=True,
-        )
-        sys.exit(1)
-    click.echo(output)
+    def failure(e: Exception) -> str:
+        if isinstance(e, RuntimeError):
+            return str(e)
+        raise e
+
+    _sdwire_cli_read(sbc_name, sbc, ctrl, use, failure, force=force)
 
 
 @main.group("serial")

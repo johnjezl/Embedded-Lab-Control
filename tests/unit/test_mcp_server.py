@@ -1245,7 +1245,7 @@ class TestMcpSDWireTools:
 class TestSdwireReadToolsAreReadOnly:
     """sdwire_ls/cat/info never leave a lasting change or touch a live board.
 
-    Backs their read_only=True annotation (see _sdwire_read_access).
+    Backs their read_only=True annotation (see power_guard.read_access).
     """
 
     @staticmethod
@@ -3873,7 +3873,7 @@ class TestMcpSdkRegistration:
             patch("labctl.mcp_server._claim_notices", return_value=notices),
             patch("labctl.mcp_server._check_claim", return_value=None),
             patch("labctl.mcp_server._get_manager"),
-            patch("labctl.mcp_server._sdwire_read_access", return_value=(False, None)),
+            patch("labctl.sdwire.power_guard.read_access", return_value=(False, None)),
             patch("labctl.mcp_server._claim_keepalive"),
             patch("labctl.mcp_server._structured_claim_advisory", return_value=[]),
             patch("labctl.sdwire.SDWireController") as ctrl_cls,

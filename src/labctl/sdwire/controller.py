@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from labctl.extras import BrokenExtraError, MissingExtraError, is_missing
+from labctl.hash_algorithms import HASH_ALGORITHMS
 from labctl.sdwire import writer as card_writer
 
 logger = logging.getLogger(__name__)
@@ -61,9 +62,6 @@ class SDWireArgumentError(ValueError):
         self.code = code
 
 
-# sdwire hash / sdwire_hash: hashlib names, plus crc32 (zlib), which is
-# what many boot loaders and firmware tools print.
-HASH_ALGORITHMS = ("sha256", "sha1", "sha512", "md5", "crc32")
 READ_ENCODINGS = ("text", "base64", "hex")
 _HASH_CHUNK = 1024 * 1024
 
@@ -916,10 +914,10 @@ class SDWireController:
         More than ``max_bytes`` to return is refused (SDWireArgumentError
         "size_limit_exceeded"), never cut short. ``bytes_read`` is how much
         was returned (less than ``length`` when the file ends first);
-        ``truncated`` says the file goes on past it.
+        ``truncated`` says the file goes on past it. The arguments are
+        trusted: the caller has checked them (:func:`validate_read_args`),
+        before it switched the card.
         """
-        validate_read_args(max_bytes, encoding, offset, length)
-
         with self.host_mount(partition, mode="ro") as mount:
             target, stat_result = self._open_regular_file(mount, path)
             span = _range_span(stat_result.st_size, offset, length)
@@ -1004,18 +1002,17 @@ class SDWireController:
         ``digest`` is lowercase hex (crc32: 8 digits). ``bytes_hashed`` is
         how much was hashed, less than ``length`` when the file ends first.
         The metadata is the file's after hashing; ``changed`` is true when
-        its size or mtime moved while it was hashed.
+        its size or mtime moved while it was hashed. The arguments are
+        trusted, as in :meth:`read_file` (:func:`validate_hash_args`).
         """
         import zlib
 
-        validate_hash_args(algorithm, offset, length)
-
+        hasher = _new_hasher(algorithm)
         with self.host_mount(partition, mode="ro") as mount:
             target, stat_result = self._open_regular_file(mount, path)
             span = _range_span(stat_result.st_size, offset, length)
 
             crc = 0
-            hasher = _new_hasher(algorithm)
             hashed = 0
             try:
                 with open(target, "rb") as f:
