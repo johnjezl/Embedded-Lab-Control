@@ -32,6 +32,8 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/labctl
+# The locks of power cycles (config/tmpfiles.d/labctl.conf)
+ReadWritePaths=-/run/labctl
 ReadOnlyPaths=/etc/labctl/ssl
 
 [Install]

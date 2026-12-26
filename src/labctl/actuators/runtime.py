@@ -70,6 +70,17 @@ class ActuationError(Exception):
     """Driver-level failure during a verb (e.g. WRITE_FAILED, DEVICE_GONE)."""
 
 
+class OutletBusyError(ActuationError):
+    """Another power cycle of the board's outlet is running, in this
+    process or another (#38, D036). Nothing was switched."""
+
+    def __init__(self, board: str):
+        super().__init__(
+            f"a power cycle of {board!r}'s power outlet is already in progress; "
+            "nothing was switched"
+        )
+
+
 class ClaimLostDuringWait(ActuationError):
     """A power-on's ``after_wait`` check found the caller may no longer
     change the board: its claim lapsed or someone else claimed it while the
@@ -1302,6 +1313,24 @@ def _stored_outlet(manager, sbc) -> Optional[tuple]:
         return None
 
 
+@contextmanager
+def _one_cycle_at_a_time(sbc):
+    """Around a whole cycle or recovery of ``sbc``: refuse it while another
+    process or thread has one of the same outlet running."""
+    from labctl.core.manager import plug_outlet_key
+    from labctl.power.outlet_lock import OutletLocked, outlet_lock
+
+    plug = getattr(sbc, "power_plug", None)
+    if plug is None:  # nothing to key it by
+        yield
+        return
+    try:
+        with outlet_lock(plug_outlet_key(plug)):
+            yield
+    except OutletLocked:
+        raise OutletBusyError(sbc.name) from None
+
+
 @dataclass
 class _Hold:
     seconds: float
@@ -1756,7 +1785,8 @@ def power_cycle_with_bindings(
     delay, or 3 s) is the minimum, and None means that minimum.
 
     Before anything is switched: a bad ``delay_s`` or stored delay raises
-    ValueError, and
+    ValueError, another cycle of the outlet in progress
+    :class:`OutletBusyError`, and
     a pre_power relay that can't be opened or is busy raises
     :class:`PrePowerCheckError`, so the board keeps running. After
     power-off, a strap that can't be applied raises :class:`ActuationError`
@@ -1790,8 +1820,12 @@ def power_cycle_with_bindings(
             with cycle_step(what, "on"):
                 return _switch_on(manager, sbc, controller, trace)
 
+    def run_alone(switching):
+        with _one_cycle_at_a_time(sbc):
+            return run(switching)
+
     return _run_on_outlet(
-        manager, sbc, "power_cycle", run, delay_seconds=float(delay_s)
+        manager, sbc, "power_cycle", run_alone, delay_seconds=float(delay_s)
     )
 
 
@@ -1855,11 +1889,15 @@ def _recovery(
         if not switched:
             raise ActuationError(f"power_on failed on {sbc.name!r}")
 
+    def run_alone(switching):
+        with _one_cycle_at_a_time(sbc):
+            run(switching)
+
     _run_on_outlet(
         manager,
         sbc,
         action,
-        run,
+        run_alone,
         sharer_action="power_cycle",
         delay_seconds=float(delay_s),
     )

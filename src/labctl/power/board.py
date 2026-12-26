@@ -22,6 +22,7 @@ from labctl.power.base import PowerController, PowerOutcomeUnknownError
 
 # PowerOutcome.code: why it isn't ok.
 REFUSED = "refused"  # before the outlet was switched: the board is as it was
+BUSY = "busy"  # likewise: another cycle of the outlet is running
 CLAIM_LOST = "claim_lost"  # refused after a power-on's wait: see `refusal`
 LEFT_OFF = "left_off"  # the claim was lost with the board off (D033)
 UNCONFIRMED = "unconfirmed"  # a command was sent, its effect isn't known (D024)
@@ -251,6 +252,8 @@ class BoardPower:
             outcome.boards = cause.boards or outcome.boards
         elif isinstance(cause, runtime.ClaimLostDuringWait):
             outcome.code, outcome.refusal = CLAIM_LOST, cause.refusal
+        elif isinstance(cause, runtime.OutletBusyError):
+            outcome.code = BUSY
         elif isinstance(cause, PowerOutcomeUnknownError):
             outcome.code = UNCONFIRMED
         elif not outcome.switched and isinstance(

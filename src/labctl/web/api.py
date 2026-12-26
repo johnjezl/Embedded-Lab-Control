@@ -562,6 +562,9 @@ def _power_failed(outcome, action: str):
         }
         return jsonify(body), 423
     body = {"error": outcome.error}
+    if outcome.code == board_power.BUSY:
+        # As begin_power_cycle's refusal, for a cycle by another process.
+        return jsonify(body), 429
     if outcome.code == board_power.REFUSED:
         # The pre-check, or a strap that failed before power-on: the board
         # is as it was. A strap failure after a cycle's power-off is a 500.

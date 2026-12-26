@@ -25,6 +25,7 @@ from labctl.core.models import (
     ShapeMode,
 )
 from labctl.power.base import PowerOutcomeUnknownError
+from labctl.power.outlet_lock import outlet_lock
 
 STRAP_CLOSED = (1, True, WriteOutcome.OK)
 # The board's plug outlet, as the REST/web cycle guard keys it.
@@ -2169,3 +2170,53 @@ class TestClaimLostMidCycle:
         client.post(url, **kwargs)
         assert replaced
         assert lab.events == ["off"]
+
+
+class TestCycledByAnotherProcess:
+    """#38: a cycle of the outlet by another labctl process refuses this
+    one's, as each surface refuses; nothing is switched."""
+
+    MESSAGE = (
+        "a power cycle of 'board''s power outlet is already in progress; "
+        "nothing was switched"
+    )
+
+    @pytest.fixture(autouse=True)
+    def other(self, lab):
+        with outlet_lock(OUTLET):
+            yield
+        lab.controller.power_off.assert_not_called()
+        lab.controller.power_on.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command", [("power", "cycle"), ("enter-recovery",), ("exit-recovery",)]
+    )
+    def test_cli(self, lab, command):
+        result = lab.run(*command, "board", "-y")
+        assert result.exit_code == 1
+        assert f"Error: {self.MESSAGE}" in result.output
+
+    def test_mcp(self, lab):
+        from labctl import mcp_server
+
+        with (
+            patch("labctl.mcp_server._get_manager", return_value=lab.manager),
+            patch("labctl.mcp_server._confirmation_required", return_value=False),
+        ):
+            assert mcp_server.power_cycle("board") == f"Error: {self.MESSAGE}"
+            for tool in (mcp_server.enter_recovery, mcp_server.exit_recovery):
+                assert tool("board") == (
+                    f"Error: {tool.__name__} failed: {self.MESSAGE}"
+                )
+
+    def test_api(self, lab, client):
+        from labctl.web import api
+
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 429
+        assert resp.get_json() == {"error": self.MESSAGE}
+        assert OUTLET not in api._power_cycle_times  # it may retry at once
+
+    def test_view(self, lab, client):
+        resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
+        assert "already in progress" in resp.get_data(as_text=True)

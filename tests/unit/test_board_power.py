@@ -20,6 +20,7 @@ from labctl.core.models import (
 from labctl.power import board as board_module
 from labctl.power.base import PowerController, PowerOutcomeUnknownError, PowerState
 from labctl.power.board import BoardPower, reboot_left_out
+from labctl.power.outlet_lock import outlet_lock
 
 
 @pytest.fixture
@@ -110,6 +111,48 @@ class TestRefusedBeforeSwitching:
         outcome = getattr(BoardPower(lab.manager, lab.sbc), verb)(-1)
         assert summary(outcome) == ("refused", False, "unknown", "check")
         assert not lab.plug.method_calls
+
+    @pytest.mark.parametrize("verb", CYCLES)
+    @pytest.mark.parametrize("index", [2, 0])  # its outlet, the whole strip
+    def test_outlet_being_cycled(self, lab, verb, index):
+        with outlet_lock(("kasa", "10.0.0.5", index)):
+            outcome = getattr(BoardPower(lab.manager, lab.sbc), verb)()
+        assert summary(outcome) == ("busy", False, "unknown", "check")
+        assert outcome.error == (
+            "a power cycle of 'pi-1''s power outlet is already in progress; "
+            "nothing was switched"
+        )
+        assert not lab.plug.method_calls
+        assert getattr(BoardPower(lab.manager, lab.sbc), verb)().ok
+
+    @pytest.mark.parametrize("first", CYCLES)
+    def test_the_lock_is_held_for_the_whole_cycle(self, lab, first):
+        """From before the power-off until after the power-on, and by one
+        process too (two MCP calls, say)."""
+        seen = []
+
+        def other(*a):
+            sbc = lab.manager.get_sbc_by_name("pi-2")
+            seen.append(BoardPower(lab.manager, sbc).cycle().code)
+            return True
+
+        lab.plug.power_off.side_effect = lab.plug.power_on.side_effect = other
+        outcome = getattr(BoardPower(lab.manager, lab.sbc), first)(claim_check=None)
+        assert outcome.ok
+        assert seen == ["busy", "busy"]
+
+    def test_a_refusal_is_recorded(self, lab):
+        with outlet_lock(("kasa", "10.0.0.5", 2)):
+            BoardPower(lab.manager, lab.sbc).cycle()
+        rows = lab.manager.db.execute(
+            "SELECT entity_name, result FROM audit_log WHERE action = 'power_cycle'"
+        )
+        assert [tuple(r) for r in rows] == [("pi-1", "error")]
+
+    @pytest.mark.parametrize("verb", ["on", "off"])
+    def test_plain_on_and_off_take_no_lock(self, lab, verb):
+        with outlet_lock(("kasa", "10.0.0.5", 2)):
+            assert getattr(BoardPower(lab.manager, lab.sbc), verb)().ok
 
     def test_claim_lost_during_the_wait(self, lab):
         power = BoardPower(lab.manager, lab.sbc)
@@ -245,6 +288,6 @@ def test_raise_for_run(lab):
 def test_codes_are_distinct():
     codes = [
         getattr(board_module, n)
-        for n in "REFUSED CLAIM_LOST LEFT_OFF UNCONFIRMED NOT_DONE FAILED".split()
+        for n in "REFUSED BUSY CLAIM_LOST LEFT_OFF UNCONFIRMED NOT_DONE FAILED".split()
     ]
     assert len(set(codes)) == len(codes)
