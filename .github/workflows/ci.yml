@@ -72,6 +72,11 @@ jobs:
           --cov-report=term-missing:skip-covered
           --cov-report=xml:coverage.xml
 
+      # Fails when total or cli.py coverage is under its floor. The floors
+      # are set in the script (#48).
+      - name: coverage floors
+        run: python scripts/check-coverage.py coverage.xml
+
       - name: Upload coverage report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
