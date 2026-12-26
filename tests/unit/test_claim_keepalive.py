@@ -464,6 +464,48 @@ class TestCheckpoint:
         assert len(tries) == 2
         assert (reason.kind == CLAIMED) if taken else (reason is None)
 
+    @pytest.mark.parametrize("times", [1, 99])
+    def test_confirm_needs_the_heartbeat_to_succeed(self, manager, monkeypatch, times):
+        """The claim may be released between the read and the heartbeat."""
+        claim = _claim(manager)
+        monkeypatch.setattr(claim_keepalive, "CONFIRM_RETRY_SECONDS", 0)
+        real, tries = manager.heartbeat_held_claim, []
+
+        def released_then_down(*args, **kwargs):
+            tries.append(1)
+            if len(tries) == 1:
+                manager.force_release_claim("pi-1", "op", "needed")
+            if len(tries) <= times:
+                _db_down()
+            return real(*args, **kwargs)
+
+        with ClaimKeepalive(manager, "pi-1", ALICE, interval=3600) as ka:
+            assert ka.claim_id == claim.id
+            monkeypatch.setattr(manager, "heartbeat_held_claim", released_then_down)
+            if times == 99:  # the reads don't see the release either
+                monkeypatch.setattr(manager, "check_claim", lambda *a, **k: claim)
+            reason = ka.confirm()
+        assert reason.kind == (LOST if times == 1 else UNCHECKED)
+
+    @pytest.mark.parametrize("times", [1, 99])
+    def test_claim_unread_at_the_start(self, manager, monkeypatch, times):
+        """It is read again; if that fails, confirm can't vouch for it."""
+        _claim(manager)
+        monkeypatch.setattr(claim_keepalive, "CONFIRM_RETRY_SECONDS", 0)
+        real, tries = manager.get_open_claim, []
+
+        def down(*args, **kwargs):
+            tries.append(1)
+            return _db_down() if len(tries) <= times else real(*args, **kwargs)
+
+        monkeypatch.setattr(manager, "get_open_claim", down)
+        with ClaimKeepalive(manager, "pi-1", ALICE, interval=3600) as ka:
+            assert ka.held is (times == 1)
+            monkeypatch.setattr(manager, "get_open_claim", real)
+            manager.force_release_claim("pi-1", "op", "needed")
+            reason = ka.confirm()
+        assert reason.kind == (LOST if times == 1 else UNCHECKED)
+
     def test_confirm_with_claims_off(self, manager, monkeypatch):
         monkeypatch.setattr(manager, "check_claim", _db_down)
         with ClaimKeepalive(manager, "pi-1", ALICE, enabled=False) as ka:

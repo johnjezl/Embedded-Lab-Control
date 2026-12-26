@@ -975,7 +975,9 @@ caller no longer holds:
   <reason>` (`Not powered on:` for `flash_image`) when the caller's own
   claim was lost, or `<board> is left off (not power cycled) because
   '<other board>' is now claimed by '<agent>'` when someone else claimed
-  it or a board sharing its hardware.
+  it or a board sharing its hardware. If the new holder has switched it on
+  meanwhile, it says that instead of "left off". The activity event of the
+  reboot left out has `left_off`, as below (#143).
 
 - Every power cycle (`power_cycle`, `enter_recovery`, `exit_recovery`, the
   cycles of `boot_test` and the reboot of `sdwire_update`), and the

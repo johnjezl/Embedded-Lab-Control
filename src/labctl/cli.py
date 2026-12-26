@@ -2056,6 +2056,7 @@ def sdwire_flash_cmd(
             sys.exit(1)
         if sbc.power_plug:
             click.echo("Powering off SBC...")
+        off_at = timeutil.now()
         try:
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
@@ -2136,7 +2137,7 @@ def sdwire_flash_cmd(
             )
             from labctl.power import PowerController
 
-            _check_claim_before_reboot(keepalive, sbc_name, "flashed, but ")
+            _check_claim_before_reboot(manager, sbc, keepalive, off_at, "flashed, but ")
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             try:
                 ok = power_cycle_with_bindings(
@@ -2488,6 +2489,7 @@ def sdwire_update_cmd(
             sys.exit(1)
         if sbc.power_plug:
             click.echo(f"Powering off {sbc_name}...")
+        off_at = timeutil.now()
         try:
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
@@ -2541,7 +2543,9 @@ def sdwire_update_cmd(
             )
             from labctl.power import PowerController
 
-            _check_claim_before_reboot(keepalive, sbc_name, "files updated, but ")
+            _check_claim_before_reboot(
+                manager, sbc, keepalive, off_at, "files updated, but "
+            )
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             try:
                 ok = power_cycle_with_bindings(
@@ -4473,15 +4477,22 @@ def _exit_left_off(error, done: str = "") -> None:
     sys.exit(EXIT_LEFT_OFF)
 
 
-def _check_claim_before_reboot(keepalive, sbc_name: str, done: str) -> None:
+def _check_claim_before_reboot(manager, sbc, keepalive, off_at, done: str) -> None:
     """Before the reboot that ends a card write, which switched the board
     off: if the board was lost during the write, someone else may have it
-    running by now, so nothing is switched (as in MCP)."""
+    running by now, so nothing is switched (as in MCP). ``off_at`` is
+    when that power-off was sent."""
+    from labctl.actuators.runtime import left_off_before_reboot
+
     reason = keepalive.confirm()
     if reason:
+        error = left_off_before_reboot(manager, sbc, "power_cycle", reason, off_at)
+        now = "someone else has switched it on since"
+        if error.state == "off":
+            now = "it was left powered off"
         _exit_left_off(
-            f"{sbc_name} was not power cycled because {reason}; "
-            "this command had switched it off",
+            f"{sbc.name} was not power cycled because {reason}; "
+            f"this command had switched it off, and {now}",
             done,
         )
 

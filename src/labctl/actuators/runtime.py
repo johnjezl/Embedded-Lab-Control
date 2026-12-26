@@ -1426,6 +1426,25 @@ def left_off_error(
     return PowerLeftOffError(what, names, reason, state, off_at)
 
 
+def left_off_before_reboot(
+    manager, sbc, action: str, reason: str, off_at: Optional[datetime]
+) -> PowerLeftOffError:
+    """For a card write that switched ``sbc`` off at ``off_at`` and won't
+    switch it on again (``action``, the reboot it leaves out), its caller
+    having lost the board meanwhile: record that, as for a cycle that
+    stopped, and return the error that says so."""
+
+    def run(switching):
+        what = f"{action} of {sbc.name!r}".replace("_", " ")
+        raise left_off_error(manager, sbc, what, reason, off_at)
+
+    try:
+        _run_on_outlet(manager, sbc, action, run)
+    except PowerLeftOffError as e:
+        return e
+    raise AssertionError("unreachable")
+
+
 def _check_claim_mid_cycle(manager, what: str, sbc, claim_check, hold, boards):
     """After a cycle's delay, before anything more is driven or switched:
     raise :class:`PowerLeftOffError` if ``claim_check()`` gives a reason

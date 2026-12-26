@@ -1254,12 +1254,21 @@ def _card_held_read_error(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     return _sdwire_read_error("card_left_on_host", f"{err}. {note}"), handed_over
 
 
-def _left_off_text(sbc_name: str, reason, action: str) -> str:
-    """Why a card write didn't reboot the board (``reason`` from
-    ClaimKeepalive.checkpoint): the caller's claim was lost, or someone
-    has claimed the board or a board sharing its hardware since."""
+def _left_off_text(manager, sbc, reason, action: str, off_at) -> str:
+    """Why a card write, which switched the board off at ``off_at``, didn't
+    reboot it (``reason`` from ClaimKeepalive.confirm): the caller's claim
+    was lost, or someone has claimed the board or a board sharing its
+    hardware since. Recorded too (#143)."""
+    from labctl.actuators.runtime import left_off_before_reboot
     from labctl.core.claim_keepalive import LOST
 
+    sbc_name = sbc.name
+    event = "power_cycle" if action == "power cycled" else "power_on"
+    if left_off_before_reboot(manager, sbc, event, reason, off_at).state == "on":
+        return (
+            f"Not {action}: {reason}; someone else has switched {sbc_name} on "
+            "since this call switched it off"
+        )
     if getattr(reason, "kind", None) == LOST:
         return f"Not {action}: {reason}; {sbc_name} is left off"
     return f"{sbc_name} is left off (not {action}) because {reason}"
@@ -3644,6 +3653,7 @@ def sdwire_update(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
+            off_at = timeutil.now()
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."
@@ -3672,9 +3682,8 @@ def sdwire_update(
 
         stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
-            summary = (
-                f"{summary}. {_left_off_text(sbc_name, stop_reason, 'power cycled')}"
-            )
+            why = _left_off_text(manager, sbc, stop_reason, "power cycled", off_at)
+            summary = f"{summary}. {why}"
         elif reboot and sbc.power_plug:
             from labctl.actuators.runtime import (
                 ActuationError,
@@ -4401,6 +4410,7 @@ def flash_image(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
+            off_at = timeutil.now()
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."
@@ -4471,7 +4481,9 @@ def flash_image(
         # Reboot
         stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
-            parts.append(_left_off_text(sbc_name, stop_reason, "powered on"))
+            parts.append(
+                _left_off_text(manager, sbc, stop_reason, "powered on", off_at)
+            )
         elif reboot and sbc.power_plug:
             from labctl.actuators.runtime import (
                 ActuationError,
