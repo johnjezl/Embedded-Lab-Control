@@ -777,8 +777,7 @@ def _sdwire_cli_read(
             sys.exit(1)
         if result.outcome is not None:  # refused, or an umount cut short (#71)
             _report_card_held(result.error, card.keepalive, sbc_name)
-            sys.exit(1)
-        if result.error is not None:
+        elif result.error is not None:
             message = (
                 result.switch_failure_text()  # the SDWire, not the file (#89)
                 if result.switch_failed

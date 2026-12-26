@@ -199,9 +199,9 @@ class CardSession:
         the probe can miss a card that reads fine (#79 review 8).
 
         Any exception of ``use`` is the result's ``error``. An interrupt
-        goes on to the caller once the card is back on the board, unless it
-        cut an unmount short and the front end reports those
-        (``interrupts``): that is an ``error`` too.
+        goes on to the caller once the card is back on the board. One that
+        cut an unmount short leaves the card on the host, and is an
+        ``error`` too when the front end reports those (``interrupts``).
         """
         needs_switch, refusal = power_guard.read_access(
             self.sbc, self.ctrl, force=force
@@ -235,7 +235,8 @@ class CardSession:
             # the caller has to hear (#71).
             cut_short = getattr(e, "card_write_error", None)
             if cut_short is None or self._interrupts is None:
-                if moved:
+                # Never a card that may still be mounted (below).
+                if moved and (cut_short is None or cut_short.outcome.refused):
                     self._restore(result)
                 raise
             result.error = cut_short

@@ -2798,6 +2798,21 @@ class TestSdwireLargeFiles:
             f"Error: Failed to restore SD card to DUT mode: {error}\n"
         )
 
+    def test_busy_card_and_failed_restore(self, runner, ctrl):
+        """Another write got to the card after the switch to the host."""
+        from labctl.sdwire.writer import CardBusyError
+
+        ctrl.read_file.side_effect = CardBusyError("dd is running")
+        ctrl.switch_to_dut.side_effect = CardBusyError("dd is running")
+
+        result = self._run(runner, "cat")
+
+        assert result.exit_code == 1
+        assert result.output == (
+            "Error: dd is running\n"
+            "Error: Failed to restore SD card to DUT mode: dd is running\n"
+        )
+
     @pytest.mark.parametrize("command", [["ls", "-p", "1"], ["info"]])
     def test_ls_and_info_wait_for_the_card(self, runner, ctrl, command):
         """As cat and hash: until it is readable, not a fixed 2 s (#80)."""

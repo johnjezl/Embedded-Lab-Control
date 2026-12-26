@@ -179,11 +179,13 @@ class TestRead:
         assert result.error is interrupt.card_write_error
         assert result.fate is CardFate.KEPT and "dut" not in steps
 
-    def test_interrupt_goes_on_unless_the_front_end_reports_it(self, ctrl):
-        """The MCP server: Ctrl-C is for the process, not a tool's result."""
+    def test_interrupt_goes_on_unless_the_front_end_reports_it(self, ctrl, steps):
+        """The MCP server: Ctrl-C is for the process, not a tool's result.
+        The card stays: its partition may still be mounted."""
         with _access(), pytest.raises(KeyboardInterrupt):
             with CardSession(ctrl, MagicMock()) as card:
                 card.read(_failing(_interrupt()))
+        assert "dut" not in steps
 
     def test_keepalive_handed_over_is_not_stopped(self, session, steps):
         with _access(), session as card:
