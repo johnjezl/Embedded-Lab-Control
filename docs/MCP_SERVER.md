@@ -1415,9 +1415,9 @@ system-write / hardware / destructive) in
   into `images/` (or swap an existing image for) a file that process's
   user can read and they can't, on the same filesystem, and have it
   flashed or copied onto an SD card they can read. Check it with
-  `sysctl fs.protected_hardlinks` (deployment checklist item 4). The same
-  setting also limits what the install script's `chown -R` of
-  `/var/lib/labctl` can be tricked into (#19).
+  `sysctl fs.protected_hardlinks` (deployment checklist item 4). The install
+  and update scripts don't rely on it: they leave hard-linked files under
+  `/var/lib/labctl` alone (#19).
 - The SD card mux position can't be read back from the SDWire; labctl
   infers it from whether the card reader sees media (a forced probe, via
   `sudo -n dd`). The read tools `sdwire_ls`/`cat`/`hash`/`info` and their CLI

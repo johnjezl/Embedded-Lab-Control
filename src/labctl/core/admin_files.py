@@ -19,6 +19,16 @@ elsewhere) is already resolved. Command line::
     python -m labctl.core.admin_files secure PATH USER GROUP MODE
     python -m labctl.core.admin_files secure-dir PATH USER GROUP MODE
         (creates the directory if missing)
+    python -m labctl.core.admin_files ensure-dir PATH USER GROUP
+        creates a directory with the mode mkdir gives it; an existing one is
+        only checked (no symlink on the path), its owner and mode kept
+    python -m labctl.core.admin_files chown-tree PATH USER GROUP
+        `chown -R`, except that symlinks, files with several hard links and
+        anything on another mount are left alone (all but symlinks listed)
+    python -m labctl.core.admin_files cmp TRUSTED PATH
+        prints "same", "differ" or "missing" (PATH doesn't exist); exit 2
+        (with the reason) if PATH isn't safe to read. TRUSTED is a root-owned
+        file, opened normally
     python -m labctl.core.admin_files create PATH USER GROUP MODE
         creates an empty file if missing, then secures it like `secure`
     python -m labctl.core.admin_files shared-db SYSTEM_CONFIG DB_DIR USER GROUP
@@ -38,17 +48,37 @@ import os
 import pwd
 import stat
 import sys
+from typing import TYPE_CHECKING
 
-from labctl.core.safe_open import open_dir_nofollow, open_file_nofollow
+from labctl.core.safe_open import open_dir_nofollow, open_regular_nonblocking
+
+if TYPE_CHECKING:
+    from labctl.core.config import Config
 
 
 class UnsafeFileError(OSError):
     """A path that root must not touch by name (symlink, hard link...)."""
 
 
-def _check_single_link(fd: int, path: str) -> None:
-    if os.fstat(fd).st_nlink != 1:
-        raise UnsafeFileError(errno.EPERM, f"{path} has more than one hard link")
+def _is_only_link(fd: int, name: str, parent: int) -> bool:
+    """Whether ``name`` in ``parent`` is the one and only link to the file
+    open as ``fd``.
+
+    The descriptor's own link count isn't enough: open a planted hard link
+    to /etc/shadow, have the attacker unlink it, and the count is back to 1.
+    So the entry is looked up again, and one stat must show both that it is
+    still this file and that the file has no other name.
+    """
+    opened = os.fstat(fd)
+    try:
+        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return (
+        (entry.st_dev, entry.st_ino) == (opened.st_dev, opened.st_ino)
+        and opened.st_nlink == 1
+        and entry.st_nlink == 1
+    )
 
 
 def _nofollow(path: str, opener, *args, **kwargs) -> int:
@@ -75,12 +105,21 @@ def _nofollow(path: str, opener, *args, **kwargs) -> int:
 
 def open_regular(path: str, flags: int = os.O_RDONLY) -> int:
     """Open a regular, singly linked file with no symlink on its path."""
-    fd = _nofollow(path, open_file_nofollow, path, flags)
+    parent = _nofollow(path, open_dir_nofollow, os.path.dirname(path))
+    name = os.path.basename(path)
     try:
-        _check_single_link(fd, path)
-    except BaseException:
-        os.close(fd)
-        raise
+        fd = _nofollow(path, open_regular_nonblocking, name, flags, dir_fd=parent)
+        try:
+            if not _is_only_link(fd, name, parent):
+                raise UnsafeFileError(
+                    errno.EPERM,
+                    f"{path} has more than one hard link, or was replaced meanwhile",
+                )
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        os.close(parent)
     return fd
 
 
@@ -141,6 +180,180 @@ def secure_dir(path: str, user: str, group: str, mode: int) -> None:
         os.fchmod(fd, mode)
     finally:
         os.close(fd)
+
+
+def ensure_dir(path: str, user: str, group: str) -> None:
+    """``mkdir`` (if needed) and chown, no symlinks.
+
+    The mode is the one mkdir gives: the umask, the parent's setgid bit and
+    its default ACL count. An existing directory is only checked. As in
+    :func:`secure_dir`, a missing parent is an error.
+    """
+    uid, gid = _ids(user, group)
+    parent = _nofollow(path, open_dir_nofollow, os.path.dirname(path))
+    name = os.path.basename(path)
+    try:
+        try:
+            os.mkdir(name, dir_fd=parent)
+            created = True
+        except FileExistsError:
+            created = False
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = _nofollow(path, os.open, name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        if created:
+            os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
+
+
+# Deeper than any real tree under the labctl home; a planted chain of
+# directories must not exhaust the walk's descriptors (one per level).
+MAX_DEPTH = 100
+_O_PATH = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK)
+
+
+def _mount_id(fd: int) -> str:
+    """The mount ``fd`` is on. Unlike st_dev, it also tells a bind mount of
+    the same filesystem apart."""
+    with open(f"/proc/self/fdinfo/{fd}") as f:
+        for line in f:
+            if line.startswith("mnt_id:"):
+                return line.split()[1]
+    raise OSError(errno.ENOTSUP, "no mnt_id in /proc/self/fdinfo")
+
+
+def _chown_fd(fd: int, uid: int, gid: int) -> None:
+    """chown what ``fd`` is open on, also when it is an O_PATH descriptor
+    (which fchown refuses; the /proc link leads to the open file itself,
+    whatever its name points at now)."""
+    st = os.fstat(fd)
+    if (st.st_uid, st.st_gid) != (uid, gid):
+        os.chown(f"/proc/self/fd/{fd}", uid, gid)
+
+
+def chown_tree(path: str, user: str, group: str) -> list[str]:
+    """``chown -R`` for a tree that ``user`` can change during the walk.
+
+    Every entry is opened (O_PATH: no side effects on a FIFO or device)
+    relative to its directory's descriptor and changed through its own, so
+    a swapped name redirects nothing. Left alone: symlinks, files with more
+    than one hard link (the other name may be /etc/shadow), and anything on
+    another mount. Entries that vanish are ignored: the services may be
+    running. Returns a line for each entry left alone (except symlinks) or
+    that failed; one failure doesn't stop the walk, but raises at the end.
+    """
+    uid, gid = _ids(user, group)
+    notes: list[str] = []
+    failed: list[OSError] = []
+
+    def visit(name: str, parent: int, shown: str, depth: int) -> None:
+        fd = os.open(name, _O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISLNK(mode):
+                return
+            if _mount_id(fd) != mount:
+                notes.append(f"{shown}: on another mount")
+            elif stat.S_ISDIR(mode):
+                if depth >= MAX_DEPTH:
+                    notes.append(f"{shown}: nested too deep")
+                    return
+                directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                try:
+                    walk(directory, shown, depth)
+                finally:
+                    os.close(directory)
+            elif _is_only_link(fd, name, parent):
+                _chown_fd(fd, uid, gid)
+            else:
+                notes.append(f"{shown}: more than one hard link, or replaced meanwhile")
+        finally:
+            os.close(fd)
+
+    def walk(directory: int, shown: str, depth: int) -> None:
+        try:
+            _chown_fd(directory, uid, gid)
+        except OSError as e:
+            failed.append(e)
+            notes.append(f"{shown}: {e.strerror or e}")
+        try:
+            names = os.listdir(directory)
+        except OSError as e:
+            failed.append(e)
+            notes.append(f"{shown}: not listed: {e.strerror or e}")
+            return
+        for name in names:
+            entry = os.path.join(shown, name)
+            try:
+                visit(name, directory, entry, depth + 1)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                failed.append(e)
+                notes.append(f"{entry}: {e.strerror or e}")
+
+    root = _nofollow(path, open_dir_nofollow, path)
+    try:
+        mount = _mount_id(root)
+        walk(root, path, 0)
+    finally:
+        os.close(root)
+    if failed:
+        raise ChownTreeError(notes, failed[0])
+    return notes
+
+
+class ChownTreeError(OSError):
+    """Some entries' owner couldn't be changed; ``notes`` lists them."""
+
+    def __init__(self, notes: list[str], first: OSError) -> None:
+        super().__init__(first.errno, first.strerror)
+        self.notes = notes
+
+
+def _print_notes(notes: list[str], limit: int = 20) -> None:
+    for note in notes[:limit]:
+        # ascii(): names in there are the labctl user's choice, and this is
+        # root's terminal (escape sequences, newlines).
+        print(f"[!!] Owner not changed: {ascii(note)[1:-1]}")
+    if len(notes) > limit:
+        print(f"[!!] ... and {len(notes) - limit} more")
+
+
+def compare(trusted: str, path: str) -> str:
+    """'same', 'differ' or 'missing' (``path``), reading ``path`` through
+    the descriptor that was checked. ``trusted`` is root's own file."""
+    with open(trusted, "rb") as f:
+        expected = f.read()
+    try:
+        fd = open_regular(path)
+    except FileNotFoundError:
+        return "missing"
+    with os.fdopen(fd, "rb") as f:
+        # One byte more than expected: enough to tell, whatever its size.
+        return "same" if f.read(len(expected) + 1) == expected else "differ"
+
+
+def load_checked_config(path: str) -> Config:
+    """``load_config`` of a file the labctl user can replace: opened and
+    checked once, then parsed through that descriptor."""
+    from pathlib import Path
+
+    from labctl.core.config import load_config
+
+    fd = open_regular(path)
+    try:
+        via = f"/proc/self/fd/{fd}"
+        config = load_config(Path(via))
+    finally:
+        os.close(fd)
+    if config.source_path is not None:  # None: it didn't load
+        config.source_path = Path(path)
+    config.load_errors = [e.replace(via, path) for e in config.load_errors]
+    return config
 
 
 def create(path: str, user: str, group: str, mode: int) -> None:
@@ -345,8 +558,8 @@ def copy(src: str, dst: str, mode: int, replace: dict[str, str] | None = None) -
 
 def main(argv: list[str]) -> int:
     """Exit 0 on success, 2 with a one-line reason for any refusal or
-    error (on stdout for `state`, which the scripts capture; stderr
-    otherwise), 64 for bad usage."""
+    error (on stdout for `state` and `cmp`, which the scripts capture;
+    stderr otherwise), 64 for bad usage."""
     if not argv:
         print(__doc__, file=sys.stderr)
         return 64
@@ -358,6 +571,16 @@ def main(argv: list[str]) -> int:
             secure(args[0], args[1], args[2], int(args[3], 8))
         elif cmd == "secure-dir" and len(args) == 4:
             secure_dir(args[0], args[1], args[2], int(args[3], 8))
+        elif cmd == "ensure-dir" and len(args) == 3:
+            ensure_dir(*args)
+        elif cmd == "chown-tree" and len(args) == 3:
+            try:
+                _print_notes(chown_tree(*args))
+            except ChownTreeError as e:
+                _print_notes(e.notes)
+                raise
+        elif cmd == "cmp" and len(args) == 2:
+            print(compare(*args))
         elif cmd == "create" and len(args) == 4:
             create(args[0], args[1], args[2], int(args[3], 8))
         elif cmd == "shared-db" and len(args) == 4:
@@ -372,7 +595,7 @@ def main(argv: list[str]) -> int:
         reason = f"refusing: {e.strerror}"
     except OSError as e:
         # The paths asked about, not e.filename (often one path component).
-        paths = " -> ".join(args[:2] if cmd == "copy" else args[:1])
+        paths = " -> ".join(args[:2] if cmd in ("copy", "cmp") else args[:1])
         reason = f"error: {paths}: {e.strerror or e}"
     except KeyError as e:  # unknown user or group
         reason = f"error: unknown user or group {e}"
@@ -380,7 +603,7 @@ def main(argv: list[str]) -> int:
         reason = f"error: {e}"
     else:
         return 0
-    print(reason, file=sys.stdout if cmd == "state" else sys.stderr)
+    print(reason, file=sys.stdout if cmd in ("state", "cmp") else sys.stderr)
     return 2
 
 

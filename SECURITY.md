@@ -70,6 +70,15 @@ are credited unless they ask not to be.
   the scripts add group search (`g+x`) to the labctl home when it belongs
   to the `labctl` group; they never add group write or open other bits.
   A database configured elsewhere is left as it is.
+- **Root-run scripts:** `install-services.sh` and `update.sh` run as root
+  on `/var/lib/labctl`, which the `labctl` user (the web and MCP services)
+  can write, and treat everything in it as untrusted: files there are
+  read, created and re-owned only through `labctl.core.admin_files`, which
+  follows no symlink, refuses files with several hard links, and works on
+  the file it checked. `/etc/labctl`, `/opt/labctl` and the checkout the
+  scripts run from are trusted: keep them out of the `labctl` user's reach,
+  and don't make `/etc/labctl/config.yaml` a symlink into
+  `/var/lib/labctl`.
 
 ### Web UI exposure
 

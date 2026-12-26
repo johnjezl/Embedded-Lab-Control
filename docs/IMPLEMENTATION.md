@@ -842,8 +842,8 @@ Decisions: D012.
     (auth mode, warnings) and the log of any service that failed
   - ✅ Install/update scripts: service config and `images`/`output` handled
     via `labctl.core.admin_files` (no symlink/hard-link following as root)
-  - ⏸️ Remaining by-path root operations under `/var/lib/labctl`
-    (`chown -R`, `mkdir -p`, drift `cmp`, allowlist read): #19
+  - ✅ Remaining by-path root operations under `/var/lib/labctl`
+    (`chown -R`, `mkdir -p`, drift `cmp`, allowlist read): #19, D037
   - ✅ Deploy Phase 1 to tarrasque (allowlist config, client heads-up);
     everything through PR #37 deployed 2026-10-29
 - Claim enforcement on every surface (D013), three PRs
