@@ -2779,6 +2779,25 @@ class TestSdwireLargeFiles:
         assert "Error: SDWire switch failed: [Errno 19]" in result.output
         assert f"(SDWire not found): it {where} on the host" in result.output
 
+    @pytest.mark.parametrize("command", ["ls", "cat", "hash", "info"])
+    @pytest.mark.parametrize("error", [OSError(19, "gone"), RuntimeError("gone")])
+    def test_failed_read_and_failed_restore(self, runner, ctrl, command, error):
+        """Both are said: the card is still on the host."""
+        for read in ("list_files", "read_file", "hash_file", "get_disk_info"):
+            getattr(ctrl, read).side_effect = RuntimeError("bad partition")
+        ctrl.switch_to_dut.side_effect = error
+
+        if command == "info":
+            result = runner.invoke(main, ["sdwire", "info", "test-sbc-1"])
+        else:
+            result = self._run(runner, command)
+
+        assert result.exit_code == 1
+        assert result.output == (
+            "Error: bad partition\n"
+            f"Error: Failed to restore SD card to DUT mode: {error}\n"
+        )
+
     @pytest.mark.parametrize("command", [["ls", "-p", "1"], ["info"]])
     def test_ls_and_info_wait_for_the_card(self, runner, ctrl, command):
         """As cat and hash: until it is readable, not a fixed 2 s (#80)."""

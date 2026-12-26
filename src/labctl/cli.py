@@ -785,12 +785,13 @@ def _sdwire_cli_read(
                 else failure(result.error)
             )
             click.echo(f"Error: {message}", err=True)
-            sys.exit(1)
-    if result.fate is CardFate.STUCK:
+    # A switch failure's text has it already.
+    if result.fate is CardFate.STUCK and not result.switch_failed:
         click.echo(
             f"Error: Failed to restore SD card to DUT mode: {result.restore_error}",
             err=True,
         )
+    if result.error is not None or result.fate is CardFate.STUCK:
         sys.exit(1)
     click.echo(result.value)
 

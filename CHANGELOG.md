@@ -409,7 +409,8 @@ agents.
   switched back to the board, and the message says so when that fails too.
 - `sdwire ls` and `info` (CLI and MCP) report a USB error while the card is
   switched back as a failed restore (MCP: `cleanup_failed`), as `cat` and
-  `hash` did, instead of raising it (#89).
+  `hash` did, instead of raising it (#89). On the CLI a failed read no
+  longer hides that the card couldn't be switched back either.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it
