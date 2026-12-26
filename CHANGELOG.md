@@ -396,6 +396,14 @@ agents.
 
 ### Fixed
 
+- Custody no longer misses what was recorded under a board's old name after
+  a rename (#96; no schema change). Relay actions are found by their
+  binding; changes to a board's plug, address, SDWire, serial port and
+  bindings record its id (`sbc_id` in the activity row's details) and are
+  found by it. Rows from before this are still found by name. A board that
+  takes over the old name isn't given the other board's rows. The SD card
+  position and image at a release no longer come from another SDWire when
+  the assignment isn't on record.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

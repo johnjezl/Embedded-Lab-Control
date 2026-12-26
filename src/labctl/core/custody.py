@@ -663,10 +663,11 @@ class BoardMap(NamedTuple):
       name one relay).
     - ``unshared_bindings``: ids of sharing boards' bindings on relay
       channels this board isn't on.
-    - ``bindings``: the board each existing binding (by id) is on, every
-      board's: a binding row is placed by its id while the binding exists.
-    - ``boards``: every board's name, to place a deleted binding's row by
-      its name.
+    - ``bindings``: the board each binding (by id) is on, every board's; a
+      deleted binding's too, when its ``delete`` row says which board it
+      was on: a binding row is placed by its id.
+    - ``boards``: every board's name, to place the row of another deleted
+      binding by its name.
     """
 
     board: str
@@ -680,8 +681,18 @@ class BoardMap(NamedTuple):
     boards: frozenset[str] = frozenset()
 
 
+def row_sbc_id(row: Mapping) -> Optional[int]:
+    """The id of the board a row about its plug, port, address, SDWire or
+    binding records in its details (``sbc_id``); None for a row from before
+    that was recorded (#96)."""
+    sbc_id = (json_object(row["details"]) or {}).get("sbc_id")
+    return sbc_id if type(sbc_id) is int else None
+
+
 def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
-    """The boards (of ``board_map.names``) an activity row is about."""
+    """The boards (of ``board_map.names``) an activity row is about: by the
+    board's id where the row has it, so a rename since doesn't matter
+    (#96)."""
     kind = row["entity_type"]
     entity_id = row["entity_id"]
     entity_name = row["entity_name"]
@@ -691,6 +702,10 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
             name = board_map.ids.get(entity_id)
             return {name} if name else set()
         return {entity_name} if entity_name in names else set()
+    if kind in ("serial_port", "power_plug", "network_address", "sdwire"):
+        sbc_id = row_sbc_id(row)
+        if sbc_id is not None:
+            return {board_map.ids[sbc_id]} if sbc_id in board_map.ids else set()
     if kind == "serial_port":
         found = {entity_name} if entity_name in names else set()
         if entity_id in board_map.ports:
@@ -701,10 +716,10 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
     if kind == "binding":
         if entity_id in board_map.unshared_bindings:
             return set()
-        if entity_id in board_map.bindings:  # the binding exists: its board
+        if entity_id in board_map.bindings:  # its board is known
             name = board_map.bindings[entity_id]
             return {name} if name in names else set()
-        # A deleted binding, by its name "<board>:<purpose>": the longest
+        # Another deleted binding, by its name "<board>:<purpose>": the longest
         # board name it starts with (a board name may itself contain ":").
         matches = [
             n
@@ -748,10 +763,10 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
       the boards shared that hardware (another board's power cycle before
       it moved onto this board's outlet). That is a false positive, in
       the safe direction: the warning says the board may have changed.
-      Likewise a deleted binding's row is placed by its name, the longest
-      current board name it starts with: if the board it was on is gone
-      too, a board whose name prefixes it ("a" for "a:b:reset") can count
-      it. (A new row is still placed this way; its echo, if any, is dropped
+      Likewise the row of a deleted binding whose board isn't on record
+      is placed by its name, the longest current board name it starts
+      with: if the board it was on is gone too, a board whose name prefixes
+      it ("a" for "a:b:reset") can count it. (Its echo, if any, is dropped
       while that board shares the hardware, so it isn't counted twice.)
     """
     board = board_map.board

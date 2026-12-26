@@ -4511,9 +4511,10 @@ class TestBusyLab:
         bounded = [p for p in reads if "logged_at>?" in p]
         seeks = [p for p in reads if p not in bounded]
         # By id: sbc, serial_port, actuator_channel, and the sbc and
-        # serial_port rows without one; by name: power_plug,
-        # network_address, sdwire, binding.
-        assert len(bounded) == 9, text
+        # serial_port rows without one, and binding; by name: power_plug,
+        # network_address, sdwire, binding, and serial_port and those three
+        # again under the kind's other names (#96).
+        assert len(bounded) == 14, text
         assert all(
             "idx_audit_log_entity_time (entity_type=? AND entity_id=? AND" in p
             or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=? AND"
@@ -4521,13 +4522,14 @@ class TestBusyLab:
             for p in bounded
         ), text
         # The binding_names CTE: one MIN seek per distinct binding name in
-        # each board's "<board>:" range (covering index, no row reads).
-        assert len(seeks) == 2, text
-        assert all(
-            "COVERING INDEX idx_audit_log_entity_name_time"
-            " (entity_type=? AND entity_name>? AND entity_name<?)" in p
-            for p in seeks
-        ), text
+        # each board's "<board>:" range, and other_names, one per distinct
+        # name of those four kinds (covering index, no row reads).
+        seek = "COVERING INDEX idx_audit_log_entity_name_time (entity_type=? AND"
+        assert sorted(p.split(seek)[-1] for p in seeks) == [
+            " entity_name>? AND entity_name<?)",
+            " entity_name>? AND entity_name<?)",
+            " entity_name>?)",
+        ], text
 
     @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
     def test_other_boards_binding_rows_are_not_read(
