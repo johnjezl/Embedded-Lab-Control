@@ -13,7 +13,8 @@ class CardRead:
     """One read by the tool ``tool``. ``hardware`` is the SDWire and plug
     outlet it uses, as ``ResourceManager.sbcs_sharing`` takes them: the
     board can be given others meanwhile. ``boards`` are the IDs of the
-    boards on them when it begins (names can change too)."""
+    boards on them when it begins (names can change too). ``owner`` is the
+    ``ClaimActor`` that called it."""
 
     def __init__(
         self,
@@ -23,12 +24,14 @@ class CardRead:
         sbc_id: int,
         boards: Iterable[int],
         hardware: dict[str, Any],
+        owner: Any,
     ):
         self.tool = tool
         self.sbc_name = sbc_name
         self.sbc_id = sbc_id
         self.boards = frozenset(boards) | {sbc_id}
         self.hardware = hardware
+        self.owner = owner
         #: Set once the card is back, or stays on the host for good.
         self.over = threading.Event()
 

@@ -362,6 +362,22 @@ def test_callers_claim_is_renewed_and_cannot_be_released_meanwhile(lab, monkeypa
     assert "error" not in json.loads(mcp_server.release_sbc("pi"))
 
 
+def test_release_during_a_read_by_callers_who_are_no_operators(lab, monkeypatch):
+    """Over authenticated HTTP; without auth everyone is an operator."""
+    monkeypatch.setattr(mcp_server, "_caller_is_operator", lambda: False)
+    claimed = json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    assert "error" not in claimed, claimed
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    assert json.loads(mcp_server.release_sbc("pi"))["error"] == "board_busy"
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        assert json.loads(mcp_server.release_sbc("pi"))["error"] == "not_claimant"
+    lab.finish.set()
+    assert "error" not in join()
+    assert "error" not in json.loads(mcp_server.release_sbc("pi"))
+
+
 def test_boot_test_of_a_sharer_is_refused(lab):
     from labctl.core.models import PortType
 

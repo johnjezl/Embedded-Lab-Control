@@ -2310,6 +2310,7 @@ def _sdwire_mcp_read(
         sbc_id=sbc.id,
         boards=[b.id for b in manager.sbcs_sharing(**hardware)],
         hardware=hardware,
+        owner=_caller_actor(),
     )
 
     def use_unlocked() -> str:
