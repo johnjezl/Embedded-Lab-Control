@@ -2475,6 +2475,11 @@ def sdwire_update_cmd(
                 click.echo(f"Error: {e}. Nothing changed.", err=True)
                 sys.exit(1)
 
+        # Keep the user's claim alive while the card is written, from before
+        # the power-off (a claim lost during it counts as lost), and until
+        # a flush that couldn't be confirmed stopped has ended (#71).
+        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
+
         # Step 0: power off; the card must not leave a running board (bus
         # contention), so nothing is flashed if that fails.
         from labctl.sdwire.power_guard import (
@@ -2495,10 +2500,6 @@ def sdwire_update_cmd(
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)
-
-        # Keep the user's claim alive while the card is written, and until
-        # a flush that couldn't be confirmed stopped has ended (#71).
-        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
 
         # Step 1: Switch to host
         click.echo("Switching SD card to host...")

@@ -365,10 +365,10 @@ class BootTestResult:
                 f"{self.sbc_name} was powered off for the deploy and is left off."
             )
 
-        if self.stop_on_failure and self.runs and not self.runs[-1].passed:
-            lines.extend(self._failed_run_lines())
-        elif self.runs and self.runs[-1].left_off:
+        if self.runs and self.runs[-1].left_off:
             pass  # stopped_reason says so
+        elif self.stop_on_failure and self.runs and not self.runs[-1].passed:
+            lines.extend(self._failed_run_lines())
         elif self.runs and self.runs[-1].board_may_be_off:
             lines.append(
                 f"The last power cycle failed: {self.sbc_name} may be switched off."

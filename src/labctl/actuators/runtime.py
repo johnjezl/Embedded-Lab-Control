@@ -20,6 +20,7 @@ and, in Phase 7, the MCP server.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -1554,18 +1555,26 @@ def power_on_with_bindings(
     wait.no_wait = bool(no_wait)
     wait.reason = (reason or None) if no_wait else None
 
+    def check_claim():
+        try:
+            if wait.waited and after_wait is not None:
+                after_wait()
+        except sqlite3.Error as e:
+            raise ActuationError(
+                f"can't check the claim on {sbc.name!r} after waiting out its "
+                f"outlet's cycle delay: {e}; nothing was switched"
+            ) from e
+
     def run(switching):
         boards = check_power_on(manager, sbc)
         try:
             _wait_for_outlet(manager, sbc, wait, no_wait, sleep_fn, on_wait)
         except ActuationError:
             # E.g. switched off again meanwhile: by a new holder, say so.
-            if wait.waited and after_wait is not None:
-                after_wait()
+            check_claim()
             raise
         if wait.waited:
-            if after_wait is not None:
-                after_wait()
+            check_claim()
             _check_plug_unchanged(manager, sbc)
             boards = check_power_on(manager, sbc)
         _apply_pre_power(manager, boards)
