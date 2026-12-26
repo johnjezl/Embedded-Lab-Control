@@ -3,6 +3,7 @@
 opened."""
 
 import json
+import sqlite3
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -23,6 +24,8 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
+from labctl.power.base import PowerOutcomeUnknownError
+from labctl.power.outlet_lock import outlet_lock
 
 STRAP_CLOSED = (1, True, WriteOutcome.OK)
 # The board's plug outlet, as the REST/web cycle guard keys it.
@@ -850,8 +853,41 @@ class TestCycleRuleAndOverlap:
         resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
         assert resp.status_code == 500
         assert OUTLET not in api._power_cycles_in_progress
-        # A failed cycle doesn't start the rate-limit interval.
+        # One that switched nothing doesn't start the rate-limit interval.
         assert OUTLET not in api._power_cycle_times
+
+    @pytest.mark.parametrize("surface", ["api", "view"])
+    @pytest.mark.parametrize(
+        "off,on",
+        [
+            (False, None),  # a timeout is reported so: it may have switched
+            (PowerOutcomeUnknownError("timed out"), None),
+            (AttributeError("a reply without a state"), None),
+            (True, RuntimeError("plug gone")),
+            (True, sqlite3.OperationalError("database is locked")),
+        ],
+    )
+    def test_failed_cycle_that_switched_is_rate_limited(
+        self, lab, client, surface, off, on
+    ):
+        """#38: the outlet was cycled as far as the hardware is concerned."""
+
+        def step(result):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        lab.controller.power_off.side_effect = lambda: step(off)
+        lab.controller.power_on.side_effect = lambda: step(on)
+        if surface == "api":
+            resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+            assert resp.status_code == 500
+        else:
+            client.post("/sbc/board/power/cycle")
+        lab.controller.power_off.assert_called_once()
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 429
+        assert "Rate limited" in resp.get_json()["error"]
 
     def test_view_overlapping_cycle_refused(self, lab, client, monkeypatch):
         from labctl.web import api
@@ -2135,3 +2171,102 @@ class TestClaimLostMidCycle:
         client.post(url, **kwargs)
         assert replaced
         assert lab.events == ["off"]
+
+
+class TestCycledByAnotherProcess:
+    """#38: a cycle of the outlet by another labctl process refuses this
+    one's, as each surface refuses; nothing is switched."""
+
+    MESSAGE = (
+        "a power cycle of 'board''s power outlet is already in progress; "
+        "nothing was switched"
+    )
+
+    @pytest.fixture(autouse=True)
+    def other(self, lab):
+        with outlet_lock(OUTLET):
+            yield
+        lab.controller.power_off.assert_not_called()
+        lab.controller.power_on.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command", [("power", "cycle"), ("enter-recovery",), ("exit-recovery",)]
+    )
+    def test_cli(self, lab, command):
+        result = lab.run(*command, "board", "-y")
+        assert result.exit_code == 1
+        assert f"Error: {self.MESSAGE}" in result.output
+
+    def test_mcp(self, lab):
+        from labctl import mcp_server
+
+        with (
+            patch("labctl.mcp_server._get_manager", return_value=lab.manager),
+            patch("labctl.mcp_server._confirmation_required", return_value=False),
+        ):
+            assert mcp_server.power_cycle("board") == f"Error: {self.MESSAGE}"
+            for tool in (mcp_server.enter_recovery, mcp_server.exit_recovery):
+                assert tool("board") == (
+                    f"Error: {tool.__name__} failed: {self.MESSAGE}"
+                )
+
+    def test_api(self, lab, client):
+        from labctl.web import api
+
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 429
+        assert resp.get_json() == {"error": self.MESSAGE}
+        assert OUTLET not in api._power_cycle_times  # it may retry at once
+
+    def test_view(self, lab, client):
+        resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
+        assert "already in progress" in resp.get_data(as_text=True)
+
+
+class TestClaimRenewalCannotStart:
+    """The thread that renews the caller's claim can't be started: the
+    usual error on each surface, nothing switched."""
+
+    @pytest.fixture(autouse=True)
+    def no_thread(self, lab):
+        with patch(
+            "labctl.core.claim_keepalive.ClaimKeepalive.start",
+            side_effect=RuntimeError("can't start new thread"),
+        ):
+            yield
+        lab.controller.power_off.assert_not_called()
+        lab.controller.power_on.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command",
+        [("power", "on"), ("power", "cycle"), ("enter-recovery",), ("exit-recovery",)],
+    )
+    def test_cli(self, lab, command):
+        yes = () if "on" in command else ("-y",)
+        result = lab.run(*command, "board", *yes)
+        assert result.exit_code == 1
+        assert "Error: can't start new thread" in result.output
+
+    @pytest.mark.parametrize(
+        "tool,prefix",
+        [
+            ("power_on", "Error: "),
+            ("power_cycle", "Error: "),
+            ("enter_recovery", "Error: enter_recovery failed: "),
+            ("exit_recovery", "Error: exit_recovery failed: "),
+        ],
+    )
+    def test_mcp(self, lab, tool, prefix):
+        from labctl import mcp_server
+
+        with (
+            patch("labctl.mcp_server._get_manager", return_value=lab.manager),
+            patch("labctl.mcp_server._confirmation_required", return_value=False),
+        ):
+            result = getattr(mcp_server, tool)("board")
+        assert result == f"{prefix}can't start new thread"
+
+    def test_api(self, lab, client):
+        resp = client.post("/api/sbcs/board/power", json={"action": "cycle"})
+        assert resp.status_code == 500
+        assert resp.get_json() == {"error": "can't start new thread"}

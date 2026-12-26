@@ -319,6 +319,26 @@ agents.
   links to Discussions (`[project.urls]`), and the new-issue page offers a
   bug report form plus links to Discussions and the security policy
   (`.github/ISSUE_TEMPLATE/`).
+- Power operations give one structured result, and two cycles of an outlet
+  can't overlap (#38, D036; no schema change, no new dependency):
+  - CLI, MCP, REST and the web page switch a board's power only through
+    `BoardPower` (`labctl/power/board.py`), whose `PowerOutcome` says
+    whether it worked, whether the outlet was switched, its state, the
+    boards on it, the step that failed and why.
+  - A power cycle or recovery is refused, nothing switched, while another
+    labctl process (CLI, MCP server, web) has one of the same outlet
+    running: `a power cycle of '<board>'s power outlet is already in
+    progress`. CLI: exit 1; REST: `429`.
+  - The locks are files in `/run/labctl`, which `install-services.sh` and
+    `update.sh` now create (`config/tmpfiles.d/labctl.conf`). Without it
+    they are in the user's own runtime directory; without that either, a
+    cycle goes ahead with a warning.
+  - `enter-recovery`/`exit-recovery` say that the board was left powered off
+    when the recovery relay itself can't be set after the power-off; only
+    the other relays' failures said so. A `recovery_mode` binding that is
+    momentary is refused before the power-off, not after it.
+  - The 5 s between REST or web cycles of an outlet now also follows a
+    failed cycle that switched the outlet, or may have.
 
 ### Changed
 

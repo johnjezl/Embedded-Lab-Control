@@ -671,17 +671,85 @@ class TestFrontEndsPassTheBoard:
                     k.arg for k in call.keywords
                 }, f"{path.name}:{call.lineno}"
 
-    def test_no_front_end_powers_off_directly(self):
+    @pytest.mark.parametrize("command", ["power_on", "power_off"])
+    def test_no_front_end_switches_a_plug_directly(self, command):
         allowed = {SRC / "actuators" / "runtime.py"} | set(
             (SRC / "power").rglob("*.py")
         )
         for path in SRC.rglob("*.py"):
             if path in allowed:
                 continue
-            for call in self._calls(path, "power_off"):
+            for call in self._calls(path, command):
                 assert not isinstance(call.func, ast.Attribute) or (
                     getattr(call.func.value, "id", None) == "runtime"
-                ), f"{path.relative_to(SRC)}:{call.lineno} calls .power_off()"
+                ), f"{path.relative_to(SRC)}:{call.lineno} calls .{command}()"
+
+    # The functions that make a plug's controller, to read it. Anything that
+    # switches a board's power uses BoardPower (#38, D036).
+    PLUG_READERS = {
+        ("cli.py", "_probe_status_power"),
+        ("mcp_server.py", "get_power_state"),
+        ("mcp_server.py", "get_status_overview"),
+        ("web/api.py", "get_power_status"),
+        ("web/api.py", "get_status"),
+        ("web/views.py", "index"),
+        ("web/views.py", "sbc_detail"),
+        ("sdwire/power_guard.py", "check_board_off"),
+        ("health/checks.py", "check_sbc"),
+        ("power/metering.py", "read_sbc_power"),
+        ("power/poller.py", "_generic_session"),
+        ("power/poller.py", "read"),  # in _generic_session
+        ("power/base.py", "from_plug"),
+        ("power/board.py", "controller"),
+    }
+
+    def test_only_board_power_makes_a_controller_to_switch(self):
+        found = set()
+        for path in SRC.rglob("*.py"):
+            for function in ast.walk(ast.parse(path.read_text())):
+                if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Call) and {
+                        getattr(node.func, "id", None),
+                        getattr(node.func, "attr", None),
+                    } & {"from_plug", "get_controller"}:
+                        name = path.relative_to(SRC).as_posix()
+                        found.add((name, function.name))
+        assert found == self.PLUG_READERS
+
+    # runtime's operations on a board's power, and what they raise.
+    POWER_ENGINE = {
+        "power_on_with_bindings",
+        "power_off_board",
+        "power_cycle_with_bindings",
+        "left_off_before_reboot",
+        "left_off_error",
+        "check_power_on",
+        "PrePowerCheckError",
+        "OutletBusyError",
+    }
+
+    def test_only_board_power_runs_the_power_operations(self):
+        """Also not by another way in: an import, or an attribute of the
+        module. runtime's enter_recovery and exit_recovery share their names
+        with the MCP tools, so only imports of those are looked for."""
+        allowed = {SRC / "actuators" / "runtime.py", SRC / "power" / "board.py"}
+        for path in set(SRC.rglob("*.py")) - allowed:
+            for node in ast.walk(ast.parse(path.read_text())):
+                used = set()
+                if isinstance(node, ast.ImportFrom):
+                    used = {a.name for a in node.names}
+                    if (node.module or "").endswith("actuators.runtime"):
+                        used &= self.POWER_ENGINE | {"enter_recovery", "exit_recovery"}
+                    else:
+                        used &= self.POWER_ENGINE
+                elif isinstance(node, (ast.Name, ast.Attribute)):
+                    used = {getattr(node, "id", None) or getattr(node, "attr", None)}
+                    used &= self.POWER_ENGINE
+                assert (
+                    not used
+                ), f"{path.relative_to(SRC)}:{node.lineno} uses {', '.join(used)}"
 
 
 class TestMcpWiring:

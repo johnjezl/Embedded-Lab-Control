@@ -190,6 +190,8 @@ A service file is provided for running the MCP server as a persistent HTTP servi
 
 ```bash
 # Install (included in install-services.sh but not enabled by default)
+sudo cp config/tmpfiles.d/labctl.conf /etc/tmpfiles.d/   # /run/labctl: power cycle locks
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/labctl.conf
 sudo cp config/systemd/labctl-mcp.service /etc/systemd/system/
 sudo systemctl daemon-reload
 
@@ -406,6 +408,12 @@ Power tools switch the plug outlet, so boards sharing the SBC's outlet are
 switched too, and a claim someone else holds on one of them refuses the
 call. `power_on` and `power_cycle` also check and set those boards'
 `pre_power` relays.
+
+`power_cycle`, `enter_recovery` and `exit_recovery` are refused, with
+nothing switched, while another labctl process (the CLI, the web page,
+another MCP server) is cycling the same outlet: `Error: a power cycle of
+'<board>'s power outlet is already in progress; nothing was switched`
+(#38). Try again once it is over.
 
 On a Kasa plug, `power_on` and `power_off` take at most 18 s and
 `power_cycle` two of those plus its delay (39 s at the default 3 s), once

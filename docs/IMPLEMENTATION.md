@@ -996,6 +996,9 @@ First public version: 0.2.0 (then 0.2.1, 0.3.0). Release process: `docs/RELEASIN
   `outlet_switches`, so it survives a restart; `--no-wait` (CLI, reason
   optional) and `no_wait` with a required `reason` (MCP, REST), recorded
   in the activity stream with what was left
+- ✅ #38 One board-level power API (D036): `BoardPower` and its
+  `PowerOutcome` behind the CLI, MCP, REST and web, held to by a test; a
+  lock per outlet keeps cycles by different processes from overlapping
 - Long hardware runs (joint design: the comment on #128):
   - ✅ #128 `boot_test` `stop_on_failure` / `--stop-on-failure`
   - ✅ #134 progress for long MCP calls, idle timeouts settable and

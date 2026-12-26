@@ -1259,12 +1259,12 @@ def _left_off_text(manager, sbc, reason, action: str, off_at) -> str:
     reboot it (``reason`` from ClaimKeepalive.confirm): the caller's claim
     was lost, or someone has claimed the board or a board sharing its
     hardware since. Recorded too (#143)."""
-    from labctl.actuators.runtime import left_off_before_reboot
     from labctl.core.claim_keepalive import LOST
+    from labctl.power.board import reboot_left_out
 
     sbc_name = sbc.name
     event = "power_cycle" if action == "power cycled" else "power_on"
-    if left_off_before_reboot(manager, sbc, event, reason, off_at).state == "on":
+    if reboot_left_out(manager, sbc, event, reason, off_at).state == "on":
         return (
             f"Not {action}: {reason}; someone else has switched {sbc_name} on "
             "since this call switched it off"
@@ -1274,23 +1274,37 @@ def _left_off_text(manager, sbc, reason, action: str, off_at) -> str:
     return f"{sbc_name} is left off (not {action}) because {reason}"
 
 
-def _left_off_error(error) -> str:
-    """``left_off``: a power cycle or recovery (a runtime PowerLeftOffError)
+def _power_failure(outcome, what: str) -> str:
+    """The result for a PowerOutcome that isn't ok. ``what`` names the
+    operation when the plug gave no reason for its failure."""
+    from labctl.power import board
+
+    if outcome.code == board.CLAIM_LOST:
+        return outcome.refusal
+    if outcome.left_off:
+        return _left_off_error(outcome)
+    if outcome.code == board.NOT_DONE:
+        return f"Failed to {what} {outcome.board}"
+    return f"Error: {outcome.error}"
+
+
+def _left_off_error(outcome) -> str:
+    """``left_off``: a power cycle or recovery (its PowerOutcome) that
     that switched the board off and left it so, because the caller lost it
     meanwhile (#143, D033). JSON like the claim refusals, but unlike them
     something was switched."""
     return json.dumps(
         {
             "error": "left_off",
-            "sbc_name": error.board,
-            "boards_left_off": error.boards,
-            "state": error.state,
-            "reason": error.reason,
-            "message": str(error),
+            "sbc_name": outcome.board,
+            "boards_left_off": outcome.boards_left_off,
+            "state": outcome.state,
+            "reason": outcome.reason,
+            "message": outcome.error,
             "hints": [
-                f"Whoever holds '{error.board}' now decides when it is powered on",
+                f"Whoever holds '{outcome.board}' now decides when it is powered on",
                 f"To power it on yourself, claim it first: "
-                f"claim_sbc('{error.board}', ...), then power_on",
+                f"claim_sbc('{outcome.board}', ...), then power_on",
             ],
         }
     )
@@ -2463,8 +2477,6 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
         reason: Why the wait is skipped (required with no_wait, refused
             without it)
     """
-    from labctl.power import PowerController
-
     if no_wait and not reason.strip():
         return (
             "Error: no_wait needs a reason: say why the board can't wait out "
@@ -2482,12 +2494,8 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
     if not sbc.power_plug:
         return f"Error: No power plug assigned to '{sbc_name}'"
 
-    from labctl.actuators.runtime import (
-        ActuationError,
-        ClaimLostDuringWait,
-        OutletWait,
-        power_on_with_bindings,
-    )
+    from labctl.actuators.runtime import ClaimLostDuringWait
+    from labctl.power.board import BoardPower
 
     def claim_still_held():
         # The claim may have lapsed or been taken while it waited (#143);
@@ -2496,31 +2504,23 @@ def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> st
         if err:
             raise ClaimLostDuringWait(sbc_name, err)
 
-    wait = OutletWait()
+    # Renews the caller's claim through a long wait.
     try:
-        controller = PowerController.from_plug(sbc.power_plug)
-        # Renews the caller's claim through a long wait.
         with _claim_keepalive(manager, sbc_name):
-            switched = power_on_with_bindings(
-                manager,
-                sbc,
-                controller,
+            outcome = BoardPower(manager, sbc).on(
                 no_wait=no_wait,
                 reason=reason.strip() or None,
-                wait=wait,
                 sleep_fn=_sleep_unlocked,
                 after_wait=claim_still_held,
             )
-        if switched:
-            note = wait.note()
-            result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")
-            advisory = _claim_advisory(manager, sbc_name)
-            return f"{result}\n\n{advisory}" if advisory else result
-        return f"Failed to power on {sbc_name}"
-    except ClaimLostDuringWait as e:
-        return e.refusal
-    except (RuntimeError, ActuationError) as e:
+    except RuntimeError as e:  # the renewal couldn't be started
         return f"Error: {e}"
+    if not outcome.ok:
+        return _power_failure(outcome, "power on")
+    note = outcome.wait.note()
+    result = f"Power ON: {sbc_name}" + (f" ({note})" if note else "")
+    advisory = _claim_advisory(manager, sbc_name)
+    return f"{result}\n\n{advisory}" if advisory else result
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_off"])
@@ -2531,7 +2531,7 @@ def power_off(sbc_name: str) -> str:
     Args:
         sbc_name: Name of the SBC to power off
     """
-    from labctl.power import PowerController
+    from labctl.power.board import BoardPower
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -2543,17 +2543,12 @@ def power_off(sbc_name: str) -> str:
     if not sbc.power_plug:
         return f"Error: No power plug assigned to '{sbc_name}'"
 
-    try:
-        from labctl.actuators.runtime import power_off_board
-
-        controller = PowerController.from_plug(sbc.power_plug)
-        if power_off_board(manager, sbc, controller):
-            result = f"Power OFF: {sbc_name}"
-            advisory = _claim_advisory(manager, sbc_name)
-            return f"{result}\n\n{advisory}" if advisory else result
-        return f"Failed to power off {sbc_name}"
-    except RuntimeError as e:
-        return f"Error: {e}"
+    outcome = BoardPower(manager, sbc).off()
+    if not outcome.ok:
+        return _power_failure(outcome, "power off")
+    result = f"Power OFF: {sbc_name}"
+    advisory = _claim_advisory(manager, sbc_name)
+    return f"{result}\n\n{advisory}" if advisory else result
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_cycle"])
@@ -2581,7 +2576,7 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
             the minimum: a smaller value is raised to it, and the result
             names the board it came from (a negative one is an error).
     """
-    from labctl.power import PowerController
+    from labctl.power.board import BoardPower
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -2593,42 +2588,30 @@ def power_cycle(sbc_name: str, delay: Optional[float] = None) -> str:
     if not sbc.power_plug:
         return f"Error: No power plug assigned to '{sbc_name}'"
 
-    from labctl.actuators.runtime import (
-        ActuationError,
-        PowerLeftOffError,
-        board_cycle_delay,
-        power_cycle_with_bindings,
-    )
+    from labctl.actuators.runtime import board_cycle_delay
 
     try:
         effective = board_cycle_delay(manager, sbc, delay)
     except ValueError as e:  # nothing switched
         return f"Error: {e}"
     try:
-        controller = PowerController.from_plug(sbc.power_plug)
         with _claim_keepalive(manager, sbc_name) as keepalive:
-            switched = power_cycle_with_bindings(
-                manager,
-                sbc,
-                controller,
-                effective,
-                claim_check=keepalive.confirm,
+            outcome = BoardPower(manager, sbc).cycle(
+                effective, claim_check=keepalive.confirm
             )
-        if switched:
-            result = f"Power cycled: {sbc_name} (delay: {effective.seconds}s)"
-            note = effective.raised_note()
-            if note:
-                result += f"; {note}, so it was raised"
-            elif effective.from_other_board(sbc_name):
-                # A board sharing the outlet sets the wait: say which.
-                result += f"; the {effective.source}"
-            advisory = _claim_advisory(manager, sbc_name)
-            return f"{result}\n\n{advisory}" if advisory else result
-        return f"Failed to power cycle {sbc_name}"
-    except PowerLeftOffError as e:
-        return _left_off_error(e)
-    except (RuntimeError, ActuationError, ValueError) as e:
+    except RuntimeError as e:  # the renewal couldn't be started
         return f"Error: {e}"
+    if not outcome.ok:
+        return _power_failure(outcome, "power cycle")
+    result = f"Power cycled: {sbc_name} (delay: {effective.seconds}s)"
+    note = effective.raised_note()
+    if note:
+        result += f"; {note}, so it was raised"
+    elif effective.from_other_board(sbc_name):
+        # A board sharing the outlet sets the wait: say which.
+        result += f"; the {effective.source}"
+    advisory = _claim_advisory(manager, sbc_name)
+    return f"{result}\n\n{advisory}" if advisory else result
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_read"])
@@ -3628,17 +3611,16 @@ def sdwire_update(
         # written.
         reboot_delay = None
         if reboot and sbc.power_plug:
-            from labctl.actuators.runtime import (
-                ActuationError,
-                board_cycle_delay,
-                check_power_on,
-            )
+            from labctl.actuators.runtime import board_cycle_delay
+            from labctl.power.board import BoardPower
 
             try:
                 reboot_delay = board_cycle_delay(manager, sbc)
-                check_power_on(manager, sbc)
-            except (ActuationError, ValueError) as e:
+            except ValueError as e:
                 return f"Error: {e}. Nothing changed."
+            checked = BoardPower(manager, sbc).check()
+            if not checked.ok:
+                return f"Error: {checked.error}. Nothing changed."
 
         # The write can outlast the claim: keep the caller's claim alive
         # until the end, and reboot only if it is still held.
@@ -3684,36 +3666,17 @@ def sdwire_update(
             why = _left_off_text(manager, sbc, stop_reason, "power cycled", off_at)
             summary = f"Error: left_off: {why}. ({summary}, done.)"
         elif reboot and sbc.power_plug:
-            from labctl.actuators.runtime import (
-                ActuationError,
-                PowerLeftOffError,
-                power_cycle_with_bindings,
+            outcome = BoardPower(manager, sbc).cycle(
+                reboot_delay, claim_check=keepalive.confirm
             )
-            from labctl.power import PowerController
-
-            power_ctrl = PowerController.from_plug(sbc.power_plug)
-            left_off = False
-            try:
-                ok = power_cycle_with_bindings(
-                    manager,
-                    sbc,
-                    power_ctrl,
-                    reboot_delay,
-                    claim_check=keepalive.confirm,
-                )
-                failure = None if ok else f"power_on failed on {sbc_name!r}"
-            except PowerLeftOffError as e:
-                failure, left_off = str(e), True
-            except (ActuationError, RuntimeError) as e:
-                failure = str(e)
-            if left_off:
-                summary = f"Error: left_off: {failure}. ({summary}, done.)"
-            elif failure is None:
+            if outcome.left_off:
+                summary = f"Error: left_off: {outcome.error}. ({summary}, done.)"
+            elif outcome.ok:
                 summary += f". Power cycled {sbc_name}."
             else:
                 summary = (
                     f"Error: power cycle failed and {sbc_name} may be off: "
-                    f"{failure}. ({summary}, done.)"
+                    f"{outcome.error}. ({summary}, done.)"
                 )
 
         advisory = _claim_advisory(manager, sbc_name)
@@ -4389,12 +4352,11 @@ def flash_image(
         # The relays the reboot will need are checked before the board is
         # switched off, not after the card has been written.
         if reboot and sbc.power_plug:
-            from labctl.actuators.runtime import ActuationError, check_power_on
+            from labctl.power.board import BoardPower
 
-            try:
-                check_power_on(manager, sbc)
-            except ActuationError as e:
-                return f"Error: {e}. Nothing changed."
+            checked = BoardPower(manager, sbc).check()
+            if not checked.ok:
+                return f"Error: {checked.error}. Nothing changed."
 
         # Flashing can outlast the claim: keep the caller's claim alive
         # until the end, and power on only if it is still held.
@@ -4482,48 +4444,21 @@ def flash_image(
             why = _left_off_text(manager, sbc, stop_reason, "powered on", off_at)
             parts.insert(0, f"Error: left_off: {why}")
         elif reboot and sbc.power_plug:
-            from labctl.actuators.runtime import (
-                ActuationError,
-                OutletWait,
-                PowerLeftOffError,
-                left_off_error,
-                power_on_with_bindings,
-            )
-            from labctl.power import PowerController, PowerOutcomeUnknownError
+            from labctl.power.board import UNCONFIRMED
 
-            def claim_still_held():
-                # The claim may be lost while it waits out the cycle delay
-                # (#143). The flash switched the board off: it is left off.
-                reason = keepalive.confirm()
-                if reason:
-                    what = f"power-on of {sbc_name!r}"
-                    raise left_off_error(manager, sbc, what, reason, wait.off_at)
-
-            power_ctrl = PowerController.from_plug(sbc.power_plug)
-            how = "not powered on"
-            wait = OutletWait()
-            try:
-                ok = power_on_with_bindings(
-                    manager,
-                    sbc,
-                    power_ctrl,
-                    wait=wait,
-                    after_wait=claim_still_held,
-                )
-                failure = None if ok else f"power_on failed on {sbc_name!r}"
-            except PowerLeftOffError as e:
-                failure, how = str(e), None
-            except PowerOutcomeUnknownError as e:
-                failure, how = str(e), "not confirmed on"
-            except (ActuationError, RuntimeError) as e:
-                failure = str(e)
-            if failure is None:
-                note = wait.note()
+            # The claim may be lost while it waits out the cycle delay
+            # (#143). The flash switched the board off: it is left off.
+            outcome = BoardPower(manager, sbc).on(claim_check=keepalive.confirm)
+            if outcome.ok:
+                note = outcome.wait.note()
                 parts.append(f"Powered on {sbc_name}" + (f" ({note})" if note else ""))
-            elif how is None:
-                parts.insert(0, f"Error: left_off: {failure}")
+            elif outcome.left_off:
+                parts.insert(0, f"Error: left_off: {outcome.error}")
             else:
-                parts.insert(0, f"Error: {sbc_name} {how}: {failure}")
+                how = "not powered on"
+                if outcome.code == UNCONFIRMED:
+                    how = "not confirmed on"
+                parts.insert(0, f"Error: {sbc_name} {how}: {outcome.error}")
 
         result = ". ".join(parts)
         advisory = _claim_advisory(manager, sbc_name)
@@ -5280,17 +5215,16 @@ def _checked_boot_test(
 
     # Every run power-cycles through the pre_power relays and waits the
     # board's cycle delay: check both before deploying anything.
-    from labctl.actuators.runtime import (
-        ActuationError,
-        board_cycle_delay,
-        check_power_on,
-    )
+    from labctl.actuators.runtime import board_cycle_delay
+    from labctl.power.board import BoardPower, reboot_left_out
 
     try:
         cycle_delay = board_cycle_delay(manager, sbc)
-        check_power_on(manager, sbc)
-    except (ActuationError, ValueError) as e:
+    except ValueError as e:
         return f"Error: {e}. Nothing changed."
+    checked = BoardPower(manager, sbc).check()
+    if not checked.ok:
+        return f"Error: {checked.error}. Nothing changed."
 
     # Host paths: the image is read, per-run output is written (D012).
     # Both are checked and opened now; I/O then goes through these
@@ -5339,34 +5273,16 @@ def _checked_boot_test(
 
     # Build power cycle function
     off_time = OffTime()
-    from labctl.actuators.runtime import (
-        ActuationError,
-        left_off_before_reboot,
-        power_cycle_with_bindings,
-    )
 
     def left_off_fn(reason, off_at):
-        return left_off_before_reboot(manager, sbc, "power_cycle", reason, off_at)
+        return reboot_left_out(manager, sbc, "power_cycle", reason, off_at).cause
 
     def power_cycle_fn():
-        from labctl.power import PowerController
-
-        power_ctrl = PowerController.from_plug(sbc.power_plug)
-        off_time.controller = power_ctrl
-        try:
-            ok = power_cycle_with_bindings(
-                manager,
-                sbc,
-                power_ctrl,
-                cycle_delay,
-                sleep_fn=off_time,
-                claim_check=keepalive.confirm,
-            )
-        except ActuationError as e:
-            # Recorded as a failed run, like a plug failure.
-            raise RuntimeError(str(e)) from e
-        if not ok:
-            raise RuntimeError(f"power_on failed on {sbc_name!r}")
+        power = BoardPower(manager, sbc)
+        off_time.controller = power.controller
+        power.cycle(
+            cycle_delay, sleep_fn=off_time, claim_check=keepalive.confirm
+        ).raise_for_run()
 
     def close_files() -> None:
         for fd in (image_fd, output_dir_fd):
@@ -7641,13 +7557,10 @@ def actuation_status(sbc_name: str, purpose: str) -> str:
     return json.dumps(binding_status(manager, binding), indent=2)
 
 
-def _run_recovery_composite(sbc_name: str, fn_name: str, fn) -> str:
-    from labctl.actuators.runtime import (
-        ActuationError,
-        PowerLeftOffError,
-        board_cycle_delay,
-    )
-    from labctl.power import PowerController
+def _run_recovery_composite(sbc_name: str, fn_name: str) -> str:
+    """Run a composite, ``enter_recovery`` or ``exit_recovery``."""
+    from labctl.actuators.runtime import board_cycle_delay
+    from labctl.power.board import BoardPower
 
     manager = _get_manager()
     claim_err = _check_claim(manager, sbc_name, mutating=True)
@@ -7663,20 +7576,16 @@ def _run_recovery_composite(sbc_name: str, fn_name: str, fn) -> str:
         delay = board_cycle_delay(manager, sbc)
     except ValueError as e:  # an out-of-range stored delay; nothing touched
         return f"Error: {fn_name} refused: {e}"
+    composite = getattr(BoardPower(manager, sbc), fn_name)
     try:
-        controller = PowerController.from_plug(sbc.power_plug)
         with _claim_keepalive(manager, sbc_name) as keepalive:
-            fn(
-                manager,
-                sbc,
-                controller,
-                delay_s=delay,
-                claim_check=keepalive.confirm,
-            )
-    except PowerLeftOffError as e:
-        return _left_off_error(e)
-    except (ActuationError, RuntimeError) as e:
+            outcome = composite(delay, claim_check=keepalive.confirm)
+    except RuntimeError as e:  # the renewal couldn't be started
         return f"Error: {fn_name} failed: {e}"
+    if outcome.left_off:
+        return _left_off_error(outcome)
+    if not outcome.ok:
+        return f"Error: {fn_name} failed: {outcome.error}"
     return f"OK: {fn_name} {sbc_name} (waited {delay.seconds}s: the {delay.source})"
 
 
@@ -7699,9 +7608,7 @@ def enter_recovery(sbc_name: str) -> str:
     Args:
         sbc_name: Target SBC.
     """
-    from labctl.actuators.runtime import enter_recovery as _enter
-
-    return _run_recovery_composite(sbc_name, "enter_recovery", _enter)
+    return _run_recovery_composite(sbc_name, "enter_recovery")
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["exit_recovery"])
@@ -7717,9 +7624,7 @@ def exit_recovery(sbc_name: str) -> str:
     Args:
         sbc_name: Target SBC.
     """
-    from labctl.actuators.runtime import exit_recovery as _exit
-
-    return _run_recovery_composite(sbc_name, "exit_recovery", _exit)
+    return _run_recovery_composite(sbc_name, "exit_recovery")
 
 
 # ---------------------------------------------------------------------------

@@ -13,7 +13,7 @@ from click.testing import CliRunner
 from labctl.cli import main
 from labctl.core.config import Config, Ser2NetConfig, SerialConfig
 from labctl.core.manager import get_manager
-from labctl.core.models import PlugType
+from labctl.core.models import PlugType, ShapeMode
 
 START = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -560,7 +560,7 @@ class TestOffPathsAndOutlets:
         from labctl.actuators import runtime
 
         # The real composite, with its relay parts stubbed.
-        binding = MagicMock()
+        binding = MagicMock(shape_mode=ShapeMode.LATCH)
         monkeypatch.setattr(
             lab.manager, "get_binding_by_target", lambda *a: binding, raising=False
         )
@@ -580,11 +580,11 @@ class TestOffPathsAndOutlets:
 
     def test_sdwire_power_guard_off_is_recorded(self, lab):
         """The power-off before an SD card switch goes through
-        power_off_board, so it counts."""
+        BoardPower, so it counts."""
         from labctl.sdwire import power_guard
 
         source = Path(power_guard.__file__).read_text()
-        assert "power_off_board(" in source
+        assert "BoardPower(manager, sbc).off()" in source
         assert ".power_off()" not in source
 
     def test_a_board_sharing_the_outlet_waits_too(self, lab):

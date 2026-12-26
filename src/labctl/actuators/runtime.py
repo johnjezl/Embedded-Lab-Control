@@ -24,9 +24,9 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from labctl.actuators import get_driver
 from labctl.actuators.base import (
@@ -48,7 +48,11 @@ from labctl.core.models import (
     SamplePhase,
     ShapeMode,
 )
-from labctl.power.base import PowerOffFailedError, cycle_step
+from labctl.power.base import (
+    PowerOffFailedError,
+    PowerOutcomeUnknownError,
+    cycle_step,
+)
 
 if TYPE_CHECKING:
     from labctl.core.manager import ResourceManager
@@ -64,6 +68,17 @@ logger = logging.getLogger(__name__)
 
 class ActuationError(Exception):
     """Driver-level failure during a verb (e.g. WRITE_FAILED, DEVICE_GONE)."""
+
+
+class OutletBusyError(ActuationError):
+    """Another power cycle of the board's outlet is running, in this
+    process or another (#38, D036). Nothing was switched."""
+
+    def __init__(self, board: str) -> None:
+        super().__init__(
+            f"a power cycle of {board!r}'s power outlet is already in progress; "
+            "nothing was switched"
+        )
 
 
 class ClaimLostDuringWait(ActuationError):
@@ -1239,7 +1254,42 @@ def _note_switch(manager, sbc, state: str, hold=None) -> None:
         )
 
 
-def _switch_off(manager, sbc, controller, hold=None) -> bool:
+@dataclass
+class PowerTrace:
+    """How far an operation on an outlet got, filled in as it goes, for
+    :class:`labctl.power.board.PowerOutcome` (#38, D036)."""
+
+    #: The step reached: ``check``, ``power_off``, ``straps``, ``power_on``.
+    stage: str = "check"
+    #: A command that switched the outlet, or may have, was sent.
+    switched: bool = False
+    #: The outlet as this operation left it: ``on``, ``off``, ``unknown``.
+    state: str = "unknown"
+    #: The boards on the outlet, the target first, once read.
+    boards: list = field(default_factory=list)
+
+    def switch(self, step: str, state: str, command: Callable[[], bool]) -> bool:
+        """``command()``, which switches the outlet ``state``. One that
+        reports failure may have switched it all the same (Tasmota and
+        Shelly report a timeout so); a RuntimeError other than
+        PowerOutcomeUnknownError says that nothing was switched. Anything
+        else (a reply that can't be made sense of) says neither."""
+        self.stage = step
+        try:
+            ok = command()
+        except PowerOutcomeUnknownError as e:
+            self.switched, self.state = True, e.state.value
+            raise
+        except RuntimeError:
+            raise
+        except BaseException:
+            self.switched, self.state = True, "unknown"
+            raise
+        self.switched, self.state = True, (state if ok else "unknown")
+        return ok
+
+
+def _switch_off(manager, sbc, controller, hold=None, trace=None) -> bool:
     """``controller.power_off()``, recorded as the outlet's last power-off
     whatever the outcome: a failed or unconfirmed off may still have
     switched (Tasmota and Shelly report a timeout as False, Kasa raises
@@ -1248,7 +1298,7 @@ def _switch_off(manager, sbc, controller, hold=None) -> bool:
     a cycle's delay with it: a separate power-on meanwhile waits for it
     too."""
     try:
-        return controller.power_off()
+        return (trace or PowerTrace()).switch("power_off", "off", controller.power_off)
     finally:
         _note_switch(manager, sbc, "off", hold)
 
@@ -1267,6 +1317,24 @@ def _stored_outlet(manager, sbc) -> Optional[tuple]:
     except Exception:  # noqa: BLE001 - the claim check decides then
         logger.warning("reading %r's power plug failed", sbc.name, exc_info=True)
         return None
+
+
+@contextmanager
+def _one_cycle_at_a_time(sbc):
+    """Around a whole cycle or recovery of ``sbc``: refuse it while another
+    process or thread has one of the same outlet running."""
+    from labctl.core.manager import plug_outlet_key
+    from labctl.power.outlet_lock import OutletLocked, outlet_lock
+
+    plug = getattr(sbc, "power_plug", None)
+    if plug is None:  # nothing to key it by
+        yield
+        return
+    try:
+        with outlet_lock(plug_outlet_key(plug)):
+            yield
+    except OutletLocked:
+        raise OutletBusyError(sbc.name) from None
 
 
 @dataclass
@@ -1302,10 +1370,10 @@ def _cycle_hold(manager, sbc, seconds: float):
                 )
 
 
-def _switch_on(manager, sbc, controller) -> bool:
+def _switch_on(manager, sbc, controller, trace=None) -> bool:
     """``controller.power_on()``, recorded only when confirmed: an on that
     may not have happened leaves the last power-off pending."""
-    ok = controller.power_on()
+    ok = (trace or PowerTrace()).switch("power_on", "on", controller.power_on)
     if ok:
         _note_switch(manager, sbc, "on")
     return ok
@@ -1517,13 +1585,20 @@ def _apply_pre_power(manager, boards) -> None:
         raise ActuationError(str(e)) from e
 
 
-def _apply_after_power_off(manager, sbc, boards) -> None:
-    """_apply_pre_power once the outlet is off: a failure says the boards
-    were left off (they aren't powered on without their straps)."""
+@contextmanager
+def _left_off_if_strap_fails(sbc, boards):
+    """Around setting a strap once the outlet is off: a failure says the
+    boards were left off (they aren't powered on without their straps)."""
     try:
-        _apply_pre_power(manager, boards)
-    except ActuationError as e:
+        yield
+    except (ActuationError, ChannelBusyError) as e:
         raise ActuationError(f"{e}; {_left_off(sbc, boards)}") from e
+
+
+def _apply_after_power_off(manager, sbc, boards) -> None:
+    """_apply_pre_power once the outlet is off."""
+    with _left_off_if_strap_fails(sbc, boards):
+        _apply_pre_power(manager, boards)
 
 
 def _check_plug_unchanged(manager, sbc) -> None:
@@ -1552,6 +1627,7 @@ def power_on_with_bindings(
     sleep_fn=None,
     on_wait=None,
     after_wait=None,
+    trace: Optional[PowerTrace] = None,
 ) -> bool:
     """Drive the pre_power bindings of ``sbc`` (and of any board sharing
     its plug outlet), then power it on.
@@ -1574,7 +1650,9 @@ def power_on_with_bindings(
     a lost claim may explain), which may raise to stop the power-on (a
     surface's claim check: the caller may have lost the board meanwhile;
     :class:`PowerLeftOffError` if the caller had switched it off itself).
+    ``trace`` is filled in with how far it got.
     """
+    trace = trace if trace is not None else PowerTrace()
     wait = wait if wait is not None else OutletWait()
     wait.no_wait = bool(no_wait)
     wait.reason = (reason or None) if no_wait else None
@@ -1601,9 +1679,11 @@ def power_on_with_bindings(
             check_claim()
             _check_plug_unchanged(manager, sbc)
             boards = check_power_on(manager, sbc)
+        trace.boards = [b.name for b in boards]
+        trace.stage = "straps"
         _apply_pre_power(manager, boards)
         switching()
-        return _switch_on(manager, sbc, controller)
+        return _switch_on(manager, sbc, controller, trace)
 
     return _run_on_outlet(
         manager,
@@ -1615,7 +1695,9 @@ def power_on_with_bindings(
     )
 
 
-def power_off_board(manager, sbc, controller, *, skip_sharers=frozenset()) -> bool:
+def power_off_board(
+    manager, sbc, controller, *, skip_sharers=frozenset(), trace=None
+) -> bool:
     """Power ``sbc`` off and record it. Every path that powers a board off
     (other than inside a cycle or recovery, recorded as such) goes
     through here, so the activity stream has it whatever the front end.
@@ -1625,7 +1707,7 @@ def power_off_board(manager, sbc, controller, *, skip_sharers=frozenset()) -> bo
 
     def run(switching):
         switching()
-        return _switch_off(manager, sbc, controller)
+        return _switch_off(manager, sbc, controller, trace=trace)
 
     return _run_on_outlet(manager, sbc, "power_off", run, skip_sharers=skip_sharers)
 
@@ -1698,6 +1780,7 @@ def power_cycle_with_bindings(
     *,
     sleep_fn=None,
     claim_check=None,
+    trace: Optional[PowerTrace] = None,
 ) -> bool:
     """Power-cycle ``sbc``: off, wait, drive pre_power bindings (its own
     and those of any board sharing its plug outlet), on.
@@ -1708,7 +1791,8 @@ def power_cycle_with_bindings(
     delay, or 3 s) is the minimum, and None means that minimum.
 
     Before anything is switched: a bad ``delay_s`` or stored delay raises
-    ValueError, and
+    ValueError, another cycle of the outlet in progress
+    :class:`OutletBusyError`, and
     a pre_power relay that can't be opened or is busy raises
     :class:`PrePowerCheckError`, so the board keeps running. After
     power-off, a strap that can't be applied raises :class:`ActuationError`
@@ -1720,31 +1804,47 @@ def power_cycle_with_bindings(
     or power comes back; it returns None to go on, or the reason why the
     caller may no longer change the board
     (:meth:`ClaimKeepalive.confirm`). With a reason the board is left
-    off and :class:`PowerLeftOffError` raised (#143, D033).
+    off and :class:`PowerLeftOffError` raised (#143, D033). ``trace`` is
+    filled in with how far it got.
     """
+    trace = trace if trace is not None else PowerTrace()
     delay_s = _resolved_delay(manager, sbc, delay_s)
     what = f"power cycle of {sbc.name!r}"
 
     def run(switching):
         boards = check_power_on(manager, sbc)
+        trace.boards = [b.name for b in boards]
         switching()
         with _cycle_hold(manager, sbc, delay_s) as hold:
             with cycle_step(what, "off"):
-                if not _switch_off(manager, sbc, controller, hold):
+                if not _switch_off(manager, sbc, controller, hold, trace):
                     raise PowerOffFailedError(f"power_off failed on {sbc.name!r}")
             (sleep_fn or time.sleep)(delay_s)
             _check_claim_mid_cycle(manager, what, sbc, claim_check, hold, boards)
+            trace.stage = "straps"
             _apply_after_power_off(manager, sbc, boards)
             with cycle_step(what, "on"):
-                return _switch_on(manager, sbc, controller)
+                return _switch_on(manager, sbc, controller, trace)
+
+    def run_alone(switching):
+        with _one_cycle_at_a_time(sbc):
+            return run(switching)
 
     return _run_on_outlet(
-        manager, sbc, "power_cycle", run, delay_seconds=float(delay_s)
+        manager, sbc, "power_cycle", run_alone, delay_seconds=float(delay_s)
     )
 
 
 def _recovery(
-    manager, sbc, controller, delay_s, sleep_fn, action, set_strap, claim_check
+    manager,
+    sbc,
+    controller,
+    delay_s,
+    sleep_fn,
+    action,
+    set_strap,
+    claim_check,
+    trace,
 ):
     """The recovery composites: probe, off, wait, ``claim_check`` (as in
     :func:`power_cycle_with_bindings`), ``set_strap`` the recovery_mode
@@ -1754,11 +1854,16 @@ def _recovery(
     # ValueError before anything is touched.
     delay_s = _resolved_delay(manager, sbc, delay_s)
     what = f"{action} of {sbc.name!r}"
+    trace = trace if trace is not None else PowerTrace()
 
     def run(switching):
         binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
         if binding is None:
             raise ActuationError(f"no 'recovery_mode' binding on {sbc.name!r}")
+        try:
+            _require_shape(binding, ShapeMode.LATCH, action)
+        except BindingShapeError as e:  # set_strap would refuse it, too late
+            raise ActuationError(str(e)) from e
         actuator, _channel = _resolve(manager, binding)
 
         # 0. Pre-flight probe. Abort before any power transition.
@@ -1771,31 +1876,38 @@ def _recovery(
         # The power-on step also drives the SBC's other pre_power bindings,
         # and those of boards sharing its outlet.
         boards = check_power_on(manager, sbc)
+        trace.boards = [b.name for b in boards]
 
         # 1. Power off.
         switching()
         with _cycle_hold(manager, sbc, delay_s) as hold:
             with cycle_step(what, "off"):
-                switched = _switch_off(manager, sbc, controller, hold)
+                switched = _switch_off(manager, sbc, controller, hold, trace)
             if not switched:
                 raise ActuationError(f"power_off failed on {sbc.name!r}")
             # 2. Settling delay.
             (sleep_fn or time.sleep)(delay_s)
             _check_claim_mid_cycle(manager, what, sbc, claim_check, hold, boards)
             # 3. Engage or release the recovery strap.
-            set_strap(manager, binding)
+            trace.stage = "straps"
+            with _left_off_if_strap_fails(sbc, boards):
+                set_strap(manager, binding)
             # 4. Power on (re-applies the strap via apply_pre_power_bindings).
             _apply_after_power_off(manager, sbc, boards)
             with cycle_step(what, "on"):
-                switched = _switch_on(manager, sbc, controller)
+                switched = _switch_on(manager, sbc, controller, trace)
         if not switched:
             raise ActuationError(f"power_on failed on {sbc.name!r}")
+
+    def run_alone(switching):
+        with _one_cycle_at_a_time(sbc):
+            run(switching)
 
     _run_on_outlet(
         manager,
         sbc,
         action,
-        run,
+        run_alone,
         sharer_action="power_cycle",
         delay_seconds=float(delay_s),
     )
@@ -1809,6 +1921,7 @@ def enter_recovery(
     delay_s=None,
     sleep_fn=None,
     claim_check=None,
+    trace: Optional[PowerTrace] = None,
 ) -> None:
     """Power-aware "enter USB Force Recovery (or equivalent)" composite.
 
@@ -1836,6 +1949,7 @@ def enter_recovery(
         "enter_recovery",
         actuate_binding,
         claim_check,
+        trace,
     )
 
 
@@ -1847,6 +1961,7 @@ def exit_recovery(
     delay_s=None,
     sleep_fn=None,
     claim_check=None,
+    trace: Optional[PowerTrace] = None,
 ) -> None:
     """Power-aware "leave recovery" composite.
 
@@ -1861,6 +1976,7 @@ def exit_recovery(
         "exit_recovery",
         release_binding,
         claim_check,
+        trace,
     )
 
 

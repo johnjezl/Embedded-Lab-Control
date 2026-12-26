@@ -100,7 +100,7 @@ def _overrides(manager, sbc=None):
 
 @pytest.fixture
 def power():
-    with patch("labctl.web.api.PowerController") as cls:
+    with patch("labctl.power.board.PowerController") as cls:
         controller = MagicMock()
         controller.power_on.return_value = True
         controller.power_off.return_value = True
@@ -111,7 +111,7 @@ def power():
 
 @pytest.fixture
 def view_power():
-    with patch("labctl.web.views.PowerController") as cls:
+    with patch("labctl.power.board.PowerController") as cls:
         controller = MagicMock()
         controller.power_on.return_value = True
         controller.get_state.return_value = PowerState.ON

@@ -523,7 +523,7 @@ class TestPowerEndpoints:
         assert response.status_code == 400
         assert "action is required" in json.loads(response.data)["error"]
 
-    @patch("labctl.web.api.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_outcome_unknown(self, mock_power, client, manager, sample_sbc):
         """#104: a switch that timed out after it was sent isn't reported
         as a plain failure."""
@@ -544,7 +544,7 @@ class TestPowerEndpoints:
             "state": "on",
         }
 
-    @patch("labctl.web.api.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_on_worked_but_state_unreadable(
         self, mock_power, client, manager, sample_sbc
     ):
@@ -578,7 +578,7 @@ class TestPowerEndpoints:
         data = json.loads(response.data)
         assert "must be on, off, or cycle" in data["error"]
 
-    @patch("labctl.web.api.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_on(self, mock_power, client, manager, sample_sbc):
         """Test power on action."""
         manager.assign_power_plug(
@@ -604,7 +604,7 @@ class TestPowerEndpoints:
         assert data["action"] == "on"
         assert data["state"] == "on"
 
-    @patch("labctl.web.api.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_off(self, mock_power, client, manager, sample_sbc):
         """Test power off action."""
         manager.assign_power_plug(
@@ -629,7 +629,7 @@ class TestPowerEndpoints:
         assert data["success"] is True
         assert data["action"] == "off"
 
-    @patch("labctl.web.api.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_cycle(self, mock_power, client, manager, sample_sbc):
         """Test power cycle action."""
         manager.assign_power_plug(
@@ -712,7 +712,7 @@ class TestDashboardViews:
         # Should redirect to dashboard with flash message
         assert b"not found" in response.data
 
-    @patch("labctl.web.views.PowerController")
+    @patch("labctl.power.board.PowerController")
     def test_power_action_view(self, mock_power, client, manager, sample_sbc):
         """Test power action via view."""
         manager.assign_power_plug(

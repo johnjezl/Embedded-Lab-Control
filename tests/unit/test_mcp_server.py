@@ -5028,9 +5028,7 @@ class TestMcpRoles:
             "labctl.power.PowerController.from_plug",
             side_effect=RuntimeError("bad plug"),
         ):
-            result = _run_recovery_composite(
-                "test-sbc-1", "enter_recovery", lambda *a, **kw: None
-            )
+            result = _run_recovery_composite("test-sbc-1", "enter_recovery")
         assert result == "Error: enter_recovery failed: bad plug"
 
     def test_assign_plug_index_below_one_reports_the_index(self, claims_env):
