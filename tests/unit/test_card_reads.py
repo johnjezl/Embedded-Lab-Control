@@ -247,6 +247,7 @@ def test_board_claimed_during_the_power_check_is_not_touched(lab):
         return PowerState.OFF
 
     lab.plug.get_state.side_effect = get_state
+    lab.finish.set()  # a read that starts all the same must end
     result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
     assert result["error"] == "sbc_claimed", result
     assert lab.steps == []
@@ -488,6 +489,7 @@ def test_board_renamed_and_claimed_during_the_power_check(lab, claimed):
         return PowerState.OFF
 
     lab.plug.get_state.side_effect = get_state
+    lab.finish.set()  # a read that starts all the same must end
     result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
     assert result["error"] == "sbc_claimed", result
     assert lab.steps == []
@@ -504,6 +506,7 @@ def test_outlet_given_away_and_claimed_during_the_power_check(lab):
         return PowerState.OFF
 
     lab.plug.get_state.side_effect = get_state
+    lab.finish.set()  # a read that starts all the same must end
     result = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
     assert result["error"] == "sbc_claimed", result
     assert lab.steps == []
@@ -564,6 +567,7 @@ def test_no_read_of_a_board_given_the_outlet_of_a_running_boot_test(lab, monkeyp
     monkeypatch.setattr(mcp_server, "_BOOT_TESTS", tests)
     lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 8)
     lab.manager.assign_power_plug(pi.id, PlugType.TASMOTA, "10.0.0.9", 3)
+    lab.finish.set()  # a read that starts all the same must end
     refused = json.loads(mcp_server.sdwire_hash("pi", 1, "/f"))
     assert refused["error"] == "board_busy" and "test_id" in refused
     assert lab.steps == []
