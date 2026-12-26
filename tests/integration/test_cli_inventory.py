@@ -302,7 +302,7 @@ class TestLog:
         output = lab.ok("log", "pi-a", "-n", "2", "--no-timestamp", "-o", out)
         assert "Will capture 2 lines then exit" in output
         assert "Captured 2 lines" in output
-        assert "one" not in output  # echoed only with --follow
+        assert "one" not in output.splitlines()  # echoed only with --follow
         assert out.read_text() == "one\ntwo \ufffd\n"
 
     def test_default_file_and_timestamps(self, lab, console, tmp_path, monkeypatch):
@@ -326,6 +326,8 @@ class TestLog:
         out = tmp_path / "out.log"
         output = lab.ok("log", "pi-a", "-f", "-n", "2", "--no-timestamp", "-o", out)
         assert out.read_text() == "one\ntwo\n"
+        echoed = [line for line in output.splitlines() if line in ("one", "two")]
+        assert echoed == ["one", "two"]
         assert output.count("Connected to localhost") == 2
         assert "Disconnected. Reconnecting in 2s" in output
         assert sleeps == [2]
