@@ -396,6 +396,10 @@ agents.
 
 ### Fixed
 
+- With web auth off, REST and web requests are recorded as `anonymous` also
+  when the browser still has a login from when auth was on (#100). They were
+  recorded as that user, while their claims were anonymous, so custody
+  counted a caller's own actions as someone else's.
 - Custody no longer calls a relay channel or a serial port a board (#99).
   An `actions_since` entry for a direct relay write recorded on the boards
   bound to it has `via_relay` (`relay1[0]`), and one for a write to a port
