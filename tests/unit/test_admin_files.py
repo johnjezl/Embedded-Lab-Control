@@ -719,6 +719,16 @@ class TestChownTree:
             admin_files.chown_tree(str(managed), USER, GROUP)
         assert len(reached) == 1 and len(e.value.notes) == 2
 
+    def test_listing_failure_keeps_earlier_failures(self, managed, monkeypatch):
+        def fail(*args):
+            raise OSError(5, "Input/output error")
+
+        monkeypatch.setattr(admin_files, "_chown_fd", fail)
+        monkeypatch.setattr(admin_files.os, "listdir", fail)
+        with pytest.raises(admin_files.ChownTreeError) as e:
+            admin_files.chown_tree(str(managed), USER, GROUP)
+        assert len(e.value.notes) == 2
+
     def test_cli_note_list_is_capped(self, managed, victim, capsys):
         for i in range(25):
             os.link(victim, managed / f"x{i}")

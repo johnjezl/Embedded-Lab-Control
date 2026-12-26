@@ -279,7 +279,13 @@ def chown_tree(path: str, user: str, group: str) -> list[str]:
         except OSError as e:
             failed.append(e)
             notes.append(f"{shown}: {e.strerror or e}")
-        for name in os.listdir(directory):
+        try:
+            names = os.listdir(directory)
+        except OSError as e:
+            failed.append(e)
+            notes.append(f"{shown}: not listed: {e.strerror or e}")
+            return
+        for name in names:
             entry = os.path.join(shown, name)
             try:
                 visit(name, directory, entry, depth + 1)

@@ -158,6 +158,15 @@ class TestNormalRuns:
         assert f"Error: {host.service} doesn't load; fix it" in result.stdout
         assert "/proc/self" not in result.stdout
 
+    def test_update_precheck_unreadable_config_stops(self, host):
+        """The only config can't be opened: stop before installing."""
+        host.installed().system.unlink()
+        host.service.chmod(0)
+        result = host.run(UPDATE_PRECHECK)
+        assert result.returncode == 1
+        assert f"Error: {host.service} doesn't load; fix it" in result.stdout
+        assert "Permission denied" in result.stdout
+
     def test_update_step_3(self, host):
         result = host.installed().run(UPDATE_STEP_3)
         assert result.returncode == 0, result.stderr

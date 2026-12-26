@@ -123,15 +123,15 @@ from pathlib import Path
 logging.disable(logging.WARNING)
 cfg, safety = sys.argv[1:]
 try:
-    from labctl.core.admin_files import UnsafeFileError, load_checked_config
+    from labctl.core.admin_files import load_checked_config
     from labctl.core.config import load_config
     try:
         if safety == "checked":
             errors = load_checked_config(cfg).load_errors
         else:
             errors = load_config(Path(cfg)).load_errors
-    except UnsafeFileError as e:
-        errors = [f"refusing: {e.strerror}"]
+    except OSError as e:  # refused, or unreadable
+        errors = [f"refusing: {e.strerror or e}"]
 except Exception as e:
     print(f"{type(e).__name__}: {e}")
     sys.exit(3)
