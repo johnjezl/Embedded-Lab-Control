@@ -578,7 +578,7 @@ def control_power(name: str):
             "sbc_name": e.board,
             "boards_left_off": e.boards,
             "switched": True,
-            "state": "off",
+            "state": e.state,
             "reason": e.reason,
             "message": str(e),
         }

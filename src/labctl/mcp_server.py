@@ -1275,7 +1275,7 @@ def _left_off_error(error) -> str:
             "error": "left_off",
             "sbc_name": error.board,
             "boards_left_off": error.boards,
-            "state": "off",
+            "state": error.state,
             "reason": error.reason,
             "message": str(error),
             "hints": [
@@ -4474,7 +4474,7 @@ def flash_image(
                 ActuationError,
                 OutletWait,
                 PowerLeftOffError,
-                boards_on_plug,
+                left_off_error,
                 power_on_with_bindings,
             )
             from labctl.power import PowerController, PowerOutcomeUnknownError
@@ -4484,8 +4484,8 @@ def flash_image(
                 # (#143). The flash switched the board off: it is left off.
                 reason = keepalive.checkpoint()
                 if reason:
-                    boards = [b.name for b in boards_on_plug(manager, sbc)]
-                    raise PowerLeftOffError(f"power-on of {sbc_name!r}", boards, reason)
+                    what = f"power-on of {sbc_name!r}"
+                    raise left_off_error(manager, sbc, what, reason)
 
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             how = "not powered on"

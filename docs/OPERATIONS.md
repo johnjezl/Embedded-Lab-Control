@@ -522,7 +522,8 @@ claimed the board or one sharing its hardware, the board stays off and
 nothing more is switched. The CLI then exits with 4, MCP returns
 `"error": "left_off"`, REST `423`; the activity event has
 `left_off: true` and `left_off_reason`, and custody counts it as
-`left_off`. Claims overridden to start the cycle don't stop it. Whoever
+`left_off`. If the new holder has already switched the board on, the
+result's `state` is `on` instead of `off`. Claims overridden to start the cycle don't stop it. Whoever
 holds the board now decides when it is powered on.
 
 **Between a separate power-off and power-on (#141, D027).** The same

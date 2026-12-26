@@ -1519,3 +1519,67 @@ class TestClaimLostMidCycle:
             assert counts == {f"cli:{_cli_user()}": {"left_off": 1}}, name
             sbc = lab.manager.get_sbc_by_name(name)
             assert lab.manager.observed_state(sbc)["power"]["state"] == "off", name
+
+    def test_the_new_holder_may_have_switched_it_on(self, lab, mcp, during_delay):
+        """The stopped cycle is logged last, and must not make a board that
+        is running look off."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        def take_over(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            sbc = lab.manager.get_sbc_by_name("board")
+            power_on_with_bindings(
+                lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+            )
+
+        during_delay(take_over)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert result["error"] == "left_off"
+        assert result["state"] == "on"
+        assert result["boards_left_off"] == []
+        assert "'board' has been switched on by someone else since" in (
+            result["message"]
+        )
+        sbc = lab.manager.get_sbc_by_name("board")
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "on"
+        block = lab.manager.get_custody("board", "someone-else", full=True)
+        assert not [a for a in block["actions_since"] if "left_off" in a["counts"]]
+
+    def test_mcp_flash_image_is_recorded_on_the_sharing_board(
+        self, lab, mcp, card, taken
+    ):
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        rows = self._events(lab, "power_on")
+        assert {name for _, name, *_ in rows} == {"board", "mate"}
+        assert all(details["left_off"] is True for *_, details, _ in rows)
+
+    @pytest.mark.parametrize("url", ["/api/sbcs/board/power", "/sbc/board/power/cycle"])
+    def test_web_override_covers_only_the_claim_it_was_for(
+        self, lab, client, monkeypatch, url
+    ):
+        """One that replaces it while the override is being checked is new."""
+        from labctl.core.manager import ResourceManager
+
+        lab.manager.claim_sbc("board", *OTHER)
+        real = ResourceManager.check_claim
+        replaced = []
+
+        def check_claim(self, name, actor, **kwargs):
+            result = real(self, name, actor, **kwargs)
+            if kwargs.get("override") and not replaced:
+                replaced.append(True)
+                self.force_release_claim("board", "op", "needed")
+                self.claim_sbc("board", "third", "third-session", "mcp", 600, "r")
+            return result
+
+        monkeypatch.setattr(ResourceManager, "check_claim", check_claim)
+        body = {"action": "cycle", "override_claim": True}
+        kwargs = {"json": body} if "api" in url else {"data": {"override_claim": "1"}}
+        client.post(url, **kwargs)
+        assert replaced
+        assert lab.events == ["off"]

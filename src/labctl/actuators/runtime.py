@@ -86,16 +86,24 @@ class PowerLeftOffError(ActuationError):
     or one sharing its hardware), so it was left off and nothing more was
     switched: powering it on would act under someone else's claim (#143,
     D033). ``board`` is the board, ``boards`` every board left off (it
-    first, then those sharing its outlet), ``reason`` why."""
+    first, then those sharing its outlet), ``reason`` why. ``state`` is
+    ``off``, unless labctl has switched the outlet on since (the new holder,
+    say): then it is ``on`` and ``boards`` is empty. Build it with
+    :func:`left_off_error`."""
 
-    def __init__(self, what: str, boards: list[str], reason: str):
-        self.board = boards[0]
-        self.boards = list(boards)
+    def __init__(self, what: str, names: list[str], reason: str, state: str = "off"):
+        self.board = names[0]
+        self.boards = list(names) if state == "off" else []
         self.reason = str(reason)
-        super().__init__(
-            f"{what} stopped after the power-off: {self.reason}; "
-            f"{_names_left_off(self.boards)} (nothing more was switched)"
-        )
+        self.state = state
+        if state == "off":
+            left = f"{_names_left_off(names)} (nothing more was switched)"
+        else:
+            left = (
+                f"nothing more was switched, and {self.board!r} has been "
+                "switched on by someone else since"
+            )
+        super().__init__(f"{what} stopped after the power-off: {self.reason}; {left}")
 
 
 class PrePowerCheckError(ActuationError):
@@ -1375,14 +1383,31 @@ def _left_off(sbc, boards) -> str:
     return _names_left_off([sbc.name] + [b.name for b in boards if b is not sbc])
 
 
-def _check_claim_mid_cycle(what: str, sbc, boards, claim_check) -> None:
+def left_off_error(manager, sbc, what: str, reason: str) -> PowerLeftOffError:
+    """The :class:`PowerLeftOffError` for ``what``, an operation that
+    switched ``sbc`` off and stops there, with how its outlet is now: a
+    later power-on (recorded in ``outlet_switches``) means it isn't off."""
+    names = [b.name for b in boards_on_plug(manager, sbc)]
+    state = "off"
+    pending = getattr(manager, "outlet_pending_off", None)
+    if pending is not None:
+        try:
+            if pending(sbc.power_plug) is None:
+                state = "on"
+        except Exception:  # noqa: BLE001 - only words the error
+            logger.warning(
+                "reading the last switch of %r's outlet failed", sbc.name, exc_info=True
+            )
+    return PowerLeftOffError(what, names, reason, state)
+
+
+def _check_claim_mid_cycle(manager, what: str, sbc, claim_check) -> None:
     """After a cycle's delay, before anything more is driven or switched:
     raise :class:`PowerLeftOffError` if ``claim_check()`` gives a reason
     why the caller may no longer change the board."""
     reason = claim_check() if claim_check is not None else None
     if reason:
-        names = [sbc.name] + [b.name for b in boards if b is not sbc]
-        raise PowerLeftOffError(what, names, reason)
+        raise left_off_error(manager, sbc, what, reason)
 
 
 def _apply_pre_power(manager, boards) -> None:
@@ -1519,7 +1544,9 @@ def _run_on_outlet(
     with ``via=<sbc>`` (#57, :meth:`Target.run_shared`). A refusal before
     that records nothing on them: their power was never touched. When
     ``fn`` raises :class:`PowerLeftOffError` the events carry
-    ``left_off`` (and why), which custody counts as such (#143)."""
+    ``left_off`` (and why, and the power state), which custody counts as
+    such (#143); they go to the sharing boards too, also for a power-on
+    that was stopped, since the caller had switched them off."""
     left_off: dict = {}
 
     def sharers() -> list[SBC]:
@@ -1529,7 +1556,12 @@ def _run_on_outlet(
         try:
             return fn(switching)
         except PowerLeftOffError as e:
-            left_off.update(left_off=True, left_off_reason=e.reason)
+            left_off.update(
+                left_off=e.state == "off",
+                left_off_reason=e.reason,
+                power_state=e.state,
+            )
+            switching()
             raise
 
     def late() -> dict:
@@ -1588,7 +1620,7 @@ def power_cycle_with_bindings(
                 if not _switch_off(manager, sbc, controller, hold):
                     raise PowerOffFailedError(f"power_off failed on {sbc.name!r}")
             (sleep_fn or time.sleep)(delay_s)
-            _check_claim_mid_cycle(what, sbc, boards, claim_check)
+            _check_claim_mid_cycle(manager, what, sbc, claim_check)
             _apply_after_power_off(manager, sbc, boards)
             with cycle_step(what, "on"):
                 return _switch_on(manager, sbc, controller)
@@ -1636,7 +1668,7 @@ def _recovery(
                 raise ActuationError(f"power_off failed on {sbc.name!r}")
             # 2. Settling delay.
             (sleep_fn or time.sleep)(delay_s)
-            _check_claim_mid_cycle(what, sbc, boards, claim_check)
+            _check_claim_mid_cycle(manager, what, sbc, claim_check)
             # 3. Engage or release the recovery strap.
             set_strap(manager, binding)
             # 4. Power on (re-applies the strap via apply_pre_power_bindings).

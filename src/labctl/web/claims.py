@@ -191,6 +191,10 @@ def check(
             manager.check_claims_of(others, actor, override=override)
         except (ClaimConflict, NotOperatorError) as exc:
             return _refusal(exc, sbc_name, sbc_name)
+    if override:
+        # For keepalive(). Read before the override: a claim that replaces
+        # one of these in between isn't among them, so it stops the cycle.
+        g.overridden_claims = _others_claims(sbc_name, actor)
     try:
         manager.check_claim(
             sbc_name,
@@ -221,27 +225,36 @@ def keepalive(sbc_name: str) -> ClaimKeepalive:
     off, and its ``checkpoint`` says whether the cycle may go on. Build it
     after :func:`check` passed. The claims this request overrides don't
     stop the cycle; one made meanwhile does."""
-    actor = web_actor()
-    override = override_requested()
-    overridden = []
-    if g.config.claims.enabled and override:
-        for name in [sbc_name, *g.manager.sbcs_sharing_hardware_with(sbc_name)]:
-            try:
-                claim = g.manager.get_active_claim(name)
-            except UnknownSBCError:
-                continue
-            if claim is not None and not actor.holds(claim):
-                overridden.append(claim.id)
     return ClaimKeepalive(
         g.manager,
         sbc_name,
-        actor,
+        web_actor(),
         enabled=g.config.claims.enabled,
         require_claim=(
-            is_api_request() and g.config.claims.require_claim and not override
+            is_api_request()
+            and g.config.claims.require_claim
+            and not override_requested()
         ),
-        allowed_claim_ids=overridden,
+        allowed_claim_ids=getattr(g, "overridden_claims", ()),
     )
+
+
+def _others_claims(sbc_name: str, actor: ClaimActor) -> list[int]:
+    """The ids of others' active claims on ``sbc_name`` and the boards
+    sharing its hardware."""
+    found = []
+    try:
+        names = [sbc_name, *g.manager.sbcs_sharing_hardware_with(sbc_name)]
+    except UnknownSBCError:
+        return found  # check() reports it
+    for name in names:
+        try:
+            claim = g.manager.get_active_claim(name)
+        except UnknownSBCError:
+            continue
+        if claim is not None and not actor.holds(claim):
+            found.append(claim.id)
+    return found
 
 
 def refusal_page(refusal: Refusal, sbc_name: str):

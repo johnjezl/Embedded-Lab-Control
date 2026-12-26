@@ -984,7 +984,8 @@ caller no longer holds:
   D033). If the check fails the board is **left off** and nothing more is
   switched. The first three return JSON: `"error": "left_off"`,
   `sbc_name`, `boards_left_off` (with the boards sharing the outlet),
-  `state` (`off`), `reason`, `message` and `hints`. `sdwire_update` and
+  `state` (`off`; `on`, with no boards listed, if someone has switched
+  the outlet on since), `reason`, `message` and `hints`. `sdwire_update` and
   `flash_image` start their result with `Error: left_off: ...`, since the
   card was written. `boot_test` stops, as above, with `left_off: true` on
   the run. Unlike `sbc_claimed`, `left_off` means the board was switched.

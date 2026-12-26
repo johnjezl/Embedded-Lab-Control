@@ -3612,10 +3612,10 @@ class ResourceManager:
         if row is not None:
             if row["result"] == "ok":
                 after_it = _POWER_AFTER[row["action"]]
-            elif (json_object(row["details"]) or {}).get("left_off") is True:
-                after_it = "off"  # a cycle whose claim was lost (#143)
             else:
-                after_it = "unknown"
+                # A cycle whose claim was lost says how the power was (#143).
+                state = (json_object(row["details"]) or {}).get("power_state")
+                after_it = state if state in ("on", "off") else "unknown"
             candidates.append(
                 {
                     "state": after_it,
