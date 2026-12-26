@@ -580,11 +580,11 @@ class TestOffPathsAndOutlets:
 
     def test_sdwire_power_guard_off_is_recorded(self, lab):
         """The power-off before an SD card switch goes through
-        power_off_board, so it counts."""
+        BoardPower, so it counts."""
         from labctl.sdwire import power_guard
 
         source = Path(power_guard.__file__).read_text()
-        assert "power_off_board(" in source
+        assert "BoardPower(manager, sbc).off()" in source
         assert ".power_off()" not in source
 
     def test_a_board_sharing_the_outlet_waits_too(self, lab):
