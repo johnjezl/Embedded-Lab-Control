@@ -13,10 +13,12 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from labctl.core import timeutil
+from labctl.core.manager import plug_outlet_key
 
 SYSFS_USB_DEVICES = Path("/sys/bus/usb/devices")
 
@@ -170,20 +172,34 @@ def board_filter(sbc) -> str:
     return sbc.recovery_usb_vid_pid or DEFAULT_VID_PID
 
 
-def _strap(manager, sbc) -> tuple[Optional[str], Optional[str]]:
-    """The recovery strap as (``asserted``/``released``, its relay contact),
-    from the last write labctl made to the relay, or from the binding's
-    desired state when it has made none. (None, None) without a binding."""
+@dataclass(frozen=True)
+class _Strap:
+    """The recovery strap: ``state`` is ``asserted`` or ``released``, from
+    the last write labctl made to the relay (then ``relay`` is its contact
+    and ``set_at`` when), or from the binding's desired state when it has
+    made none. All None without a binding."""
+
+    state: Optional[str] = None
+    relay: Optional[str] = None
+    set_at: Optional[datetime] = None
+
+
+def _strap(manager, sbc) -> _Strap:
     from labctl.actuators.runtime import binding_status
 
     binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
     if binding is None:
-        return None, None
-    relay = binding_status(manager, binding)["channel"]["last_state"]
+        return _Strap()
+    channel = binding_status(manager, binding)["channel"]
+    relay = channel["last_state"]
     if relay is None:
-        return binding.desired_state.value, None
+        return _Strap(binding.desired_state.value)
     active = relay == binding.shape_active.value
-    return ("asserted" if active else "released"), relay
+    return _Strap(
+        "asserted" if active else "released",
+        relay,
+        timeutil.from_db(channel["last_changed_at"]),
+    )
 
 
 def _power(sbc) -> tuple[Optional[str], Optional[str]]:
@@ -199,50 +215,75 @@ def _power(sbc) -> tuple[Optional[str], Optional[str]]:
         return "unknown", str(e)
 
 
-def _seconds_since_strapped_start(manager, sbc) -> Optional[float]:
-    """Seconds since labctl switched the board on with its recovery strap
-    asserted. None if it didn't, as far as it knows: a strap set after the
-    power-on wasn't there for the board to read.
+@dataclass(frozen=True)
+class _Recorded:
+    """What labctl has recorded about a board that recovery_status combines
+    with what it reads from the plug and from USB."""
 
-    The relay's time is of its last write, to the second, so a strap set in
-    the second of the power-on counts as in time (enter_recovery sets it
-    right before), and one written again since doesn't. It only decides how
-    soon a missing device is a warning."""
-    from labctl.actuators.runtime import binding_status
+    usb_path: Optional[str]
+    vid_pid: str
+    outlet: Optional[tuple]
+    strap: _Strap
+    on_at: Optional[datetime]  # its outlet's last power-on
+    off_at: Optional[datetime]  # its outlet's last power-off, if still off
 
-    on_at = manager.outlet_last_on(sbc.power_plug) if sbc.power_plug else None
-    binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
-    if on_at is None or binding is None:
-        return None
-    set_at = timeutil.from_db(
-        binding_status(manager, binding)["channel"]["last_changed_at"]
-    )
-    if set_at is None or set_at > on_at:
-        return None
-    return (timeutil.now() - on_at).total_seconds()
+    @classmethod
+    def read(cls, manager, sbc) -> Optional["_Recorded"]:
+        """None when the board has been removed."""
+        sbc = manager.get_sbc(sbc.id)
+        if sbc is None:
+            return None
+        plug = sbc.power_plug
+        return cls(
+            usb_path=sbc.recovery_usb_path,
+            vid_pid=board_filter(sbc),
+            outlet=plug_outlet_key(plug) if plug else None,
+            strap=_strap(manager, sbc),
+            on_at=manager.outlet_last_on(plug) if plug else None,
+            off_at=manager.outlet_off_pending(plug) if plug else None,
+        )
+
+    def seconds_strapped(self) -> Optional[float]:
+        """Seconds since labctl switched the board on with its strap
+        asserted. None if it didn't, as far as it knows: a strap set after
+        the power-on wasn't there for the board to read.
+
+        The relay's time is of its last write, to the second, so a strap set
+        in the second of the power-on counts as in time (enter_recovery sets
+        it right before), and one written again since doesn't. It only
+        decides how soon a missing device is a warning."""
+        set_at = self.strap.set_at
+        if self.strap.state != "asserted" or not (set_at and self.on_at):
+            return None
+        if set_at > self.on_at:
+            return None
+        return (timeutil.now() - self.on_at).total_seconds()
 
 
-def _scan_for(manager, sbc, sysfs_root):
-    """``(sbc, devices, error)``: the board as it is stored now, and the USB
-    devices found while its port was the one it has. If the cable is moved
-    and the port given to another board meanwhile, what is there isn't this
-    board. A board removed meanwhile has no port."""
-    board, devices, error = sbc, {}, None
+def _read_together(manager, sbc, sysfs_root):
+    """``(recorded, power, power_error, devices, usb_error, steady)``.
+
+    The plug can take seconds to answer, and nothing keeps another call from
+    switching the board, its strap or its port meanwhile (no lock is held).
+    So what is recorded is read before and after, and all of it again if it
+    changed. ``steady`` is False if it kept changing."""
+    steady = False
+    before = _Recorded.read(manager, sbc)
     for _ in range(3):
-        board = manager.get_sbc(sbc.id) or _without_port(sbc)
+        sbc = manager.get_sbc(sbc.id) or replace(sbc, power_plug=None)
+        power, power_error = _power(sbc)
+        devices, usb_error = {}, None
         try:
-            devices, error = scan_usb(sysfs_root), None
+            devices = scan_usb(sysfs_root)
         except OSError as e:
-            devices, error = {}, e
-        after = manager.get_sbc(sbc.id) or _without_port(sbc)
-        if after.recovery_usb_path == board.recovery_usb_path:
-            return after, devices, error
-    # Still changing: no answer rather than a wrong one.
-    return _without_port(board), devices, error
-
-
-def _without_port(sbc):
-    return replace(sbc, recovery_usb_path=None)
+            usb_error = e
+        after = _Recorded.read(manager, sbc)
+        if after == before:
+            steady = True
+            break
+        before = after
+    recorded = before or _Recorded(None, DEFAULT_VID_PID, None, _Strap(), None, None)
+    return recorded, power, power_error, devices, usb_error, steady
 
 
 def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
@@ -252,12 +293,10 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     (docs/MCP_SERVER.md lists the values), ``message`` in words.
     ``warnings`` are mismatches, each with a ``code`` and a ``message``.
     """
-    strap, _relay = _strap(manager, sbc)
-    power, power_error = _power(sbc)
-    # After the plug, which can take seconds to answer.
-    sbc, devices, error = _scan_for(manager, sbc, sysfs_root)
-    path = sbc.recovery_usb_path
-    wanted = board_filter(sbc)
+    recorded, power, power_error, devices, error, steady = _read_together(
+        manager, sbc, sysfs_root
+    )
+    path, wanted, strap = recorded.usb_path, recorded.vid_pid, recorded.strap.state
     warnings: list[dict] = []
 
     def warn(code: str, message: str) -> None:
@@ -266,7 +305,13 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     device = devices.get(path) if path else None
 
     in_recovery: Optional[bool] = None
-    if not path:
+    if not steady:
+        state, device = "changing", None
+        message = (
+            f"unknown: {sbc.name}'s port, strap or power kept changing while "
+            "it was looked at (another labctl call is switching it). Ask again"
+        )
+    elif not path:
         state = "not_configured"
         message = (
             f"unknown: {sbc.name} has no recovery_usb_path. Set it to the port "
@@ -318,14 +363,14 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
                 "board's port"
             )
 
-    no_apx = path and error is None and in_recovery is not True
+    no_apx = steady and path and error is None and in_recovery is not True
     if (
         no_apx
         and state != "device_unreadable"
         and strap == "asserted"
         and power == "on"
     ):
-        seconds_on = _seconds_since_strapped_start(manager, sbc)
+        seconds_on = recorded.seconds_strapped()
         # (Negative: the clock was set back.)
         if seconds_on is not None and 0 <= seconds_on < SETTLE_SECONDS:
             message += (
@@ -431,12 +476,12 @@ def wait_for_recovery(
     _check_same_port(manager, sbc)
     # What the board is left in, read now: another call may have changed it.
     status = recovery_status(manager, sbc, sysfs_root=sysfs_root)
-    strap, relay = _strap(manager, sbc)
-    contact = f" (relay {relay})" if relay else ""
+    strap = _strap(manager, sbc)
+    contact = f" (relay {strap.relay})" if strap.relay else ""
     raise RecoveryVerifyError(
         f"no recovery device ({wanted}) appeared at {sbc.recovery_usb_path} "
         f"within {timeout:g} s. {sbc.name} was power-cycled into recovery and "
-        f"is left as it is: strap {strap or 'unknown'}{contact}, power "
+        f"is left as it is: strap {strap.state or 'unknown'}{contact}, power "
         f"{status['power'] or 'unknown'}. Now: {status['message']}. "
         "exit_recovery releases the strap and boots it normally"
     )

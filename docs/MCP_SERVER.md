@@ -916,6 +916,7 @@ be told; `state` says why:
 | `path_not_present` | null | No cable / path not present: the host has no such port now (a wrong path, or its hub is gone) |
 | `not_configured` | null | The board has no `recovery_usb_path` |
 | `device_unreadable` | null | The device's VID, PID or product string is missing or can't be read |
+| `changing` | null | Another call kept switching the board or changing its port meanwhile: ask again |
 | `usb_unreadable` | null | The host's USB devices can't be read (e.g. in a container without sysfs) |
 
 `warnings` lists what doesn't add up: `strap_asserted_no_apx` (strap

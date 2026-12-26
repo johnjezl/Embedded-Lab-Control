@@ -7683,7 +7683,8 @@ def recovery_status(sbc_name: str) -> str:
 
     Returns JSON: in_recovery (true, false, or null when it can't be told),
     state (why: in_recovery, no_device, not_apx, other_device,
-    device_unreadable, path_not_present, not_configured, usb_unreadable),
+    device_unreadable, path_not_present, not_configured, changing,
+    usb_unreadable),
     message, usb_path, vid_pid_filter, the vid, pid and product of the
     device at the port, strap (asserted or released, null without a
     recovery_mode binding), power (on, off, unknown, null without a plug),

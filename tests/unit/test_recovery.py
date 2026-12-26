@@ -416,16 +416,83 @@ class TestRecoveryStatus:
         """What is at the old port now is another board."""
         jetson = lab.get_sbc_by_name("jetson")
 
-        def slow():
+        def move():
             lab.update_sbc(jetson.id, recovery_usb_path="1-6")
             lab.update_sbc(lab.get_sbc_by_name("other").id, recovery_usb_path="1-5")
             usb.add("1-5", **APX)
-            return PowerState.ON
 
-        monkeypatch.setattr(plug, "get_state", slow)
+        self._while_the_plug_answers(monkeypatch, plug, move)
         status = recovery.recovery_status(lab, jetson)
         assert (status["in_recovery"], status["usb_path"]) == (False, "1-6")
         assert status["unregistered_devices"] == []
+
+    def _while_the_plug_answers(self, monkeypatch, plug, *events):
+        """Run each event during the matching read of the plug."""
+        left = list(events)
+
+        def slow():
+            if left:
+                left.pop(0)()
+            return PowerState.ON
+
+        monkeypatch.setattr(plug, "get_state", slow)
+
+    def _switch(self, manager, relay) -> None:
+        """What enter_recovery (closed) or exit_recovery (open) records."""
+        plug = manager.get_sbc_by_name("jetson").power_plug
+        manager.record_outlet_switch(plug, "off")
+        _strap(manager, relay=relay)
+        manager.record_outlet_switch(plug, "on")
+
+    def test_exit_recovery_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
+        usb.add("1-5", **APX)
+        self._switch(lab, "closed")
+
+        def exit_recovery():
+            self._switch(lab, "open")
+            usb.remove("1-5")
+
+        self._while_the_plug_answers(monkeypatch, plug, exit_recovery)
+        status = _status(lab)
+        assert (status["in_recovery"], status["strap"]) == (False, "released")
+        assert status["warnings"] == []
+        assert "may still appear" not in status["message"]
+
+    def test_enter_recovery_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
+        self._switch(lab, "open")
+
+        def enter_recovery():
+            self._switch(lab, "closed")
+            usb.add("1-5", **APX)
+
+        self._while_the_plug_answers(monkeypatch, plug, enter_recovery)
+        status = _status(lab)
+        assert (status["in_recovery"], status["strap"]) == (True, "asserted")
+        assert status["warnings"] == []
+
+    def test_half_way_through_enter_recovery(self, lab, usb, plug, monkeypatch):
+        """The plug read "on" just before the power-off: not a board that
+        ignores its strap."""
+        self._switch(lab, "open")
+
+        def power_off_and_strap():
+            board = lab.get_sbc_by_name("jetson")
+            lab.record_outlet_switch(board.power_plug, "off")
+            _strap(lab, relay="closed")
+            plug.state = PowerState.OFF
+
+        left = [power_off_and_strap]
+
+        def slow():
+            state = plug.state
+            if left:
+                left.pop()()
+            return state
+
+        monkeypatch.setattr(plug, "get_state", slow)
+        status = _status(lab)
+        assert (status["power"], status["strap"]) == ("off", "asserted")
+        assert status["warnings"] == []
 
     def _on_scan(self, monkeypatch, *events):
         """Run each event right before the matching scan reads sysfs."""
@@ -460,18 +527,20 @@ class TestRecoveryStatus:
                 for port in ("1-6", "1-5", "1-6")
             ),
         )
-        assert recovery.recovery_status(lab, jetson)["in_recovery"] is None
+        status = recovery.recovery_status(lab, jetson)
+        assert (status["in_recovery"], status["state"]) == (None, "changing")
+        assert status["vid"] is None
+        assert "strap_asserted_no_apx" not in _codes(status)
 
     def test_a_board_removed_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
         usb.add("1-5", **APX)
+        _strap(lab, relay="closed")
         jetson = lab.get_sbc_by_name("jetson")
-
-        def slow():
-            lab.delete_sbc(jetson.id)
-            return PowerState.ON
-
-        monkeypatch.setattr(plug, "get_state", slow)
-        assert recovery.recovery_status(lab, jetson)["in_recovery"] is None
+        self._while_the_plug_answers(
+            monkeypatch, plug, lambda: lab.delete_sbc(jetson.id)
+        )
+        status = recovery.recovery_status(lab, jetson)
+        assert (status["in_recovery"], status["strap"]) == (None, None)
 
     def test_in_recovery_with_the_strap_released(self, lab, usb):
         usb.add("1-5", **APX)
