@@ -296,7 +296,7 @@ rate; claim it for the whole test.
 | Command | Description |
 |---------|-------------|
 | `labctl sdwire discover` | Scan for connected SDWire devices |
-| `labctl sdwire add <name> <serial>` | Register an SDWire device |
+| `labctl sdwire add <name> <serial> [--type sdwire\|sdwirec] [--force]` | Register an SDWire device. Refused when no connected device has that serial number, or when discovery isn't available to check (`--force` registers it anyway, e.g. a device that isn't plugged in) |
 | `labctl sdwire remove <name>` | Unregister an SDWire device |
 | `labctl sdwire list` | List all registered SDWire devices |
 | `labctl sdwire assign <sbc> <device>` | Assign SDWire to an SBC |
@@ -306,9 +306,16 @@ rate; claim it for the whole test.
 | `labctl sdwire flash <sbc> <image>` | Power off, flash full image to SD card, power-cycle (`--no-reboot` leaves the SBC off). A board with no power plug is refused unless `--no-plug-ok` (you've made sure it is off). The write is stopped after `--timeout` seconds (default: 600 plus 1 s per MiB of image, 8 s per MiB of a .xz/.gz file, and at least 1800) or when the card takes no data for `--stall-timeout` seconds (default 90); if `dd` can't be confirmed stopped it says so ("the card may still be being written; don't switch or pull it") and waits, keeping your claim, until `dd` exits |
 | `labctl sdwire update <sbc> -p N -c src:dest -r old:new -d file` | Power off, then copy, rename, or delete files on a partition (`--reboot` to power-cycle; without it the SBC is left off). No plug: as `flash` (`--no-plug-ok`) |
 | `labctl sdwire ls <sbc> -p N [--path /] [--recursive] [--force]` | List directory contents on a partition. A card already on the host is read in place; otherwise the board must be confirmed off, as for `sdwire host` (`--force` skips the check) |
-| `labctl sdwire cat <sbc> -p N --path /file [--encoding text|base64|hex] [--max-bytes N] [--offset N] [--length N] [--force]` | Read a file, or `--length` bytes from `--offset`, from a partition (as `ls`); refuses more than `--max-bytes` (default 1 MiB) |
+| `labctl sdwire cat <sbc> -p N --path /file [--encoding text\|base64\|hex] [--max-bytes N] [--offset N] [--length N] [--force]` | Read a file, or `--length` bytes from `--offset`, from a partition (as `ls`); refuses more than `--max-bytes` (default 1 MiB, or `--length` when that is larger) |
 | `labctl sdwire hash <sbc> -p N --path /file [-a sha256|sha1|sha512|md5|crc32] [--offset N] [--length N] [--force]` | Hash a file, or a byte range of it, on this host in chunks, so any size works (as `ls`) |
 | `labctl sdwire info <sbc> [--force]` | Show partition table and filesystem metadata (as `ls`) |
+
+An SDWireC's serial number, as `sdwire discover` prints it, is built from its
+USB port path (`20120501030900000.10.2`), because every SDWireC carries the
+same serial number. It changes when the device moves to another USB port, and
+labctl then no longer finds the registered device: move it back, or
+`sdwire unassign` its SBC, `sdwire remove` it, `sdwire add` it with the new
+serial number and `sdwire assign` it again.
 
 Partition numbers are 1-based (e.g., `-p 1` for the first partition, which maps to `/dev/sdb1`).
 `ls`, `cat` and `info` borrow the card: they switch it to the host and back,

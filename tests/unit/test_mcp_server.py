@@ -2550,24 +2550,80 @@ class TestMcpDeviceCrudTools:
         result = remove_serial_device(name="nonexistent")
         assert "Error" in result
 
-    def test_sdwire_add(self, mock_manager):
+    @pytest.fixture
+    def discover(self):
+        """The connected SDWire devices."""
+        with patch(
+            "labctl.sdwire.controller.discover_sdwire_devices",
+            return_value=[
+                {"serial_number": "serial-new-123", "device_type": "sdwirec"},
+                {"serial_number": "serial-new-456", "device_type": "sdwirec"},
+            ],
+        ) as discover:
+            yield discover
+
+    def test_sdwire_add(self, mock_manager, discover):
         from labctl.mcp_server import sdwire_add
 
         result = sdwire_add(name="new-sdwire", serial_number="serial-new-123")
         assert "Registered" in result
         assert "new-sdwire" in result
 
-    def test_sdwire_add_duplicate(self, mock_manager):
+    def test_sdwire_add_duplicate(self, mock_manager, discover):
         from labctl.mcp_server import sdwire_add
 
         # sdwire-1 already exists
-        result = sdwire_add(name="sdwire-1", serial_number="new-serial")
+        result = sdwire_add(name="sdwire-1", serial_number="serial-new-123")
         assert "Error" in result
+        assert "No connected" not in result
+
+    def test_sdwire_add_unknown_serial(self, mock_manager, discover):
+        from labctl.mcp_server import sdwire_add
+
+        result = sdwire_add(name="new-sdwire", serial_number="nope")
+        assert result.startswith("Error: No connected SDWire device")
+        assert "Connected: serial-new-123, serial-new-456." in result
+        assert "force=true" in result
+        assert mock_manager.get_sdwire_device_by_name("new-sdwire") is None
+
+    @pytest.mark.parametrize(
+        "device_type, extra", [("sdwirec", ""), ("sdwire", ", device_type='sdwire'")]
+    )
+    def test_sdwire_add_swapped(self, mock_manager, discover, device_type, extra):
+        from labctl.mcp_server import sdwire_add
+
+        result = sdwire_add(
+            name="serial-new-123", serial_number="new-sdwire", device_type=device_type
+        )
+        assert result.startswith("Error:")
+        assert result.endswith(
+            "Did you mean: sdwire_add(name='new-sdwire', "
+            f"serial_number='serial-new-123'{extra})"
+        )
+        assert mock_manager.get_sdwire_device_by_name("serial-new-123") is None
+
+    def test_sdwire_add_discovery_unavailable(self, mock_manager, discover):
+        from labctl.mcp_server import sdwire_add
+
+        discover.side_effect = RuntimeError("no sdwire package")
+        result = sdwire_add(name="new-sdwire", serial_number="serial-new-123")
+        assert result.startswith("Error:")
+        assert "discovery failed (no sdwire package)" in result
+        assert "force=true" in result
+        assert mock_manager.get_sdwire_device_by_name("new-sdwire") is None
+
+    def test_sdwire_add_force(self, mock_manager, discover):
+        from labctl.mcp_server import sdwire_add
+
+        discover.side_effect = RuntimeError("no sdwire package")
+        result = sdwire_add(name="new-sdwire", serial_number="nope", force=True)
+        assert "Registered" in result
+        discover.assert_not_called()
 
     def test_sdwire_remove(self, mock_manager):
         from labctl.mcp_server import sdwire_add, sdwire_remove
 
-        sdwire_add(name="temp-sdwire", serial_number="temp-serial-999")
+        sdwire_add(name="temp-sdwire", serial_number="temp-serial-999", force=True)
         result = sdwire_remove(name="temp-sdwire")
         assert "Removed" in result
 
@@ -2580,7 +2636,7 @@ class TestMcpDeviceCrudTools:
     def test_sdwire_assign(self, mock_manager):
         from labctl.mcp_server import sdwire_add, sdwire_assign
 
-        sdwire_add(name="assign-sw", serial_number="assign-serial-123")
+        sdwire_add(name="assign-sw", serial_number="assign-serial-123", force=True)
         result = sdwire_assign(sbc_name="test-sbc-2", device_name="assign-sw")
         assert "Assigned" in result
 

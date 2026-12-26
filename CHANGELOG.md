@@ -322,6 +322,12 @@ agents.
 
 ### Changed
 
+- `sdwire add` and MCP `sdwire_add` check the serial number against the
+  connected devices (#82). One that no device has is refused, listing the
+  connected ones, and swapped name and serial number arguments are named
+  with the corrected command. **Scripts that register a device that isn't
+  plugged in, or on a host where discovery doesn't work (no `sdwire`
+  extra), now need `--force` / `force=true`.**
 - **MCP booleans are strict (#116, D023): clients that send strings or
   numbers for them are now refused.** Only JSON `true`/`false` are
   accepted; `"true"`, `"yes"`, `"on"`, `"1"` and `1` get a validation error
@@ -396,6 +402,9 @@ agents.
 
 ### Fixed
 
+- `labctl sdwire cat --length N` over 1 MiB no longer needs `--max-bytes`
+  too: the length stands in as the limit when `--max-bytes` isn't given
+  (#81).
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

@@ -2678,7 +2678,9 @@ class TestSdwireLargeFiles:
         "args, message",
         [
             (("--offset", "-1"), "offset"),
-            (("--length", "2000000"), "length exceeds max_bytes"),
+            (("--length", "-1"), "length"),
+            (("--length", "11", "--max-bytes", "10"), "length exceeds max_bytes"),
+            (("--max-bytes", "0"), "max_bytes must be greater than 0"),
         ],
     )
     def test_cat_bad_range_refused_before_switching(self, runner, ctrl, args, message):
@@ -2687,6 +2689,24 @@ class TestSdwireLargeFiles:
         assert result.exit_code == 1
         assert message in result.output
         ctrl.switch_to_host.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "args, limit",
+        [
+            ((), 1024 * 1024),
+            (("--length", "3"), 1024 * 1024),
+            (("--length", "5000000"), 5000000),
+            (("--length", "3", "--max-bytes", "10"), 10),
+        ],
+    )
+    def test_cat_length_stands_in_for_max_bytes(self, runner, ctrl, args, limit):
+        """--length over 1 MiB needs no --max-bytes too (#81)."""
+        ctrl.read_file.return_value = {"content": "x"}
+
+        result = self._run(runner, "cat", *args)
+
+        assert result.exit_code == 0, result.output
+        assert ctrl.read_file.call_args.kwargs["max_bytes"] == limit
 
     def test_hash(self, runner, ctrl):
         ctrl.hash_file.return_value = {
@@ -2819,6 +2839,116 @@ class TestSdwireLargeFiles:
         assert result.exit_code != 0
         assert "powered on" in result.output
         ctrl.switch_to_host.assert_not_called()
+
+
+class TestSdwireAdd:
+    """`sdwire add` checks the serial number against discovery (#82)."""
+
+    SERIAL = "20120501030900000.10.2"
+
+    @pytest.fixture
+    def discover(self):
+        with patch(
+            "labctl.sdwire.controller.discover_sdwire_devices",
+            return_value=[
+                {"serial_number": self.SERIAL, "device_type": "sdwirec"},
+                {"serial_number": "sd-wire_1", "device_type": "sdwire"},
+            ],
+        ) as discover:
+            yield discover
+
+    @pytest.fixture
+    def add(self, runner, tmp_path, discover):
+        """Runs `sdwire add`; returns the result and what is registered."""
+        from labctl.core.manager import get_manager
+
+        config = tmp_path / "config.yaml"
+        config.write_text(f"database_path: {tmp_path / 'labctl.db'}\n")
+
+        def run(*args):
+            result = runner.invoke(main, ["-c", str(config), "sdwire", "add", *args])
+            devices = get_manager(tmp_path / "labctl.db").list_sdwire_devices()
+            return result, [(d.name, d.serial_number, d.device_type) for d in devices]
+
+        return run
+
+    def test_connected_serial(self, add):
+        result, devices = add("sdw-1", "sd-wire_1")
+
+        assert result.exit_code == 0, result.output
+        assert devices == [("sdw-1", "sd-wire_1", "sdwire")]
+
+    def test_type_overrides_the_detected_one(self, add):
+        result, devices = add("sdw-1", "sd-wire_1", "--type", "sdwirec")
+
+        assert result.exit_code == 0, result.output
+        assert devices == [("sdw-1", "sd-wire_1", "sdwirec")]
+
+    def test_unknown_serial_refused(self, add):
+        result, devices = add("sdw-1", "nope")
+
+        assert result.exit_code == 1
+        assert "No connected SDWire device has serial number 'nope'" in result.output
+        assert f"Connected: {self.SERIAL}, sd-wire_1." in result.output
+        assert "--force" in result.output
+        assert devices == []
+
+    def test_nothing_connected(self, add, discover):
+        discover.return_value = []
+
+        result, devices = add("sdw-1", "nope")
+
+        assert result.exit_code == 1
+        assert "No SDWire devices were found" in result.output
+        assert devices == []
+
+    @pytest.mark.parametrize(
+        "options, wrong, corrected",
+        [
+            ((), "my wire", "'my wire'"),
+            (("--type", "sdwirec"), "my-wire", "--type sdwirec my-wire"),
+            (("--type", "sdwirec", "--"), "-w", "--type sdwirec -- -w"),
+        ],
+    )
+    def test_swapped_arguments(self, add, options, wrong, corrected):
+        result, devices = add(*options, self.SERIAL, wrong)
+
+        assert result.exit_code == 1
+        assert "swapped" in result.output
+        command = f"labctl sdwire add {corrected} {self.SERIAL}"
+        assert f"Did you mean: {command}\n" in result.output
+        assert f"Connected: {self.SERIAL}, sd-wire_1." in result.output
+        assert devices == []
+
+    def test_discovery_unavailable(self, add, discover):
+        discover.side_effect = RuntimeError("no sdwire package")
+
+        result, devices = add("sdw-1", self.SERIAL)
+
+        assert result.exit_code == 1
+        assert "discovery failed (no sdwire package)" in result.output
+        assert "--force" in result.output
+        assert devices == []
+
+    def test_force_registers_an_unplugged_device(self, add):
+        result, devices = add("sdw-1", "nope", "--force")
+
+        assert result.exit_code == 0, result.output
+        assert devices == [("sdw-1", "nope", "sdwirec")]
+
+    def test_force_still_detects_the_type(self, add):
+        result, devices = add("sdw-1", "sd-wire_1", "--force")
+
+        assert result.exit_code == 0, result.output
+        assert devices == [("sdw-1", "sd-wire_1", "sdwire")]
+
+    def test_force_without_discovery(self, add, discover):
+        discover.side_effect = RuntimeError("no sdwire package")
+
+        result, devices = add("sdw-1", self.SERIAL, "--force")
+
+        assert result.exit_code == 0, result.output
+        assert devices == [("sdw-1", self.SERIAL, "sdwirec")]
 
 
 # --- Device custody (#84, #85) ---

@@ -3,7 +3,9 @@
 import json
 import os
 import subprocess
+import sys
 import threading
+import types
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
@@ -1058,6 +1060,107 @@ class TestDiscoverSDWireDevices:
                 result = discover_sdwire_devices()
 
         assert result == []
+
+    def test_failed_scan_is_reported(self):
+        """A failed scan is skipped, and named when the caller asks."""
+        from labctl.sdwire.controller import discover_sdwire_devices
+
+        dev = MagicMock()
+        dev.serial_string = "sd-wire_1"
+        errors = []
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[dev]):
+            with patch(
+                "sdwire.backend.detect.get_sdwire_devices",
+                side_effect=OSError("no USB access"),
+            ):
+                assert len(discover_sdwire_devices()) == 1
+                assert len(discover_sdwire_devices(errors)) == 1
+
+        assert errors == ["no USB access"]
+
+    def test_require_connected_serial_names_a_failed_scan(self):
+        """A miss after a failed scan isn't reported as "not connected"."""
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        dev = MagicMock()
+        dev.serial_string = "sd-wire_1"
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[dev]):
+            with patch(
+                "sdwire.backend.detect.get_sdwire_devices",
+                side_effect=OSError("no USB access"),
+            ):
+                found = require_connected_serial("a", "sd-wire_1", "fix", "--force")
+                with pytest.raises(
+                    SDWireSerialError, match=r"no USB access.*Connected: sd-wire_1\."
+                ):
+                    require_connected_serial("a", "other", "fix", "--force")
+                with pytest.raises(
+                    SDWireSerialError, match=r"swapped.*no USB access.*mean: fix"
+                ):
+                    require_connected_serial("sd-wire_1", "other", "fix", "--force")
+
+        assert found["device_type"] == "sdwire"
+
+    def test_require_connected_serial_without_usb_backend(self, monkeypatch):
+        """The library hides a failed USB enumeration as no devices."""
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            discover_sdwire_devices,
+            require_connected_serial,
+        )
+
+        # A stand-in: pyusb comes with the sdwire extra, so not on 3.10/3.11.
+        usb = types.ModuleType("usb")
+        usb.core = types.ModuleType("usb.core")
+        usb.core.find = MagicMock(side_effect=ValueError("No backend available"))
+        monkeypatch.setitem(sys.modules, "usb", usb)
+        monkeypatch.setitem(sys.modules, "usb.core", usb.core)
+
+        assert discover_sdwire_devices() == []
+        usb.core.find.assert_not_called()
+        with pytest.raises(SDWireSerialError, match=r"failed \(No backend available\)"):
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
+
+    def test_require_connected_serial_without_pyusb(self, absent_packages):
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        absent_packages("usb")
+        with pytest.raises(
+            SDWireSerialError, match=r"failed \(No module named 'usb'\)"
+        ):
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
+
+    def test_require_connected_serial_with_an_unreadable_device(self):
+        """A connected device whose serial can't be read may be the one."""
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        dev = MagicMock()
+        dev.serial_string = None
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[]):
+            with patch("sdwire.backend.detect.get_sdwire_devices", return_value=[dev]):
+                with pytest.raises(
+                    SDWireSerialError, match="serial number can't be read"
+                ):
+                    require_connected_serial("a", "other", "fix", "--force")
+
+    def test_require_connected_serial_without_package(self, absent_packages):
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        absent_packages("sdwire")
+        with pytest.raises(SDWireSerialError, match=r"\[sdwire\] extra.*--force"):
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
 
     def test_discover_import_error(self, absent_packages):
         """discover_sdwire_devices raises a helpful error without sdwire."""

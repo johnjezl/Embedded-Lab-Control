@@ -584,7 +584,7 @@ the board.
 | `sdwire_cat` | `sbc_name`, `partition`, `path`, `max_bytes` (default 1 MiB, or `length` when larger; at most 3/4 of `mcp.max_read_mb` with `text`/`base64`, 1/2 with `hex`, and lowered to that), `encoding` (`text` default, `base64`, `hex`), `offset` (default 0), `length` (default: to the end) | Read a file, or a byte range of one, from an SD card partition with size and encoding guards; symlinks are not followed. See [Large files on the card](#large-files-on-the-card) |
 | `sdwire_hash` | `sbc_name`, `partition`, `path`, `algorithm` (`sha256` default, `sha1`, `sha512`, `md5`, `crc32`), `offset` (default 0), `length` (default: to the end) | Hash a file, or a byte range of one, on an SD card partition, computed on the lab host: compare a file of any size without reading it |
 | `sdwire_info` | `sbc_name` | Return partition-table and filesystem metadata for the SD card |
-| `sdwire_add` | `name`, `serial_number`, `device_type` | Register an SDWire device |
+| `sdwire_add` | `name`, `serial_number`, `device_type`, `force` (default false) | Register an SDWire device. Refused when no connected device has that serial number (the error lists the connected ones, and says so when the two arguments look swapped), or when discovery isn't available to check; `force=true` registers it anyway, e.g. a device that isn't plugged in. An SDWireC's serial number includes its USB port path, so it changes when the device moves to another port |
 | `sdwire_remove` | `name` | Unregister an SDWire device |
 | `sdwire_assign` | `sbc_name`, `device_name` | Assign SDWire device to SBC |
 | `sdwire_unassign` | `sbc_name` | Remove SDWire assignment from SBC |

@@ -3254,16 +3254,32 @@ def sdwire_add(
     name: str,
     serial_number: str,
     device_type: str = "sdwirec",
+    force: StrictBool = False,
 ) -> str:
     """Register an SDWire SD card multiplexer device.
+
+    A serial number no connected device has is refused, and so is any when
+    discovery isn't available to check it. An SDWireC's serial number
+    includes its USB port, so it changes when the device is moved to
+    another port.
 
     Args:
         name: Friendly name (e.g., pi5-sdwire)
         serial_number: Device serial number from discovery
         device_type: Type: sdwirec (Realtek) or sdwire (FTDI legacy)
+        force: Skip that check, to register a device that isn't plugged in
     """
+    from labctl.sdwire.controller import require_connected_serial
+
     manager = _get_manager()
     try:
+        if not force:
+            corrected = f"sdwire_add(name={serial_number!r}, serial_number={name!r}"
+            if device_type != "sdwirec":
+                corrected += f", device_type={device_type!r}"
+            require_connected_serial(
+                name, serial_number, corrected=corrected + ")", force="force=true"
+            )
         device = manager.create_sdwire_device(
             name=name,
             serial_number=serial_number,
