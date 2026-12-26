@@ -104,9 +104,8 @@ SYSTEM_CONFIG_FILE="$SYSTEM_CONFIG_DIR/config.yaml"
 # labctl.core.admin_files: no symlinks or hard links followed, descriptor-
 # based chown/chmod, O_EXCL creation.
 ADMIN_FILES=("$LABCTL_VENV/bin/python" -I -m labctl.core.admin_files)
-NEW_DIR_MODE=$(printf '%o' $((0777 & ~$(umask))))  # as mkdir would
 for dir in "$LABCTL_HOME/.config" "$LABCTL_CONFIG"; do
-    if ! "${ADMIN_FILES[@]}" ensure-dir "$dir" labctl labctl "$NEW_DIR_MODE"; then
+    if ! "${ADMIN_FILES[@]}" ensure-dir "$dir" labctl labctl; then
         echo "[!!] Can't use $dir: replace it with a real directory and rerun."
         exit 1
     fi

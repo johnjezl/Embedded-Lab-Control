@@ -19,9 +19,9 @@ elsewhere) is already resolved. Command line::
     python -m labctl.core.admin_files secure PATH USER GROUP MODE
     python -m labctl.core.admin_files secure-dir PATH USER GROUP MODE
         (creates the directory if missing)
-    python -m labctl.core.admin_files ensure-dir PATH USER GROUP MODE
-        creates a directory like `secure-dir`; an existing one is only
-        checked (no symlink on the path), its owner and mode kept
+    python -m labctl.core.admin_files ensure-dir PATH USER GROUP
+        creates a directory with the mode mkdir gives it; an existing one is
+        only checked (no symlink on the path), its owner and mode kept
     python -m labctl.core.admin_files chown-tree PATH USER GROUP
         `chown -R`, except that symlinks, files with several hard links and
         anything on another mount are left alone (all but symlinks listed)
@@ -182,14 +182,30 @@ def secure_dir(path: str, user: str, group: str, mode: int) -> None:
         os.close(fd)
 
 
-def ensure_dir(path: str, user: str, group: str, mode: int) -> None:
-    """Create a directory like :func:`secure_dir`, but keep the owner and
-    mode of an existing one (after checking that no symlink leads to it)."""
+def ensure_dir(path: str, user: str, group: str) -> None:
+    """``mkdir`` (if needed) and chown, no symlinks.
+
+    The mode is the one mkdir gives: the umask, the parent's setgid bit and
+    its default ACL count. An existing directory is only checked. As in
+    :func:`secure_dir`, a missing parent is an error.
+    """
+    uid, gid = _ids(user, group)
+    parent = _nofollow(path, open_dir_nofollow, os.path.dirname(path))
+    name = os.path.basename(path)
     try:
-        fd = _nofollow(path, open_dir_nofollow, path)
-    except FileNotFoundError:
-        secure_dir(path, user, group, mode)
-    else:
+        try:
+            os.mkdir(name, dir_fd=parent)
+            created = True
+        except FileExistsError:
+            created = False
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = _nofollow(path, os.open, name, flags, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        if created:
+            os.fchown(fd, uid, gid)
+    finally:
         os.close(fd)
 
 
@@ -258,7 +274,11 @@ def chown_tree(path: str, user: str, group: str) -> list[str]:
             os.close(fd)
 
     def walk(directory: int, shown: str, depth: int) -> None:
-        _chown_fd(directory, uid, gid)
+        try:
+            _chown_fd(directory, uid, gid)
+        except OSError as e:
+            failed.append(e)
+            notes.append(f"{shown}: {e.strerror or e}")
         for name in os.listdir(directory):
             entry = os.path.join(shown, name)
             try:
@@ -324,7 +344,8 @@ def load_checked_config(path: str) -> Config:
         config = load_config(Path(via))
     finally:
         os.close(fd)
-    config.source_path = Path(path)
+    if config.source_path is not None:  # None: it didn't load
+        config.source_path = Path(path)
     config.load_errors = [e.replace(via, path) for e in config.load_errors]
     return config
 
@@ -544,8 +565,8 @@ def main(argv: list[str]) -> int:
             secure(args[0], args[1], args[2], int(args[3], 8))
         elif cmd == "secure-dir" and len(args) == 4:
             secure_dir(args[0], args[1], args[2], int(args[3], 8))
-        elif cmd == "ensure-dir" and len(args) == 4:
-            ensure_dir(args[0], args[1], args[2], int(args[3], 8))
+        elif cmd == "ensure-dir" and len(args) == 3:
+            ensure_dir(*args)
         elif cmd == "chown-tree" and len(args) == 3:
             try:
                 _print_notes(chown_tree(*args))

@@ -508,15 +508,26 @@ class TestUnlinkedHardLink:
 
 
 class TestEnsureDir:
-    def test_creates_with_mode(self, managed):
-        admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
-        assert stat.S_IMODE((managed / ".config").stat().st_mode) == 0o755
+    @pytest.mark.parametrize("parent_mode", [0o755, 0o2775])
+    @pytest.mark.parametrize("umask", [0o022, 0o077, 0o002])
+    def test_same_mode_as_mkdir(self, managed, parent_mode, umask):
+        """Also below a setgid home (the reference lab host's is 2775)."""
+        managed.chmod(parent_mode)
+        old = os.umask(umask)
+        try:
+            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP)
+            (managed / "plain").mkdir()
+        finally:
+            os.umask(old)
+        expected = stat.S_IMODE((managed / "plain").stat().st_mode)
+        assert stat.S_IMODE((managed / ".config").stat().st_mode) == expected
+        assert bool(expected & stat.S_ISGID) == (parent_mode == 0o2775)
 
     def test_existing_mode_kept(self, managed):
         path = managed / ".config"
         path.mkdir()
         path.chmod(0o700)
-        assert admin_files.main(["ensure-dir", str(path), USER, GROUP, "755"]) == 0
+        assert admin_files.main(["ensure-dir", str(path), USER, GROUP]) == 0
         assert stat.S_IMODE(path.stat().st_mode) == 0o700
 
     def test_symlink_refused_and_nothing_created(self, managed, tmp_path, capsys):
@@ -524,7 +535,7 @@ class TestEnsureDir:
         elsewhere.mkdir()
         (managed / ".config").symlink_to(elsewhere)
         for path in (managed / ".config", managed / ".config" / "labctl"):
-            args = ["ensure-dir", str(path), USER, GROUP, "755"]
+            args = ["ensure-dir", str(path), USER, GROUP]
             assert admin_files.main(args) == 2
             assert "symlink" in capsys.readouterr().err
         assert list(elsewhere.iterdir()) == []
@@ -532,13 +543,13 @@ class TestEnsureDir:
     def test_dangling_symlink_refused(self, managed, tmp_path):
         (managed / ".config").symlink_to(tmp_path / "nowhere")
         with pytest.raises(admin_files.UnsafeFileError):
-            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
+            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP)
         assert not (tmp_path / "nowhere").exists()
 
     def test_file_refused(self, managed):
         (managed / ".config").write_text("x")
         with pytest.raises(admin_files.UnsafeFileError):
-            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP, 0o755)
+            admin_files.ensure_dir(str(managed / ".config"), USER, GROUP)
 
 
 class TestChownTree:
@@ -693,6 +704,21 @@ class TestChownTree:
         assert len(out.splitlines()) == 2 and "\x1b" not in out
         assert "Operation not permitted" in err
 
+    def test_directory_failure_does_not_skip_its_contents(self, managed, monkeypatch):
+        (managed / "sub").mkdir()
+        (managed / "sub" / "file").write_text("x")
+        reached = []
+
+        def chown_fd(fd, uid, gid):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise PermissionError(1, "Operation not permitted")
+            reached.append(fd)
+
+        monkeypatch.setattr(admin_files, "_chown_fd", chown_fd)
+        with pytest.raises(admin_files.ChownTreeError) as e:
+            admin_files.chown_tree(str(managed), USER, GROUP)
+        assert len(reached) == 1 and len(e.value.notes) == 2
+
     def test_cli_note_list_is_capped(self, managed, victim, capsys):
         for i in range(25):
             os.link(victim, managed / f"x{i}")
@@ -765,7 +791,9 @@ class TestLoadCheckedConfig:
     def test_errors_name_the_real_path(self, managed):
         path = managed / "config.yaml"
         path.write_text("auth: [unclosed\n")
-        errors = admin_files.load_checked_config(str(path)).load_errors
+        config = admin_files.load_checked_config(str(path))
+        errors = config.load_errors
+        assert config.source_path is None  # as load_config
         assert str(path) in errors[0] and "/proc/self" not in "".join(errors)
 
     @pytest.mark.parametrize("swap", SWAPS)
