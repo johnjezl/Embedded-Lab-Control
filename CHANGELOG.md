@@ -622,6 +622,9 @@ agents.
   It, the `labctl power samples` tests and two unit tests with the same
   pattern now stop labctl's clock (the `clock` fixture) and check exact
   values.
+- The fake Kasa strip fails a test whose request names several outlets
+  (#93). It answered with the first outlet's data, so a python-kasa release
+  that batches outlets could have hidden a wrong-outlet read.
 
 ## [0.3.0] - 2026-11-02
 

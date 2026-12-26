@@ -520,7 +520,8 @@ class _FakeKasaIotProtocol:
     Each module/method in a request gets its recorded response (per
     child for ``context.child_ids``), or the device's "not supported"
     error. Writes (``set_relay_state``) succeed and every request is kept
-    in ``requests``.
+    in ``requests``. A request naming several children raises
+    AssertionError: the fake answers one child at a time (#93).
     """
 
     def __init__(self, fixture, host="192.168.1.100"):
@@ -555,6 +556,12 @@ class _FakeKasaIotProtocol:
             request = json.loads(request)
         self.requests.append(request)
         child_ids = request.get("context", {}).get("child_ids")
+        if child_ids and len(child_ids) > 1:
+            raise AssertionError(
+                "_FakeKasaIotProtocol answers one outlet per request, but this "
+                f"one names {len(child_ids)}: {child_ids}. If python-kasa now "
+                "batches outlets, teach the fake to answer each of them (#93)."
+            )
         source = (
             self.fixture["children"][child_ids[0]]
             if child_ids
@@ -579,6 +586,32 @@ class _FakeKasaIotProtocol:
 
     async def close(self):
         self.closed = True
+
+
+class TestFakeKasaIotProtocol:
+    def test_refuses_a_request_naming_several_outlets(self):
+        """Answering with the first outlet's data would let the outlet-index
+        tests pass while the controller reads the wrong outlet (#93)."""
+        import asyncio
+
+        fixture = TestKasaReadPower._fixture()
+        protocol = _FakeKasaIotProtocol(fixture)
+        first, second = sorted(fixture["children"])[:2]
+
+        def request(*child_ids):
+            return {
+                "emeter": {"get_realtime": {}},
+                "context": {"child_ids": list(child_ids)},
+            }
+
+        with pytest.raises(AssertionError, match="one outlet per request.*names 2"):
+            asyncio.run(protocol.query(request(first, second)))
+
+        # One outlet at a time is still answered, each with its own data.
+        for child_id in (first, second):
+            answer = asyncio.run(protocol.query(request(child_id)))
+            recorded = fixture["children"][child_id]["emeter"]["get_realtime"]
+            assert answer == {"emeter": {"get_realtime": recorded}}
 
 
 @pytest.fixture
