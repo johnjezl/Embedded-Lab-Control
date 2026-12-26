@@ -326,7 +326,24 @@ Add to the Claude Desktop configuration file:
 ## Resources (Read-Only Data)
 
 Resources provide read-only access to lab state. The AI assistant reads these
-to understand the current state before taking action.
+to understand the current state before taking action. Some clients support
+tools only: a read-only tool returns each resource's data (#103, D039).
+
+| Resource | Tool |
+|----------|------|
+| `lab://sbcs` | `sbc_list` |
+| `lab://sbcs/{sbc_name}` | `sbc_info` |
+| `lab://ports` | `sbc_list` (each board's `serial_ports`) |
+| `lab://serial-devices` | `serial_device_list` |
+| `lab://sdwire-devices` | `sdwire_list` |
+| `lab://status` | `lab_status` |
+| `lab://power/{sbc_name}` | `power_state` |
+| `lab://health/{sbc_name}` | `run_health_check` |
+| `lab://claims` | `list_claims` |
+| `lab://claims/{sbc_name}` | `get_claim` |
+| `lab://claims/history/{sbc_name}` | `claim_history` |
+| `lab://claims/metrics` | `claim_metrics` |
+| `lab://activity/recent`, `lab://activity/{sbc_name}` | `activity_list` |
 
 ### Static Resources
 
@@ -354,7 +371,8 @@ to understand the current state before taking action.
 
 ### Resource Output Format
 
-All resources return JSON. Example for `lab://sbcs/{sbc_name}`:
+All resources return JSON. Example for `lab://sbcs/{sbc_name}` (and
+`sbc_info`):
 
 ```json
 {
@@ -371,7 +389,8 @@ All resources return JSON. Example for `lab://sbcs/{sbc_name}`:
       "alias": "jetson-console",
       "tcp_port": 4000,
       "baud_rate": 115200,
-      "serial_device": "port-1"
+      "serial_device": "port-1",
+      "port_name": "jetson-console"
     }
   ],
   "network_addresses": [
@@ -379,20 +398,62 @@ All resources return JSON. Example for `lab://sbcs/{sbc_name}`:
       "type": "ethernet",
       "ip": "192.168.4.101",
       "mac": "00:11:22:33:44:55",
-      "hostname": "jetson-nano-2"
+      "hostname": "jetson-nano-2",
+      "registered_at": "2026-10-02T09:14:00Z",
+      "last_set_at": "2026-12-20T16:05:31Z"
     }
   ],
   "power_plug": {
     "type": "kasa",
     "address": "192.168.4.140",
     "index": 1
-  }
+  },
+  "sdwire": null,
+  "custody_ack_required": false,
+  "bindings": [],
+  "claimed": false,
+  "claim": null
 }
 ```
+
+- **Addresses are as registered** with `set_network_address`, not probed:
+  labctl doesn't discover them or follow DHCP. `registered_at` is when an
+  address of that type was first registered for the board; `last_set_at`
+  is when it was last set, from the activity stream, so it is null once
+  that event is pruned (after 30 days) or the board has been renamed. The
+  `hostname` is as registered too, and may resolve to another interface's
+  address. `run_health_check` pings `primary_ip`.
+- **`port_name`** is what `serial_capture` and `serial_send` take: the
+  alias, or the board's name for a console without one. Null means no
+  name reaches the port: give it an alias with `assign_serial_port`.
+- `status` is as last recorded; `power_state` asks the plug.
 
 ## Tools (Actions)
 
 Tools perform mutations — the AI assistant calls these to take action.
+The first group only reads.
+
+### Reading Lab State
+
+| Tool | Parameters | Description |
+|------|------------|-------------|
+| `sbc_list` | — | Every SBC with its registered details, as `lab://sbcs` |
+| `sbc_info` | `sbc_name` | One SBC's details: network addresses, serial ports with their `port_name`, power outlet, SDWire, relay bindings and claim ([format](#resource-output-format)) |
+| `power_state` | `sbc_name` | Whether the SBC's plug outlet is on or off now, for any plug type (`power_read` gives watts, on metering plugs) |
+| `lab_status` | — | Every SBC with its status, IP and live power state; asks each plug in turn |
+| `serial_device_list` | — | Registered USB-serial adapters |
+| `sdwire_list` | — | Registered SDWire devices, and the SBC each is assigned to |
+| `claim_history` | `sbc_name` | The SBC's last 20 ended claims, with their release statements |
+| `claim_metrics` | — | Claim totals by how they ended, and average duration |
+| `activity_list` | `sbc_name` (optional) | The last 50 activity events, across the lab or for one SBC |
+
+None of them is refused for someone else's claim, claims a board, or is
+recorded as activity, so custody doesn't count them. `power_state` and
+`lab_status` query plugs and take the server's hardware lock; the others
+read the database only and don't wait for it. As with `get_claim`, looking
+a board up doesn't extend your fixed claim on it; `power_state` does, like
+`power_read`. An unknown board is JSON with `error`: `unknown_sbc`
+(`power_state`: a message).
 
 ### Power Control
 
@@ -416,7 +477,7 @@ clients commonly allow; the board still comes on, and the activity stream
 has the outcome. An error that says the
 outcome is unknown means the switch command was sent but not confirmed:
 it gives the state the outlet read afterwards, which may still change.
-Read `lab://power/{sbc_name}` before switching again.
+Call `power_state` before switching again.
 
 ### Power Readings
 
@@ -544,7 +605,7 @@ the board.
 
 | Tool | Parameters | Description |
 |------|------------|-------------|
-| `run_health_check` | `sbc_name` (optional) | Run health checks; omit name for all SBCs |
+| `run_health_check` | `sbc_name` (optional) | Run health checks; omit name for all SBCs. `messages` says why each check passed or failed |
 
 ### SBC Management
 
@@ -1315,8 +1376,8 @@ workflows.
 **Parameters:** `sbc_name`
 
 Guides the assistant through debugging an unresponsive SBC:
-1. Check SBC state via `lab://sbcs/{name}` resource
-2. Check power via `lab://power/{name}` resource
+1. Check SBC state via `sbc_info` tool
+2. Check power via `power_state` tool
 3. Run health check via `run_health_check` tool
 4. Take corrective action based on findings (power cycle, etc.)
 
@@ -1325,9 +1386,9 @@ Guides the assistant through debugging an unresponsive SBC:
 **Parameters:** (none)
 
 Generates a comprehensive lab status report:
-1. Read `lab://status` for all SBCs
-2. Read `lab://serial-devices` for USB adapters
-3. Read `lab://ports` for port assignments
+1. Call `lab_status` for all SBCs
+2. Call `serial_device_list` for USB adapters
+3. Call `sbc_list` for port assignments
 4. Compile summary with issues and recommendations
 
 ## Example Interactions
@@ -1336,7 +1397,7 @@ Generates a comprehensive lab status report:
 
 > "What's the status of my lab?"
 
-The assistant reads `lab://status` and reports which SBCs are online, offline,
+The assistant calls `lab_status` and reports which SBCs are online, offline,
 or in error state, along with power information.
 
 ### Debugging an SBC
@@ -1344,8 +1405,8 @@ or in error state, along with power information.
 > "My Jetson Nano isn't responding"
 
 Using the `debug_sbc` prompt, the assistant:
-1. Reads `lab://sbcs/jetson-nano-2` — sees status is "offline"
-2. Reads `lab://power/jetson-nano-2` — sees power is ON
+1. Calls `sbc_info(sbc_name="jetson-nano-2")` — sees status is "offline"
+2. Calls `power_state(sbc_name="jetson-nano-2")` — sees power is ON
 3. Calls `run_health_check(sbc_name="jetson-nano-2")` — ping fails
 4. Calls `power_cycle(sbc_name="jetson-nano-2")` — reboots the board
 5. Waits, then re-checks health — SBC comes back online

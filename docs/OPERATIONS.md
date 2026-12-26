@@ -44,6 +44,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 |---|---|---|---|
 | `actuate` | destructive | yes |  |
 | `actuation_status` | read |  |  |
+| `activity_list` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
 | `actuator_add` | db-write |  | Off by default: refused unless `mcp.allow_admin_actuator_ops: true` |
 | `actuator_list` | read |  |  |
 | `actuator_probe` | shared-resource |  | Briefly opens the relay's serial port; also records last_probe_* |
@@ -58,6 +59,8 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `boot_test` | destructive | yes | Takes the MCP hardware lock for its deploy and each power cycle only; meanwhile other calls on its board, or one sharing its hardware, are refused (`board_busy`). `background=true` goes on after the call |
 | `boot_test_status` | read |  | In memory; skips the MCP hardware lock |
 | `boot_test_stop` | shared-resource |  | Starts no further run of the caller's own test (operators: any); skips the MCP hardware lock |
+| `claim_history` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
+| `claim_metrics` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
 | `claim_sbc` | db-write |  |  |
 | `delete_image` | destructive | yes | Deletes a file in `mcp.upload_dir`; only its uploader or an operator |
 | `enter_recovery` | destructive | yes |  |
@@ -66,6 +69,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `force_release_sbc` | destructive | yes |  |
 | `get_claim` | read |  |  |
 | `get_custody` | read |  |  |
+| `lab_status` | read |  | Queries the plug(s); takes the MCP hardware lock; never claim-gated, records no activity (#103) |
 | `list_claims` | read |  |  |
 | `list_images` | read |  | Uploading is not a tool: `PUT /images/<name>` on the HTTP port writes `mcp.upload_dir` (system-write; its uploader or an operator may replace an image) |
 | `power_cycle` | destructive | yes | Sets pre_power relays like `power_on`, after power-off; `delay` 0-86400 s; default and minimum the largest stored cycle delay among the boards on the outlet (3.0 for one without) |
@@ -73,6 +77,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `power_on` | hardware |  | First sets the relays bound with `sample_phase: pre_power` (e.g. a strap) on this board and every board sharing its plug outlet; all are checked first, and power is not switched if one can't be set. Waits out the rest of the outlet's cycle delay since its last power-off; `no_wait` skips it and requires `reason` |
 | `power_read` | read |  | Reads the plug outlet's energy meter; never claim-gated, records no activity (#94) |
 | `power_samples` | read |  | Reads stored power samples; never claim-gated, records no activity (#94) |
+| `power_state` | read |  | Queries the plug(s); takes the MCP hardware lock; never claim-gated, records no activity (#103) |
 | `power_watch` | db-write |  | Raises the outlet's sampling rate (a `power_watches` row); never claim-gated; skips the MCP hardware lock; recorded, but not counted by custody (#94) |
 | `press` | destructive | yes |  |
 | `release` | destructive | yes |  |
@@ -86,12 +91,15 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `renew_sbc_claim` | db-write |  |  |
 | `request_sbc_release` | db-write |  |  |
 | `run_health_check` | shared-resource |  | Pings, briefly opens the ser2net port, queries the plug; writes nothing |
+| `sbc_info` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
+| `sbc_list` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
 | `sdwire_add` | db-write |  |  |
 | `sdwire_assign` | db-write |  |  |
 | `sdwire_cat` | read |  | As sdwire_ls |
 | `sdwire_discover` | read |  |  |
 | `sdwire_hash` | read |  | As sdwire_ls |
 | `sdwire_info` | read |  | As sdwire_ls |
+| `sdwire_list` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
 | `sdwire_ls` | read |  | Reads in place if the card is already on the host (left there); else switches to the host and back to the board only when the plug reports OFF, and refuses otherwise (no plug, unreadable or unknown state) |
 | `sdwire_remove` | destructive | yes |  |
 | `sdwire_to_dut` | hardware |  |  |
@@ -102,6 +110,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `serial_capture_start` | shared-resource |  | Holds the ser2net session until it ends, and writes a new host file in `mcp.allowed_write_paths` (or adds to one); sends nothing; recorded, but not counted by custody (#133) |
 | `serial_capture_status` | read |  | In memory; skips the MCP hardware lock |
 | `serial_capture_stop` | shared-resource |  | Ends the caller's own capture (operators: any); skips the MCP hardware lock; recorded as `serial_capture_end` |
+| `serial_device_list` | read |  | Database only; skips the MCP hardware lock, records no activity (#103) |
 | `serial_discover` | read |  |  |
 | `serial_send` | destructive | yes |  |
 | `set_network_address` | db-write |  |  |

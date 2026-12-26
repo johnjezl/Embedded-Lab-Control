@@ -7988,6 +7988,13 @@ class TestPowerReadSkipsTheHardwareLock:
         assert (
             unlocked
             == {
+                "sbc_list",
+                "sbc_info",
+                "serial_device_list",
+                "sdwire_list",
+                "claim_history",
+                "claim_metrics",
+                "activity_list",
                 "power_read",
                 "power_samples",
                 "power_watch",
