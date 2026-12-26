@@ -284,6 +284,38 @@ class TestExpectSend:
         assert listener.recv_within(0) == b"whose?"
         assert listener.ended == ""
 
+    @pytest.mark.parametrize("answer", ["reassigned", None, "error"])
+    def test_a_timeout_reports_only_this_boards_output(
+        self, board, monkeypatch, answer  # noqa: F811
+    ):
+        """After a lost connection the port may be another board's."""
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+
+        def lost(strict):
+            assert strict
+            if answer == "error":
+                raise sqlite3.OperationalError("locked")
+            return answer
+
+        job = ExpectSend.build(expect="F11", keys=["F11"], expect_timeout=1)
+        listener = listen(HOST, board.port)
+        try:
+            _until(lambda: board.client is not None)
+            board.drop()
+            _until(lambda: board.accepted == 2)
+            board.say(b"whose?\r\n")
+            _until(lambda: listener.pending)
+            with pytest.raises(NotSentError) as e:
+                job.run(listener, lost=lost)
+        finally:
+            stop_listening(listener)
+        if answer == "reassigned":
+            assert e.value.code == "stopped" and not e.value.details
+        else:
+            assert e.value.code == "expect_timeout"
+            said = "whose?" if answer is None else ""
+            assert e.value.details["last_output"] == said
+
     def test_a_line_cut_by_a_lost_connection_does_not_go_on(self, board):  # noqa: F811
         listener = listen(HOST, board.port)
         job = ExpectSend.build(expect="Press F11", keys=["F11"], expect_timeout=1)

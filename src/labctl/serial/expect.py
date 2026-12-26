@@ -322,7 +322,7 @@ class ExpectSend:
         Raises NotSentError; ConsoleError when the console was not there;
         SendFailedError when it went away during the write."""
         start = time.monotonic()
-        line, ended, rest = self._await_match(console, start, abandoned, refusal)
+        line, ended, rest = self._await_match(console, start, abandoned, refusal, lost)
         matched_at = console.arrived_at
         gaps_then = console.arrived_gaps
         sent_at = 0.0
@@ -399,6 +399,7 @@ class ExpectSend:
         start: float,
         abandoned: Callable[[], Optional[str]],
         refusal: Callable[[bool], None],
+        lost: Callable[[bool], Optional[str]],
     ) -> tuple[bytes, bool, bytes]:
         """The line that matched (so far), whether it has ended, and what
         came with it after its end."""
@@ -427,6 +428,17 @@ class ExpectSend:
             # What came by the deadline counts, also when it is read later
             # (a check took long); what came after it never does.
             if console.arrived_at > deadline or (data is None and left <= 0):
+                if console.gaps:
+                    # Whose output came since? Only this board's is reported.
+                    refusal(False)
+                    try:
+                        reason = lost(True)
+                    except Exception:  # e.g. a busy database: can't tell
+                        self._seen.clear()
+                        buffer = b""
+                    else:
+                        if reason:
+                            raise NotSentError("stopped", reason)
                 raise self._timed_out(console, buffer)
             if not data:
                 continue

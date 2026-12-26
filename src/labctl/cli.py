@@ -3777,12 +3777,12 @@ def serial_expect_send_cmd(
         sys.exit(1)
 
     sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
+    target = port_target(manager, port)
     # Renews the user's claim during the wait, and stops it when that is
     # lost or someone else claims the board.
     keepalive = (
         _sdwire_read_keepalive(ctx, manager, sbc.name, sbc_id=sbc.id) if sbc else None
     )
-    target = port_target(manager, port)
 
     def conflict(name: str):
         target.sbc_name = name

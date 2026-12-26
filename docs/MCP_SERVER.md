@@ -786,7 +786,7 @@ explains, and `error` is one of:
 
 | `error` | Meaning |
 |---------|---------|
-| `expect_timeout` | No match in time. `last_output` has the last 20 lines |
+| `expect_timeout` | No match in time. `last_output` has the last 20 lines (empty if the console connection was lost and the port couldn't be checked since) |
 | `claim_lost` | Your claim was released or expired during the wait |
 | `sbc_claimed`, `claim_required`, `board_busy` | As for any call on the board, before the wait or right before the send |
 | `claim_unchecked` | The claim or the port's assignment couldn't be read right before the send |
