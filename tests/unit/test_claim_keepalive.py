@@ -506,6 +506,22 @@ class TestCheckpoint:
             reason = ka.confirm()
         assert reason.kind == (LOST if times == 1 else UNCHECKED)
 
+    def test_claim_released_before_the_start_is_read_again(self, manager, monkeypatch):
+        """No claim found on the second try isn't proof there was none."""
+        _claim(manager)
+        monkeypatch.setattr(claim_keepalive, "CONFIRM_RETRY_SECONDS", 0)
+        real = manager.get_open_claim
+
+        def down_once(*args, **kwargs):
+            monkeypatch.setattr(manager, "get_open_claim", real)
+            manager.force_release_claim("pi-1", "op", "needed")
+            _db_down()
+
+        monkeypatch.setattr(manager, "get_open_claim", down_once)
+        with ClaimKeepalive(manager, "pi-1", ALICE) as ka:
+            assert not ka.held
+            assert ka.confirm().kind == UNCHECKED
+
     def test_confirm_with_claims_off(self, manager, monkeypatch):
         monkeypatch.setattr(manager, "check_claim", _db_down)
         with ClaimKeepalive(manager, "pi-1", ALICE, enabled=False) as ka:

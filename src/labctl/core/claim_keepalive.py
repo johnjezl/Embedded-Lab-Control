@@ -130,7 +130,8 @@ class ClaimKeepalive:
         self._last_checked = time.monotonic()
         # The last checkpoint got no answer to a check (under _checking).
         self._missed = False
-        # Whether the actor held a claim at the start couldn't be read.
+        # Whether the actor held a claim at the start couldn't be read, or
+        # not at once, and by then it held none.
         self._start_unread = False
         self._lock = threading.Lock()
         # One checkpoint at a time: two threads may ask, and one that adopts
@@ -147,9 +148,12 @@ class ClaimKeepalive:
             for attempt in range(CONFIRM_TRIES):
                 if attempt:
                     self._stop.wait(CONFIRM_RETRY_SECONDS)
-                self._start_unread = not self._look_for_claim()
-                if not self._start_unread:
+                if self._look_for_claim():
+                    # None found, but only after a failed read: one that the
+                    # caller was let in with may have been released since.
+                    self._start_unread = attempt > 0 and not self.held
                     break
+                self._start_unread = True
         return self
 
     def _look_for_claim(self) -> bool:

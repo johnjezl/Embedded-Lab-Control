@@ -1426,17 +1426,36 @@ def left_off_error(
     return PowerLeftOffError(what, names, reason, state, off_at)
 
 
+def _monitor_saw_on(manager, sbc, off_at: Optional[datetime]) -> bool:
+    """Whether the health monitor's last reading of ``sbc`` is on, and
+    newer than its power-off at ``off_at``."""
+    try:
+        fresh = manager.get_sbc_by_name(sbc.name)
+        at = timeutil.from_db(fresh.last_power_at)
+        state = (fresh.last_power_state or "").lower()
+        return state == "on" and None not in (at, off_at) and at > off_at
+    except Exception:  # noqa: BLE001 - only words the error
+        logger.warning("reading %r's last power state failed", sbc.name, exc_info=True)
+        return False
+
+
 def left_off_before_reboot(
     manager, sbc, action: str, reason: str, off_at: Optional[datetime]
 ) -> PowerLeftOffError:
     """For a card write that switched ``sbc`` off at ``off_at`` and won't
     switch it on again (``action``, the reboot it leaves out), its caller
     having lost the board meanwhile: record that, as for a cycle that
-    stopped, and return the error that says so."""
+    stopped, and return the error that says so. A write takes minutes, so
+    the monitor may have seen the board on since (switched on without
+    labctl): then its state is on too. Not so for a cycle's delay, where a
+    reading may be from before the power-off."""
 
     def run(switching):
         what = f"{action} of {sbc.name!r}".replace("_", " ")
-        raise left_off_error(manager, sbc, what, reason, off_at)
+        error = left_off_error(manager, sbc, what, reason, off_at)
+        if error.state == "off" and _monitor_saw_on(manager, sbc, off_at):
+            raise PowerLeftOffError(what, [sbc.name], reason, "on", off_at)
+        raise error
 
     try:
         _run_on_outlet(manager, sbc, action, run)

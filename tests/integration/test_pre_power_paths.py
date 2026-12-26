@@ -1728,14 +1728,17 @@ class TestClaimLostMidCycle:
         assert (power["state"], len(reads)) == ("off", 1)
         assert power["at"]
 
-    @pytest.mark.parametrize("switched_on", [False, True])
+    @pytest.mark.parametrize("switched_on", [False, True, "seen by the monitor"])
     @pytest.mark.parametrize("tool", ["flash_image", "sdwire_update"])
     def test_mcp_board_lost_during_the_card_write(
         self, lab, mcp, card, tool, switched_on
     ):
         """The reboot is left out, on record, and the result says how the
         board is now."""
+        from datetime import timedelta
+
         from labctl.actuators.runtime import power_on_with_bindings
+        from labctl.core import timeutil
 
         self._claim_mcp(mcp)
         write = card.flash_image if tool == "flash_image" else card.update_files
@@ -1743,7 +1746,12 @@ class TestClaimLostMidCycle:
 
         def lose(*args, **kwargs):
             LOSSES["taken over"][0](lab)
-            if switched_on:
+            if switched_on == "seen by the monitor":  # not through labctl
+                at = timeutil.to_db(timeutil.now() + timedelta(seconds=1))
+                lab.manager.db.execute_modify(
+                    "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
+                )
+            elif switched_on:
                 sbc = lab.manager.get_sbc_by_name("board")
                 power_on_with_bindings(
                     lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
@@ -1758,10 +1766,10 @@ class TestClaimLostMidCycle:
         result = getattr(mcp, tool)(sbc_name="board", reboot=True, **args)
         *_, (_, _, outcome, details, _) = self._events(lab, action)
         assert (outcome, details["left_off"]) == ("error", not switched_on)
-        assert ("is left off" in result) is not switched_on
-        assert ("someone else has switched board on" in result) is switched_on
+        assert ("is left off" in result) is (not switched_on)
+        assert ("someone else has switched board on" in result) is bool(switched_on)
         assert lab.events[0] == "off"  # and nothing but the holder's power-on
-        assert len(lab.events) == 1 + switched_on
+        assert len(lab.events) == 1 + (switched_on is True)
         sbc = lab.manager.get_sbc_by_name("board")
         state = lab.manager.observed_state(sbc)["power"]["state"]
         assert state == ("on" if switched_on else "off")

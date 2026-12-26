@@ -2056,9 +2056,9 @@ def sdwire_flash_cmd(
             sys.exit(1)
         if sbc.power_plug:
             click.echo("Powering off SBC...")
-        off_at = timeutil.now()
         try:
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
+            off_at = timeutil.now()
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)
@@ -2489,9 +2489,9 @@ def sdwire_update_cmd(
             sys.exit(1)
         if sbc.power_plug:
             click.echo(f"Powering off {sbc_name}...")
-        off_at = timeutil.now()
         try:
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
+            off_at = timeutil.now()
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)

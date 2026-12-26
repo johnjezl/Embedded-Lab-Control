@@ -3653,8 +3653,8 @@ def sdwire_update(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
-            off_at = timeutil.now()
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
+            off_at = timeutil.now()
         except RuntimeError as e:
             return f"Error: {e}."
 
@@ -4410,8 +4410,8 @@ def flash_image(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
-            off_at = timeutil.now()
             power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
+            off_at = timeutil.now()
         except RuntimeError as e:
             return f"Error: {e}."
 
