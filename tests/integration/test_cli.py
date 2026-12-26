@@ -2746,6 +2746,48 @@ class TestSdwireLargeFiles:
         assert "Error: Read failed: /f" in result.output
         ctrl.switch_to_dut.assert_called_once()
 
+    @pytest.mark.parametrize("command", ["ls", "cat", "hash", "info"])
+    @pytest.mark.parametrize("failing", ["switch_to_host", "wait_for_host"])
+    def test_sdwire_error_is_a_switch_failure(self, runner, ctrl, command, failing):
+        """Not "Read failed: /f": the file was never looked at (#89)."""
+        getattr(ctrl, failing).side_effect = OSError(19, "No such device")
+
+        if command == "info":
+            result = runner.invoke(main, ["sdwire", "info", "test-sbc-1"])
+        else:
+            result = self._run(runner, command)
+
+        assert result.exit_code == 1
+        assert result.output == (
+            "Error: SDWire switch failed: [Errno 19] No such device\n"
+        )
+        ctrl.switch_to_dut.assert_called_once()
+
+    @pytest.mark.parametrize("command", ["cat", "hash"])
+    def test_sdwire_error_and_failed_restore(self, runner, ctrl, command):
+        ctrl.switch_to_host.side_effect = OSError(19, "No such device")
+        ctrl.switch_to_dut.side_effect = RuntimeError("SDWire not found")
+
+        result = self._run(runner, command)
+
+        assert result.exit_code == 1
+        assert "Error: SDWire switch failed: [Errno 19]" in result.output
+        assert "(SDWire not found): it may be on the host" in result.output
+
+    @pytest.mark.parametrize("command", [["ls", "-p", "1"], ["info"]])
+    def test_ls_and_info_wait_for_the_card(self, runner, ctrl, command):
+        """As cat and hash: until it is readable, not a fixed 2 s (#80)."""
+        ctrl.wait_for_host.return_value = None
+        ctrl.list_files.return_value = {"entries": []}
+        ctrl.get_disk_info.return_value = {"partitions": []}
+
+        result = runner.invoke(main, ["sdwire", *command, "test-sbc-1"])
+
+        assert result.exit_code == 0, result.output
+        assert "not readable on the host within 10 s" in result.output
+        ctrl.wait_for_host.assert_called_once()
+        ctrl.switch_to_dut.assert_called_once()
+
     @pytest.mark.parametrize("command", ["cat", "hash"])
     def test_claim_kept_alive_until_card_restored(self, runner, ctrl, command):
         # A long CLI read can outlast the claim (#79 review 6).

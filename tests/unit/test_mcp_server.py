@@ -6316,6 +6316,53 @@ class TestSdwireLargeFiles:
         assert "Input/output error" in result["message"]
         ctrl.switch_to_dut.assert_called_once()
 
+    def _read(self, tool):
+        from labctl import mcp_server
+
+        kwargs = {} if tool == "info" else {"partition": 1}
+        if tool in ("cat", "hash"):
+            kwargs["path"] = "/f"
+        return json.loads(getattr(mcp_server, f"sdwire_{tool}")("test-sbc-1", **kwargs))
+
+    @pytest.mark.parametrize("tool", ["ls", "cat", "hash", "info"])
+    @pytest.mark.parametrize("failing", ["switch_to_host", "wait_for_host"])
+    def test_sdwire_error_is_switch_failed(self, env, tool, failing):
+        """Not read_failed with the file's name: it was never looked at (#89)."""
+        ctrl, _, _ = env
+        getattr(ctrl, failing).side_effect = OSError(19, "No such device")
+
+        result = self._read(tool)
+
+        assert result == {
+            "error": "switch_failed",
+            "message": "SDWire switch failed: [Errno 19] No such device",
+        }
+        ctrl.switch_to_dut.assert_called_once()
+
+    @pytest.mark.parametrize("tool", ["cat", "hash"])
+    def test_switch_failed_and_the_card_may_be_on_the_host(self, env, tool):
+        ctrl, _, _ = env
+        ctrl.switch_to_host.side_effect = OSError(19, "No such device")
+        ctrl.switch_to_dut.side_effect = RuntimeError("SDWire not found")
+
+        result = self._read(tool)
+
+        assert result["error"] == "switch_failed"
+        assert "(SDWire not found): it may be on the host" in result["message"]
+
+    @pytest.mark.parametrize("tool", ["cat", "hash"])
+    def test_switch_failed_with_the_card_still_on_the_host(self, env, tool):
+        """It had been switched: a failed restore is cleanup_failed, as after
+        any read."""
+        ctrl, _, _ = env
+        ctrl.wait_for_host.side_effect = OSError(19, "No such device")
+        ctrl.switch_to_dut.side_effect = RuntimeError("SDWire not found")
+
+        result = self._read(tool)
+
+        assert result["error"] == "cleanup_failed"
+        assert result["prior_response"]["error"] == "switch_failed"
+
     def test_length_alone_over_default_is_the_request(self, env):
         # A length over 1 MiB without max_bytes reads it (#79 review 5).
         ctrl, _, _ = env

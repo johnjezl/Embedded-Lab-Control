@@ -47,8 +47,11 @@ class CardFate(enum.Enum):
     RETURNED = "returned"
     #: Left on the host on purpose: it may still be written or mounted.
     KEPT = "kept"
-    #: Switching it back failed (``restore_error``).
+    #: Switching it back failed (``restore_error``): it is on the host.
     STUCK = "stuck"
+    #: The switch to the host broke off, and so did the one back: it may be
+    #: on either side.
+    UNKNOWN = "unknown"
 
 
 @dataclass
@@ -75,6 +78,17 @@ class CardResult:
         """The SDWire itself failed (an OSError, such as a USB device that
         dropped off), not the read (#89)."""
         return self.stage is Stage.SWITCH and isinstance(self.error, OSError)
+
+    def switch_failure_text(self) -> str:
+        """What ``switch_failed`` means for the caller, card included."""
+        text = f"SDWire switch failed: {self.error}"
+        if self.restore_error is None:
+            return text
+        where = "may be" if self.fate is CardFate.UNKNOWN else "is still"
+        return (
+            f"{text}; switching the card back to the board failed too "
+            f"({self.restore_error}): it {where} on the host"
+        )
 
 
 class CardSession:
@@ -139,14 +153,17 @@ class CardSession:
             return CardResult(refusal=refusal)
         self._keep_claim()
         result = CardResult()
-        moved = False  # the card is on the host, or may be
+        moved = False  # the card is on the host
+        half_moved = False  # the switch there broke off
         try:
             result.stage = Stage.SWITCH
             if needs_switch:
                 try:
                     self.ctrl.switch_to_host()
                 except OSError:
-                    moved = True  # the USB call failed half-way, perhaps
+                    # A USB error: the mux may have moved all the same. The
+                    # board's side is where the card was, so put it there.
+                    half_moved = True
                     raise
                 moved = True
                 if self.ctrl.wait_for_host() is None:
@@ -170,8 +187,10 @@ class CardSession:
             # Its partition may still be mounted, or the umount still be
             # running: never switch the card then.
             result.fate = CardFate.KEPT
-        elif moved:
+        elif moved or half_moved:
             self._restore(result)
+            if half_moved and result.fate is CardFate.STUCK:
+                result.fate = CardFate.UNKNOWN
         return result
 
     def _restore(self, result: CardResult) -> None:

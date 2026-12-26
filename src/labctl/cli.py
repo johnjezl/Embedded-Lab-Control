@@ -779,7 +779,11 @@ def _sdwire_cli_read(
             _report_card_held(result.error, card.keepalive, sbc_name)
             sys.exit(1)
         if result.error is not None:
-            message = failure(result.error)
+            message = (
+                result.switch_failure_text()  # the SDWire, not the file (#89)
+                if result.switch_failed
+                else failure(result.error)
+            )
             click.echo(f"Error: {message}", err=True)
             sys.exit(1)
     if result.fate is CardFate.STUCK:

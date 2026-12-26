@@ -2231,6 +2231,8 @@ def _sdwire_mcp_read(manager, sbc_name: str, sbc, ctrl, use, failure, keepalive=
             )
             if handed_over:
                 card.hand_over_keepalive()
+        elif result.switch_failed:  # the SDWire, not the file (#89)
+            response = _sdwire_read_error("switch_failed", result.switch_failure_text())
         else:
             response = failure(result.error)
     if result.fate is CardFate.STUCK:

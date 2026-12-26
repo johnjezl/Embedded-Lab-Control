@@ -124,6 +124,32 @@ class TestRead:
         assert result.stage is Stage.SWITCH and not result.switch_failed
         assert result.fate is CardFate.NOT_SWITCHED and "dut" not in steps
 
+    def test_broken_off_switch_is_undone(self, session, ctrl, steps):
+        """The USB device drops off mid-switch: the mux may have moved."""
+        ctrl.switch_to_host.side_effect = OSError(19, "No such device")
+        with _access(), session as card:
+            result = card.read(lambda: steps.append("read"))
+        assert result.switch_failed and result.fate is CardFate.RETURNED
+        assert "read" not in steps and "dut" in steps
+        assert result.switch_failure_text() == (
+            "SDWire switch failed: [Errno 19] No such device"
+        )
+
+    @pytest.mark.parametrize(
+        "failing, fate, where",
+        [
+            ("switch_to_host", CardFate.UNKNOWN, "it may be on the host"),
+            ("wait_for_host", CardFate.STUCK, "it is still on the host"),
+        ],
+    )
+    def test_failed_switch_and_restore(self, session, ctrl, failing, fate, where):
+        getattr(ctrl, failing).side_effect = OSError(19, "No such device")
+        ctrl.switch_to_dut.side_effect = RuntimeError("not found")
+        with _access(), session as card:
+            result = card.read(lambda: "data")
+        assert result.switch_failed and result.fate is fate
+        assert result.switch_failure_text().endswith(f"(not found): {where}")
+
     def test_interrupt_hands_the_card_back_and_goes_on(self, session, steps):
         with _access(), pytest.raises(KeyboardInterrupt), session as card:
             card.read(_failing(KeyboardInterrupt()))
