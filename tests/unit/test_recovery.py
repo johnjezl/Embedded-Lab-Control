@@ -3,11 +3,13 @@
 import inspect
 import json
 import threading
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from labctl import recovery
+from labctl.core import timeutil
 from labctl.core.manager import get_manager
 from labctl.core.models import (
     SBC,
@@ -384,6 +386,17 @@ class TestRecoveryStatus:
         plug.state = PowerState.OFF
         assert _codes(_status(lab)) == []
 
+    @pytest.mark.parametrize("seconds, warned", [(3, False), (11, True), (-60, True)])
+    def test_a_board_just_switched_on_may_still_appear(self, lab, usb, seconds, warned):
+        _strap(lab, relay="closed")
+        on_at = timeutil.now() - timedelta(seconds=seconds)
+        plug = lab.get_sbc_by_name("jetson").power_plug
+        lab.record_outlet_switch(plug, "on", at=on_at)
+        status = _status(lab)
+        assert _codes(status) == (["strap_asserted_no_apx"] if warned else [])
+        assert ("may still appear" in status["message"]) is not warned
+        assert status["in_recovery"] is False
+
     def test_in_recovery_with_the_strap_released(self, lab, usb):
         usb.add("1-5", **APX)
         _strap(lab, relay="open")
@@ -484,6 +497,28 @@ class TestWaitForRecovery:
         assert clock.now == 10
         assert "at 1-5 within 10 s" in str(e.value)
         assert "strap asserted (relay closed), power on" in str(e.value)
+
+    @pytest.mark.parametrize("appears", [True, False])
+    @pytest.mark.parametrize("change", ["moved", "filter", "removed"])
+    def test_a_port_changed_meanwhile(self, lab, usb, clock, change, appears):
+        """What is at the old port may be another board now."""
+        jetson = lab.get_sbc_by_name("jetson")
+
+        def event():
+            if change == "moved":
+                lab.update_sbc(jetson.id, recovery_usb_path="1-6")
+                other = lab.get_sbc_by_name("other")
+                lab.update_sbc(other.id, recovery_usb_path="1-5")
+            elif change == "filter":
+                lab.update_sbc(jetson.id, recovery_usb_vid_pid="0955:7323")
+            else:
+                lab.delete_sbc(jetson.id)
+            if appears:
+                usb.add("1-5", **APX)
+
+        clock.at[2] = event
+        with pytest.raises(recovery.RecoveryVerifyError, match="were changed while"):
+            recovery.wait_for_recovery(lab, jetson)
 
     def test_another_device_is_not_it(self, lab, usb, clock):
         usb.add("1-5", **L4T)

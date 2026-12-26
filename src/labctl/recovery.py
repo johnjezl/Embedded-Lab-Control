@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+from labctl.core import timeutil
+
 SYSFS_USB_DEVICES = Path("/sys/bus/usb/devices")
 
 NVIDIA_VID = "0955"
@@ -27,6 +29,8 @@ APX_PRODUCT = "APX"
 
 VERIFY_TIMEOUT_SECONDS = 10.0
 VERIFY_POLL_SECONDS = 0.5
+#: How long after power-on a missing recovery device isn't a mismatch yet.
+SETTLE_SECONDS = VERIFY_TIMEOUT_SECONDS
 
 _USB_PATH = re.compile(r"[1-9][0-9]{0,2}-[1-9][0-9]{0,2}(\.[1-9][0-9]{0,2})*")
 _ROOT_HUB = re.compile(r"usb[1-9][0-9]*")
@@ -195,6 +199,12 @@ def _power(sbc) -> tuple[Optional[str], Optional[str]]:
         return "unknown", str(e)
 
 
+def _seconds_on(manager, sbc) -> Optional[float]:
+    """Seconds since labctl last switched the board on, None if unknown."""
+    on_at = manager.outlet_last_on(sbc.power_plug) if sbc.power_plug else None
+    return (timeutil.now() - on_at).total_seconds() if on_at else None
+
+
 def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     """Whether ``sbc`` is in USB recovery mode, and what doesn't add up.
 
@@ -278,13 +288,22 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
         and strap == "asserted"
         and power == "on"
     ):
-        warn(
-            "strap_asserted_no_apx",
-            "the recovery strap is asserted and power is on, but there is no "
-            f"recovery device at {path}. The board reads its strap at power-on "
-            "and takes a few seconds to appear; after that, it hung, ignored "
-            "the strap, or isn't cabled to this port",
-        )
+        seconds_on = _seconds_on(manager, sbc)
+        # (Negative: the clock was set back.)
+        if seconds_on is not None and 0 <= seconds_on < SETTLE_SECONDS:
+            message += (
+                f". It was switched on {seconds_on:.0f} s ago with its strap "
+                "asserted, and may still appear: ask again in "
+                f"{SETTLE_SECONDS:.0f} s"
+            )
+        else:
+            warn(
+                "strap_asserted_no_apx",
+                "the recovery strap is asserted and power is on, but there is "
+                f"no recovery device at {path}. The board reads its strap at "
+                "power-on: it was strapped later, hung, ignored the strap, or "
+                "isn't cabled to this port",
+            )
     if in_recovery and strap == "released":
         warn(
             "apx_strap_released",
@@ -352,8 +371,10 @@ def wait_for_recovery(
 ) -> UsbDevice:
     """Wait for ``sbc``'s recovery device after enter_recovery and return
     it. RecoveryVerifyError, with the state the board is left in, when it
-    hasn't appeared after ``timeout`` seconds. Only reads: the caller must
-    not hold the MCP server's hardware lock meanwhile (D030)."""
+    hasn't appeared after ``timeout`` seconds, or when the board's port was
+    changed meanwhile (what is at the old one may be another board). Only
+    reads: the caller must not hold the MCP server's hardware lock
+    meanwhile (D030)."""
     require_usb_path(sbc)
     wanted = board_filter(sbc)
     deadline = time.monotonic() + timeout
@@ -363,12 +384,14 @@ def wait_for_recovery(
         except OSError:
             device = None  # said by recovery_status below
         if device is not None and matches(wanted, device):
+            _check_same_port(manager, sbc)
             return device
         left = deadline - time.monotonic()
         if left <= 0:
             break
         time.sleep(min(VERIFY_POLL_SECONDS, left))
 
+    _check_same_port(manager, sbc)
     # What the board is left in, read now: another call may have changed it.
     status = recovery_status(manager, sbc, sysfs_root=sysfs_root)
     strap, relay = _strap(manager, sbc)
@@ -380,3 +403,19 @@ def wait_for_recovery(
         f"{status['power'] or 'unknown'}. Now: {status['message']}. "
         "exit_recovery releases the strap and boots it normally"
     )
+
+
+def _check_same_port(manager, sbc) -> None:
+    """RecoveryVerifyError if the board's port or filter isn't what it was
+    when the wait began."""
+    now = manager.get_sbc(sbc.id)
+    if now is None or (now.recovery_usb_path, board_filter(now)) != (
+        sbc.recovery_usb_path,
+        board_filter(sbc),
+    ):
+        raise RecoveryVerifyError(
+            f"{sbc.name}'s recovery USB port settings were changed while "
+            f"waiting for it at {sbc.recovery_usb_path}, so whether it is in "
+            "recovery isn't known. It was power-cycled into recovery and is "
+            "left as it is; recovery_status says how it looks now"
+        )

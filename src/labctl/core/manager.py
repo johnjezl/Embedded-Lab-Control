@@ -1295,6 +1295,17 @@ class ResourceManager:
             return None
         return last_off, off_for
 
+    def outlet_last_on(self, plug) -> Optional[datetime]:
+        """When labctl last confirmed switching ``plug``'s outlet on (alone
+        or with the whole device, as in :meth:`outlet_pending_off`)."""
+        plug_type, address, index = plug_outlet_key(plug)
+        row = self.db.execute_one(
+            "SELECT MAX(on_at) AS on_at FROM outlet_switches WHERE plug_type = ?"
+            " AND address = ? AND (plug_index = ? OR plug_index < 1)",
+            (plug_type, address, index),
+        )
+        return timeutil.from_db(row["on_at"]) if row else None
+
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
         serial devices or relay channels: acting on one acts on the other,

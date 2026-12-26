@@ -919,7 +919,8 @@ be told; `state` says why:
 | `usb_unreadable` | null | The host's USB devices can't be read (e.g. in a container without sysfs) |
 
 `warnings` lists what doesn't add up: `strap_asserted_no_apx` (strap
-asserted and power on, but no recovery device), `apx_strap_released` (in
+asserted and power on, but no recovery device; not within 10 s of labctl
+switching the board on, when it may still appear), `apx_strap_released` (in
 recovery with the strap released) and `unregistered_apx` (a recovery device
 at a port no board has). `strap` is what labctl last set the relay to.
 With the default filter `0955:*` a device counts when its product string is
