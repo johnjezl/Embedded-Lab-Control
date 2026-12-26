@@ -284,7 +284,7 @@ rechecks record nothing.
 | `labctl claims stats` | Show aggregate claim statistics |
 
 A claim's deadline moves each time you use the board. Long operations
-keep a claim you already hold alive while they run (CLI `boot-test`; and
+keep a claim you already hold alive while they run (CLI `boot-test` and
 `serial expect-send`; MCP `boot_test`, `serial_capture`,
 `serial_expect_send`, `sdwire_update`, `flash_image`) and never
 claim a board for you. A boot test stops between runs once your claim is

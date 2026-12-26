@@ -1443,7 +1443,7 @@ decisions: D011, D012, D014 in [`DECISIONS.md`](DECISIONS.md).
 | Transport | stdio: only the local user running the client. HTTP: loopback unless authenticated; [TLS](#tls) optional | stdio / `127.0.0.1`, plain HTTP | `--http`, `--host`, `--cert`/`--key` |
 | [Authentication](#authentication) | HTTP requests need a web user's API key as a bearer token; sessions, claims and confirm tokens are per user | off (`auth.enabled: false`) | `auth.enabled`, `auth.users[].api_key` |
 | [Host header checks](#host-header-checks) | Rejects unexpected `Host`/`Origin` (DNS rebinding) | loopback names | `mcp.allowed_hosts`, `mcp.allowed_origins` |
-| [Destructive confirmation](#confirmation-for-destructive-tools) | 24 destructive tools act only on a second call with a single-use token | on | `mcp.confirm_destructive`, `mcp.confirm_exempt` |
+| [Destructive confirmation](#confirmation-for-destructive-tools) | 25 destructive tools act only on a second call with a single-use token | on | `mcp.confirm_destructive`, `mcp.confirm_exempt` |
 | [Host file allowlist](#host-file-access-allowlist) | Tools may only read/write host files under listed directories, opened without following symlinks | deny all | `mcp.allowed_read_paths`, `mcp.allowed_write_paths` |
 | [SD card reads](#large-files-on-the-card) | One `sdwire_cat` call returns at most this much content, as encoded; larger files are read in parts or hashed | 4 MiB | `mcp.max_read_mb` |
 | [Image uploads](#uploading-images) | `PUT /images/<name>` into one directory: bare names, size and free-space limits, atomic replace, only the uploader or an operator replaces or deletes | off | `mcp.upload_dir`, `mcp.max_upload_mb` |
