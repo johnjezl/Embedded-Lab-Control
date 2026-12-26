@@ -117,6 +117,8 @@ class FlashReport:
 
     #: SDWireController.flash_image's result.
     image: dict
+    #: The partition table was read again, for the copies.
+    reread: bool = False
     #: The files copied onto the boot partition afterwards.
     copied: list[str] = field(default_factory=list)
     #: Why they couldn't be, when that doesn't fail the flash.
@@ -377,9 +379,12 @@ class CardSession:
             on_step(Stage.FLASHED, report.image)
             if copies is not None:
                 try:
-                    report.copied = self._copy_after_flash(
-                        block_dev, copies, copy_names, on_step
-                    )
+                    self._reread_partitions(block_dev, on_step)
+                    report.reread = True
+                    if copies:
+                        report.copied = self._copy_after_flash(
+                            copies, copy_names, on_step
+                        )
                 except CardWriteError:
                     # umount or sync cut short: the card may still be
                     # written, or mounted; it isn't switched.
@@ -392,7 +397,7 @@ class CardSession:
 
         return self.write(put, manager=manager, no_plug_ok=no_plug_ok, on_step=on_step)
 
-    def _copy_after_flash(self, block_dev, copies, names, on_step) -> list[str]:
+    def _reread_partitions(self, block_dev, on_step) -> None:
         on_step(Stage.REREAD)
         # Bounded without SIGKILL to sudo (#71); its exit status is not
         # checked (a failed re-read shows up in the copies).
@@ -403,8 +408,8 @@ class CardSession:
             busy_keys=(block_dev,),
         )
         time.sleep(SETTLE_SECONDS)
-        if not copies:
-            return []
+
+    def _copy_after_flash(self, copies, names, on_step) -> list[str]:
         on_step(Stage.COPY)
         options = {} if names is None else {"source_names": names}
         result = self._interruptible(

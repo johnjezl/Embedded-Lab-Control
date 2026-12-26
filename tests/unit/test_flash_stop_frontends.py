@@ -106,6 +106,34 @@ class TestMCP:
         assert result.startswith("Error: Flash timed out after 1s, and was stopped")
         device.switch_dut.assert_not_called()
 
+    @pytest.mark.parametrize("partprobe_fails", [False, True])
+    def test_malformed_post_flash_copy(
+        self, keepalive_env, card, partprobe_fails  # noqa: F811
+    ):
+        """Skipped, and said so once its turn comes: not after a partition
+        table that couldn't be read again."""
+        from labctl.mcp_server import flash_image
+
+        _, device, image = card
+        run = writer.run_root_bounded
+
+        def root(argv, **options):
+            if "partprobe" not in argv:
+                return run(argv, **options)
+            if partprobe_fails:
+                raise RuntimeError("no partprobe")
+
+        with patch("labctl.sdwire.writer.run_root_bounded", root):
+            result = flash_image(
+                sbc_name="test-sbc-1",
+                image_path=str(image),
+                post_flash_copies=["no-destination"],
+            )
+        skipped = "Skipped invalid copy: no-destination"
+        assert (skipped in result) is not partprobe_fails
+        assert ("Post-flash copy error: no partprobe" in result) is partprobe_fails
+        device.switch_dut.assert_called_once()
+
     def test_unconfirmed_stop_keeps_the_claim_until_dd_exits(
         self, keepalive_env, card  # noqa: F811
     ):

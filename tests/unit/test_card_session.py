@@ -315,6 +315,19 @@ class TestWrite:
         result = self._flash(session, copies=[("/k", "a")], copy_error_fails=False)
         assert result.error is None and result.fate is CardFate.RETURNED
         assert str(result.value.copy_error) == "no such file"
+        assert result.value.reread
+
+    def test_partition_table_that_cannot_be_read_again(
+        self, session, ctrl, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "labctl.sdwire.writer.run_root_bounded",
+            MagicMock(side_effect=RuntimeError("no partprobe")),
+        )
+        result = self._flash(session, copies=[("/k", "a")], copy_error_fails=False)
+        assert not result.value.reread
+        assert str(result.value.copy_error) == "no partprobe"
+        ctrl.update_files.assert_not_called()
 
     @pytest.mark.parametrize("copy_error_fails", [True, False])
     def test_copy_cut_short_keeps_the_card(

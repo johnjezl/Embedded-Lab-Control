@@ -2764,15 +2764,20 @@ class TestSdwireLargeFiles:
         ctrl.switch_to_dut.assert_called_once()
 
     @pytest.mark.parametrize("command", ["cat", "hash"])
-    def test_sdwire_error_and_failed_restore(self, runner, ctrl, command):
-        ctrl.switch_to_host.side_effect = OSError(19, "No such device")
+    @pytest.mark.parametrize(
+        "failing, where", [("switch_to_host", "may be"), ("wait_for_host", "is still")]
+    )
+    def test_sdwire_error_and_failed_restore(
+        self, runner, ctrl, command, failing, where
+    ):
+        getattr(ctrl, failing).side_effect = OSError(19, "No such device")
         ctrl.switch_to_dut.side_effect = RuntimeError("SDWire not found")
 
         result = self._run(runner, command)
 
         assert result.exit_code == 1
         assert "Error: SDWire switch failed: [Errno 19]" in result.output
-        assert "(SDWire not found): it may be on the host" in result.output
+        assert f"(SDWire not found): it {where} on the host" in result.output
 
     @pytest.mark.parametrize("command", [["ls", "-p", "1"], ["info"]])
     def test_ls_and_info_wait_for_the_card(self, runner, ctrl, command):

@@ -4243,7 +4243,7 @@ def flash_image(
             f"Flashed {image_path} to {result['block_device']}",
             f"{result['bytes_written']} bytes in {result['elapsed_seconds']}s",
         ]
-        for spec in post_flash_copies:
+        for spec in post_flash_copies if report.reread else ():
             if ":" not in spec:
                 parts.append(f"Skipped invalid copy: {spec}")
         for f in report.copied:
