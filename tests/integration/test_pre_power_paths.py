@@ -1728,7 +1728,9 @@ class TestClaimLostMidCycle:
         assert (power["state"], len(reads)) == ("off", 1)
         assert power["at"]
 
-    @pytest.mark.parametrize("switched_on", [False, True, "seen by the monitor"])
+    @pytest.mark.parametrize(
+        "switched_on", [False, True, "seen by the monitor", "seen, then off"]
+    )
     @pytest.mark.parametrize("tool", ["flash_image", "sdwire_update"])
     def test_mcp_board_lost_during_the_card_write(
         self, lab, mcp, card, tool, switched_on
@@ -1746,11 +1748,15 @@ class TestClaimLostMidCycle:
 
         def lose(*args, **kwargs):
             LOSSES["taken over"][0](lab)
-            if switched_on == "seen by the monitor":  # not through labctl
+            if str(switched_on).startswith("seen"):  # not through labctl
                 at = timeutil.to_db(timeutil.now() + timedelta(seconds=1))
                 lab.manager.db.execute_modify(
                     "UPDATE sbcs SET last_power_state = 'on', last_power_at = ?", (at,)
                 )
+                if switched_on == "seen, then off":  # by the new holder
+                    plug = lab.manager.get_sbc_by_name("board").power_plug
+                    later = timeutil.now() + timedelta(seconds=2)
+                    lab.manager.record_outlet_switch(plug, "off", at=later)
             elif switched_on:
                 sbc = lab.manager.get_sbc_by_name("board")
                 power_on_with_bindings(
@@ -1759,20 +1765,21 @@ class TestClaimLostMidCycle:
             return done
 
         write.side_effect = lose
+        now_on = switched_on in (True, "seen by the monitor")
         if tool == "flash_image":
             args, action = {"image_path": str(card.image)}, "power_on"
         else:
             args, action = {"partition": 1, "deletes": ["x"]}, "power_cycle"
         result = getattr(mcp, tool)(sbc_name="board", reboot=True, **args)
         *_, (_, _, outcome, details, _) = self._events(lab, action)
-        assert (outcome, details["left_off"]) == ("error", not switched_on)
-        assert ("is left off" in result) is (not switched_on)
-        assert ("someone else has switched board on" in result) is bool(switched_on)
+        assert (outcome, details["left_off"]) == ("error", not now_on)
+        assert ("is left off" in result) is (not now_on)
+        assert ("someone else has switched board on" in result) is now_on
         assert lab.events[0] == "off"  # and nothing but the holder's power-on
         assert len(lab.events) == 1 + (switched_on is True)
         sbc = lab.manager.get_sbc_by_name("board")
         state = lab.manager.observed_state(sbc)["power"]["state"]
-        assert state == ("on" if switched_on else "off")
+        assert state == ("on" if now_on else "off")
 
     @pytest.mark.parametrize("earlier_on", [False, True])
     def test_power_off_that_couldnt_be_recorded_is_still_off(

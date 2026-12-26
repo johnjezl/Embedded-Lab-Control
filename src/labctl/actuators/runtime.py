@@ -1428,8 +1428,11 @@ def left_off_error(
 
 def _monitor_saw_on(manager, sbc, off_at: Optional[datetime]) -> bool:
     """Whether the health monitor's last reading of ``sbc`` is on, and
-    newer than its power-off at ``off_at``."""
+    newer than its power-off at ``off_at`` and any recorded since."""
     try:
+        pending = manager.outlet_pending_off(sbc.power_plug)
+        if pending is not None and off_at is not None:
+            off_at = max(off_at, pending[0])
         fresh = manager.get_sbc_by_name(sbc.name)
         at = timeutil.from_db(fresh.last_power_at)
         state = (fresh.last_power_state or "").lower()
