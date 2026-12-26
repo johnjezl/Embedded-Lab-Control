@@ -1243,12 +1243,16 @@ class ResourceManager:
         power-off at ``off_at``, with no power-off recorded after it (#143).
         Unlike :meth:`outlet_pending_off` it needs no record of that
         power-off, which may have failed to be written."""
+        return self._on_since(plug, off_at)[0]
+
+    def _on_since(self, plug, off_at: datetime) -> tuple[bool, datetime]:
+        """:meth:`outlet_on_since`, and when the outlet was last switched
+        (the power-on, or the latest power-off), from one read."""
         last_off, _, last_on = self._last_outlet_switches(plug)
-        return (
-            last_on is not None
-            and last_on >= off_at
-            and (last_off is None or last_on >= last_off)
-        )
+        off_at = max(off_at, last_off or off_at)
+        if last_on is not None and last_on >= off_at:
+            return True, last_on
+        return False, off_at
 
     def _last_outlet_switches(self, plug) -> tuple:
         """``(last off, its off_for, last on)`` that switched ``plug``'s
@@ -3640,10 +3644,8 @@ class ResourceManager:
             return state, timeutil.from_db(row["logged_at"])
         if sbc.power_plug is None:
             return state, off_at
-        last_off, _, last_on = self._last_outlet_switches(sbc.power_plug)
-        if self.outlet_on_since(sbc.power_plug, off_at):
-            return "on", last_on
-        return "off", max(off_at, last_off or off_at)
+        on, at = self._on_since(sbc.power_plug, off_at)
+        return "on" if on else "off", at
 
     def _observed_power(self, sbc: SBC) -> Optional[dict]:
         row = self._latest_board_event(sbc.id, sbc.name, _POWER_AFTER)

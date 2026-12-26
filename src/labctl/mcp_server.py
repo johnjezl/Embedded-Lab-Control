@@ -1320,6 +1320,9 @@ def _claim_advisory(manager, sbc_name: str) -> str:
         claim = manager.get_active_claim(sbc_name)
     except UnknownSBCError:
         return ""
+    except Exception:  # noqa: BLE001 - never lose the result of a done action
+        logger.warning("Can't read the claim on %s", sbc_name, exc_info=True)
+        return ""
     if claim is None or not _caller_actor().holds(claim):
         return ""
     if not claim.pending_requests:
