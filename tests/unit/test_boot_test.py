@@ -821,7 +821,15 @@ class TestSharedBootTestEchoes:
             m.create_sbc(name=name)
         return m
 
-    def _run(self, manager, power_cycles=True, deploy_fn=None, after=None):
+    def _run(
+        self,
+        manager,
+        power_cycles=True,
+        deploy_fn=None,
+        before=None,
+        after=None,
+        cycles=1,
+    ):
         from labctl.core import audit
 
         def fake(**kwargs):
@@ -829,7 +837,10 @@ class TestSharedBootTestEchoes:
                 raise RuntimeError("no console")
             if kwargs["deploy_fn"]:
                 kwargs["deploy_fn"]()
-            kwargs["power_cycle_fn"]()
+            if before:
+                before()
+            for _ in range(cycles):
+                kwargs["power_cycle_fn"]()
             if after:
                 after()
             return BootTestResult(
@@ -881,35 +892,58 @@ class TestSharedBootTestEchoes:
         for name in ("pi-1", "pi-2"):
             manager.assign_sdwire(manager.get_sbc_by_name(name).id, sw.id)
 
-    @pytest.mark.parametrize("change", ["moved", "renamed", "lookup fails"])
-    def test_the_boards_sharing_when_it_power_cycled(self, manager, change):
-        """pi-2 is rewired, or renamed, while its boot is awaited: pi-1's
-        outlet was cycled all the same. A lookup that fails then is made
-        again at the end."""
-        from labctl.core.manager import ResourceManager
+    def _share_outlet(self, manager):
         from labctl.core.models import PlugType
 
         for name in ("pi-1", "pi-2"):
             manager.assign_power_plug(
                 manager.get_sbc_by_name(name).id, PlugType.KASA, "10.0.0.5", 3
             )
+        return [manager.get_sbc_by_name(n).id for n in ("pi-1", "pi-2")]
+
+    @pytest.mark.parametrize("when", ["before", "after"])
+    @pytest.mark.parametrize("change", ["moved", "renamed", "name taken"])
+    def test_the_boards_on_the_outlet_it_cycled(self, manager, change, when):
+        """The board under test is rewired or renamed (and pi-1 takes its
+        name) before the first power cycle, or while the boot is awaited:
+        the test cycles the outlet it was started with, which pi-1 shares."""
+        from labctl.core.models import PlugType
+
+        pi1, pi2 = self._share_outlet(manager)
         self._share_sdwire(manager)
-        pi2 = manager.get_sbc_by_name("pi-2").id
-        if change == "moved":
-            self._run(manager, after=lambda: manager.remove_power_plug(pi2))
-        elif change == "renamed":
-            self._run(manager, after=lambda: manager.update_sbc(pi2, name="new"))
-        else:
-            real = ResourceManager.hardware_sharers
-            answers = iter([RuntimeError("database is locked"), None])
 
-            def sharers(m, name):
-                if error := next(answers):
-                    raise error
-                return real(m, name)
+        def act():
+            if change == "moved":
+                manager.assign_power_plug(pi2, PlugType.KASA, "10.0.0.9", 1)
+            else:
+                manager.update_sbc(pi2, name="new")
+            if change == "name taken":
+                manager.update_sbc(pi1, name="pi-2")
 
-            with patch.object(ResourceManager, "hardware_sharers", sharers):
-                self._run(manager)
+        self._run(manager, **{when: act})
+        rows = manager.db.execute(
+            "SELECT entity_id FROM audit_log WHERE action = 'boot_test' ORDER BY id"
+        )
+        assert [r["entity_id"] for r in rows] == [pi2, pi1]
+
+    @pytest.mark.parametrize("failing", [(1,), (2,), (2, 3)])
+    def test_a_failed_lookup_loses_no_board(self, manager, failing):
+        """Of the two cycles' lookups and the one at the end: a failed one
+        is made again at the end, and drops no board already found."""
+        from labctl.core.manager import ResourceManager
+
+        self._share_outlet(manager)
+        real, calls = ResourceManager.sbcs_sharing, []
+
+        def sharing(m, **hardware):
+            calls.append(hardware)
+            if len(calls) in failing:
+                raise RuntimeError("database is locked")
+            return real(m, **hardware)
+
+        with patch.object(ResourceManager, "sbcs_sharing", sharing):
+            self._run(manager, cycles=2)
+        assert len(calls) == 3
         assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
 
     def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):

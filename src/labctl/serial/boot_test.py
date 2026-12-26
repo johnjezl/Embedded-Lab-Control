@@ -472,11 +472,12 @@ def _touching(
 
 
 class _Affected:
-    """The boards a boot test affected: those sharing, at the time, the
-    hardware it touched (``used``: ``plug``, ``sdwire``) with ``target``'s
-    board. A test can take long, and a board may be rewired or renamed
-    before it ends (#97). It only reads the console, so a board sharing
-    just the serial device isn't affected."""
+    """The boards a boot test affected: those sharing, when it touched it,
+    the plug outlet or SDWire it was started with (``used``: ``plug``,
+    ``sdwire``). A test can take long, and boards may be rewired or
+    renamed before it ends; it keeps driving the hardware ``target``'s
+    board had at the start (#97). It only reads the console, so a board
+    sharing just the serial device isn't affected."""
 
     def __init__(self, target: "Target"):
         self.target = target
@@ -488,30 +489,37 @@ class _Affected:
         """The test is about to touch this hardware. Never raises: a lookup
         that fails is made again at the end."""
         self.used.update(kinds)
-        try:
-            self._look_up(kinds)
-        except Exception:  # noqa: BLE001 - recording must not break the test
-            logger.debug("boards sharing %s unknown", kinds, exc_info=True)
-            self._missed.update(kinds)
+        self._missed.update(self._look_up(kinds))
 
-    def _look_up(self, kinds: Iterable[str]) -> None:
+    def _look_up(self, kinds: Iterable[str]) -> set[str]:
+        """Add the boards sharing ``kinds`` now; the kinds whose lookup
+        failed."""
+        failed = set()
+        for kind in kinds:
+            try:
+                for board in self._sharing(kind):
+                    self._boards[board.id] = board
+            except Exception:  # noqa: BLE001 - recording must not break the test
+                logger.debug("boards sharing the %s unknown", kind, exc_info=True)
+                failed.add(kind)
+        return failed
+
+    def _sharing(self, kind: str) -> list:
         from labctl.core.manager import ResourceManager
 
-        if self.target.db is None:
-            return
+        sbc = self.target.sbc
         manager = ResourceManager(self.target.db)
-        sbc = manager.get_sbc(self.target.sbc_id)
-        if sbc is None:
-            return
-        shared = manager.hardware_sharers(sbc.name)
-        for name in set().union(*(shared[kind] for kind in kinds)):
-            board = manager.get_sbc_by_name(name)
-            if board is not None:
-                self._boards[board.id] = board
+        plug = getattr(sbc, "power_plug", None)
+        sdwire = getattr(sbc, "sdwire", None)
+        if kind == "plug" and plug is not None:
+            outlet = (plug.plug_type.value, plug.address, plug.plug_index)
+            return manager.sbcs_sharing(plug=outlet)
+        if kind == "sdwire" and sdwire is not None:
+            return manager.sbcs_sharing(sdwire_device_id=sdwire.id)
+        return []
 
     def boards(self) -> list:
-        if self._missed:
-            self._look_up(self._missed)
+        self._look_up(self._missed)
         return sorted(self._boards.values(), key=lambda b: b.name)
 
 

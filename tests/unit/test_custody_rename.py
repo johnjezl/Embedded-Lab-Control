@@ -256,6 +256,41 @@ class TestCardPositionAfterARename:
         _act(manager, "pi-1", MCP_A, "sdwire_to_host")
         assert self._position(manager, "pi-1") == "host"
 
+    @pytest.mark.parametrize("first_on_record", [True, False])
+    def test_reassignment_not_on_record(
+        self, manager, clock, first_on_record  # noqa: F811
+    ):
+        """The board had X, and is given Y, which isn't recorded: X's
+        position isn't Y's. The assignment's time is Y's; giving it Y again
+        doesn't change it."""
+        x, y = (
+            manager.create_sdwire_device(name=n, serial_number=n) for n in ("X", "Y")
+        )
+        sbc = manager.get_sbc_by_name("pi-1")
+        manager.assign_sdwire(sbc.id, x.id)
+        old = "2020-01-01 00:00:00"
+        manager.db.execute_modify(
+            "UPDATE sdwire_assignments SET created_at = ?", (old,)
+        )
+        manager.assign_sdwire(sbc.id, x.id)
+
+        def created():
+            return manager.db.execute_one("SELECT created_at FROM sdwire_assignments")[
+                0
+            ]
+
+        assert created() == old
+        _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
+        assert self._position(manager, "pi-1") == "dut"
+        last = manager.db.execute_one("SELECT MAX(id) FROM audit_log")[0]
+        manager.assign_sdwire(sbc.id, y.id)
+        assert created() > old
+        manager.db.execute_modify(
+            "DELETE FROM audit_log WHERE entity_type = 'sdwire' AND id > ?",
+            (last if first_on_record else 0,),
+        )
+        assert self._position(manager, "pi-1") is None
+
     def test_moved_in_the_second_of_the_assignment(self, manager, clock):  # noqa: F811
         """The creation time is to the second: a move earlier in it, of
         the old card, isn't taken for the new card's position."""

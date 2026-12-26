@@ -358,11 +358,20 @@ class Target:
         **defaults: Any,
     ):
         self.db = db
+        self.sbc = sbc  # as given, with the hardware it had then
         self.sharers = sharers  # the boards sharing its hardware (run_shared)
         self.sbc_id = getattr(sbc, "id", None)
         self.sbc_name = getattr(sbc, "name", None)
         self.entity_type = entity_type
         self.defaults = defaults  # details every event carries (e.g. port)
+
+    def _is_own(self, board: Any) -> bool:
+        """Whether ``board`` is this target's: by id where both have one (a
+        board may have taken this one's name since, #97)."""
+        board_id = getattr(board, "id", None)
+        if self.entity_type == "sbc" and None not in (self.sbc_id, board_id):
+            return board_id == self.sbc_id
+        return board.name == self.sbc_name
 
     def record(self, action: str, result: str = "ok", **details: Any) -> None:
         """Record ``action`` on the board (``details`` with None values
@@ -434,7 +443,7 @@ class Target:
         def boards() -> list:
             try:
                 found = (sharers or self.sharers or list)()
-                return [b for b in found if b.name != self.sbc_name]
+                return [b for b in found if not self._is_own(b)]
             except Exception:  # noqa: BLE001 - recording must not break the action
                 logger.debug("sharers of %s unknown", self.sbc_name, exc_info=True)
                 return []

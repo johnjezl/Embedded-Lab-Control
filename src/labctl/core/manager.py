@@ -1431,7 +1431,8 @@ class ResourceManager:
         (someone did it, and custody counts it). The row says which device
         the board had before (``previous_device_id``, None: none), so that
         only a real change starts the board's card history anew
-        (:meth:`_sdwire_given_at`, #98).
+        (:meth:`_sdwire_given_at`, #98). So does ``created_at``, in case
+        the row can't be recorded (#96).
         """
         sbc = self.get_sbc(sbc_id)
         if not sbc:
@@ -1452,7 +1453,10 @@ class ResourceManager:
             conn.execute(
                 "INSERT INTO sdwire_assignments (sbc_id, sdwire_device_id)"
                 " VALUES (?, ?) ON CONFLICT (sbc_id)"
-                " DO UPDATE SET sdwire_device_id = excluded.sdwire_device_id",
+                " DO UPDATE SET created_at = CASE"
+                " WHEN sdwire_device_id = excluded.sdwire_device_id"
+                " THEN created_at ELSE CURRENT_TIMESTAMP END,"
+                " sdwire_device_id = excluded.sdwire_device_id",
                 (sbc_id, sdwire_device_id),
             )
         previous = row["sdwire_device_id"] if row else None
@@ -3705,9 +3709,9 @@ class ResourceManager:
         rows did at that point.
 
         Recording is best effort, so there may be no such row, though the
-        board has the device. The cutoff is then when its
-        ``sdwire_assignments`` row was created (#96): the board had no
-        SDWire just before that.
+        board has the device. The cutoff is then the ``created_at`` of its
+        ``sdwire_assignments`` row (#96): the board didn't have this
+        assignment before that.
         """
         own = (
             "SELECT entity_name FROM audit_log WHERE entity_type = 'sbc'"
@@ -3744,7 +3748,7 @@ class ResourceManager:
                 # The assignment itself may be missing (recording is best
                 # effort): the oldest row naming the device is the first
                 # sign of it, and what came before may be another card's.
-                return oldest or row["id"]
+                return oldest or max(row["id"], self._last_row_before_sdwire(sbc_id))
             oldest = row["id"]
             if "previous_device_id" not in details:
                 repeat = False
@@ -3757,9 +3761,10 @@ class ResourceManager:
         return self._last_row_before_sdwire(sbc_id)
 
     def _last_row_before_sdwire(self, sbc_id: int) -> int:
-        """The activity row recorded last before the board was first given
-        the SDWire assignment it has (its row's creation; giving it another
-        device keeps the row); 0 without one. The creation time is to the
+        """The activity row recorded last before the board was given the
+        SDWire it has (its ``sdwire_assignments`` row's ``created_at``; in
+        a row last changed before #96, when it was first given one, which
+        is no later); 0 without one. The time is to the
         second, so rows in that second are taken as before it: a card moved
         then is at an unknown position, not at the old card's."""
         given = self.db.execute_one(
