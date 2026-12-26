@@ -307,7 +307,8 @@ class ExpectSend:
             line += more
         result = ExpectSendResult(
             matched_line=_text(line),
-            waited_seconds=matched_at - start,
+            # It may have come while the caller was still getting ready
+            waited_seconds=max(0.0, matched_at - start),
             bytes_sent=sent,
             send_delay_ms=(sent_at - matched_at) * 1000,
             within_ms=self.within_ms,

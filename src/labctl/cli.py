@@ -2889,7 +2889,7 @@ def _sdwire_cli_wait_for_host(ctrl) -> None:
         )
 
 
-def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
+def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str, **options):
     """A started ClaimKeepalive for the user's claim on ``sbc_name``, for
     an SD card read (sdwire cat/hash) that holds the card on the host, or
     a flash (kept until the writer has exited, #71)."""
@@ -2901,6 +2901,7 @@ def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
         _cli_claim_actor(),
         enabled=ctx.obj["config"].claims.enabled,
         allowed_claim_ids=ctx.obj.get("overridden_claims", ()),
+        **options,
     ).start()
 
 
@@ -3773,14 +3774,21 @@ def serial_expect_send_cmd(
     sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
     # Renews the user's claim during the wait, and stops it when that is
     # lost or someone else claims the board.
-    keepalive = _sdwire_read_keepalive(ctx, manager, sbc.name) if sbc else None
+    keepalive = (
+        _sdwire_read_keepalive(ctx, manager, sbc.name, sbc_id=sbc.id) if sbc else None
+    )
+    target = port_target(manager, port)
 
     def refusal(sending: bool) -> None:
         override = bool(ctx.params.get("override_claim"))
         try:
             moved = port_moved(manager, port, strict=sending)
-            if sending and sbc and not override:  # this one can't be missed
-                claim = _cli_claim_conflict(ctx, sbc.name, probe=True)
+            # By ID: it may have been renamed since
+            board = manager.get_sbc(sbc.id) if sending and sbc else None
+            if board:
+                target.sbc_name = board.name
+            if board and not override:  # this one can't be missed
+                claim = _cli_claim_conflict(ctx, board.name, probe=True)
                 if claim is not None:
                     raise NotSentError(
                         "sbc_claimed",
@@ -3801,9 +3809,7 @@ def serial_expect_send_cmd(
     try:
         console = listen("localhost", port.tcp_port)
         try:
-            result = job.run(
-                console, refusal=refusal, target=port_target(manager, port)
-            )
+            result = job.run(console, refusal=refusal, target=target)
         finally:
             stop_listening(console)
     except NotSentError as e:

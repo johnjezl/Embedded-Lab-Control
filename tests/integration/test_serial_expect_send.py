@@ -6,6 +6,7 @@ import socket
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import anyio
@@ -336,7 +337,9 @@ class TestExpectSend:
             time.sleep(0.3)
 
         monkeypatch.setattr(console.ConsoleReader, "start", start)
-        assert self._run(board, [], expect="F11").bytes_sent == 5
+        result = self._run(board, [], expect="F11")
+        assert result.bytes_sent == 5
+        assert result.waited_seconds == 0  # not negative
 
     def test_console_in_use(self, board):  # noqa: F811
         with socket.create_connection((HOST, board.port)):
@@ -511,6 +514,55 @@ class TestTool:
         monkeypatch.setattr(mcp_server, "_check_claim", lambda *a, **k: busy)
         board.say(b"F11")
         assert result()["error"] == "board_busy"
+        assert board.received == b""
+
+    def test_goes_on_when_the_board_is_renamed(self, lab, board, waiting):  # noqa: F811
+        _claim_as_caller()
+        result = waiting()
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        lab.manager.update_sbc(sbc.id, name="renamed")
+        time.sleep(0.2)  # some checks go by
+        board.say(b"F11")
+        assert result()["sent"]
+        (event,) = _sends(lab.manager)
+        assert event["entity_name"] == "renamed"
+
+    @pytest.mark.parametrize("claims_on", [True, False])
+    def test_a_boot_test_on_the_renamed_board(
+        self, lab, board, waiting, monkeypatch, claims_on  # noqa: F811
+    ):
+        """The last check is of the board, not of the name it had."""
+        lab.config.claims.enabled = claims_on
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = waiting()
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        lab.manager.update_sbc(sbc.id, name="renamed")
+        lab.manager.create_sbc(name="test-sbc-1", project="another board")
+        busy = SimpleNamespace(id="bt-1", sbc_name="renamed", running=True)
+        monkeypatch.setattr(
+            mcp_server,
+            "_BOOT_TESTS",
+            SimpleNamespace(
+                stopping=None,
+                all=lambda: [busy],
+                running_on=lambda sbc_id: busy if sbc_id == sbc.id else None,
+            ),
+        )
+        board.say(b"F11")
+        assert result()["error"] == "board_busy"
+        assert board.received == b""
+
+    def test_the_renamed_board_was_claimed(
+        self, lab, board, waiting, monkeypatch  # noqa: F811
+    ):
+        monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = waiting()
+        sbc = lab.manager.get_sbc_by_name("test-sbc-1")
+        _claim_as_other(lab.manager)
+        lab.manager.update_sbc(sbc.id, name="renamed")
+        board.say(b"F11")
+        answer = result()
+        assert (answer["error"], answer["sbc_name"]) == ("sbc_claimed", "renamed")
         assert board.received == b""
 
     def test_a_check_that_fails_sends_nothing(
@@ -737,6 +789,31 @@ class TestCli:
         assert done.exit_code == 1
         assert "removed or reassigned" in done.output
         assert board.received == b"" and _sends(run.manager) == []
+
+    @pytest.mark.parametrize("claimed", [False, True])
+    def test_the_board_was_renamed(
+        self, run, board, monkeypatch, claimed  # noqa: F811
+    ):
+        if claimed:  # only the last check is to find it
+            monkeypatch.setattr(expect, "CHECK_SECONDS", 60)
+        result = _in_background(lambda: run("login:", "-k", "F11"))
+        _waiting(board)
+        sbc = run.manager.get_sbc_by_name("pi")
+        run.manager.update_sbc(sbc.id, name="renamed")
+        if claimed:
+            run.manager.claim_sbc(
+                sbc_name="renamed",
+                agent_name="other",
+                session_id="s",
+                session_kind="mcp-http",
+                duration_seconds=600,
+                reason="r",
+            )
+        time.sleep(0.2)
+        board.say(b"login:")
+        done = result()
+        assert done.exit_code == int(claimed), done.output
+        assert board.received == (b"" if claimed else F11)
 
     @pytest.mark.parametrize("read", ["get_serial_port", "check_claim"])
     def test_a_failed_last_check_sends_nothing(

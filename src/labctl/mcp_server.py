@@ -5146,6 +5146,7 @@ def serial_expect_send(
             keepalive = _claim_keepalive(manager, sbc.name, adopt=True, sbc_id=sbc.id)
             keepalive.start()
         check = _capture_check(manager, port, keepalive)
+        target = port_target(manager, port)
 
         def refusal(sending: bool) -> None:
             """Raise NotSentError if the call may not go on. While it waits
@@ -5155,8 +5156,14 @@ def serial_expect_send(
             if not (sending or reason):
                 return
             try:
-                claim_err = sbc and _check_claim(manager, sbc.name, mutating=True)
                 moved = port_moved(manager, port, strict=True)
+                # By ID: it may have been renamed since. (A board that was
+                # deleted took its port with it.)
+                board = manager.get_sbc(sbc.id) if sbc else None
+                claim_err = None
+                if board:
+                    target.sbc_name = board.name
+                    claim_err = _check_claim(manager, board.name, mutating=True)
             except Exception as e:  # e.g. a busy database: don't send
                 logger.warning("Check before the send failed", exc_info=True)
                 raise NotSentError(
@@ -5178,7 +5185,7 @@ def serial_expect_send(
             abandoned=_call_abandoned,
             refusal=refusal,
             on_sent=lambda: _note_progress("sent; capturing the response"),
-            target=port_target(manager, port),
+            target=target,
         )
         return json.dumps(result.to_dict())
     except NotSentError as e:
