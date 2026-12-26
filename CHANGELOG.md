@@ -322,6 +322,13 @@ agents.
 
 ### Changed
 
+- Every SD card command (`sdwire ls`/`cat`/`hash`/`info`/`flash`/`update`,
+  `boot-test --image`, and their MCP tools) runs through one card session,
+  `labctl.sdwire.session` (#80, part of #129, D034; no schema change):
+  - CLI `sdwire ls` and `info` wait for the card to become readable, for up
+    to 10 s, as `cat` and `hash` do, instead of a fixed 2 s.
+  - CLI `sdwire update` renews your claim from before the power-off, as
+    `sdwire flash` does.
 - **MCP booleans are strict (#116, D023): clients that send strings or
   numbers for them are now refused.** Only JSON `true`/`false` are
   accepted; `"true"`, `"yes"`, `"on"`, `"1"` and `1` get a validation error
@@ -396,6 +403,13 @@ agents.
 
 ### Fixed
 
+- An SDWire that fails while the card is switched to the host for a read is
+  reported as `SDWire switch failed: ...` (MCP: `switch_failed`), not as
+  `Read failed: <path>`, `Path not found` or a traceback (#89). The card is
+  switched back to the board, and the message says so when that fails too.
+- `sdwire ls` and `info` (CLI and MCP) report a USB error while the card is
+  switched back as a failed restore (MCP: `cleanup_failed`), as `cat` and
+  `hash` did, instead of raising it (#89).
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it
