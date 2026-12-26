@@ -396,6 +396,10 @@ agents.
 
 ### Fixed
 
+- The HTTPS web server no longer hangs for everyone when one client
+  connects and doesn't complete its TLS handshake, as port scanners do
+  (D031). The handshake now runs in the connection's own thread and is
+  dropped after 10 s. Plain HTTP was not affected.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

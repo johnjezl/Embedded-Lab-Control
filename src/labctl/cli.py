@@ -18,7 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import click
 
@@ -8840,15 +8840,22 @@ def web_cmd(
         click.echo("Error: Both --cert and --key are required for SSL.", err=True)
         ctx.exit(1)
 
-    ssl_context = (ssl_cert, ssl_key) if ssl_cert and ssl_key else None
-    scheme = "https" if ssl_context else "http"
+    options: dict[str, Any] = {}
+    if ssl_cert and ssl_key:
+        from labctl.web.tls import TLSRequestHandler, create_ssl_context
+
+        # Not a plain (cert, key) tuple: with one, a client that never
+        # finishes its TLS handshake blocks every other client (D031).
+        options["ssl_context"] = create_ssl_context(ssl_cert, ssl_key)
+        options["request_handler"] = TLSRequestHandler
+    scheme = "https" if options else "http"
 
     click.echo("Starting Lab Controller web server...")
     click.echo(f"Dashboard: {scheme}://{host}:{port}/")
     click.echo(f"API:       {scheme}://{host}:{port}/api/")
     click.echo("Press Ctrl+C to stop")
 
-    app.run(host=host, port=port, debug=debug, ssl_context=ssl_context)
+    app.run(host=host, port=port, debug=debug, **options)
 
 
 # --- Boot Test ---
