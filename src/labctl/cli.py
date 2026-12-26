@@ -1441,6 +1441,11 @@ def info_cmd(ctx: click.Context, name: str) -> None:
         )
     else:
         click.echo("Custody:     no acknowledgement required to claim")
+    if sbc.recovery_usb_path:
+        vid_pid = sbc.recovery_usb_vid_pid or "0955:* (default)"
+        click.echo(f"Recovery:    USB port {sbc.recovery_usb_path}, {vid_pid}")
+    else:
+        click.echo("Recovery:    no USB port configured")
     click.echo()
 
     # Serial ports
@@ -1539,6 +1544,21 @@ def _edit_claim_check(ctx, kwargs, override, probe):
         "or stop requiring it (the default for a new board)."
     ),
 )
+@click.option(
+    "--recovery-usb-path",
+    help=(
+        "USB port on this host that the board's recovery cable is in, as "
+        "sysfs names it: '1-5', or '1-2.3' through a hub (the directory in "
+        "/sys/bus/usb/devices). For `recovery-status`. '' clears it."
+    ),
+)
+@click.option(
+    "--recovery-usb-vid-pid",
+    help=(
+        "VID:PID of the board in recovery, such as 0955:7523 (default: "
+        "0955:*, any NVIDIA recovery device). '' goes back to the default."
+    ),
+)
 @click.pass_context
 def edit_cmd(
     ctx: click.Context,
@@ -1550,6 +1570,8 @@ def edit_cmd(
     status: str | None,
     cycle_delay: float | None,
     custody_ack_required: bool | None,
+    recovery_usb_path: str | None,
+    recovery_usb_vid_pid: str | None,
 ) -> None:
     """Edit an SBC's properties."""
     manager = _get_manager(ctx)
@@ -1570,12 +1592,15 @@ def edit_cmd(
             status,
             cycle_delay,
             custody_ack_required,
+            recovery_usb_path,
+            recovery_usb_vid_pid,
         ]
     ):
         click.echo(
             "No changes specified. "
             "Use --rename, --project, --description, --ssh-user, --status, "
-            "--cycle-delay, or --custody-ack-required/--no-custody-ack-required."
+            "--cycle-delay, --custody-ack-required/--no-custody-ack-required, "
+            "--recovery-usb-path, or --recovery-usb-vid-pid."
         )
         return
 
@@ -1591,6 +1616,8 @@ def edit_cmd(
             status=status_enum,
             power_cycle_delay_seconds=cycle_delay,
             custody_ack_required=custody_ack_required,
+            recovery_usb_path=recovery_usb_path,
+            recovery_usb_vid_pid=recovery_usb_vid_pid,
         )
     except ValueError as e:
         click.echo(f"Error: {e}. Nothing changed.", err=True)
@@ -6162,8 +6189,16 @@ def _run_composite(ctx, sbc_name: str, fn_name: str, fn) -> None:
 @destructive_command("Enter recovery (power off, assert strap, power on)")
 @claim_checked()
 @click.argument("sbc_name")
+@click.option(
+    "--verify",
+    is_flag=True,
+    help=(
+        "Then wait up to 10 s for the board's recovery device on USB, and "
+        "fail if it doesn't appear. Needs `edit --recovery-usb-path`."
+    ),
+)
 @click.pass_context
-def enter_recovery_cmd(ctx: click.Context, sbc_name: str) -> None:
+def enter_recovery_cmd(ctx: click.Context, sbc_name: str, verify: bool) -> None:
     """Power-aware "enter recovery mode" composite.
 
     Needs a binding with purpose `recovery_mode` (see `labctl bind`).
@@ -6178,11 +6213,30 @@ def enter_recovery_cmd(ctx: click.Context, sbc_name: str) -> None:
          counting as 3 s
       4. Engage the recovery_mode strap (desired=asserted).
       5. Set the pre_power relays, then power_on.
+      6. With --verify: wait for the recovery device on USB.
     """
-    from labctl.actuators.runtime import enter_recovery
+    from labctl.actuators.runtime import ActuationError, enter_recovery
+    from labctl.recovery import (
+        RecoveryVerifyError,
+        require_usb_path,
+        wait_for_recovery,
+    )
 
-    _run_composite(ctx, sbc_name, "enter_recovery", enter_recovery)
-    click.echo(f"Entered recovery: {sbc_name}")
+    seen = None
+
+    def enter_and_verify(manager, sbc, controller, **kwargs) -> None:
+        nonlocal seen
+        try:
+            require_usb_path(sbc)  # before anything is switched
+            enter_recovery(manager, sbc, controller, **kwargs)
+            seen = wait_for_recovery(manager, sbc)
+        except RecoveryVerifyError as e:
+            raise ActuationError(str(e)) from e
+
+    fn = enter_and_verify if verify else enter_recovery
+    _run_composite(ctx, sbc_name, "enter_recovery", fn)
+    found = f" ({seen.vid_pid} at USB port {seen.path})" if seen else ""
+    click.echo(f"Entered recovery: {sbc_name}{found}")
 
 
 @main.command("exit-recovery")
@@ -6200,6 +6254,45 @@ def exit_recovery_cmd(ctx: click.Context, sbc_name: str) -> None:
 
     _run_composite(ctx, sbc_name, "exit_recovery", exit_recovery)
     click.echo(f"Exited recovery: {sbc_name}")
+
+
+@main.command("recovery-status")
+@click.argument("sbc_name")
+@click.option("--json", "json_out", is_flag=True, help="Print the status as JSON")
+@click.pass_context
+def recovery_status_cmd(ctx: click.Context, sbc_name: str, json_out: bool) -> None:
+    """Show whether an SBC is in USB recovery mode (read-only).
+
+    Looks for the board's recovery device at the USB port set with
+    `labctl edit --recovery-usb-path`, and reports the recovery strap, the
+    power state, and anything that doesn't add up. No claim needed.
+    """
+    import json
+
+    from labctl.recovery import recovery_status
+
+    manager = _get_manager(ctx)
+    sbc = manager.get_sbc_by_name(sbc_name)
+    if not sbc:
+        click.echo(f"Error: SBC {sbc_name!r} not found", err=True)
+        sys.exit(1)
+    status = recovery_status(manager, sbc)
+    if json_out:
+        click.echo(json.dumps(status, indent=2))
+        return
+
+    answer = {True: "yes", False: "no", None: "unknown"}[status["in_recovery"]]
+    click.echo(f"SBC:         {status['sbc_name']}")
+    click.echo(f"In recovery: {answer}")
+    click.echo(f"             {status['message']}")
+    click.echo(f"USB port:    {status['usb_path'] or '-'}")
+    click.echo(f"Strap:       {status['strap'] or '- (no recovery_mode binding)'}")
+    power = status["power"] or "- (no power plug)"
+    if status.get("power_error"):
+        power += f" ({status['power_error']})"
+    click.echo(f"Power:       {power}")
+    for warning in status["warnings"]:
+        click.echo(f"Warning:     {warning['message']}")
 
 
 @bindings_group.command("status")
@@ -7778,8 +7871,8 @@ def export_cmd(ctx: click.Context, fmt: str, output: Path | None) -> None:
     addresses, power plug and SDWire (nothing is written when there are no
     SBCs), and custody_ack_required: true for a board that requires an
     acknowledgement to claim it after a 'not functional' release (left
-    out when off). Actuators, bindings and the per-SBC cycle delay are not
-    exported.
+    out when off). Actuators, bindings, the per-SBC cycle delay and the
+    recovery USB port are not exported.
     """
     import json
 

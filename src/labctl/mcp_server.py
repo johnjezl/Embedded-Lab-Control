@@ -330,6 +330,7 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     # Recovery composites (power transitions)
     "enter_recovery": ("Enter recovery mode", False, True, False, True),
     "exit_recovery": ("Exit recovery mode", False, True, False, True),
+    "recovery_status": ("Recovery mode status", True, False, True, True),
 }
 
 TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
@@ -1890,7 +1891,8 @@ def _hardware(give_up=None):
 def _with_mcp_self_locked_activity(func):
     """_with_mcp_activity for boot_test, which takes the hardware lock
     itself, for its checks, its deploy and each power cycle, and leaves it
-    to other boards' calls while a board boots (D030)."""
+    to other boards' calls while a board boots (D030); and enter_recovery,
+    whose verify waits without it (D038)."""
     return _attributed(func, _with_confirmation(func))
 
 
@@ -1936,6 +1938,7 @@ _UNLOCKED_READ_TOOLS = frozenset(
         "power_read",
         "power_samples",
         "power_watch",
+        "recovery_status",
         "boot_test_status",
         "boot_test_stop",
         "serial_capture_status",
@@ -2895,6 +2898,8 @@ def update_sbc(
     ssh_user: str = "",
     status: str = "",
     custody_ack_required: Optional[StrictBool] = None,
+    recovery_usb_path: _TextOrOmittedArg = None,
+    recovery_usb_vid_pid: _TextOrOmittedArg = None,
 ) -> str:
     """Update an SBC's properties.
 
@@ -2911,6 +2916,13 @@ def update_sbc(
             a new board). Omit (or null) to leave it (optional). A JSON
             boolean only: a string ("true", "on") or a number is refused
             and nothing is changed.
+        recovery_usb_path: USB port on the lab host that the board's
+            recovery cable is in, as sysfs names it: "1-5", or "1-2.3"
+            through a hub; not a serial number or a /sys path (optional;
+            "" clears it). recovery_status reads it.
+        recovery_usb_vid_pid: VID:PID of the board in recovery, e.g.
+            "0955:7523" (optional; "" goes back to the default, "0955:*":
+            any NVIDIA recovery device)
     """
     from labctl.core.models import Status
 
@@ -2948,6 +2960,8 @@ def update_sbc(
             ssh_user=ssh_user or None,
             status=status_enum,
             custody_ack_required=custody_ack_required,
+            recovery_usb_path=recovery_usb_path,
+            recovery_usb_vid_pid=recovery_usb_vid_pid,
         )
         return json.dumps({"updated": _sbc_to_dict(updated)}, indent=2)
     except Exception as e:
@@ -4939,9 +4953,24 @@ def _cycle_delay_preview(arguments: dict) -> dict | None:
     return {"cycle_delay_seconds": delay.seconds, "cycle_delay_source": delay.source}
 
 
+def _enter_recovery_preview(arguments: dict) -> dict | None:
+    """As _cycle_delay_preview; a verify that can't be done is refused now,
+    not after a confirm_token."""
+    from labctl.recovery import RecoveryVerifyError, require_usb_path
+
+    plan = _cycle_delay_preview(arguments)
+    sbc = _get_manager().get_sbc_by_name(arguments.get("sbc_name"))
+    if arguments.get("verify") and sbc is not None:
+        try:
+            require_usb_path(sbc)
+        except RecoveryVerifyError as e:
+            raise ValueError(str(e)) from e
+    return plan
+
+
+_CONFIRM_PREVIEWS["enter_recovery"] = _enter_recovery_preview
 for _tool in (
     "power_cycle",
-    "enter_recovery",
     "exit_recovery",
     "boot_test",
 ):
@@ -7571,8 +7600,8 @@ def _run_recovery_composite(sbc_name: str, fn_name: str, fn) -> str:
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["enter_recovery"])
-@_with_mcp_activity
-def enter_recovery(sbc_name: str) -> str:
+@_with_mcp_self_locked_activity
+def enter_recovery(sbc_name: str, verify: StrictBool = False) -> str:
     """Power-aware "enter recovery mode" composite.
 
     Pre-flight probes the recovery_mode actuator, then power_off →
@@ -7582,12 +7611,47 @@ def enter_recovery(sbc_name: str) -> str:
     outlet (each counts as 3.0 s if it has none); the result names the
     board it came from.
 
+    Success means the strap was set and power applied, not that the board
+    is in recovery: verify=true checks that, or call recovery_status.
+
     Args:
         sbc_name: Target SBC.
+        verify: Then wait up to 10 s for the board's recovery device on
+            USB, and fail, saying what state the board is left in, if it
+            doesn't appear. Needs the board's recovery_usb_path
+            (update_sbc); without it nothing is switched.
     """
+    from labctl.actuators.runtime import ActuationError
     from labctl.actuators.runtime import enter_recovery as _enter
+    from labctl.recovery import (
+        RecoveryVerifyError,
+        require_usb_path,
+        wait_for_recovery,
+    )
 
-    return _run_recovery_composite(sbc_name, "enter_recovery", _enter)
+    entered = None  # (manager, sbc) once the board has been switched
+
+    def enter(manager, sbc, controller, **kwargs) -> None:
+        nonlocal entered
+        if verify:
+            try:
+                require_usb_path(sbc)
+            except RecoveryVerifyError as e:
+                raise ActuationError(str(e)) from e
+        _enter(manager, sbc, controller, **kwargs)
+        entered = (manager, sbc)
+
+    with _hardware():
+        result = _run_recovery_composite(sbc_name, "enter_recovery", enter)
+    if not verify or entered is None:
+        return result
+    # Without the lock: it only reads, and other boards' calls go on (D030).
+    _note_progress("waiting for the recovery device on USB")
+    try:
+        device = wait_for_recovery(*entered)
+    except RecoveryVerifyError as e:
+        return f"Error: enter_recovery verify failed: {e}"
+    return f"{result}; verified: {device.vid_pid} at USB port {device.path}"
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["exit_recovery"])
@@ -7606,6 +7670,41 @@ def exit_recovery(sbc_name: str) -> str:
     from labctl.actuators.runtime import exit_recovery as _exit
 
     return _run_recovery_composite(sbc_name, "exit_recovery", _exit)
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["recovery_status"])
+@_with_mcp_read_activity
+def recovery_status(sbc_name: str) -> str:
+    """Whether an SBC is in USB recovery mode (read-only, no claim needed).
+
+    Looks at the lab host's USB port recorded as the board's
+    recovery_usb_path (update_sbc) for its recovery device (Jetson: an
+    NVIDIA "APX" device).
+
+    Returns JSON: in_recovery (true, false, or null when it can't be told),
+    state (why: in_recovery, no_device, not_apx, other_device,
+    device_unreadable, path_not_present, not_configured, changing,
+    usb_unreadable),
+    message, usb_path, vid_pid_filter, the vid, pid and product of the
+    device at the port, strap (asserted or released, null without a
+    recovery_mode binding), strap_relay (its contact, open or closed),
+    power (on, off, unknown, null without a plug),
+    warnings (code and message: strap_asserted_no_apx, apx_strap_released,
+    unregistered_apx) and unregistered_devices: recovery devices at ports
+    no board has, which is also how to find a new board's port.
+
+    Args:
+        sbc_name: Target SBC.
+    """
+    from labctl.recovery import recovery_status as _status
+
+    manager = _get_manager()
+    # Never refused, but it keeps your own claim alive, as power_read.
+    _check_claim(manager, sbc_name, mutating=False)
+    sbc = manager.get_sbc_by_name(sbc_name)
+    if not sbc:
+        return f"Error: SBC '{sbc_name}' not found"
+    return json.dumps(_status(manager, sbc), indent=2)
 
 
 # ---------------------------------------------------------------------------

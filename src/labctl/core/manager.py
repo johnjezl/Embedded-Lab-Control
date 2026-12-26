@@ -411,6 +411,8 @@ class ResourceManager:
         status: Optional[Status] = None,
         power_cycle_delay_seconds: Optional[float] = None,
         custody_ack_required: Optional[bool] = None,
+        recovery_usb_path: Optional[str] = None,
+        recovery_usb_vid_pid: Optional[str] = None,
     ) -> Optional[SBC]:
         """Update SBC fields.
 
@@ -425,7 +427,19 @@ class ResourceManager:
         truthy string or 1 is refused, not read as on). None leaves it.
         Like every field, it is written and audited whether or not it
         differs from the stored value.
+
+        ``recovery_usb_path`` and ``recovery_usb_vid_pid`` (#72): the USB
+        port of the board's recovery cable and its VID:PID filter; "" clears
+        (the filter back to its default). ValueError, before anything is
+        written, for one of the wrong shape or a port another board has.
         """
+        from labctl.recovery import validate_usb_path, validate_vid_pid
+
+        if recovery_usb_path not in (None, ""):
+            validate_usb_path(recovery_usb_path)
+            self._check_recovery_port_free(sbc_id, recovery_usb_path)
+        if recovery_usb_vid_pid not in (None, ""):
+            recovery_usb_vid_pid = validate_vid_pid(recovery_usb_vid_pid)
         if custody_ack_required is not None and not isinstance(
             custody_ack_required, bool
         ):
@@ -496,11 +510,26 @@ class ResourceManager:
                 f"custody_ack_required={'true' if custody_ack_required else 'false'}"
             )
 
+        for column, value in (
+            ("recovery_usb_path", recovery_usb_path),
+            ("recovery_usb_vid_pid", recovery_usb_vid_pid),
+        ):
+            if value is not None:
+                updates.append(f"{column} = ?")
+                params.append(value or None)
+                changes.append(f"{column}={value or 'cleared'}")
+
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
             sql = f"UPDATE sbcs SET {', '.join(updates)} WHERE id = ?"
             params.append(sbc_id)
-            self.db.execute_modify(sql, tuple(params))
+            try:
+                self.db.execute_modify(sql, tuple(params))
+            except sqlite3.IntegrityError:
+                # Another process may have given the port away since the check.
+                if recovery_usb_path:
+                    self._check_recovery_port_free(sbc_id, recovery_usb_path)
+                raise
             new_name = name if name else sbc.name
             detail = f"Updated SBC {sbc.name}: " + ", ".join(changes)
             self._audit_log("update", "sbc", sbc_id, new_name, detail)
@@ -509,6 +538,18 @@ class ResourceManager:
                 self.log_status(sbc_id, status, "set by hand")
 
         return self.get_sbc(sbc_id)
+
+    def _check_recovery_port_free(self, sbc_id: int, path: str) -> None:
+        """ValueError if another board has the USB port ``path``."""
+        other = self.db.execute_one(
+            "SELECT name FROM sbcs WHERE recovery_usb_path = ? AND id != ?",
+            (path, sbc_id),
+        )
+        if other:
+            raise ValueError(
+                f"USB port {path} is {other['name']}'s recovery_usb_path; "
+                "clear it there first if the cable moved"
+            )
 
     def delete_sbc(self, sbc_id: int, force: bool = False) -> bool:
         """
@@ -1253,6 +1294,17 @@ class ResourceManager:
         if last_off is None or (last_on is not None and last_on >= last_off):
             return None
         return last_off, off_for
+
+    def outlet_last_on(self, plug) -> Optional[datetime]:
+        """When labctl last confirmed switching ``plug``'s outlet on (alone
+        or with the whole device, as in :meth:`outlet_pending_off`)."""
+        plug_type, address, index = plug_outlet_key(plug)
+        row = self.db.execute_one(
+            "SELECT MAX(on_at) AS on_at FROM outlet_switches WHERE plug_type = ?"
+            " AND address = ? AND (plug_index = ? OR plug_index < 1)",
+            (plug_type, address, index),
+        )
+        return timeutil.from_db(row["on_at"]) if row else None
 
     def sbcs_sharing_hardware_with(self, sbc_name: str) -> list[str]:
         """Other SBCs wired to any of ``sbc_name``'s plug outlet, SDWire,
