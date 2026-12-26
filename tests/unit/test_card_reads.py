@@ -508,6 +508,50 @@ def test_board_renamed_and_claimed_during_the_power_check(lab, claimed):
     assert lab.steps == []
 
 
+@pytest.mark.parametrize("switch", ["host", "dut"])
+def test_board_renamed_and_claimed_during_the_claim_check(lab, monkeypatch, switch):
+    """Between the lookup of its name and that of its claim."""
+    real = lab.manager.check_claim
+    due = threading.Event()
+
+    def check_claim(name, *args, **kwargs):
+        if due.is_set() and name == "pi":
+            due.clear()
+            lab.manager.update_sbc(pi.id, name="renamed")
+            _claim(lab.manager, "bob", "renamed")
+        return real(name, *args, **kwargs)
+
+    pi = lab.manager.get_sbc_by_name("pi")
+    monkeypatch.setattr(lab.manager, "check_claim", check_claim)
+    if switch == "host":
+        lab.plug.get_state.side_effect = lambda: due.set() or PowerState.OFF
+    join = lab.start(*READS["hash"])
+    if switch == "dut":
+        assert lab.reading.wait(10)
+        due.set()
+    lab.finish.set()
+    result = join()
+    if switch == "host":
+        assert result["error"] == "sbc_claimed" and lab.steps == []
+    else:
+        assert result["error"] == "cleanup_failed" and lab.steps == ["host"]
+
+
+def test_release_of_a_board_renamed_meanwhile(lab, reading, monkeypatch):
+    """Renamed once the read was found: as for any unknown name."""
+    real = mcp_server._board_users
+
+    def board_users(manager, name):
+        users = real(manager, name)
+        manager.update_sbc(manager.get_sbc_by_name(name).id, name="renamed")
+        return users
+
+    monkeypatch.setattr(mcp_server, "_board_users", board_users)
+    monkeypatch.setattr(mcp_server, "_caller_is_operator", lambda: False)
+    monkeypatch.setattr(mcp_server, "_SESSION_ID", "bob-session")
+    assert json.loads(mcp_server.release_sbc("pi"))["error"] == "unknown_sbc"
+
+
 def test_outlet_given_away_and_claimed_during_the_power_check(lab):
     """pi's outlet is another, claimed board's by the time of the switch."""
 

@@ -2336,12 +2336,10 @@ def _sdwire_mcp_read(
             # have claimed the board from another process meanwhile.
             # Looked up by ID: it may also have renamed or rewired boards.
             for sbc_id in [sbc.id, *(_boards_kept(manager, read) - {sbc.id})]:
-                board = manager.get_sbc(sbc_id)
-                refusal = board and _check_claim_only(
-                    manager, board.name, direct=sbc_id == sbc.id
-                )
-                if refusal:
-                    raise _ReadRefused(refusal)
+                for name in _names_until_settled(manager, sbc_id):
+                    refusal = _check_claim_only(manager, name, direct=sbc_id == sbc.id)
+                    if refusal:
+                        raise _ReadRefused(refusal)
         else:
             _refuse_if_claimed_meanwhile(manager, read)
 
@@ -2367,6 +2365,16 @@ def _sdwire_mcp_read(
         _CARD_READS.end(read)
 
 
+def _names_until_settled(manager, sbc_id: int):
+    """The board's name, and again its new one if it was renamed while the
+    caller checked its claims (which are looked up by name; a board of the
+    old name is then unknown, not free). No name if it was deleted."""
+    checked = None
+    while (board := manager.get_sbc(sbc_id)) and board.name != checked:
+        checked = board.name
+        yield checked
+
+
 class _ReadRefused(RuntimeError):
     """Nothing was switched; the text is the tool's result."""
 
@@ -2380,8 +2388,9 @@ def _refuse_if_claimed_meanwhile(manager, read) -> None:
     if not _get_config().claims.enabled:
         return
     try:
-        boards = [manager.get_sbc(i) for i in _boards_kept(manager, read)]
-        manager.check_claims_of([b.name for b in boards if b], _caller_actor())
+        for sbc_id in _boards_kept(manager, read):
+            for name in _names_until_settled(manager, sbc_id):
+                manager.check_claims_of([name], _caller_actor())
     except ClaimConflict as e:
         raise RuntimeError(
             f"{e}, claimed while the card was read; it stays on the host"
@@ -6501,8 +6510,9 @@ def release_sbc(
         )
 
     manager = _get_manager()
-    for user in _board_users(manager, sbc_name):
-        if user.sbc_id == manager.get_sbc_by_name(sbc_name).id and _own(user):
+    sbc = manager.get_sbc_by_name(sbc_name)
+    for user in _board_users(manager, sbc_name) if sbc else ():
+        if user.sbc_id == sbc.id and _own(user):
             return _board_busy(user, sbc_name)
     try:
         released = manager.release_claim(
