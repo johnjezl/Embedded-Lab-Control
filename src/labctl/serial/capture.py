@@ -169,7 +169,9 @@ def resolve_port(manager, port_name: str):
 
 def port_target(manager, port):
     """The activity-stream target for a serial port: its SBC, or the port
-    itself if it has none (#57). Its sharers are the boards with a port on
+    itself if it has none (#57). Either way the row's details name the port
+    (``port``): custody tells by it that a row about a port itself says so,
+    not a board (#99). Its sharers are the boards with a port on
     the same serial device: a write reaches them too."""
     from types import SimpleNamespace
 
@@ -191,6 +193,7 @@ def port_target(manager, port):
         SimpleNamespace(id=port.id, name=name),
         "serial_port",
         sharers=sharers,
+        port=name,
     )
 
 

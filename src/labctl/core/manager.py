@@ -27,6 +27,7 @@ from labctl.core.custody import (
     custody_block,
     custody_horizon,
     parse_since,
+    row_sbc_id,
     select_claims,
     warning_text,
 )
@@ -839,7 +840,9 @@ class ResourceManager:
         details = f"Assigned {port_type.value} port {device_path} to {sbc.name}"
         if alias:
             details += f" (alias: {alias})"
-        self._audit_log("assign", "serial_port", row["id"], sbc.name, details)
+        self._audit_log(
+            "assign", "serial_port", row["id"], sbc.name, details, sbc_id=sbc_id
+        )
         return SerialPort.from_row(row)
 
     def remove_serial_port(self, sbc_id: int, port_type: PortType) -> bool:
@@ -860,6 +863,7 @@ class ResourceManager:
                 None,
                 sbc.name,
                 f"Removed {port_type.value} port from {sbc.name}",
+                sbc_id=sbc_id,
             )
             return True
 
@@ -947,6 +951,7 @@ class ResourceManager:
             row["id"],
             sbc.name,
             f"Set {address_type.value} address {ip_address} for {sbc.name}",
+            sbc_id=sbc_id,
         )
         return NetworkAddress.from_row(row)
 
@@ -1014,6 +1019,7 @@ class ResourceManager:
             row["id"],
             sbc.name,
             f"Assigned {plug_type.value} plug {address} to {sbc.name}",
+            sbc_id=sbc_id,
         )
         return PowerPlug.from_row(row)
 
@@ -1115,20 +1121,40 @@ class ResourceManager:
         index), SDWire device or serial device path. Nothing in the schema
         stops two boards sharing one, so a claim check on a new assignment
         has to cover the boards that have it already (D013)."""
-        names: set[str] = set()
+        return sorted(
+            self._sbcs_on_hardware(
+                plug=plug,
+                sdwire_device_id=sdwire_device_id,
+                serial_device_path=serial_device_path,
+                serial_device_id=serial_device_id,
+                tcp_port=tcp_port,
+            ).values()
+        )
+
+    def _sbcs_on_hardware(
+        self,
+        *,
+        plug: Optional[tuple[str, str, int]] = None,
+        sdwire_device_id: Optional[int] = None,
+        serial_device_path: Optional[str] = None,
+        serial_device_id: Optional[int] = None,
+        tcp_port: Optional[int] = None,
+    ) -> dict[int, str]:
+        """:meth:`sbcs_sharing_hardware`'s boards: their names by id."""
+        boards: dict[int, str] = {}
         if plug is not None:
             wanted = outlet_key(*plug)
             # SQL narrows to the plug type only: SQLite's trim()/lower()
             # don't match str.strip()/lower() (tabs, newlines, non-ASCII),
             # so the address is compared through outlet_key in Python.
             rows = self.db.execute(
-                "SELECT s.name, p.plug_type, p.address, p.plug_index"
+                "SELECT s.id, s.name, p.plug_type, p.address, p.plug_index"
                 " FROM power_plugs p JOIN sbcs s ON s.id = p.sbc_id"
                 " WHERE p.plug_type = ?",
                 (wanted[0],),
             )
-            names.update(
-                r["name"]
+            boards.update(
+                (r["id"], r["name"])
                 for r in rows
                 if outlets_overlap(
                     wanted, outlet_key(r["plug_type"], r["address"], r["plug_index"])
@@ -1136,19 +1162,19 @@ class ResourceManager:
             )
         if sdwire_device_id is not None:
             rows = self.db.execute(
-                "SELECT s.name FROM sdwire_assignments a"
+                "SELECT s.id, s.name FROM sdwire_assignments a"
                 " JOIN sbcs s ON s.id = a.sbc_id WHERE a.sdwire_device_id = ?",
                 (sdwire_device_id,),
             )
-            names.update(r["name"] for r in rows)
+            boards.update((r["id"], r["name"]) for r in rows)
         if serial_device_path is not None or serial_device_id is not None:
             wanted = self._serial_identity(serial_device_path, serial_device_id)
             rows = self.db.execute(
-                "SELECT s.name, p.device_path, p.serial_device_id"
+                "SELECT s.id, s.name, p.device_path, p.serial_device_id"
                 " FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
             )
-            names.update(
-                r["name"]
+            boards.update(
+                (r["id"], r["name"])
                 for r in rows
                 if wanted
                 & self._serial_identity(r["device_path"], r["serial_device_id"])
@@ -1157,20 +1183,19 @@ class ResourceManager:
             # One ser2net TCP port is one console, whatever the device path
             # says (rows saved before assignment refused duplicates).
             rows = self.db.execute(
-                "SELECT s.name FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
+                "SELECT s.id, s.name FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
                 " WHERE p.tcp_port = ?",
                 (tcp_port,),
             )
-            names.update(r["name"] for r in rows)
-        return sorted(names)
+            boards.update((r["id"], r["name"]) for r in rows)
+        return boards
 
     def sbcs_sharing(self, **hardware: Any) -> list[SBC]:
-        """The SBCs :meth:`sbcs_sharing_hardware` names, by name."""
-        boards = (
-            self.get_sbc_by_name(n)
-            for n in sorted(self.sbcs_sharing_hardware(**hardware))
-        )
-        return [b for b in boards if b is not None]
+        """The SBCs :meth:`sbcs_sharing_hardware` names, by name. Loaded by
+        id: a board renamed meanwhile is still found, and one that took its
+        name isn't taken for it (#97)."""
+        found = (self.get_sbc(i) for i in self._sbcs_on_hardware(**hardware))
+        return sorted((b for b in found if b is not None), key=lambda b: b.name)
 
     def record_outlet_switch(
         self,
@@ -1425,7 +1450,9 @@ class ResourceManager:
         (someone did it, and custody counts it). The row says which device
         the board had before (``previous_device_id``, None: none), so that
         only a real change starts the board's card history anew
-        (:meth:`_sdwire_given_at`, #98).
+        (:meth:`_sdwire_given_at`, #98). So does ``created_at``, in case
+        the row can't be recorded (#96): to the millisecond, as the
+        activity it is compared with.
         """
         sbc = self.get_sbc(sbc_id)
         if not sbc:
@@ -1444,10 +1471,14 @@ class ResourceManager:
                 (sbc_id,),
             ).fetchone()
             conn.execute(
-                "INSERT INTO sdwire_assignments (sbc_id, sdwire_device_id)"
-                " VALUES (?, ?) ON CONFLICT (sbc_id)"
-                " DO UPDATE SET sdwire_device_id = excluded.sdwire_device_id",
-                (sbc_id, sdwire_device_id),
+                "INSERT INTO sdwire_assignments"
+                " (sbc_id, sdwire_device_id, created_at)"
+                " VALUES (?, ?, ?) ON CONFLICT (sbc_id)"
+                " DO UPDATE SET created_at = CASE"
+                " WHEN sdwire_device_id = excluded.sdwire_device_id"
+                " THEN created_at ELSE excluded.created_at END,"
+                " sdwire_device_id = excluded.sdwire_device_id",
+                (sbc_id, sdwire_device_id, timeutil.to_db_ms(timeutil.now())),
             )
         previous = row["sdwire_device_id"] if row else None
 
@@ -3691,12 +3722,20 @@ class ResourceManager:
           days); it counts as the cutoff, since what came before may be
           another card's.
 
-        Assignment rows name the board, so they are found under every name
-        it has had: those its own rows carry (a rename is one, and so is
-        any card event). Another board may have used such a name: a row
-        says whose it is by its ``sbc_id``, and one from before that was
-        recorded is this board's if it names the board as the board's own
-        rows did at that point.
+        Assignment rows say whose they are by ``sbc_id``. Those from before
+        that was recorded only name the board, so they are found under every
+        name it has had: those its own rows carry (a rename is one, and so is
+        any card event). Another board may have used such a name: such a
+        row is this board's if it names the board as the board's own rows
+        did at that point.
+
+        Recording is best effort, so there may be no such row, though the
+        board has the device. The cutoff is then the ``created_at`` of its
+        ``sdwire_assignments`` row (#96): the board didn't have this
+        assignment before that. One case isn't seen: the board had the
+        device, was given another and then this one again, and neither
+        change could be recorded. Checking the time always would show it,
+        but a clock set back would then hide real card events.
         """
         own = (
             "SELECT entity_name FROM audit_log WHERE entity_type = 'sbc'"
@@ -3716,10 +3755,11 @@ class ResourceManager:
             f" COALESCE(({own} AND id < a.id ORDER BY id DESC LIMIT 1),"
             f" ({own} AND id > a.id ORDER BY id LIMIT 1), ?) AS name_then"
             " FROM audit_log a WHERE entity_type = 'sdwire'"
-            f" AND entity_name IN ({', '.join('?' * len(names))})"
+            f" AND (entity_name IN ({', '.join('?' * len(names))})"
+            " OR details LIKE ?)"  # narrowed down; read exactly below
             " AND action IN ('assign', 'remove') AND result = 'ok'"
             " ORDER BY id DESC",
-            (sbc_id, sbc_id, sbc_name, *sorted(names)),
+            (sbc_id, sbc_id, sbc_name, *sorted(names), f'%"sbc_id":{sbc_id}%'),
         )
         oldest, repeat = 0, False
         for row in rows:
@@ -3733,7 +3773,7 @@ class ResourceManager:
                 # The assignment itself may be missing (recording is best
                 # effort): the oldest row naming the device is the first
                 # sign of it, and what came before may be another card's.
-                return oldest or row["id"]
+                return oldest or max(row["id"], self._last_row_before_sdwire(sbc_id))
             oldest = row["id"]
             if "previous_device_id" not in details:
                 repeat = False
@@ -3741,7 +3781,32 @@ class ResourceManager:
                 return row["id"]
             else:
                 repeat = True  # the assignment is further back
-        return 0 if repeat else oldest
+        if oldest and not repeat:
+            return oldest
+        return self._last_row_before_sdwire(sbc_id)
+
+    def _last_row_before_sdwire(self, sbc_id: int) -> int:
+        """The activity row recorded last before the board was given the
+        SDWire it has (its ``sdwire_assignments`` row's ``created_at``; in
+        a row last changed before #96, when it was first given one, which
+        is no later); 0 without one. A row in the same millisecond, or the
+        same second for such an older time, is taken as before it: a card
+        moved then is at an unknown position, not at the old card's."""
+        given = self.db.execute_one(
+            "SELECT created_at FROM sdwire_assignments WHERE sbc_id = ?", (sbc_id,)
+        )
+        at = timeutil.from_db(given["created_at"]) if given else None
+        if at is None:
+            return 0
+        if "." not in str(given["created_at"]):
+            at += timedelta(milliseconds=999)
+        rows = self.db.execute(
+            "SELECT id, logged_at FROM audit_log WHERE logged_at <= ?"
+            " ORDER BY logged_at DESC, id DESC LIMIT 100",
+            (timeutil.to_db_ms(at),),
+        )
+        # The first whose time can be read (#101).
+        return next((r["id"] for r in rows if timeutil.from_db(r["logged_at"])), 0)
 
     def _latest_card_event(
         self,
@@ -4064,11 +4129,42 @@ class ResourceManager:
             ports=ports,
             channels={cid: frozenset(n) for cid, n in channels.items()},
             unshared_bindings=frozenset(unshared),
-            bindings={b.id: b.sbc_name for b in every_binding if b.sbc_name},
+            bindings={
+                **self._deleted_binding_boards(),
+                **{b.id: b.sbc_name for b in every_binding if b.sbc_name},
+            },
             boards=frozenset(
                 r["name"] for r in self.db.execute("SELECT name FROM sbcs")
             ),
         )
+
+    def _deleted_binding_boards(self) -> dict[int, str]:
+        """The board (by its name now) each deleted binding was on, by
+        binding id, as its ``delete`` row says (#96). Left out: bindings
+        whose row doesn't say (from before that was recorded), or whose
+        board is gone.
+
+        The binding ids in the activity log are stepped through, one index
+        seek each: every board's straps are binding rows, too many to read.
+        For the same reason only a binding's last rows are searched: nothing
+        but an action under way then can come after its ``delete``.
+        """
+        rows = self.db.execute(
+            "WITH RECURSIVE logged(id) AS ("
+            "SELECT MIN(entity_id) FROM audit_log WHERE entity_type = 'binding'"
+            " UNION ALL SELECT (SELECT MIN(entity_id) FROM audit_log"
+            " WHERE entity_type = 'binding' AND entity_id > logged.id)"
+            " FROM logged WHERE id IS NOT NULL)"
+            " SELECT l.id, (SELECT details FROM (SELECT action, details FROM audit_log"
+            " WHERE entity_type = 'binding' AND entity_id = l.id"
+            " ORDER BY logged_at DESC LIMIT 20) WHERE action = 'delete' LIMIT 1)"
+            " AS details"
+            " FROM logged l WHERE l.id IS NOT NULL"
+            " AND NOT EXISTS (SELECT 1 FROM bindings b WHERE b.id = l.id)"
+        )
+        names = {r["id"]: r["name"] for r in self.db.execute("SELECT * FROM sbcs")}
+        placed = ((r["id"], names.get(row_sbc_id(r))) for r in rows)
+        return {binding_id: name for binding_id, name in placed if name}
 
     def _custody_activity(
         self, start: datetime, board_map: BoardMap
@@ -4091,12 +4187,17 @@ class ResourceManager:
         - on idx_audit_log_entity_name_time (entity_type, entity_name,
           logged_at): ``power_plug``, ``network_address`` and ``sdwire``
           rows by the boards' names, and ``binding`` rows by their names
-          (``<board>:<purpose>``). Every board's ``pre_power_apply`` rows
-          are binding rows, as many as its power-ons, so the binding
-          names are found first: the ``binding_names`` CTE steps through
-          the distinct names in each ``<board>:`` range of the index, one
-          seek per name (MIN over the range above the last name found),
-          and the rows are then read by exact name from ``start`` on.
+          (``<board>:<purpose>``). A board's rows under a name it had
+          before (#96) are found by the board id in their details
+          (``sbc_id``): among the rows of the kind's other names, stepped
+          through (``other_names``); configuration changes, so few. A
+          binding's are found by the binding's id. Every board's
+          ``pre_power_apply`` rows are binding rows, as many as its
+          power-ons, so the binding names are found first: the
+          ``binding_names`` CTE steps through the distinct names in each
+          ``<board>:`` range of the index, one seek per name (MIN over the
+          range above the last name found), and the rows are then read by
+          exact name from ``start`` on.
 
         The query names no index (no ``INDEXED BY``): SQLite's planner
         picks these two on its own, with or without ANALYZE statistics
@@ -4145,25 +4246,47 @@ class ResourceManager:
         lookup("serial_port", where, values)
         for kind in ("power_plug", "network_address", "sdwire"):
             lookup(kind, f"entity_name IN ({marks(names)})", names)
+        # The same kinds of row under a name one of the boards had before:
+        # the row says whose it is (#96). LIKE only narrows them down (the
+        # details of old rows may not be JSON): row_boards reads the id.
+        for kind in ("serial_port", "power_plug", "network_address", "sdwire"):
+            where = (
+                "entity_name IN (SELECT name FROM other_names"
+                f" WHERE kind = '{kind}' AND name NOT IN ({marks(names)}))"
+                f" AND ({' OR '.join(['details LIKE ?'] * len(board_map.ids))})"
+            )
+            values = [*names, *(f'%"sbc_id":{i}%' for i in sorted(board_map.ids))]
+            if kind == "serial_port" and board_map.ports:
+                ports = sorted(board_map.ports)
+                where += (
+                    f" AND (entity_id IS NULL OR entity_id NOT IN ({marks(ports)}))"
+                )
+                values.extend(ports)
+            lookup(kind, where, values)
         # The board's own pre_power straps don't count on it (its power
         # action does: counted_rows), and a busy board has one per power-on
         # per strap: left out here rather than read and dropped.
-        # Its own: its bindings by id, and (a deleted binding) its
-        # "<board>:" name range, unless another board's name starts with
-        # that, as row_boards places a deleted binding by the longest name.
+        not_strap = " AND NOT (action = 'pre_power_apply' AND {})"
         board = board_map.board
-        own = sorted(i for i, n in board_map.bindings.items() if n == board)
-        lo, hi = f"{board}:", f"{board};"
-        mine, values = [], []
-        if own:
-            mine.append(f"COALESCE(entity_id, 0) IN ({marks(own)})")
-            values.extend(own)
-        if not any(n.startswith(lo) for n in board_map.boards | set(names)):
-            mine.append("(entity_name >= ? AND entity_name < ?)")
-            values.extend([lo, hi])
+        # The boards' bindings by id: their rows are found whatever the
+        # board was called then (#96), and left out of those by name.
+        known = sorted(i for i, n in board_map.bindings.items() if n in names)
+        own = [i for i in known if board_map.bindings[i] == board]
+        if known:
+            where = f"entity_id IN ({marks(known)})"
+            if own:
+                where += not_strap.format(f"entity_id IN ({marks(own)})")
+            lookup("binding", where, known + own)
+        # Other (deleted) bindings by name. The board's own straps are those
+        # in its "<board>:" name range, unless another board's name starts
+        # with that, as row_boards places them by the longest name.
         where = "entity_name IN (SELECT name FROM binding_names WHERE name IS NOT NULL)"
-        if mine:
-            where += f" AND NOT (action = 'pre_power_apply' AND ({' OR '.join(mine)}))"
+        values = list(known)
+        if known:
+            where += f" AND (entity_id IS NULL OR entity_id NOT IN ({marks(known)}))"
+        if not any(n.startswith(f"{board}:") for n in board_map.boards | set(names)):
+            where += not_strap.format("entity_name >= ? AND entity_name < ?")
+            values.extend([f"{board}:", f"{board};"])
         lookup("binding", where, values)
         # "<board>:" <= name < "<board>;" (";" follows ":"): the board's
         # binding names, whatever the purpose.
@@ -4179,7 +4302,13 @@ class ResourceManager:
             f" (VALUES {', '.join(['(?, ?)'] * len(names))}),"
             f" binding_names(name, hi) AS (SELECT {first}, hi FROM binding_ranges"
             f" UNION ALL SELECT {after}, hi FROM binding_names"
-            " WHERE name IS NOT NULL) "
+            " WHERE name IS NOT NULL),"
+            # Every name the kinds' rows have, one seek per name.
+            " other_names(kind, name) AS (VALUES ('serial_port', ''),"
+            " ('power_plug', ''), ('network_address', ''), ('sdwire', '')"
+            " UNION ALL SELECT kind, (SELECT MIN(entity_name) FROM audit_log"
+            " WHERE entity_type = kind AND entity_name > other_names.name)"
+            " FROM other_names WHERE name IS NOT NULL) "
         )
         return self.db.execute(cte + " UNION ALL ".join(branches), (*ranges, *params))
 
@@ -4501,7 +4630,7 @@ class ResourceManager:
             # those the cascade removes.
             self._begin_write(conn)
             bindings = conn.execute(
-                "SELECT b.id, b.purpose, s.name AS sbc_name FROM bindings b"
+                "SELECT b.id, b.sbc_id, b.purpose, s.name AS sbc_name FROM bindings b"
                 " JOIN actuator_channels c ON c.id = b.actuator_channel_id"
                 " LEFT JOIN sbcs s ON s.id = b.sbc_id"
                 " WHERE c.actuator_id = ? ORDER BY b.id",
@@ -4521,6 +4650,7 @@ class ResourceManager:
                     b["id"],
                     label,
                     f"Removed binding {label} (actuator {actuator.name!r} deleted)",
+                    sbc_id=b["sbc_id"],
                 )
             self._audit_log(
                 "delete",
@@ -4820,6 +4950,7 @@ class ResourceManager:
                 binding_id,
                 label,
                 f"Removed binding {label}",
+                sbc_id=binding.sbc_id,
             )
             return True
         return False
@@ -4842,14 +4973,20 @@ class ResourceManager:
         entity_name: Optional[str],
         details: str,
         result: str = "ok",
+        sbc_id: Optional[int] = None,
     ) -> None:
         """Log an action to the activity stream.
 
         Thin wrapper over `labctl.core.audit.emit()` that preserves the
         legacy positional-string-details calling convention used across
         the manager. `actor`, `source` and `agent` are pulled from the
-        audit contextvars.
+        audit contextvars. `sbc_id` is the board a row about something
+        else (a plug, a port, a binding) is about: custody finds it by
+        that, whatever the board is called later (#96).
         """
+        recorded: dict = {"message": details} if details else {}
+        if sbc_id is not None:
+            recorded["sbc_id"] = sbc_id
         audit.emit(
             self.db,
             action=action,
@@ -4857,7 +4994,7 @@ class ResourceManager:
             entity_id=entity_id,
             entity_name=entity_name,
             result=result,
-            details={"message": details} if details else None,
+            details=recorded or None,
         )
 
 

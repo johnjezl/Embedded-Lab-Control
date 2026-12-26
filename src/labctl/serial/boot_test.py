@@ -14,7 +14,7 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, ContextManager, Optional
+from typing import TYPE_CHECKING, Any, Callable, ContextManager, Iterable, Optional
 
 from labctl.core import timeutil
 from labctl.serial.capture import capture_serial_output
@@ -451,32 +451,80 @@ class BootTestResult:
 
 
 def _touching(
-    fn: Optional[Callable[..., Any]], touched: list[Callable[[], None]]
+    fn: Optional[Callable[..., Any]],
+    touched: list[Callable[[], None]],
+    note: Callable[..., None],
+    *kinds: str,
 ) -> Optional[Callable[..., Any]]:
     """``fn`` (None stays None), calling the boot test's ``touching()``
-    (the first item of ``touched`` once it runs) before each call."""
+    (the first item of ``touched`` once it runs) before each call, and
+    ``note(*kinds)``, the shared hardware ``fn`` touches, before and after:
+    a board may be put on the outlet during a power cycle's delay."""
     if fn is None:
         return None
 
     def wrapped(*args: Any, **kwargs: Any) -> Any:
+        note(*kinds)
         if touched:
             touched[0]()
-        return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            note(*kinds)
 
     return wrapped
 
 
-def _boot_test_sharers(target: "Target") -> list:
-    """The boards sharing the hardware a boot test changes with
-    ``target``'s board: its plug outlet and SDWire. It only reads the
-    console, so a board sharing just the serial device isn't affected."""
-    from labctl.core.manager import ResourceManager
+class _Affected:
+    """The boards a boot test affected: those sharing, when it touched it,
+    the plug outlet or SDWire it was started with (``used``: ``plug``,
+    ``sdwire``). A test can take long, and boards may be rewired or
+    renamed before it ends; it keeps driving the hardware ``target``'s
+    board had at the start (#97). It only reads the console, so a board
+    sharing just the serial device isn't affected."""
 
-    manager = ResourceManager(target.db)
-    shared = manager.hardware_sharers(target.sbc_name)
-    names = sorted(shared["plug"] | shared["sdwire"])
-    boards = (manager.get_sbc_by_name(n) for n in names)
-    return [b for b in boards if b is not None]
+    def __init__(self, target: "Target"):
+        self.target = target
+        self.used: set[str] = set()
+        self._boards: dict[int, Any] = {}
+        self._missed: set[str] = set()
+
+    def note(self, *kinds: str) -> None:
+        """The test is about to touch this hardware, or just did. Never
+        raises: a lookup that fails is made again at the end."""
+        self.used.update(kinds)
+        self._missed.update(self._look_up(kinds))
+
+    def _look_up(self, kinds: Iterable[str]) -> set[str]:
+        """Add the boards sharing ``kinds`` now; the kinds whose lookup
+        failed."""
+        failed = set()
+        for kind in kinds:
+            try:
+                for board in self._sharing(kind):
+                    self._boards[board.id] = board
+            except Exception:  # noqa: BLE001 - recording must not break the test
+                logger.debug("boards sharing the %s unknown", kind, exc_info=True)
+                failed.add(kind)
+        return failed
+
+    def _sharing(self, kind: str) -> list:
+        from labctl.core.manager import ResourceManager
+
+        sbc = self.target.sbc
+        manager = ResourceManager(self.target.db)
+        plug = getattr(sbc, "power_plug", None)
+        sdwire = getattr(sbc, "sdwire", None)
+        if kind == "plug" and plug is not None:
+            outlet = (plug.plug_type.value, plug.address, plug.plug_index)
+            return manager.sbcs_sharing(plug=outlet)
+        if kind == "sdwire" and sdwire is not None:
+            return manager.sbcs_sharing(sdwire_device_id=sdwire.id)
+        return []
+
+    def boards(self) -> list:
+        self._look_up(self._missed)
+        return sorted(self._boards.values(), key=lambda b: b.name)
 
 
 def run_boot_test(
@@ -509,13 +557,16 @@ def run_boot_test(
     runs (failed boots are an outcome, in the counts, and so is a stop at
     one that ``stop_on_failure`` asked for: ``stopped_early``). Its power cycles,
     deploy and card switches are recorded by the code that does them.
-    Once it first deploys or power-cycles, the boards sharing the plug
-    outlet or SDWire are affected too and get the event
-    with ``via=<sbc>`` (:meth:`Target.run_shared`)."""
+    The boards sharing hardware it touched are affected too and get the
+    event with ``via=<sbc>`` (:meth:`Target.run_shared`): those on the
+    plug outlet once it power-cycles, those on the SDWire once it deploys
+    (which also switches the board off, so the outlet's too). Every event
+    says which it touched, for custody (``touched``, #97)."""
     if target is not None:
         touched = []
-        power_cycle_fn = _touching(power_cycle_fn, touched)
-        deploy_fn = _touching(deploy_fn, touched)
+        affected = _Affected(target)
+        power_cycle_fn = _touching(power_cycle_fn, touched, affected.note, "plug")
+        deploy_fn = _touching(deploy_fn, touched, affected.note, "plug", "sdwire")
     kwargs = dict(
         sbc_name=sbc_name,
         expect_pattern=expect_pattern,
@@ -548,7 +599,7 @@ def run_boot_test(
     return target.run_shared(
         "boot_test",
         run,
-        target.sharers or (lambda: _boot_test_sharers(target)),
+        target.sharers or affected.boards,
         summary=lambda r: {
             "completed_runs": len(r.runs),
             "passed": r.passed_count,
@@ -556,6 +607,7 @@ def run_boot_test(
             **({"stopped_early": True} if r.stopped_early else {}),
         },
         failed=lambda r: r.stopped_reason is not None,
+        late_details=lambda: {"touched": sorted(affected.used)},
         runs=runs,
         image=os.path.basename(image) if image else None,
     )

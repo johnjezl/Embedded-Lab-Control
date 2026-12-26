@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from werkzeug.security import generate_password_hash
 
+from labctl.core import audit
 from labctl.core.config import (
     ROLE_AGENT,
     AuthConfig,
@@ -1120,6 +1121,37 @@ class TestRestCustody:
         client.post("/api/claims/x/release", json={})
         again = client.post("/api/claims/x", json={})
         assert again.get_json()["custody"]["activity_since_your_release"] is False
+
+    def test_auth_off_with_a_stale_login(self, tmp_path, power):
+        """Auth was on and is now off; the browser still has alice's
+        session (#100). Without auth everyone is anonymous, in the claim
+        and in the activity log, so her own power cycle under her claim
+        isn't activity to her. Someone else's after it is."""
+        app, client, manager = _make(tmp_path, auth=False)
+        sbc = manager.create_sbc(name="x")
+        manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.6", 1)
+        with client.session_transaction() as session:
+            session["user"] = "alice"
+        first = client.post("/api/claims/x", json={})
+        assert first.status_code == 201
+        assert first.get_json()["claim"]["custody_id"] == "api:anonymous"
+        rest = client.post("/api/sbcs/x/power", json={"action": "on"})
+        page = client.post("/sbc/x/power/on")
+        assert (rest.status_code, page.status_code) == (200, 302)
+        actors = manager.db.execute(
+            "SELECT actor FROM audit_log WHERE action = 'power_on' ORDER BY id"
+        )
+        assert [r["actor"] for r in actors] == ["api:anonymous", "web:anonymous"]
+        client.post("/api/claims/x/release", json={})
+        again = client.post("/api/claims/x", json={}).get_json()["custody"]
+        assert again["activity_since_your_release"] is False, again
+        client.post("/api/claims/x/release", json={})
+        with audit.activity_context("cli:bob", "cli"):
+            audit.Target(manager.db, sbc).record("power_cycle")
+        last = client.post("/api/claims/x", json={}).get_json()["custody"]
+        assert last["actions_since"] == [
+            {"actor": "cli:bob", "counts": {"power_cycle": 1}}
+        ]
 
     def test_already_claimed_custody_is_the_callers(self, lab):
         """409 already_claimed of the caller's own claim with custody_id X

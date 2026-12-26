@@ -396,6 +396,27 @@ agents.
 
 ### Fixed
 
+- With web auth off, REST and web requests are recorded as `anonymous` also
+  when the browser still has a login from when auth was on (#100). They were
+  recorded as that user, while their claims were anonymous, so custody
+  counted a caller's own actions as someone else's.
+- Custody no longer calls a relay channel or a serial port a board (#99).
+  An `actions_since` entry for a direct relay write recorded on the boards
+  bound to it has `via_relay` (`relay1[0]`), and one for a write to a port
+  on no board `via_port`, instead of `via`, which now always names a board.
+  The CLI and web page say "via relay relay1[0]" or "via port <alias>".
+- A boot test that only power-cycled is no longer recorded, or counted by
+  custody, on boards that share just the SDWire (#97). Its activity rows
+  say what it touched (`touched`: `plug`, and `sdwire` once it deploys),
+  in the background too. Rows from before this count as they did.
+- Custody no longer misses what was recorded under a board's old name after
+  a rename (#96; no schema change). Relay actions are found by their
+  binding; changes to a board's plug, address, SDWire, serial port and
+  bindings record its id (`sbc_id` in the activity row's details) and are
+  found by it. Rows from before this are still found by name. A board that
+  takes over the old name isn't given the other board's rows. The SD card
+  position and image at a release no longer come from another SDWire when
+  the assignment isn't on record.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

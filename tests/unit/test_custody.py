@@ -2392,6 +2392,23 @@ class TestSharedHardware:
             {"actor": "cli:eve", "counts": {"boot_test": 1}, "via": "pi-2"}
         ]
 
+    def test_sdwire_sharers_boot_test_counts_only_if_it_deployed(self, manager, clock):
+        """#97: pi-1 and pi-2 share only an SDWire. A row from before
+        boot tests recorded what they touched, or a damaged one, counts:
+        it may have deployed."""
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for n in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(n).id, sw.id)
+        self._released(manager, clock)
+        for touched in (["plug"], []):
+            _act(manager, "pi-2", "cli:eve", "boot_test", touched=touched)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        for touched in (["plug", "sdwire"], None, "plug", [1], ["card"], [{}]):
+            _act(manager, "pi-2", "cli:eve", "boot_test", touched=touched)
+        assert _custody(manager, "me", full=True)["actions_since"] == [
+            {"actor": "cli:eve", "counts": {"boot_test": 6}, "via": "pi-2"}
+        ]
+
     def test_serial_sharers_power_flash_and_boot_test_do_not_count(
         self, manager, clock
     ):
@@ -2700,14 +2717,76 @@ class TestEchoesOutliveSharing:
         assert self._counts(manager) == [{"actuator_set": 1}]
         clock.advance(1)
         manager.delete_binding(bindings["pi-1"].id)
-        assert self._counts(manager) == [{"actuator_set": 1}]
+        # Now through its echo, which names the channel, no board (#99).
+        entry = {
+            "actor": "cli:eve",
+            "counts": {"actuator_set": 1},
+            "via_relay": "relay-a[1]",
+        }
+        block = _custody(manager, "me", full=True)
+        for actions in (
+            block["actions_since"],
+            block["actions_by_period"][0]["actions"],
+            _custody(manager, "me")["actions_since"],
+        ):
+            assert [a for a in actions if a["actor"] == "cli:eve"] == [entry]
+
+    @pytest.mark.parametrize("alias", ["bench", "pi-1", "pi-2"])
+    def test_write_to_a_port_on_no_board(self, manager, clock, alias):
+        """The echo names the port (#99). It counts once, as through the
+        port, also when the port's alias is a board's name."""
+        from types import SimpleNamespace
+
+        for name, port in (("pi-1", 4100), ("pi-2", 4101)):
+            manager.assign_serial_port(
+                manager.get_sbc_by_name(name).id,
+                PortType.CONSOLE,
+                "/dev/lab/shared",
+                tcp_port=port,
+            )
+        self._released(manager, clock)
+        target = audit.Target(
+            manager.db,
+            SimpleNamespace(id=999, name=alias),
+            "serial_port",
+            sharers=lambda: manager.sbcs_sharing(serial_device_path="/dev/lab/shared"),
+            port=alias,
+        )
+        with audit.activity_context("cli:eve", "cli"):
+            target.run_shared("serial_send", lambda touching: touching())
+        entry = {"actor": "cli:eve", "counts": {"serial_send": 1}, "via_port": alias}
+        for name in ("pi-1", "pi-2"):
+            block = _custody(manager, "me", sbc=name, full=True)
+            sends = [a for a in block["actions_since"] if "serial_send" in a["counts"]]
+            assert sends == [entry], name
+
+    def test_write_to_an_unshared_port_named_like_the_board(self, manager, clock):
+        """A port on no board and on no device of pi-1's, with pi-1's name
+        as its alias: nothing was done to pi-1. A row from before port
+        rows said so (``port``) still counts: pi-1 may have been on the
+        device, and then got no echo."""
+        self._released(manager, clock)
+        for details, activity in (({"port": "pi-1"}, False), (None, True)):
+            with audit.activity_context("cli:eve", "cli"):
+                audit.emit(
+                    manager.db,
+                    action="serial_send",
+                    entity_type="serial_port",
+                    entity_id=999,
+                    entity_name="pi-1",
+                    details=details,
+                )
+            block = _custody(manager, "me")
+            assert block["activity_since_your_release"] is activity
 
     # --- boot test -----------------------------------------------------
 
-    def _boot_test(self, manager):
+    def _boot_test(self, manager, deploy_fn=None):
         from labctl.serial.boot_test import BootTestResult, run_boot_test
 
         def fake(**kwargs):
+            if deploy_fn:
+                kwargs["deploy_fn"]()
             kwargs["power_cycle_fn"]()
             return BootTestResult(
                 sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
@@ -2722,6 +2801,7 @@ class TestEchoesOutliveSharing:
                     4101,
                     lambda: True,
                     runs=1,
+                    deploy_fn=deploy_fn,
                     target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
                 )
 
@@ -2729,6 +2809,35 @@ class TestEchoesOutliveSharing:
         self._outlet(manager, "pi-1", "pi-2")
         self._released(manager, clock)
         self._boot_test(manager)
+        assert self._counts(manager) == [{"boot_test": 1}]
+
+    def test_boot_test_on_an_sdwire_sharer(self, manager, clock):
+        """#97: not activity when it only power-cycled pi-2's own outlet.
+        Once it deploys it is, once, and still after pi-2 gives up the
+        SDWire."""
+        self._sdwire(manager)
+        self._released(manager, clock)
+        self._boot_test(manager)
+        assert _custody(manager, "me")["activity_since_your_release"] is False
+        self._boot_test(manager, deploy_fn=lambda: None)
+        assert self._counts(manager) == [{"boot_test": 1}]
+        clock.advance(1)
+        manager.unassign_sdwire(manager.get_sbc_by_name("pi-2").id)
+        assert self._counts(manager) == [{"boot_test": 1}]
+
+    def test_boot_test_echo_kept_when_only_the_sdwire_is_still_shared(
+        self, manager, clock
+    ):
+        """It power-cycled the shared outlet, which pi-2 then left: pi-2's
+        own row no longer counts through the SDWire they still share, so
+        pi-1's echo does."""
+        self._sdwire(manager)
+        self._outlet(manager, "pi-1", "pi-2")
+        self._released(manager, clock)
+        self._boot_test(manager)
+        assert self._counts(manager) == [{"boot_test": 1}]
+        clock.advance(1)
+        manager.remove_power_plug(manager.get_sbc_by_name("pi-2").id)
         assert self._counts(manager) == [{"boot_test": 1}]
 
     def test_boot_test_on_a_serial_only_sharer_is_not_activity(self, manager, clock):
@@ -3572,7 +3681,7 @@ class TestCompactWorstCase:
         "holders_since": 891,
         "changes as their count": 14,
         "holders_more + actions_more": 92,
-        "actions_since": 262,
+        "actions_since": 268,
         "last_fingerprint": 41,
         "braces and commas": 10,
     }
@@ -3610,7 +3719,8 @@ class TestCompactWorstCase:
         labels = sorted(set(CUSTODY_ACTIONS.values()), key=len, reverse=True)
         top = 10**digits - 1
         counts = {label: top - i for i, label in enumerate(labels)}
-        return {"actor": fill * 300, "counts": counts, "via": fill * 300}
+        # via_relay: the longest of VIA_KEYS.
+        return {"actor": fill * 300, "counts": counts, "via_relay": fill * 300}
 
     def _changes(self, holders, fill="a"):
         """Each holder's declared changes (#86): the most a claim may
@@ -4511,9 +4621,10 @@ class TestBusyLab:
         bounded = [p for p in reads if "logged_at>?" in p]
         seeks = [p for p in reads if p not in bounded]
         # By id: sbc, serial_port, actuator_channel, and the sbc and
-        # serial_port rows without one; by name: power_plug,
-        # network_address, sdwire, binding.
-        assert len(bounded) == 9, text
+        # serial_port rows without one, and binding; by name: power_plug,
+        # network_address, sdwire, binding, and serial_port and those three
+        # again under the kind's other names (#96).
+        assert len(bounded) == 14, text
         assert all(
             "idx_audit_log_entity_time (entity_type=? AND entity_id=? AND" in p
             or "idx_audit_log_entity_name_time (entity_type=? AND entity_name=? AND"
@@ -4521,13 +4632,14 @@ class TestBusyLab:
             for p in bounded
         ), text
         # The binding_names CTE: one MIN seek per distinct binding name in
-        # each board's "<board>:" range (covering index, no row reads).
-        assert len(seeks) == 2, text
-        assert all(
-            "COVERING INDEX idx_audit_log_entity_name_time"
-            " (entity_type=? AND entity_name>? AND entity_name<?)" in p
-            for p in seeks
-        ), text
+        # each board's "<board>:" range, and other_names, one per distinct
+        # name of those four kinds (covering index, no row reads).
+        seek = "COVERING INDEX idx_audit_log_entity_name_time (entity_type=? AND"
+        assert sorted(p.split(seek)[-1] for p in seeks) == [
+            " entity_name>? AND entity_name<?)",
+            " entity_name>? AND entity_name<?)",
+            " entity_name>?)",
+        ], text
 
     @pytest.mark.parametrize("path", ["no-baseline", "recent-baseline"])
     def test_other_boards_binding_rows_are_not_read(

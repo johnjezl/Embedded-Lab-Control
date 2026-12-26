@@ -806,9 +806,10 @@ class TestStopOnFailure:
 
 
 class TestSharedBootTestEchoes:
-    """A boot test is also recorded on the boards sharing its plug outlet
-    or SDWire, once it first power-cycles or deploys. It only reads the
-    console, so a board sharing just the serial device is not."""
+    """A boot test is also recorded on the boards sharing the hardware it
+    touched: its plug outlet once it power-cycles, its SDWire once it
+    deploys (#97). It only reads the console, so a board sharing just the
+    serial device is not."""
 
     @pytest.fixture
     def manager(self, tmp_path):
@@ -820,13 +821,29 @@ class TestSharedBootTestEchoes:
             m.create_sbc(name=name)
         return m
 
-    def _run(self, manager, power_cycles=True):
+    def _run(
+        self,
+        manager,
+        power_cycles=True,
+        deploy_fn=None,
+        before=None,
+        after=None,
+        cycles=1,
+        during=None,
+    ):
         from labctl.core import audit
 
         def fake(**kwargs):
             if not power_cycles:
                 raise RuntimeError("no console")
-            kwargs["power_cycle_fn"]()
+            if kwargs["deploy_fn"]:
+                kwargs["deploy_fn"]()
+            if before:
+                before()
+            for _ in range(cycles):
+                kwargs["power_cycle_fn"]()
+            if after:
+                after()
             return BootTestResult(
                 sbc_name="pi-2", expect_pattern="x", total_runs=1, timeout_per_run=1
             )
@@ -837,8 +854,9 @@ class TestSharedBootTestEchoes:
                 "x",
                 "localhost",
                 4101,
-                lambda: True,
+                during or (lambda: True),
                 runs=1,
+                deploy_fn=deploy_fn,
                 target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
             )
 
@@ -866,8 +884,140 @@ class TestSharedBootTestEchoes:
         pi2 = manager.get_sbc_by_name("pi-2")
         assert self._rows(manager)[-1] == (
             "pi-1",
-            {"via": "pi-2", "via_id": pi2.id, "runs": 1},
+            {"via": "pi-2", "via_id": pi2.id, "runs": 1, "touched": ["plug"]},
         )
+
+    @staticmethod
+    def _share_sdwire(manager):
+        sw = manager.create_sdwire_device(name="sw", serial_number="sn")
+        for name in ("pi-1", "pi-2"):
+            manager.assign_sdwire(manager.get_sbc_by_name(name).id, sw.id)
+
+    def _share_outlet(self, manager):
+        from labctl.core.models import PlugType
+
+        for name in ("pi-1", "pi-2"):
+            manager.assign_power_plug(
+                manager.get_sbc_by_name(name).id, PlugType.KASA, "10.0.0.5", 3
+            )
+        return [manager.get_sbc_by_name(n).id for n in ("pi-1", "pi-2")]
+
+    @pytest.mark.parametrize("when", ["before", "after"])
+    @pytest.mark.parametrize("change", ["moved", "renamed", "name taken"])
+    def test_the_boards_on_the_outlet_it_cycled(self, manager, change, when):
+        """The board under test is rewired or renamed (and pi-1 takes its
+        name) before the first power cycle, or while the boot is awaited:
+        the test cycles the outlet it was started with, which pi-1 shares."""
+        from labctl.core.models import PlugType
+
+        pi1, pi2 = self._share_outlet(manager)
+        self._share_sdwire(manager)
+
+        def act():
+            if change == "moved":
+                manager.assign_power_plug(pi2, PlugType.KASA, "10.0.0.9", 1)
+            else:
+                manager.update_sbc(pi2, name="new")
+            if change == "name taken":
+                manager.update_sbc(pi1, name="pi-2")
+
+        self._run(manager, **{when: act})
+        rows = manager.db.execute(
+            "SELECT entity_id FROM audit_log WHERE action = 'boot_test' ORDER BY id"
+        )
+        assert [r["entity_id"] for r in rows] == [pi2, pi1]
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_a_board_put_on_the_outlet_during_the_cycle(self, manager, fails):
+        """pi-1 joins the outlet between off and on, and leaves it before
+        the test ends."""
+        from labctl.core.models import PlugType
+
+        pi1, _ = self._share_outlet(manager)
+        manager.remove_power_plug(pi1)
+
+        def cycle():
+            manager.assign_power_plug(pi1, PlugType.KASA, "10.0.0.5", 3)
+            if fails:
+                raise RuntimeError("no plug")
+
+        def after():
+            manager.remove_power_plug(pi1)
+
+        if fails:
+            with pytest.raises(RuntimeError):
+                self._run(manager, during=cycle)
+        else:
+            self._run(manager, during=cycle, after=after)
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
+
+    @pytest.mark.parametrize("failing", [(1,), (4,), (4, 5)])
+    def test_a_failed_lookup_loses_no_board(self, manager, failing):
+        """Of the two cycles' lookups, before and after each, and the one at
+        the end: a failed one
+        is made again at the end, and drops no board already found."""
+        from labctl.core.manager import ResourceManager
+
+        self._share_outlet(manager)
+        real, calls = ResourceManager._sbcs_on_hardware, []
+
+        def sharing(m, **hardware):
+            calls.append(hardware)
+            if len(calls) in failing:
+                raise RuntimeError("database is locked")
+            return real(m, **hardware)
+
+        with patch.object(ResourceManager, "_sbcs_on_hardware", sharing):
+            self._run(manager, cycles=2)
+        assert len(calls) == 5
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
+
+    def test_a_board_renamed_during_the_lookup(self, manager):
+        """pi-1 is renamed, and a board off the outlet takes its name,
+        between the outlet's boards being read and pi-1 being loaded. pi-1
+        leaves the outlet before the test ends."""
+        from labctl.core.manager import ResourceManager
+
+        pi1, pi2 = self._share_outlet(manager)
+        other = manager.create_sbc(name="other").id
+        real, calls = ResourceManager._sbcs_on_hardware, []
+
+        def sharing(m, **hardware):
+            found = real(m, **hardware)
+            if not calls:
+                manager.update_sbc(pi1, name="new")
+                manager.update_sbc(other, name="pi-1")
+            calls.append(set(found))
+            return found
+
+        with patch.object(ResourceManager, "_sbcs_on_hardware", sharing):
+            self._run(manager, after=lambda: manager.remove_power_plug(pi1))
+        assert calls == [{pi1, pi2}] * 2
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "new"]
+
+    def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):
+        self._share_sdwire(manager)
+        self._run(manager)
+        ((name, details),) = self._rows(manager)
+        assert (name, details["touched"]) == ("pi-2", ["plug"])
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_recorded_on_an_sdwire_sharer_once_it_deploys(self, manager, fails):
+        """Also when the deploy fails: the card may have changed."""
+        self._share_sdwire(manager)
+
+        def deploy():
+            if fails:
+                raise RuntimeError("no card")
+
+        if fails:
+            with pytest.raises(RuntimeError):
+                self._run(manager, deploy_fn=deploy)
+        else:
+            self._run(manager, deploy_fn=deploy)
+        rows = self._rows(manager)
+        assert [name for name, _ in rows] == ["pi-2", "pi-1"]
+        assert all(d["touched"] == ["plug", "sdwire"] for _, d in rows)
 
     def test_not_recorded_on_a_serial_only_sharer(self, manager):
         from labctl.core.models import PortType

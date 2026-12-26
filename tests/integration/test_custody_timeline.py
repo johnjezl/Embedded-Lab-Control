@@ -509,6 +509,41 @@ class TestCard:
         assert "on pi2, which shares hardware" in text
         assert "power_cycle ×1" in text
 
+    @pytest.mark.parametrize("raw", [True, False], ids=["relay", "port"])
+    def test_via_a_relay_or_port_is_not_called_a_board(self, env, clock, raw):
+        """#99, on the page and in the CLI's line."""
+        from labctl.cli import _custody_actions_line
+
+        manager, cfg = env
+        _seed(manager, clock)
+        sbc = manager.get_sbc_by_name("pi")
+        extra = {"channel_id": 999} if raw else {}
+        name, kind = ("relay1[0]", "relay") if raw else ("bench", "port")
+        with audit.activity_context("cli:zed", "cli"):
+            audit.record_on_sharers(
+                manager.db,
+                [sbc],
+                "actuator_set" if raw else "serial_send",
+                "ok",
+                via=name,
+                **extra,
+            )
+        [entry] = [
+            e
+            for e in manager.get_custody("pi", "nobody", full=True)["actions_since"]
+            if e["actor"] == "cli:zed"
+        ]
+        assert entry[f"via_{kind}"] == name and "via" not in entry
+        assert _custody_actions_line(entry).endswith(f" x1 (via {kind} {name})")
+        [node] = [
+            n
+            for n in _custody_card(_page(cfg)).find_all("data-actor")
+            if n.attrs["data-actor"] == "cli:zed"
+        ]
+        assert "data-via" not in node.attrs
+        text = " ".join(node.text().split())
+        assert f"via {kind} {name}:" in text and "shares hardware" not in text
+
     def test_custody_id_shortened_with_full_title(self, env, clock):
         manager, cfg = env
         long_id = "task-" + "x" * 60 + "-tail-0123456789"

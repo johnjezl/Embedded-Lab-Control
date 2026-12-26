@@ -106,8 +106,9 @@ _RELAY = frozenset({"relay"})
 #: - Power and the recovery composites switch the plug outlet. (A
 #:   composite's relay press is recorded as its own binding row.)
 #: - boot_test power-cycles and may first deploy an image through the
-#:   SDWire. It only reads the console, which changes nothing on a board
-#:   sharing the serial device.
+#:   SDWire. Its row says which it did (``touched``: :func:`hardware_used`);
+#:   this is for rows from before that was recorded. It only reads the
+#:   console, which changes nothing on a board sharing the serial device.
 #: - A binding verb, a raw channel write or a pre_power strap drives a
 #:   relay channel.
 #:
@@ -257,11 +258,11 @@ FULL_CAPS = Caps(warning_state=120)
 #:   (a count is never cut: rows written past record_change's cap take
 #:   a byte a digit, and up to 999999 still fit the 8 bytes left)
 #: - ``holders_more`` and ``actions_more``:                       2 x 46
-#: - one actor: actor 34, via 24, 4 labels and ``other``:            262
+#: - one actor: actor 34, via_relay 24, 4 labels and ``other``:      268
 #: - ``last_fingerprint``, as "32 keys: get_custody":                 41
 #: - braces and commas:                                               10
 #:
-#: Total 1528 of 1536. The caps are in bytes, not characters: the same
+#: Total 1534 of 1536. The caps are in bytes, not characters: the same
 #: for ASCII text, and what bounds the block's size.
 #:
 #: Declared changes' texts (description 80, revert hint 48) are not in
@@ -579,7 +580,8 @@ def select_claims(
 
 class Row(NamedTuple):
     """A counted activity row: who, when (to the millisecond), its label,
-    and the board it went through when that isn't the reported one.
+    and what it went through when that isn't the reported board: ``via``
+    names it, and ``via_key`` (one of VIA_KEYS) says what it is.
 
     ``at`` is None when the stored time can't be read (not a timestamp, or
     out of range once in UTC). Such a row counts as activity at an unknown
@@ -591,6 +593,27 @@ class Row(NamedTuple):
     at: Optional[datetime]
     label: str
     via: Optional[str]
+    via_key: str = "via"
+
+
+#: What an action on shared hardware went through, as the keys an
+#: ``actions_since`` entry has at most one of (#99): another board
+#: (``via``), a relay channel written directly (``via_relay``:
+#: ``<actuator>[<channel>]``), or a serial port on no board (``via_port``:
+#: its alias, or its device path).
+VIA_KEYS = ("via", "via_relay", "via_port")
+
+
+def via_text(entry: Mapping) -> str:
+    """What an ``actions_since`` entry went through, for people ("" when
+    it was on the board itself)."""
+    if entry.get("via"):
+        return f"on '{entry['via']}', which shares hardware"
+    if entry.get("via_relay"):
+        return f"via relay {entry['via_relay']}"
+    if entry.get("via_port"):
+        return f"via port {entry['via_port']}"
+    return ""
 
 
 def unattributed(
@@ -663,10 +686,11 @@ class BoardMap(NamedTuple):
       name one relay).
     - ``unshared_bindings``: ids of sharing boards' bindings on relay
       channels this board isn't on.
-    - ``bindings``: the board each existing binding (by id) is on, every
-      board's: a binding row is placed by its id while the binding exists.
-    - ``boards``: every board's name, to place a deleted binding's row by
-      its name.
+    - ``bindings``: the board each binding (by id) is on, every board's; a
+      deleted binding's too, when its ``delete`` row says which board it
+      was on: a binding row is placed by its id.
+    - ``boards``: every board's name, to place the row of another deleted
+      binding by its name.
     """
 
     board: str
@@ -680,8 +704,18 @@ class BoardMap(NamedTuple):
     boards: frozenset[str] = frozenset()
 
 
+def row_sbc_id(row: Mapping) -> Optional[int]:
+    """The id of the board a row about its plug, port, address, SDWire or
+    binding records in its details (``sbc_id``); None for a row from before
+    that was recorded (#96)."""
+    sbc_id = (json_object(row["details"]) or {}).get("sbc_id")
+    return sbc_id if type(sbc_id) is int else None
+
+
 def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
-    """The boards (of ``board_map.names``) an activity row is about."""
+    """The boards (of ``board_map.names``) an activity row is about: by the
+    board's id where the row has it, so a rename since doesn't matter
+    (#96)."""
     kind = row["entity_type"]
     entity_id = row["entity_id"]
     entity_name = row["entity_name"]
@@ -691,8 +725,18 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
             name = board_map.ids.get(entity_id)
             return {name} if name else set()
         return {entity_name} if entity_name in names else set()
+    if kind in ("serial_port", "power_plug", "network_address", "sdwire"):
+        sbc_id = row_sbc_id(row)
+        if sbc_id is not None:
+            return {board_map.ids[sbc_id]} if sbc_id in board_map.ids else set()
     if kind == "serial_port":
-        found = {entity_name} if entity_name in names else set()
+        # A write to the port names the port, whose alias may be a board's
+        # name (#99); a configuration change names the board. A write from
+        # before rows said which (``port``) counts by name: it may be the
+        # only row, as such a board got no echo then.
+        is_port = "port" in (json_object(row["details"]) or {})
+        by_name = not is_port and entity_name in names
+        found = {entity_name} if by_name else set()
         if entity_id in board_map.ports:
             found.add(board_map.ports[entity_id])
         return found
@@ -701,10 +745,10 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
     if kind == "binding":
         if entity_id in board_map.unshared_bindings:
             return set()
-        if entity_id in board_map.bindings:  # the binding exists: its board
+        if entity_id in board_map.bindings:  # its board is known
             name = board_map.bindings[entity_id]
             return {name} if name in names else set()
-        # A deleted binding, by its name "<board>:<purpose>": the longest
+        # Another deleted binding, by its name "<board>:<purpose>": the longest
         # board name it starts with (a board name may itself contain ":").
         matches = [
             n
@@ -718,6 +762,18 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
     if kind == "actuator_channel":
         return set(board_map.channels.get(entity_id, ()))
     return set()
+
+
+def hardware_used(label: str, details: Mapping) -> frozenset[str]:
+    """The kinds of shared hardware an action used: what its row says it
+    touched (``touched``, recorded by a boot test, #97), else everything
+    an action of its label may use (HARDWARE_USED), as for a value that
+    can't be made out."""
+    uses = HARDWARE_USED.get(label, frozenset())
+    touched = details.get("touched")
+    if isinstance(touched, list) and all(k in list(uses) for k in touched):
+        return frozenset(touched)
+    return uses
 
 
 def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
@@ -738,20 +794,22 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
       origin board (``details.via_id``, so a rename doesn't matter; by
       ``via`` name for an echo without one) is this board or still shares
       the hardware the action uses (the channel is
-      still on this board's relays), so one action counts once. Once the
+      still on this board's relays), so one action counts once. An echo
+      without ``via_id`` of a channel write or of a write to a serial port
+      on no board went through no board: ``via_key`` says so (#99). Once the
       hardware stops being shared (unassigned, port removed, unbound) the
       original row no longer counts here and the echo does.
     - Fallback, for rows from before echoes were recorded: a hardware
       action on a sharing board counts if it uses hardware the two share
-      now (HARDWARE_USED), with ``via`` naming that board. The placement
+      now (:func:`hardware_used`), with ``via`` naming that board. The placement
       is by the current configuration, so it can count a row from before
       the boards shared that hardware (another board's power cycle before
       it moved onto this board's outlet). That is a false positive, in
       the safe direction: the warning says the board may have changed.
-      Likewise a deleted binding's row is placed by its name, the longest
-      current board name it starts with: if the board it was on is gone
-      too, a board whose name prefixes it ("a" for "a:b:reset") can count
-      it. (A new row is still placed this way; its echo, if any, is dropped
+      Likewise the row of a deleted binding whose board isn't on record
+      is placed by its name, the longest current board name it starts
+      with: if the board it was on is gone too, a board whose name prefixes
+      it ("a" for "a:b:reset") can count it. (Its echo, if any, is dropped
       while that board shares the hardware, so it isn't counted twice.)
     """
     board = board_map.board
@@ -763,7 +821,8 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
     for row in rows:
         pair = (row["action"], row["entity_type"])
         label = CUSTODY_ACTIONS[pair]
-        uses = HARDWARE_USED.get(label, frozenset())
+        details = json_object(row["details"]) or {}
+        uses = hardware_used(label, details)
         boards = row_boards(row, board_map)
         if board not in boards:
             if pair in CUSTODY_CONFIG_ACTIONS:
@@ -771,15 +830,22 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
             boards = {b for b in boards if shared(b, uses)}
             if not boards:
                 continue
-        details = json_object(row["details"]) or {}
         via = details.get("via")
         via = via if isinstance(via, str) else None
         channel_id = details.get("channel_id")
         channel_id = channel_id if isinstance(channel_id, int) else None
         # The origin board by id (it may have been renamed since), by name
-        # for an echo without one.
+        # for an echo without one, unless that names a channel or a port.
         via_id = details.get("via_id")
-        origin = board_map.ids.get(via_id) if isinstance(via_id, int) else via
+        via_key = "via"
+        if isinstance(via_id, int):
+            origin = board_map.ids.get(via_id)
+        elif via is not None and channel_id is not None:
+            via_key, origin = "via_relay", None
+        elif via is not None and label == "serial_send":
+            via_key, origin = "via_port", None
+        else:
+            origin = via
         if label == "pre_power_apply" and board in boards and via is None:
             continue  # the board's own strap: its power action counts
         if via is not None and (
@@ -795,6 +861,7 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
                 at=timeutil.from_db(row["logged_at"]),
                 label=label,
                 via=via if board in boards else min(boards),
+                via_key=via_key if board in boards else "via",
             )
         )
     return counted
@@ -805,27 +872,29 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
 # ---------------------------------------------------------------------------
 
 
-def group_actions(rows: list[tuple[str, Optional[str], str]]) -> list[dict]:
-    """``actions_since`` from counted rows of (actor, via, label).
+def group_actions(rows: Iterable[Row]) -> list[dict]:
+    """``actions_since`` from counted rows.
 
-    There is one entry per (actor, via). Entries are sorted by actor, then
-    by via (None first). Count labels are sorted.
+    There is one entry per actor and what it went through (``via``,
+    ``via_relay`` or ``via_port``: VIA_KEYS; none of them for the board
+    itself). Entries are sorted by actor, then by that (none first). Count
+    labels are sorted.
     """
-    groups: dict[tuple[str, Optional[str]], dict[str, int]] = {}
-    for actor, via, label in rows:
-        counts = groups.setdefault((actor, via), {})
-        counts[label] = counts.get(label, 0) + 1
+    groups: dict[tuple[str, Optional[str], str], dict[str, int]] = {}
+    for row in rows:
+        counts = groups.setdefault((row.actor, row.via, row.via_key), {})
+        counts[row.label] = counts.get(row.label, 0) + 1
     ordered = sorted(
         groups.items(),
-        key=lambda kv: (kv[0][0], kv[0][1] is not None, kv[0][1] or ""),
+        key=lambda kv: (kv[0][0], kv[0][1] is not None, kv[0][1] or "", kv[0][2]),
     )
     return [
         {
             "actor": actor,
             "counts": dict(sorted(counts.items())),
-            **({"via": via} if via is not None else {}),
+            **({via_key: via} if via is not None else {}),
         }
-        for (actor, via), counts in ordered
+        for (actor, via, via_key), counts in ordered
     ]
 
 
@@ -876,11 +945,11 @@ def actions_by_period(
     holding_now = bool(holders) and selection.ends[holders[-1].id] is None
     # Slot 2*i+1: holder i's window; slot 2*i: the gap before holder i;
     # slot 2*len(holders): the gap after the newest holder.
-    placed: dict[int, list[tuple[str, Optional[str], str]]] = {}
-    undated: list[tuple[str, Optional[str], str]] = []
+    placed: dict[int, list[Row]] = {}
+    undated: list[Row] = []
     for row in rows:
         if row.at is None:
-            undated.append((row.actor, row.via, row.label))
+            undated.append(row)
             continue
         k = bisect_right(starts, row.at)  # holders acquired at or before it
         slot = 2 * k
@@ -892,7 +961,7 @@ def actions_by_period(
             i -= 1
         if slot == 2 * len(holders) and holding_now:
             slot -= 1  # after a holder holding now: not expected
-        placed.setdefault(slot, []).append((row.actor, row.via, row.label))
+        placed.setdefault(slot, []).append(row)
 
     def bounds(slot: int) -> tuple[Optional[str], Optional[str], bool]:
         i, during = divmod(slot, 2)
@@ -1093,8 +1162,9 @@ def compact_action(entry: dict) -> dict:
         "actor": truncate(entry["actor"], COMPACT_CAPS.actor, _ID_TAIL_BYTES),
         "counts": counts,
     }
-    if "via" in entry:
-        out["via"] = truncate(entry["via"], COMPACT_CAPS.via)
+    for key in VIA_KEYS:
+        if key in entry:
+            out[key] = truncate(entry[key], COMPACT_CAPS.via)
     return out
 
 
@@ -1213,7 +1283,7 @@ def custody_block(
     changes = changes or {}
     sel = selection
     counted = unattributed(rows, [*sel.own, *sel.holders], sel)
-    actions = group_actions([(row.actor, row.via, row.label) for row in counted])
+    actions = group_actions(counted)
     activity = sel.holder_count > 0 or bool(actions) or not sel.history_complete
     ends = sel.ends
     last_ended = max(

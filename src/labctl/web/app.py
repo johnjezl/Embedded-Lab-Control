@@ -98,14 +98,20 @@ def create_app(config: Config | None = None) -> Flask:
     app.jinja_env.globals["csrf_token"] = generate_csrf_token
 
     def _request_activity_identity() -> tuple[str, str]:
-        """Derive audit actor/source for the current Flask request."""
+        """Derive audit actor/source for the current Flask request.
+
+        Without auth everyone is ``anonymous``, as for claim checks
+        (web.claims.web_actor), whatever login a session still has from
+        when auth was on: custody ties actions to claims by this actor
+        (#100).
+        """
         source = (
             "api" if request.endpoint and request.endpoint.startswith("api.") else "web"
         )
 
-        user = getattr(g, "audit_user", None)
-        if not user:
-            user = session.get("user")
+        user = None
+        if app.config["LABCTL_CONFIG"].auth.enabled:
+            user = getattr(g, "audit_user", None) or session.get("user")
         if not user:
             user = "anonymous"
 

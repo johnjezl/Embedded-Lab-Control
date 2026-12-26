@@ -26,7 +26,7 @@ from labctl import __version__, build_id
 from labctl.actuators.runtime import DEFAULT_CYCLE_DELAY_SECONDS
 from labctl.core import audit, timeutil
 from labctl.core.config import Config, load_config
-from labctl.core.custody import CUSTODY_RECORDED_ONLY
+from labctl.core.custody import CUSTODY_RECORDED_ONLY, via_text
 from labctl.core.manager import ResourceManager, get_manager
 from labctl.core.models import (
     AddressType,
@@ -7055,8 +7055,8 @@ def _custody_actions_line(entry: dict) -> str:
     counts = ", ".join(
         f"{label} x{count}" for label, count in (entry.get("counts") or {}).items()
     )
-    via = f" (on '{entry['via']}', which shares hardware)" if entry.get("via") else ""
-    return f"{entry.get('actor')}: {counts}{via}"
+    via = via_text(entry)
+    return f"{entry.get('actor')}: {counts}" + (f" ({via})" if via else "")
 
 
 def _custody_since_text(block: dict, since: str | None = None) -> str:
