@@ -284,8 +284,9 @@ rechecks record nothing.
 | `labctl claims stats` | Show aggregate claim statistics |
 
 A claim's deadline moves each time you use the board. Long operations
-keep a claim you already hold alive while they run (CLI `boot-test`; MCP
-`boot_test`, `serial_capture`, `sdwire_update`, `flash_image`) and never
+keep a claim you already hold alive while they run (CLI `boot-test` and
+`serial expect-send`; MCP `boot_test`, `serial_capture`,
+`serial_expect_send`, `sdwire_update`, `flash_image`) and never
 claim a board for you. A boot test stops between runs once your claim is
 lost or someone else claims the board, reporting `Result: INCOMPLETE,
 ...` (or `Result: STOPPED before the first run ...`) instead of a pass
@@ -360,6 +361,7 @@ check on its own with `sudo ./scripts/check-sdwire-sudo.sh labctl $USER`.
 | `labctl serial repair [--apply]` | Re-link port assignments to registered adapters (dry run by default) |
 | `labctl serial capture <port> --timeout N --until <pattern>` | Capture serial output |
 | `labctl serial send <port> <data> --capture N` | Send data (plus CRLF unless `--raw`) to a serial port |
+| `labctl serial expect-send <port> <pattern> [data] -k F11 --within-ms N` | Wait for a pattern on the console, then send text or named keys at once (exit 1 if nothing was sent) |
 | `labctl ser2net generate [--install] [--override-claim]` | Generate the ser2net config from the database. Without `--install`, ports with no TCP port are left out and the port each would get is shown; nothing is saved. `--install` first assigns and saves a TCP port for each such port (with `port assign`'s claim checks), then writes `ser2net.config_file` (default `/etc/ser2net.yaml`): atomically when labctl can create files in its directory (e.g. with sudo), otherwise rewritten in place. It refuses, saving and writing nothing, if such a port's board (or one sharing its console device) is claimed by another user, unless `--override-claim`; a port whose save fails is left out of the config and the command exits 1 |
 | `labctl ser2net reload` | Restart the ser2net service |
 
@@ -782,7 +784,7 @@ pip install -e ".[mcp]"
 `power_samples`, `power_watch`, `run_health_check`,
 `add_sbc`, `remove_sbc`, `update_sbc`, `assign_serial_port`, `assign_power_plug`,
 `set_network_address`, `sdwire_to_dut`, `sdwire_to_host`, `sdwire_update`,
-`flash_image`, `serial_capture`, `serial_capture_start`, `serial_send`, `boot_test`, `boot_test_status`, `list_images`,
+`flash_image`, `serial_capture`, `serial_capture_start`, `serial_send`, `serial_expect_send`, `boot_test`, `boot_test_status`, `list_images`,
 `delete_image` (and more: see the docs)
 
 **Uploads**: clients upload builds over HTTP to the MCP server

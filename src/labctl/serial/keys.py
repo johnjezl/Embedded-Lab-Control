@@ -87,3 +87,26 @@ def decode_hex(text: str) -> bytes:
         raise ValueError(
             f"data_hex must be pairs of hex digits (spaces allowed): {text!r}"
         ) from None
+
+
+def send_parts(
+    data: str, newline: bool | None, keys: list[str] | None, data_hex: str | None
+) -> list[bytes]:
+    """The parts serial_send writes (one per named key, with a short pause
+    between them); ValueError for bad keys or hex."""
+    if data_hex is not None:
+        if data or keys:
+            raise ValueError("data_hex can't be combined with data or keys")
+        parts = [decode_hex(data_hex)]
+    else:
+        parts = ([data.encode("utf-8")] if data else []) + encode_keys(keys or [])
+    text_only = data_hex is None and keys is None
+    if newline is None:
+        newline = text_only
+    parts = [p for p in parts if p]
+    if newline:
+        if parts and text_only:
+            parts[-1] += b"\r\n"  # text and its line end in one write
+        else:
+            parts.append(b"\r\n")
+    return parts

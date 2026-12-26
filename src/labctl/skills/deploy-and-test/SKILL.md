@@ -4,7 +4,7 @@ description: Build, deploy to hardware via SDWire, boot, capture serial output, 
 argument-hint: "[sbc-name] [--runs N]"
 ---
 
-<!-- labctl-bundled-skill: deploy-and-test rev=4 sha256=c86ce3aa6a04f1df5d67063900c5b5ce7632fd7269b9a2b32c111f0d968ff65d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
+<!-- labctl-bundled-skill: deploy-and-test rev=5 sha256=8e1bf7dc8418cf14a066803d188598a7af589d225175c759c6da7c8a3cb675a4. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
 
 # Deploy and Test Skill
 
@@ -121,6 +121,8 @@ Then immediately call `serial_capture`:
 ```
 serial_capture(port_name=<sbc_name or serial_port>, timeout=<boot_timeout>, until_pattern=<success_pattern>)
 ```
+
+If the board needs a key at a boot prompt first (UEFI F11, U-Boot autoboot), use `serial_expect_send` for it instead: it sends as soon as the prompt appears.
 
 If `serial_capture` is not available, inform the user to check the serial console manually.
 

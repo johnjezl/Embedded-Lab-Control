@@ -2889,7 +2889,7 @@ def _sdwire_cli_wait_for_host(ctrl) -> None:
         )
 
 
-def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
+def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str, **options):
     """A started ClaimKeepalive for the user's claim on ``sbc_name``, for
     an SD card read (sdwire cat/hash) that holds the card on the host, or
     a flash (kept until the writer has exited, #71)."""
@@ -2901,6 +2901,7 @@ def _sdwire_read_keepalive(ctx: click.Context, manager, sbc_name: str):
         _cli_claim_actor(),
         enabled=ctx.obj["config"].claims.enabled,
         allowed_claim_ids=ctx.obj.get("overridden_claims", ()),
+        **options,
     ).start()
 
 
@@ -3663,6 +3664,201 @@ def serial_send_cmd(
     except RuntimeError as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(1)
+
+
+@serial_group.command("expect-send")
+@destructive_command("Send to a running board's console once a pattern appears")
+@claim_checked("port_name", resolve=_port_sbc_name)
+@click.argument("port_name")
+@click.argument("expect")
+@click.argument("data", required=False, default="")
+@click.option(
+    "--key",
+    "-k",
+    "keys",
+    multiple=True,
+    help="Named key to send after DATA (F11, ESC, Enter, Ctrl-C, ...); repeatable",
+)
+@click.option("--hex", "data_hex", help='Send these raw bytes, e.g. "1b5b32337e"')
+@click.option(
+    "--raw",
+    is_flag=True,
+    help="Send DATA as given, without appending CRLF (keys and hex never get one)",
+)
+@click.option(
+    "--within-ms",
+    type=float,
+    default=500.0,
+    show_default=True,
+    help="Deadline from the match to the first byte sent",
+)
+@click.option(
+    "--expect-timeout",
+    "-t",
+    type=float,
+    default=90.0,
+    show_default=True,
+    help="Give up after N seconds without a match, sending nothing",
+)
+@click.option(
+    "--capture",
+    "-c",
+    "capture_timeout",
+    type=float,
+    help="Capture response for N seconds after sending",
+)
+@click.option(
+    "--until",
+    "-u",
+    "capture_until",
+    help="Stop that capture when this regex pattern matches",
+)
+@click.pass_context
+def serial_expect_send_cmd(
+    ctx: click.Context,
+    port_name: str,
+    expect: str,
+    data: str,
+    keys: tuple[str, ...],
+    data_hex: str | None,
+    raw: bool,
+    within_ms: float,
+    expect_timeout: float,
+    capture_timeout: float | None,
+    capture_until: str | None,
+) -> None:
+    """Wait for a pattern on a serial console, then send at once.
+
+    PORT_NAME is a port alias or SBC name (defaults to console port).
+    EXPECT is a regex matched per line, also on a line that hasn't ended
+    yet. For prompts that take input only for a moment. Start it before the
+    power cycle, or right after it. Past the --within-ms deadline the data
+    is sent all the same, with a warning. Exits with 1 if nothing was sent.
+
+    \b
+    Examples:
+      labctl serial expect-send nano-2 "F11 +to enter" -k F11 -k F11 --capture 8
+      labctl serial expect-send pi-5-1 "stop autoboot" -k Ctrl-C
+      labctl serial expect-send pi-5-1 "login:" root --capture 5 --until "Password"
+    """
+    from labctl.serial.capture import (
+        check_board,
+        port_moved,
+        port_target,
+        resolve_port,
+    )
+    from labctl.serial.expect import ExpectSend, NotSentError, listen, stop_listening
+
+    try:
+        job = ExpectSend.build(
+            expect=expect,
+            data=data,
+            newline=False if raw else None,
+            keys=list(keys) or None,
+            data_hex=data_hex,
+            within_ms=within_ms,
+            expect_timeout=expect_timeout,
+            capture_timeout=capture_timeout,
+            capture_until=capture_until,
+        )
+    except ValueError as e:
+        raise click.UsageError(str(e))
+
+    manager = _get_manager(ctx)
+
+    try:
+        port = resolve_port(manager, port_name)
+    except ValueError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+
+    if not port.tcp_port:
+        click.echo("Error: Port has no TCP port configured", err=True)
+        sys.exit(1)
+
+    sbc = manager.get_sbc(port.sbc_id) if port.sbc_id else None
+    target = port_target(manager, port)
+    # Renews the user's claim during the wait, and stops it when that is
+    # lost or someone else claims the board.
+    keepalive = (
+        _sdwire_read_keepalive(ctx, manager, sbc.name, sbc_id=sbc.id) if sbc else None
+    )
+
+    def conflict(name: str):
+        target.sbc_name = name
+        if ctx.params.get("override_claim"):
+            return None  # the keepalive knows which claims were overridden
+        return _cli_claim_conflict(ctx, name, probe=True)
+
+    def lost(strict: bool) -> str | None:
+        moved = port_moved(manager, port, strict=strict)
+        if moved or keepalive is None:
+            return moved
+        return keepalive.checkpoint()
+
+    def refusal(sending: bool) -> None:
+        try:
+            if sending and sbc:  # this one can't be missed
+                claim = check_board(manager, sbc.id, conflict)
+                if claim is not None:
+                    raise NotSentError(
+                        "sbc_claimed",
+                        f"'{claim.sbc_name}' is now claimed by '{_holder(claim)}'",
+                    )
+            # Last: a board that is deleted takes its port with it.
+            moved = port_moved(manager, port, strict=sending)
+        except NotSentError:
+            raise
+        except Exception as e:  # e.g. a busy database: don't send
+            raise NotSentError(
+                "claim_unchecked", f"The claim and port couldn't be checked: {e}"
+            ) from e
+        if moved:
+            raise NotSentError("stopped", moved)
+        reason = keepalive.checkpoint() if keepalive is not None else None
+        if reason:
+            raise NotSentError("claim_lost", str(reason))
+
+    try:
+        console = listen("localhost", port.tcp_port)
+        try:
+            result = job.run(console, refusal=refusal, lost=lost, target=target)
+        finally:
+            stop_listening(console)
+    except NotSentError as e:
+        if e.details.get("last_output"):
+            click.echo(e.details["last_output"])
+        click.echo(f"Error: {e}. Nothing was sent.", err=True)
+        sys.exit(1)
+    except RuntimeError as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    finally:
+        if keepalive is not None:
+            keepalive.stop()
+
+    if result.output_before_send:
+        click.echo(result.output_before_send)
+    if result.capture and result.capture.output:
+        click.echo(result.capture.output)
+    click.echo(
+        f"[matched {result.matched_line!r} after {result.waited_seconds:.1f}s; "
+        f"sent {result.bytes_sent} bytes {result.send_delay_ms:.1f} ms later]",
+        err=True,
+    )
+    if not result.deadline_met:
+        click.echo(f"Warning: sent after the {within_ms:g} ms deadline", err=True)
+    if result.capture:
+        status = "pattern matched" if result.capture.pattern_matched else "timeout"
+        click.echo(
+            f"[{result.capture.lines} lines, "
+            f"{result.capture.elapsed_seconds:.1f}s, {status}]",
+            err=True,
+        )
+        if result.capture_ended:
+            click.echo(
+                f"Warning: the capture ended early: {result.capture_ended}", err=True
+            )
 
 
 @main.group("port")

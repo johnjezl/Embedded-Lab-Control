@@ -746,6 +746,7 @@ RECORDED_AS = {
     "sdwire_update": {"power_off", "sdwire_to_host", "sdwire_update"},
     "flash_image": {"power_off", "sdwire_to_host", "flash_image"},
     "serial_send": {"serial_send"},
+    "serial_expect_send": {"serial_send"},
     "serial_capture_start": {"serial_capture_start"},
     "serial_capture_stop": {"serial_capture_end"},
     "boot_test": {"boot_test", "power_cycle"},

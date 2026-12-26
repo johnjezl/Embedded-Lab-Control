@@ -721,6 +721,7 @@ See [Uploading images](#uploading-images).
 | `serial_capture_stop` | `capture_id` | End that capture: path, bytes, start and end time, why it ended, gaps |
 | `serial_capture_status` | `capture_id` | The same for a running capture, or for all of yours |
 | `serial_send` | `port_name`, `data`, `newline`, `capture_timeout`, `capture_until`, `keys`, `data_hex` | Send data to serial port, optionally capture response. Control characters can't travel in `data` (clients drop them), so name keys in `keys` (`["F11"]`, `["Down", "Enter"]`, `["Ctrl-C"]`; xterm encodings, not yet checked on real firmware; a short pause between keys; function keys differ by terminal type, so firmware that ignores one needs its own sequence as `data_hex`) or give raw bytes as `data_hex`; `newline` defaults to off with either. The confirmation shows the exact bytes (`will_do.bytes_hex`). `capture_until` applies only with `capture_timeout` |
+| `serial_expect_send` | `port_name`, `expect`, `data`, `newline`, `within_ms`, `expect_timeout`, `capture_timeout`, `capture_until`, `keys`, `data_hex` | Wait for a pattern on the console, then send at once ([below](#sending-on-a-prompt)) |
 
 Both stop at the first match of their pattern (`until_pattern`,
 `capture_until`), which the result's first line names (`[Captured 12
@@ -731,6 +732,72 @@ which has no newline, returns promptly) and never past the timeout. The
 time in the first line is the time to the match. With `tail`, the matched
 line is always in the output, also when that takes more than `tail` lines
 (others can arrive together with it).
+
+#### Sending on a prompt
+
+Some prompts take input only for a moment: a Jetson's UEFI accepts F11 for
+5 s after `F11   to enter Boot Manager Menu.`, too short for an agent to
+read the prompt and then call `serial_send`. `serial_expect_send` does both
+in the server (#83, D032):
+
+```
+serial_expect_send(port_name="jetson-nano-2", expect="F11 +to enter Boot Manager",
+                   keys=["F11", "F11", "F11"], within_ms=500, expect_timeout=90,
+                   capture_timeout=8, capture_until="UEFI SD Device")
+```
+
+- **`expect`** is a regex matched per line, as `until_pattern`, and also on
+  a line that hasn't ended yet. Only output from the start of the wait on
+  counts.
+- **`data`, `newline`, `keys`, `data_hex`** are as in `serial_send`, except
+  that a call that gives none of them is refused instead of sending Enter.
+- **`within_ms`** (default 500) is the deadline from the arrival of the
+  match to the first byte. If it has passed, the data is **sent all the
+  same** and `deadline_met` is false: a retry couldn't be any sooner.
+- **`expect_timeout`** (default 90 s, at most 3600): without a match by then,
+  nothing is sent.
+- **`capture_timeout`, `capture_until`** capture the response. Only output
+  received after the send can match `capture_until`. The capture ends early,
+  with `capture.ended_early` saying why, when the claim is lost or the port
+  is reassigned, and when the call is cancelled.
+- **With a power cycle:** the wait holds the console but not the server's
+  hardware lock, so other tools run meanwhile, `power_cycle` on the same
+  board included. Get the confirm tokens of both calls first, then send
+  both confirming calls in one message, this one first. If the prompt
+  comes well after power-on, calling it right after the power cycle works
+  too. The wait goes on if the console drops with the board's power.
+- **One confirmation** covers the wait and the send; `will_do` shows the
+  bytes.
+
+It returns JSON:
+
+```json
+{"sent": true, "bytes_sent": 15,
+ "matched_line": "F11   to enter Boot Manager Menu.",
+ "waited_seconds": 18.2, "send_delay_ms": 6.4, "within_ms": 500.0,
+ "deadline_met": true, "console_gaps": 0,
+ "capture": {"output": "…", "lines": 12, "pattern_matched": true,
+             "elapsed_seconds": 2.1}}
+```
+
+`output_before_send` is added when more came after the matched line before
+the first byte went out. When nothing was sent, `sent` is false, `message`
+explains, and `error` is one of:
+
+| `error` | Meaning |
+|---------|---------|
+| `expect_timeout` | No match in time. `last_output` has the last 20 lines (empty if the console connection was lost and the port couldn't be checked since) |
+| `claim_lost` | Your claim was released or expired during the wait |
+| `sbc_claimed`, `claim_required`, `board_busy` | As for any call on the board, before the wait or right before the send |
+| `claim_unchecked` | The claim or the port's assignment couldn't be read right before the send |
+| `cancelled` | The client cancelled the call or hung up, or the server is exiting |
+| `stopped` | The port was removed or reassigned during the wait |
+| `console_unavailable` | Another program has the port, it wasn't connected, or the connection was lost between the match and the send |
+| `send_failed` | The console went away during the write: some of the data may have gone out. `sent` is null |
+| `unknown_port`, `no_tcp_port`, `bad_arguments` | Nothing was tried |
+
+The send is recorded in the activity stream as `serial_send`; a wait that
+sent nothing isn't recorded.
 
 #### Capturing to a file
 
@@ -913,7 +980,7 @@ it has none. The result names the board it came from.
 | `force_release_sbc` | `sbc_name`, `reason` | Operator override — forcibly release (operators only, D013) |
 
 **Claim enforcement:** every tool that changes a board checks its claim:
-operating it (`power_on/off/cycle`, `serial_send`, `serial_capture` and
+operating it (`power_on/off/cycle`, `serial_send`, `serial_expect_send`, `serial_capture` and
 `serial_capture_start` (it holds the console's connection), `sdwire_to_host/dut`,
 `sdwire_update`, `sdwire_ls/cat/hash/info`, `flash_image`, `boot_test`,
 `actuate`/`release`/`press`, `enter_recovery`/`exit_recovery`) and changing
@@ -952,13 +1019,15 @@ with).
 
 **Long calls keep the caller's claim alive** (issue #2). A claim's
 deadline otherwise moves only when a call starts, so one long call could
-outlast it. While `boot_test`, `serial_capture`, `sdwire_update`,
+outlast it. While `boot_test`, `serial_capture`, `serial_expect_send`, `sdwire_update`,
 `flash_image` or a capture to a file run, a claim the caller already holds on the board is
 heartbeated in the background (every quarter of the claim's current
 duration, between 5 and 60 s). Nothing is claimed for a caller who holds no claim.
 Between steps they check again and stop rather than act on a board the
 caller no longer holds:
 
+- `serial_expect_send` checks every 5 s while it waits, and right before
+  it sends.
 - `boot_test` checks before each run's power cycle. It stops when
   someone else has claimed the board or a board sharing its hardware,
   when the caller's claim was lost meanwhile (released, force-released
@@ -1293,11 +1362,12 @@ Text arguments arrive exactly as sent, text that looks like JSON
 (`{"a": "b"}`, `[1, 2]`, `null`) included. Leave an optional one out, or
 send `""`, for "not given"; a JSON `null` is refused. Three keep a meaning
 for `""`: `update_sbc`'s `project` and `description` (it clears them) and
-`serial_send`'s `data_hex` (no bytes).
+`data_hex` of `serial_send` and `serial_expect_send` (no bytes).
 
 Booleans are JSON `true` or `false` only. Strings (`"true"`, `"yes"`,
 `"1"`) and numbers are refused, as is `null` except for `update_sbc`'s
-`custody_ack_required` and `serial_send`'s `newline`, where it means "not
+`custody_ack_required` and the `newline` of `serial_send` and
+`serial_expect_send`, where it means "not
 given". A refusal is the SDK's validation error naming the argument, and
 the tool doesn't run.
 
@@ -1373,7 +1443,7 @@ decisions: D011, D012, D014 in [`DECISIONS.md`](DECISIONS.md).
 | Transport | stdio: only the local user running the client. HTTP: loopback unless authenticated; [TLS](#tls) optional | stdio / `127.0.0.1`, plain HTTP | `--http`, `--host`, `--cert`/`--key` |
 | [Authentication](#authentication) | HTTP requests need a web user's API key as a bearer token; sessions, claims and confirm tokens are per user | off (`auth.enabled: false`) | `auth.enabled`, `auth.users[].api_key` |
 | [Host header checks](#host-header-checks) | Rejects unexpected `Host`/`Origin` (DNS rebinding) | loopback names | `mcp.allowed_hosts`, `mcp.allowed_origins` |
-| [Destructive confirmation](#confirmation-for-destructive-tools) | 24 destructive tools act only on a second call with a single-use token | on | `mcp.confirm_destructive`, `mcp.confirm_exempt` |
+| [Destructive confirmation](#confirmation-for-destructive-tools) | 25 destructive tools act only on a second call with a single-use token | on | `mcp.confirm_destructive`, `mcp.confirm_exempt` |
 | [Host file allowlist](#host-file-access-allowlist) | Tools may only read/write host files under listed directories, opened without following symlinks | deny all | `mcp.allowed_read_paths`, `mcp.allowed_write_paths` |
 | [SD card reads](#large-files-on-the-card) | One `sdwire_cat` call returns at most this much content, as encoded; larger files are read in parts or hashed | 4 MiB | `mcp.max_read_mb` |
 | [Image uploads](#uploading-images) | `PUT /images/<name>` into one directory: bare names, size and free-space limits, atomic replace, only the uploader or an operator replaces or deletes | off | `mcp.upload_dir`, `mcp.max_upload_mb` |
@@ -1484,8 +1554,8 @@ service's user, which may read files you can't:
 Tool annotations (`destructiveHint` etc.) are only hints a client may
 ignore, so the server enforces confirmation itself. By default every tool
 annotated destructive (power off/cycle, flashing, SD file changes,
-`sdwire_to_host`, `serial_send`, `boot_test`, deleting records and
-images, raw actuator and binding verbs, recovery, force release: 24
+`sdwire_to_host`, `serial_send`, `serial_expect_send`, `boot_test`, deleting records and
+images, raw actuator and binding verbs, recovery, force release: 25
 tools) is a two-step call:
 
 1. Called normally, it **does nothing** and returns a plan:
@@ -1494,8 +1564,9 @@ tools) is a two-step call:
     "action": "Power off SBC", "arguments": {"sbc_name": "pi-5-1"},
     "confirm_token": "…", "expires_in_seconds": 120, "message": "…"}
    ```
-   `action` is the tool's title. `serial_send` adds a `will_do` object
-   with the exact bytes it will write (`bytes_hex`, `byte_count`).
+   `action` is the tool's title. `serial_send` and
+   `serial_expect_send` add a `will_do` object
+   with the exact bytes they will write (`bytes_hex`, `byte_count`).
    `power_cycle`, `enter_recovery`, `exit_recovery`, `boot_test` and
    `sdwire_update` with `reboot=true` add `will_do.cycle_delay_seconds`,
    the delay they will wait between off and on, and `cycle_delay_source`,
