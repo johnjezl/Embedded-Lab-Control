@@ -4485,7 +4485,7 @@ def flash_image(
                 reason = keepalive.checkpoint()
                 if reason:
                     what = f"power-on of {sbc_name!r}"
-                    raise left_off_error(manager, sbc, what, reason)
+                    raise left_off_error(manager, sbc, what, reason, wait.off_at)
 
             power_ctrl = PowerController.from_plug(sbc.power_plug)
             how = "not powered on"

@@ -1545,6 +1545,80 @@ class TestClaimLostMidCycle:
         block = lab.manager.get_custody("board", "someone-else", full=True)
         assert not [a for a in block["actions_since"] if "left_off" in a["counts"]]
 
+    @pytest.mark.parametrize("then_off", [False, True])
+    def test_switched_on_while_the_stopped_cycle_is_being_logged(
+        self, lab, mcp, taken, monkeypatch, then_off
+    ):
+        """The new holder's power-on is logged after the stopped cycle read
+        the outlet as off, and before the cycle's own event."""
+        from labctl.actuators import runtime
+
+        real = runtime.left_off_error
+
+        def left_off_error(*args):
+            error = real(*args)
+            sbc = lab.manager.get_sbc_by_name("board")
+            runtime.power_on_with_bindings(
+                lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+            )
+            if then_off:
+                runtime.power_off_board(lab.manager, sbc, lab.controller)
+            return error
+
+        monkeypatch.setattr(runtime, "left_off_error", left_off_error)
+        assert json.loads(mcp.power_cycle(sbc_name="board"))["state"] == "off"
+        *_, (action, _, _, details, _) = self._events(
+            lab, "power_on", "power_off", "power_cycle"
+        )
+        assert (action, details["power_state"]) == ("power_cycle", "off")
+        sbc = lab.manager.get_sbc_by_name("board")
+        state = lab.manager.observed_state(sbc)["power"]["state"]
+        assert state == ("off" if then_off else "on")
+
+    @pytest.mark.parametrize("earlier_on", [False, True])
+    def test_power_off_that_couldnt_be_recorded_is_still_off(
+        self, lab, mcp, taken, monkeypatch, earlier_on
+    ):
+        """No record of the off isn't a power-on by someone else."""
+        from labctl.core.manager import ResourceManager
+
+        sbc = lab.manager.get_sbc_by_name("board")
+        if earlier_on:
+            lab.manager.record_outlet_switch(sbc.power_plug, "on")
+
+        def fails(*args, **kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(ResourceManager, "record_outlet_switch", fails)
+        result = json.loads(mcp.power_cycle(sbc_name="board"))
+        assert (result["error"], result["state"]) == ("left_off", "off")
+        assert result["boards_left_off"] == ["board"]
+        assert lab.manager.observed_state(sbc)["power"]["state"] == "off"
+
+    def test_mcp_flash_image_new_holder_switches_it_off_again(
+        self, lab, mcp, card, during_delay
+    ):
+        """The wait ends in a refusal of its own; the lost claim is why."""
+        from labctl.actuators.runtime import power_off_board
+
+        other = lab.manager.create_sbc(name="mate", project="test")
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
+
+        def take_over(lab):
+            lab.manager.claim_sbc("board", *OTHER)
+            sbc = lab.manager.get_sbc_by_name("board")
+            power_off_board(lab.manager, sbc, lab.controller)
+
+        during_delay(take_over)
+        result = mcp.flash_image(
+            sbc_name="board", image_path=str(card.image), reboot=True
+        )
+        assert result.startswith("Error: left_off: "), result
+        assert "'board' is now claimed by 'other-agent'" in result
+        rows = self._events(lab, "power_on")
+        assert {name for _, name, *_ in rows} == {"board", "mate"}
+        assert all(details["left_off"] is True for *_, details, _ in rows)
+
     def test_mcp_flash_image_is_recorded_on_the_sharing_board(
         self, lab, mcp, card, taken
     ):
