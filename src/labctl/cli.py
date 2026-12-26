@@ -16,7 +16,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import NoReturn
 
@@ -768,7 +768,7 @@ def _sdwire_cli_read(
             err=True,
         )
 
-    with CardSession(ctrl, sbc, keepalive=keepalive) as card:
+    with CardSession(ctrl, sbc, keepalive=keepalive, interrupts=nullcontext) as card:
         result = card.read(use, force=force, not_ready=not_ready)
         if result.refusal is not None:
             click.echo(
@@ -2009,8 +2009,6 @@ def sdwire_flash_cmd(
       labctl sdwire flash pi-5 raspios.img --no-reboot
       labctl sdwire flash pi-5 raspios.img --stall-timeout 60 --timeout 900
     """
-    import time
-
     from labctl.sdwire.controller import SDWireController
 
     manager = _get_manager(ctx)
@@ -2071,9 +2069,16 @@ def sdwire_flash_cmd(
     ctrl = SDWireController(
         sbc.sdwire.serial_number, sbc.sdwire.device_type, sbc=sbc, db=manager.db
     )
-    flash_ok = False
-    on_dut = False
-    keepalive = None
+    from labctl.sdwire.session import CardSession
+
+    # A slow write can outlast the claim: the session keeps the user's
+    # claim alive until the writer has exited (#71).
+    card = CardSession(
+        ctrl,
+        sbc,
+        keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
+        interrupts=_hangup_as_interrupt,
+    )
 
     try:
         # The relays the reboot will need are checked before the board is
@@ -2087,92 +2092,21 @@ def sdwire_flash_cmd(
                 click.echo(f"Error: {e}. Nothing changed.", err=True)
                 sys.exit(1)
 
-        # A slow write can outlast the claim: keep the user's claim alive
-        # until the writer has exited (#71).
-        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
-
-        # The card must not leave a running board (bus contention).
-        from labctl.sdwire.power_guard import (
-            power_off_before_host_switch,
-            refuse_busy_card,
+        # Power off, write, and hand the card back to the board.
+        result = card.flash(
+            str(image),
+            manager=manager,
+            no_plug_ok=no_plug_ok,
+            copies=post_pairs or None,  # parsed and checked before flashing
+            on_step=lambda step, detail=None: _echo_flash_step(
+                step, detail, sbc, image
+            ),
+            timeout=timeout,
+            stall_timeout=stall_timeout,
         )
-
-        try:
-            refuse_busy_card(ctrl)  # before the board is powered off
-        except RuntimeError as e:
-            click.echo(f"Error: {e}.", err=True)
+        if result.error is not None:
+            _report_card_write_failed(result, card.keepalive, sbc_name, whole=True)
             sys.exit(1)
-        if sbc.power_plug:
-            click.echo("Powering off SBC...")
-        try:
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-        except RuntimeError as e:
-            click.echo(f"Error: {e}.", err=True)
-            sys.exit(1)
-
-        # Switch to host
-        click.echo("Switching SD card to host...")
-        ctrl.switch_to_host()
-        time.sleep(2)
-
-        block_dev = ctrl.get_block_device(settle_time=2)
-        if not block_dev:
-            block_dev = ctrl.get_block_device(settle_time=5)
-        if not block_dev:
-            click.echo("Error: Block device not found (waited 10s)", err=True)
-            sys.exit(1)
-
-        # Flash image (includes safety validation)
-        click.echo(f"Flashing {image} to {block_dev}...")
-        try:
-            with _hangup_as_interrupt():
-                result = ctrl.flash_image(
-                    str(image), timeout=timeout, stall_timeout=stall_timeout
-                )
-        except KeyboardInterrupt as e:
-            # Ctrl-C: the writer was stopped first; say what became of it.
-            if getattr(e, "card_write_error", None) is None:
-                raise
-            raise e.card_write_error from e
-        flash_ok = True
-        click.echo(
-            f"Flash complete: {result['bytes_written']} bytes "
-            f"in {result['elapsed_seconds']}s"
-        )
-
-        # Post-flash copies
-        if post_pairs:
-            click.echo("Re-reading partition table...")
-            # Bounded without SIGKILL to sudo (#71); its exit status is
-            # not checked (a failed re-read shows up in the copies).
-            from labctl.sdwire import writer as card_writer
-
-            card_writer.run_root_bounded(
-                ["sudo", "-n", "partprobe", block_dev],
-                timeout=30,
-                what=f"partprobe of {block_dev}",
-                busy_keys=(block_dev,),
-            )
-            time.sleep(2)
-
-            file_pairs = post_pairs  # parsed and checked before flashing
-
-            if file_pairs:
-                click.echo("Copying files to boot partition...")
-                try:
-                    with _hangup_as_interrupt():
-                        copied = ctrl.update_files(1, file_pairs)
-                except KeyboardInterrupt as e:
-                    if getattr(e, "card_write_error", None) is None:
-                        raise
-                    raise e.card_write_error from e  # umount/sync stopped
-                for f in copied["copied"]:
-                    click.echo(f"  Copied: {f}")
-
-        # Switch back to DUT
-        click.echo("Switching SD card to DUT...")
-        ctrl.switch_to_dut()
-        on_dut = True
 
         # Optional power cycle
         if not no_reboot and sbc.power_plug:
@@ -2197,29 +2131,62 @@ def sdwire_flash_cmd(
 
         click.echo(f"Done! {sbc_name} should boot from the new image.")
 
-    except RuntimeError as e:
-        if not getattr(e, "writer_stopped", True):
-            click.echo(f"Error: {e}", err=True)
-            _wait_for_card_writer(e, keepalive, sbc_name)
-            sys.exit(1)
-        from labctl.sdwire.writer import CardWriteError
-
-        if not flash_ok or isinstance(e, CardWriteError):
-            # A card write cut short (umount or sync stopped): the card may
-            # still be mounted on the host; don't hand it to the board.
-            click.echo(f"Error: {e}", err=True)
-            click.echo("SD card left on host for inspection.", err=True)
-        else:
-            click.echo(f"Error: {e}", err=True)
-            if not on_dut:
-                try:
-                    ctrl.switch_to_dut()
-                except Exception:
-                    pass
+    except RuntimeError as e:  # the reboot
+        click.echo(f"Error: {e}", err=True)
         sys.exit(1)
     finally:
-        if keepalive is not None:
-            keepalive.stop()
+        card.close()
+
+
+def _echo_flash_step(step, detail, sbc, image) -> None:
+    """`sdwire flash`'s progress (labctl.sdwire.session.Stage)."""
+    from labctl.sdwire.session import Stage
+
+    if step is Stage.POWER_OFF and sbc.power_plug:
+        click.echo("Powering off SBC...")
+    elif step is Stage.SWITCH:
+        click.echo("Switching SD card to host...")
+    elif step is Stage.FLASH:
+        click.echo(f"Flashing {image} to {detail}...")
+    elif step is Stage.FLASHED:
+        click.echo(
+            f"Flash complete: {detail['bytes_written']} bytes "
+            f"in {detail['elapsed_seconds']}s"
+        )
+    elif step is Stage.REREAD:
+        click.echo("Re-reading partition table...")
+    elif step is Stage.COPY:
+        click.echo("Copying files to boot partition...")
+    elif step is Stage.COPIED:
+        for f in detail:
+            click.echo(f"  Copied: {f}")
+    elif step is Stage.RESTORE:
+        click.echo("Switching SD card to DUT...")
+
+
+def _report_card_write_failed(
+    result, keepalive, sbc_name: str, whole: bool = False
+) -> None:
+    """Say why a CardSession write failed and, while the card may still be
+    being written, wait for that to end with the claim renewed (#71).
+    ``whole``: the whole card was to be written, so say that it was left on
+    the host when it was."""
+    from labctl.sdwire.session import BlockDeviceMissing, CardFate, Stage
+
+    err = result.error
+    if result.stage in (Stage.CHECK, Stage.POWER_OFF):
+        click.echo(f"Error: {err}.", err=True)
+        return
+    if isinstance(err, BlockDeviceMissing):
+        click.echo(f"Error: {err} (waited 10s)", err=True)
+        return
+    click.echo(f"Error: {err}", err=True)
+    if result.outcome is not None and result.outcome.still_writing:
+        _wait_for_card_writer(err, keepalive, sbc_name)
+    elif whole and result.fate is CardFate.KEPT:
+        # A flash cut short, or an umount or sync after it: the card may
+        # still be mounted on the host; the board doesn't get it.
+        click.echo("SD card left on host for inspection.", err=True)
 
 
 def _detach_output() -> None:
@@ -2498,7 +2465,32 @@ def sdwire_update_cmd(
     ctrl = SDWireController(
         sbc.sdwire.serial_number, sbc.sdwire.device_type, sbc=sbc, db=manager.db
     )
-    keepalive = None
+    from labctl.sdwire.session import CardSession, Stage
+
+    # The user's claim is kept alive while the card is written, and until
+    # a flush that couldn't be confirmed stopped has ended (#71).
+    card = CardSession(
+        ctrl,
+        sbc,
+        keepalive=lambda: _sdwire_read_keepalive(ctx, manager, sbc_name),
+        interrupts=_hangup_as_interrupt,
+    )
+
+    def on_step(step, detail=None) -> None:
+        if step is Stage.POWER_OFF and sbc.power_plug:
+            click.echo(f"Powering off {sbc_name}...")
+        elif step is Stage.SWITCH:
+            click.echo("Switching SD card to host...")
+        elif step is Stage.USE:
+            click.echo(f"Mounting partition {partition}...")
+        elif step is Stage.RESTORE:
+            for f in detail["copied"]:
+                click.echo(f"  Copied: {f}")
+            for f in detail["renamed"]:
+                click.echo(f"  Renamed: {f}")
+            for f in detail["deleted"]:
+                click.echo(f"  Deleted: {f}")
+            click.echo("Switching SD card to DUT...")
 
     try:
         # The relays the reboot will need are checked before the board is
@@ -2512,64 +2504,21 @@ def sdwire_update_cmd(
                 click.echo(f"Error: {e}. Nothing changed.", err=True)
                 sys.exit(1)
 
-        # Step 0: power off; the card must not leave a running board (bus
-        # contention), so nothing is flashed if that fails.
-        from labctl.sdwire.power_guard import (
-            power_off_before_host_switch,
-            refuse_busy_card,
+        # Power off, write, and hand the card back to the board.
+        result = card.update(
+            partition,
+            file_pairs,
+            manager=manager,
+            no_plug_ok=no_plug_ok,
+            renames=rename_pairs or None,
+            deletes=delete_list or None,
+            on_step=on_step,
         )
-
-        try:
-            refuse_busy_card(ctrl)  # before the board is powered off
-        except RuntimeError as e:
-            click.echo(f"Error: {e}.", err=True)
-            sys.exit(1)
-        if sbc.power_plug:
-            click.echo(f"Powering off {sbc_name}...")
-        try:
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-        except RuntimeError as e:
-            click.echo(f"Error: {e}.", err=True)
+        if result.error is not None:
+            _report_card_write_failed(result, card.keepalive, sbc_name)
             sys.exit(1)
 
-        # Keep the user's claim alive while the card is written, and until
-        # a flush that couldn't be confirmed stopped has ended (#71).
-        keepalive = _sdwire_read_keepalive(ctx, manager, sbc_name)
-
-        # Step 1: Switch to host
-        click.echo("Switching SD card to host...")
-        ctrl.switch_to_host()
-
-        import time
-
-        time.sleep(2)  # Wait for block device and partitions to appear
-
-        # Step 2: Mount and perform operations
-        click.echo(f"Mounting partition {partition}...")
-        try:
-            with _hangup_as_interrupt():
-                result = ctrl.update_files(
-                    partition,
-                    file_pairs,
-                    renames=rename_pairs or None,
-                    deletes=delete_list or None,
-                )
-        except KeyboardInterrupt as e:
-            if getattr(e, "card_write_error", None) is None:
-                raise
-            raise e.card_write_error from e  # umount/sync stopped
-        for f in result["copied"]:
-            click.echo(f"  Copied: {f}")
-        for f in result["renamed"]:
-            click.echo(f"  Renamed: {f}")
-        for f in result["deleted"]:
-            click.echo(f"  Deleted: {f}")
-
-        # Step 3: Switch back to DUT
-        click.echo("Switching SD card to DUT...")
-        ctrl.switch_to_dut()
-
-        # Step 4: Optional power cycle
+        # Optional power cycle
         if reboot and sbc.power_plug:
             click.echo(f"Power cycling {sbc_name}...")
             from labctl.actuators.runtime import (
@@ -2596,14 +2545,11 @@ def sdwire_update_cmd(
 
         click.echo("Done!")
 
-    except RuntimeError as e:
+    except RuntimeError as e:  # the reboot
         click.echo(f"Error: {e}", err=True)
-        if not getattr(e, "writer_stopped", True):
-            _wait_for_card_writer(e, keepalive, sbc_name)
         sys.exit(1)
     finally:
-        if keepalive is not None:
-            keepalive.stop()
+        card.close()
 
 
 @sdwire_group.command("ls")

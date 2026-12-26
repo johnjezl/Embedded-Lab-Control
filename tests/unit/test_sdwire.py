@@ -2051,11 +2051,11 @@ class TestLeftoverReviewFixes:
         import inspect
 
         from labctl import cli, mcp_server
+        from labctl.sdwire import session
 
-        for module in (cli, mcp_server):
-            src = inspect.getsource(module)
-            assert '["sudo", "-n", "partprobe", block_dev]' in src
-            assert '["sudo", "partprobe"' not in src
+        assert '["sudo", "-n", "partprobe", block_dev]' in inspect.getsource(session)
+        for module in (cli, mcp_server, session):
+            assert '["sudo", "partprobe"' not in inspect.getsource(module)
 
 
 def test_parent_disk():

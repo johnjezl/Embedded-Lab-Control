@@ -1,13 +1,14 @@
 """labctl.sdwire.session: the one SD card sequence behind the CLI and MCP
 (#129, D034), and the typed outcome of a write or flush."""
 
+from contextlib import contextmanager, nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from labctl.sdwire import writer
 from labctl.sdwire.power_guard import NO_PLUG, BoardOffCheck
-from labctl.sdwire.session import CardFate, CardSession, Stage
+from labctl.sdwire.session import BlockDeviceMissing, CardFate, CardSession, Stage
 from labctl.sdwire.writer import CardOutcome, CardWriteError, Cause, WriterState
 
 
@@ -27,7 +28,8 @@ def ctrl(steps):
 
 
 @pytest.fixture
-def session(ctrl, steps):
+def keepalive(steps):
+    """Starts one, as the front ends do."""
     keepalive = MagicMock()
     keepalive.stop.side_effect = lambda: steps.append("claim stop")
 
@@ -35,7 +37,22 @@ def session(ctrl, steps):
         steps.append("claim start")
         return keepalive
 
-    return CardSession(ctrl, MagicMock(), keepalive=start)
+    return start
+
+
+@pytest.fixture
+def session(ctrl, keepalive):
+    """As the CLI makes one: it reports interrupts."""
+    return CardSession(ctrl, MagicMock(), keepalive=keepalive, interrupts=nullcontext)
+
+
+def _interrupt():
+    """A Ctrl-C that stopped a writer or an unmount first (#71)."""
+    interrupt = KeyboardInterrupt()
+    interrupt.card_write_error = CardWriteError(
+        "umount interrupted", kind=writer.INTERRUPTED
+    )
+    return interrupt
 
 
 def _access(needs_switch=True, refusal=None):
@@ -156,14 +173,17 @@ class TestRead:
         assert steps[-2:] == ["dut", "claim stop"]
 
     def test_interrupt_of_an_umount_is_a_result(self, session, steps):
-        interrupt = KeyboardInterrupt()
-        interrupt.card_write_error = CardWriteError(
-            "umount interrupted", kind=writer.INTERRUPTED
-        )
+        interrupt = _interrupt()
         with _access(), session as card:
             result = card.read(_failing(interrupt))
         assert result.error is interrupt.card_write_error
         assert result.fate is CardFate.KEPT and "dut" not in steps
+
+    def test_interrupt_goes_on_unless_the_front_end_reports_it(self, ctrl):
+        """The MCP server: Ctrl-C is for the process, not a tool's result."""
+        with _access(), pytest.raises(KeyboardInterrupt):
+            with CardSession(ctrl, MagicMock()) as card:
+                card.read(_failing(_interrupt()))
 
     def test_keepalive_handed_over_is_not_stopped(self, session, steps):
         with _access(), session as card:
@@ -177,6 +197,177 @@ class TestRead:
         with _access(), CardSession(ctrl, MagicMock()) as card:
             assert card.read(lambda: 1).value == 1
             assert card.keepalive is None
+
+
+@pytest.fixture
+def board(ctrl, steps, monkeypatch):
+    """A board that can be switched off, and a card that takes writes."""
+    ctrl.refuse_if_busy.side_effect = lambda: steps.append("check")
+    ctrl.get_block_device.side_effect = lambda **kw: "/dev/sdz"
+    ctrl.flash_image.side_effect = lambda path, **kw: (
+        steps.append("flash") or {"bytes_written": 3}
+    )
+    ctrl.update_files.side_effect = lambda *a, **kw: (
+        steps.append("files") or {"copied": ["a"], "renamed": [], "deleted": []}
+    )
+    monkeypatch.setattr(
+        "labctl.sdwire.power_guard.power_off_before_host_switch",
+        lambda manager, sbc, no_plug_ok=False: steps.append("off"),
+    )
+    monkeypatch.setattr(
+        "labctl.sdwire.writer.run_root_bounded",
+        lambda *a, **kw: steps.append("partprobe"),
+    )
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+
+@pytest.mark.usefixtures("board")
+class TestWrite:
+    def _flash(self, session, **options):
+        with session as card:
+            return card.flash("/i.img", manager=MagicMock(), **options)
+
+    def test_flash_in_order(self, session, steps):
+        seen = []
+        result = self._flash(
+            session,
+            copies=[("/k", "a")],
+            on_step=lambda stage, detail=None: seen.append(stage),
+        )
+        assert result.error is None and result.fate is CardFate.RETURNED
+        assert result.value.image == {"bytes_written": 3}
+        assert result.value.copied == ["a"]
+        assert steps == [
+            "claim start",
+            "check",
+            "off",
+            "host",
+            "flash",
+            "partprobe",
+            "files",
+            "dut",
+            "claim stop",
+        ]
+        assert seen == [
+            Stage.POWER_OFF,
+            Stage.SWITCH,
+            Stage.USE,
+            Stage.FLASH,
+            Stage.FLASHED,
+            Stage.REREAD,
+            Stage.COPY,
+            Stage.COPIED,
+            Stage.RESTORE,
+        ]
+
+    def test_no_copies_leaves_the_partition_table_alone(self, session, steps):
+        self._flash(session)
+        assert "partprobe" not in steps and "files" not in steps
+
+    def test_busy_card_is_refused_before_the_power_off(self, session, ctrl, steps):
+        ctrl.refuse_if_busy.side_effect = writer.CardBusyError("dd is running")
+        result = self._flash(session)
+        assert result.stage is Stage.CHECK and result.outcome.refused
+        assert result.fate is CardFate.NOT_SWITCHED
+        assert steps == ["claim start", "claim stop"]
+
+    def test_board_that_stays_on_keeps_its_card(self, session, steps, monkeypatch):
+        monkeypatch.setattr(
+            "labctl.sdwire.power_guard.power_off_before_host_switch",
+            MagicMock(side_effect=RuntimeError("plug gone")),
+        )
+        result = self._flash(session)
+        assert result.stage is Stage.POWER_OFF
+        assert result.fate is CardFate.NOT_SWITCHED and "host" not in steps
+
+    def test_card_that_never_shows_up(self, session, ctrl, steps):
+        ctrl.get_block_device.side_effect = lambda **kw: None
+        result = self._flash(session)
+        assert isinstance(result.error, BlockDeviceMissing)
+        assert ctrl.get_block_device.call_count == 2
+        assert result.fate is CardFate.KEPT and "flash" not in steps
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RuntimeError("Safety check failed"),
+            CardWriteError("stalled", kind=writer.STALLED),
+            CardWriteError("may run", kind=writer.TIMED_OUT, writer_stopped=False),
+        ],
+    )
+    def test_failed_flash_keeps_the_card(self, session, ctrl, steps, error):
+        ctrl.flash_image.side_effect = error
+        result = self._flash(session)
+        assert result.error is error and result.stage is Stage.USE
+        assert result.fate is CardFate.KEPT and "dut" not in steps
+
+    def test_failed_copy_after_a_good_flash_hands_the_card_back(
+        self, session, ctrl, steps
+    ):
+        ctrl.update_files.side_effect = RuntimeError("no such file")
+        result = self._flash(session, copies=[("/k", "a")])
+        assert str(result.error) == "no such file"
+        assert result.fate is CardFate.RETURNED and steps.count("dut") == 1
+
+    def test_failed_copy_can_be_only_reported(self, session, ctrl):
+        ctrl.update_files.side_effect = RuntimeError("no such file")
+        result = self._flash(session, copies=[("/k", "a")], copy_error_fails=False)
+        assert result.error is None and result.fate is CardFate.RETURNED
+        assert str(result.value.copy_error) == "no such file"
+
+    @pytest.mark.parametrize("copy_error_fails", [True, False])
+    def test_copy_cut_short_keeps_the_card(
+        self, session, ctrl, steps, copy_error_fails
+    ):
+        """Its boot partition may still be mounted."""
+        ctrl.update_files.side_effect = CardWriteError("umount", kind=writer.STALLED)
+        result = self._flash(
+            session, copies=[("/k", "a")], copy_error_fails=copy_error_fails
+        )
+        assert result.fate is CardFate.KEPT and "dut" not in steps
+
+    def test_failed_update_keeps_the_card(self, session, ctrl, steps):
+        ctrl.update_files.side_effect = RuntimeError("no such file")
+        with session as card:
+            result = card.update(1, [], manager=MagicMock())
+        assert result.fate is CardFate.KEPT and "dut" not in steps
+
+    def test_update_passes_its_options_on(self, session, ctrl):
+        with session as card:
+            card.update(2, [("/k", "a")], manager=MagicMock(), deletes=["d"])
+        ctrl.update_files.assert_called_once_with(2, [("/k", "a")], deletes=["d"])
+
+    def test_failed_hand_back(self, session, ctrl):
+        ctrl.switch_to_dut.side_effect = error = RuntimeError("not found")
+        with session as card:
+            result = card.update(1, [], manager=MagicMock())
+        assert result.stage is Stage.RESTORE and result.fate is CardFate.STUCK
+        assert result.error is error and result.restore_error is error
+
+    def test_interrupts_are_held_around_the_write_only(self, ctrl, steps):
+        @contextmanager
+        def interrupts():
+            steps.append("held")
+            yield
+            steps.append("released")
+
+        self._flash(CardSession(ctrl, MagicMock(), interrupts=interrupts))
+        assert steps == ["check", "off", "host", "held", "flash", "released", "dut"]
+
+    def test_interrupted_flash_is_a_result(self, session, ctrl, steps):
+        ctrl.flash_image.side_effect = interrupt = _interrupt()
+        result = self._flash(session)
+        assert result.error is interrupt.card_write_error
+        assert result.fate is CardFate.KEPT and "dut" not in steps
+
+    def test_interrupt_goes_on_unless_the_front_end_reports_it(
+        self, ctrl, keepalive, steps
+    ):
+        """The MCP server: Ctrl-C is for the process, not a tool's result."""
+        ctrl.flash_image.side_effect = _interrupt()
+        with pytest.raises(KeyboardInterrupt):
+            self._flash(CardSession(ctrl, MagicMock(), keepalive=keepalive))
+        assert "dut" not in steps and steps[-1] == "claim stop"
 
 
 class TestOutcome:

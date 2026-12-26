@@ -1236,6 +1236,26 @@ def _hold_while_writing(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     )
 
 
+def _card_write_failure(result, card, sbc_name: str, kept: str | None) -> str:
+    """The error result of a CardSession write. While the card may still
+    be being written, the claim is renewed past the call (#71). ``kept``
+    is what to say when the write or its flush was cut short, so the card
+    was left on the host."""
+    from labctl.sdwire.session import CardFate, Stage
+
+    err, outcome = result.error, result.outcome
+    if result.stage in (Stage.CHECK, Stage.POWER_OFF):
+        return f"Error: {err}."
+    if outcome is not None and outcome.still_writing:
+        note, handed_over = _hold_while_writing(err, card.keepalive, sbc_name)
+        if handed_over:
+            card.hand_over_keepalive()
+        return f"Error: {err}. {note}."
+    if kept and result.fate is CardFate.KEPT:
+        return f"Error: {err}. {kept}"
+    return f"Error: {err}"
+
+
 def _card_held_read_error(err, keepalive, sbc_name: str) -> tuple[str, bool]:
     """A read whose bounded umount was cut short (#71): the card stays on
     the host, since its partition may still be mounted (or the umount
@@ -3590,7 +3610,6 @@ def sdwire_update(
             plug is always switched off first; a failed power-off still
             refuses.
     """
-    import time
 
     from labctl.sdwire import SDWireController
 
@@ -3631,7 +3650,13 @@ def sdwire_update(
     ctrl = SDWireController(
         sbc.sdwire.serial_number, sbc.sdwire.device_type, sbc=sbc, db=manager.db
     )
-    keepalive = None
+    from labctl.sdwire.session import CardSession
+
+    # The write can outlast the claim: the session keeps the caller's claim
+    # alive until the end, and the reboot is made only if it is still held.
+    card = CardSession(
+        ctrl, sbc, keepalive=lambda: _claim_keepalive(manager, sbc_name).start()
+    )
 
     try:
         # The relays and the cycle delay the reboot will need are checked
@@ -3651,35 +3676,27 @@ def sdwire_update(
             except (ActuationError, ValueError) as e:
                 return f"Error: {e}. Nothing changed."
 
-        # The write can outlast the claim: keep the caller's claim alive
-        # until the end, and reboot only if it is still held.
-        keepalive = _claim_keepalive(manager, sbc_name).start()
-
-        # The card must not leave a running board (bus contention):
-        # nothing is written if the board can't be switched off.
-        from labctl.sdwire.power_guard import (
-            power_off_before_host_switch,
-            refuse_busy_card,
-        )
-
-        try:
-            refuse_busy_card(ctrl)  # before the board is powered off
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-        except RuntimeError as e:
-            return f"Error: {e}."
-
-        ctrl.switch_to_host()
-        time.sleep(2)
-
-        result = ctrl.update_files(
+        # Power off, write, and hand the card back to the board.
+        written = card.update(
             partition,
             file_pairs,
+            manager=manager,
+            no_plug_ok=no_plug_ok,
             renames=rename_pairs or None,
             deletes=list(deletes) or None,
             source_names=source_names or None,
         )
-
-        ctrl.switch_to_dut()
+        if written.error is not None:
+            return _card_write_failure(
+                written,
+                card,
+                sbc_name,
+                # umount/sync stopped: the partition may still be mounted.
+                written.outcome
+                and "The SD card stays on the host (its partition may still be "
+                "mounted there); check it, then sdwire_to_dut.",
+            )
+        result = written.value
 
         parts = []
         if result["copied"]:
@@ -3690,7 +3707,7 @@ def sdwire_update(
             parts.append(f"Deleted: {', '.join(result['deleted'])}")
         summary = f"Partition {partition}: {'; '.join(parts)}"
 
-        stop_reason = keepalive.checkpoint() if reboot and sbc.power_plug else None
+        stop_reason = card.keepalive.checkpoint() if reboot and sbc.power_plug else None
         if stop_reason:
             summary = (
                 f"{summary}. {_left_off_text(sbc_name, stop_reason, 'power cycled')}"
@@ -3718,25 +3735,10 @@ def sdwire_update(
 
         advisory = _claim_advisory(manager, sbc_name)
         return f"{summary}\n\n{advisory}" if advisory else summary
-    except RuntimeError as e:
-        if not getattr(e, "writer_stopped", True):
-            # `sync` may still be flushing the card (#71): keep the claim.
-            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
-            if handed_over:
-                keepalive = None
-            return f"Error: {e}. {note}."
-        from labctl.sdwire.writer import CardWriteError
-
-        if isinstance(e, CardWriteError):
-            # umount/sync stopped: the partition may still be mounted.
-            return (
-                f"Error: {e}. The SD card stays on the host (its partition may "
-                "still be mounted there); check it, then sdwire_to_dut."
-            )
+    except RuntimeError as e:  # after the write
         return f"Error: {e}"
     finally:
-        if keepalive is not None:
-            keepalive.stop()
+        card.close()
         _close_fds(file_pairs)
 
 
@@ -4154,7 +4156,6 @@ def flash_image(
         stall_timeout: Stop the write when the card has taken no data for
             this many seconds (default 90)
     """  # noqa: E501
-    import time as time_mod
 
     from labctl.sdwire import SDWireController
 
@@ -4190,8 +4191,14 @@ def flash_image(
     ctrl = SDWireController(
         sbc.sdwire.serial_number, sbc.sdwire.device_type, sbc=sbc, db=manager.db
     )
-    flash_ok = False
-    keepalive = None
+    from labctl.sdwire.session import BlockDeviceMissing, CardSession
+
+    # Flashing can outlast the claim: the session keeps the caller's claim
+    # alive until the end, and the board is powered on only if it is still
+    # held.
+    card = CardSession(
+        ctrl, sbc, keepalive=lambda: _claim_keepalive(manager, sbc_name).start()
+    )
 
     try:
         from labctl.sdwire import writer
@@ -4209,88 +4216,43 @@ def flash_image(
             except ActuationError as e:
                 return f"Error: {e}. Nothing changed."
 
-        # Flashing can outlast the claim: keep the caller's claim alive
-        # until the end, and power on only if it is still held.
-        keepalive = _claim_keepalive(manager, sbc_name).start()
-
-        # The card must not leave a running board (bus contention):
-        # nothing is flashed if the board can't be switched off.
-        from labctl.sdwire.power_guard import (
-            power_off_before_host_switch,
-            refuse_busy_card,
-        )
-
-        try:
-            refuse_busy_card(ctrl)  # before the board is powered off
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-        except RuntimeError as e:
-            return f"Error: {e}."
-
-        # Switch SD to host and wait for device
-        ctrl.switch_to_host()
-        time_mod.sleep(2)
-
-        block_dev = ctrl.get_block_device(settle_time=2)
-        if not block_dev:
-            block_dev = ctrl.get_block_device(settle_time=5)
-        if not block_dev:
-            return "Error: Block device not found after switching to host (waited 10s)"
-
-        # Flash image (includes safety validation)
-        # Read the checked, already-open file; the format follows the name
+        # Power off, write, and hand the card back to the board. The
+        # checked, already-open file is read; the format follows the name
         # the caller gave (latest.img.xz -> build-4711 is still xz).
-        result = ctrl.flash_image(
+        written = card.flash(
             image_path,
+            manager=manager,
+            no_plug_ok=no_plug_ok,
+            copies=post_flash_pairs if post_flash_copies else None,
+            copy_names=post_flash_names,
+            copy_error_fails=False,
             image_fd=image_fd,
             timeout=timeout,
             stall_timeout=stall_timeout,
         )
-        flash_ok = True
+        if isinstance(written.error, BlockDeviceMissing):
+            return f"Error: {written.error} after switching to host (waited 10s)"
+        if written.error is not None:
+            return _card_write_failure(
+                written, card, sbc_name, "SD card left on host for inspection."
+            )
+        report = written.value
+        result = report.image
 
         parts = [
             f"Flashed {image_path} to {result['block_device']}",
             f"{result['bytes_written']} bytes in {result['elapsed_seconds']}s",
         ]
-
-        # Post-flash partition copies
-        if post_flash_copies:
-            try:
-                # Bounded without SIGKILL to sudo (#71); its exit status is
-                # not checked (a failed re-read shows up in the copies).
-                from labctl.sdwire import writer as card_writer
-
-                card_writer.run_root_bounded(
-                    ["sudo", "-n", "partprobe", block_dev],
-                    timeout=30,
-                    what=f"partprobe of {block_dev}",
-                    busy_keys=(block_dev,),
-                )
-                time_mod.sleep(2)
-
-                for spec in post_flash_copies:
-                    if ":" not in spec:
-                        parts.append(f"Skipped invalid copy: {spec}")
-
-                if post_flash_pairs:
-                    copied = ctrl.update_files(
-                        1, post_flash_pairs, source_names=post_flash_names
-                    )
-                    for f in copied["copied"]:
-                        parts.append(f"Post-flash copied: {f}")
-            except RuntimeError as e:
-                from labctl.sdwire.writer import CardWriteError
-
-                if isinstance(e, CardWriteError):
-                    # umount/sync cut short: the card may still be written
-                    # or mounted on the host; don't switch it or power on.
-                    raise
-                parts.append(f"Post-flash copy error: {e}")
-
-        # Switch back to DUT
-        ctrl.switch_to_dut()
+        for spec in post_flash_copies:
+            if ":" not in spec:
+                parts.append(f"Skipped invalid copy: {spec}")
+        for f in report.copied:
+            parts.append(f"Post-flash copied: {f}")
+        if report.copy_error is not None:
+            parts.append(f"Post-flash copy error: {report.copy_error}")
 
         # Reboot
-        stop_reason = keepalive.checkpoint() if reboot and sbc.power_plug else None
+        stop_reason = card.keepalive.checkpoint() if reboot and sbc.power_plug else None
         if stop_reason:
             parts.append(_left_off_text(sbc_name, stop_reason, "powered on"))
         elif reboot and sbc.power_plug:
@@ -4321,26 +4283,10 @@ def flash_image(
         advisory = _claim_advisory(manager, sbc_name)
         return f"{result}\n\n{advisory}" if advisory else result
 
-    except RuntimeError as e:
-        if not getattr(e, "writer_stopped", True):
-            # dd may still be writing (#71): never switch the card, and
-            # keep the claim renewed until dd has exited.
-            note, handed_over = _hold_while_writing(e, keepalive, sbc_name)
-            if handed_over:
-                keepalive = None
-            return f"Error: {e}. {note}."
-        from labctl.sdwire.writer import CardWriteError
-
-        if not flash_ok or isinstance(e, CardWriteError):
-            return f"Error: {e}. SD card left on host for inspection."
-        try:
-            ctrl.switch_to_dut()
-        except Exception:
-            pass
+    except RuntimeError as e:  # after the write
         return f"Error: {e}"
     finally:
-        if keepalive is not None:
-            keepalive.stop()
+        card.close()
         os.close(image_fd)
         _close_fds(post_flash_pairs)
 
