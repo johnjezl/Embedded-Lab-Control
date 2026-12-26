@@ -1173,7 +1173,11 @@ and actions on it (or on hardware it shares) outside their claims.
   with the claim held). It is kept under 1.5 KB: a long holder
   `custody_id` is shortened there, keeping its start and its last 16
   bytes with a "…" between; `get_custody` has everything, ids in
-  full. If the custody lookup fails after the claim was made, the
+  full. An entry of `actions_since` is `{actor, counts}` for actions on
+  the board itself; one for shared hardware also says what it was done
+  through: `via` (another board), `via_relay` (a relay channel written
+  directly, `<actuator>[<channel>]`) or `via_port` (a serial port on no
+  board). If the custody lookup fails after the claim was made, the
   claim still stands and `custody` is `{"error": ..., "message": ...}`.
 - **Declared changes.** Every holder in `holders_since` carries the
   changes it declared with `record_change`, in the order declared, as

@@ -53,7 +53,9 @@
 {% macro actor_line(entry) -%}
 <div class="custody-actor" data-actor="{{ entry.actor }}"{% if entry.via %} data-via="{{ entry.via }}"{% endif %}>
     <span class="custody-actor-name custody-text">{{ entry.actor }}</span>
-    {%- if entry.via %} <span class="text-muted custody-text">on {{ entry.via }}, which shares hardware</span>{% endif %}:
+    {%- if entry.via %} <span class="text-muted custody-text">on {{ entry.via }}, which shares hardware</span>
+    {%- elif entry.via_relay %} <span class="text-muted custody-text">via relay {{ entry.via_relay }}</span>
+    {%- elif entry.via_port %} <span class="text-muted custody-text">via port {{ entry.via_port }}</span>{% endif %}:
     {% for label, count in entry.counts.items() -%}
     <span class="custody-count" data-label="{{ label }}" data-count="{{ count }}">{{ label }} ×{{ count }}</span>{% if not loop.last %}, {% endif %}
     {%- endfor %}

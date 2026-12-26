@@ -2717,7 +2717,47 @@ class TestEchoesOutliveSharing:
         assert self._counts(manager) == [{"actuator_set": 1}]
         clock.advance(1)
         manager.delete_binding(bindings["pi-1"].id)
-        assert self._counts(manager) == [{"actuator_set": 1}]
+        # Now through its echo, which names the channel, no board (#99).
+        entry = {
+            "actor": "cli:eve",
+            "counts": {"actuator_set": 1},
+            "via_relay": "relay-a[1]",
+        }
+        block = _custody(manager, "me", full=True)
+        for actions in (
+            block["actions_since"],
+            block["actions_by_period"][0]["actions"],
+            _custody(manager, "me")["actions_since"],
+        ):
+            assert [a for a in actions if a["actor"] == "cli:eve"] == [entry]
+
+    @pytest.mark.parametrize("alias", ["bench", "pi-2"])
+    def test_write_to_a_port_on_no_board(self, manager, clock, alias):
+        """The echo names the port (#99), and counts also when the port's
+        alias is a board's name."""
+        from types import SimpleNamespace
+
+        for name, port in (("pi-1", 4100), ("pi-2", 4101)):
+            manager.assign_serial_port(
+                manager.get_sbc_by_name(name).id,
+                PortType.CONSOLE,
+                "/dev/lab/shared",
+                tcp_port=port,
+            )
+        self._released(manager, clock)
+        target = audit.Target(
+            manager.db,
+            SimpleNamespace(id=999, name=alias),
+            "serial_port",
+            sharers=lambda: [manager.get_sbc_by_name("pi-1")],
+        )
+        with audit.activity_context("cli:eve", "cli"):
+            target.run_shared("serial_send", lambda touching: touching())
+        assert {
+            "actor": "cli:eve",
+            "counts": {"serial_send": 1},
+            "via_port": alias,
+        } in _custody(manager, "me", full=True)["actions_since"]
 
     # --- boot test -----------------------------------------------------
 
@@ -3621,7 +3661,7 @@ class TestCompactWorstCase:
         "holders_since": 891,
         "changes as their count": 14,
         "holders_more + actions_more": 92,
-        "actions_since": 262,
+        "actions_since": 268,
         "last_fingerprint": 41,
         "braces and commas": 10,
     }
@@ -3659,7 +3699,8 @@ class TestCompactWorstCase:
         labels = sorted(set(CUSTODY_ACTIONS.values()), key=len, reverse=True)
         top = 10**digits - 1
         counts = {label: top - i for i, label in enumerate(labels)}
-        return {"actor": fill * 300, "counts": counts, "via": fill * 300}
+        # via_relay: the longest of VIA_KEYS.
+        return {"actor": fill * 300, "counts": counts, "via_relay": fill * 300}
 
     def _changes(self, holders, fill="a"):
         """Each holder's declared changes (#86): the most a claim may

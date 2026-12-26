@@ -396,6 +396,11 @@ agents.
 
 ### Fixed
 
+- Custody no longer calls a relay channel or a serial port a board (#99).
+  An `actions_since` entry for a direct relay write recorded on the boards
+  bound to it has `via_relay` (`relay1[0]`), and one for a write to a port
+  on no board `via_port`, instead of `via`, which now always names a board.
+  The CLI and web page say "via relay relay1[0]" or "via port <alias>".
 - A boot test that only power-cycled is no longer recorded, or counted by
   custody, on boards that share just the SDWire (#97). Its activity rows
   say what it touched (`touched`: `plug`, and `sdwire` once it deploys),
