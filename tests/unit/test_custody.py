@@ -2731,10 +2731,10 @@ class TestEchoesOutliveSharing:
         ):
             assert [a for a in actions if a["actor"] == "cli:eve"] == [entry]
 
-    @pytest.mark.parametrize("alias", ["bench", "pi-2"])
+    @pytest.mark.parametrize("alias", ["bench", "pi-1", "pi-2"])
     def test_write_to_a_port_on_no_board(self, manager, clock, alias):
-        """The echo names the port (#99), and counts also when the port's
-        alias is a board's name."""
+        """The echo names the port (#99). It counts once, as through the
+        port, also when the port's alias is a board's name."""
         from types import SimpleNamespace
 
         for name, port in (("pi-1", 4100), ("pi-2", 4101)):
@@ -2749,15 +2749,29 @@ class TestEchoesOutliveSharing:
             manager.db,
             SimpleNamespace(id=999, name=alias),
             "serial_port",
-            sharers=lambda: [manager.get_sbc_by_name("pi-1")],
+            sharers=lambda: manager.sbcs_sharing(serial_device_path="/dev/lab/shared"),
         )
         with audit.activity_context("cli:eve", "cli"):
             target.run_shared("serial_send", lambda touching: touching())
-        assert {
-            "actor": "cli:eve",
-            "counts": {"serial_send": 1},
-            "via_port": alias,
-        } in _custody(manager, "me", full=True)["actions_since"]
+        entry = {"actor": "cli:eve", "counts": {"serial_send": 1}, "via_port": alias}
+        for name in ("pi-1", "pi-2"):
+            block = _custody(manager, "me", sbc=name, full=True)
+            sends = [a for a in block["actions_since"] if "serial_send" in a["counts"]]
+            assert sends == [entry], name
+
+    def test_write_to_an_unshared_port_named_like_the_board(self, manager, clock):
+        """A port on no board and on no device of pi-1's, with pi-1's name
+        as its alias: nothing was done to pi-1."""
+        self._released(manager, clock)
+        with audit.activity_context("cli:eve", "cli"):
+            audit.emit(
+                manager.db,
+                action="serial_send",
+                entity_type="serial_port",
+                entity_id=999,
+                entity_name="pi-1",
+            )
+        assert _custody(manager, "me")["activity_since_your_release"] is False
 
     # --- boot test -----------------------------------------------------
 

@@ -367,9 +367,13 @@ class Target:
 
     def _is_own(self, board: Any) -> bool:
         """Whether ``board`` is this target's: by id where both have one (a
-        board may have taken this one's name since, #97)."""
+        board may have taken this one's name since, #97). Never for a
+        target that isn't a board: a port's alias may be a board's name
+        (#99)."""
+        if self.entity_type != "sbc":
+            return False
         board_id = getattr(board, "id", None)
-        if self.entity_type == "sbc" and None not in (self.sbc_id, board_id):
+        if None not in (self.sbc_id, board_id):
             return board_id == self.sbc_id
         return board.name == self.sbc_name
 

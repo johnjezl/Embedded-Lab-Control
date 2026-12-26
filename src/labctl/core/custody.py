@@ -730,7 +730,10 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
         if sbc_id is not None:
             return {board_map.ids[sbc_id]} if sbc_id in board_map.ids else set()
     if kind == "serial_port":
-        found = {entity_name} if entity_name in names else set()
+        # A write to the port names the port, whose alias may be a board's
+        # name (#99); a configuration change names the board.
+        by_name = row["action"] != "serial_send" and entity_name in names
+        found = {entity_name} if by_name else set()
         if entity_id in board_map.ports:
             found.add(board_map.ports[entity_id])
         return found
