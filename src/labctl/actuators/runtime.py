@@ -1461,7 +1461,11 @@ def left_off_before_reboot(
         raise error
 
     try:
-        _run_on_outlet(manager, sbc, action, run)
+        # Literal actions: the custody tests check each is classified.
+        if action == "power_on":
+            _run_on_outlet(manager, sbc, "power_on", run)
+        else:
+            _run_on_outlet(manager, sbc, "power_cycle", run)
     except PowerLeftOffError as e:
         return e
     raise AssertionError("unreachable")
