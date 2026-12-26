@@ -829,6 +829,7 @@ class TestSharedBootTestEchoes:
         before=None,
         after=None,
         cycles=1,
+        during=None,
     ):
         from labctl.core import audit
 
@@ -853,7 +854,7 @@ class TestSharedBootTestEchoes:
                 "x",
                 "localhost",
                 4101,
-                lambda: True,
+                during or (lambda: True),
                 runs=1,
                 deploy_fn=deploy_fn,
                 target=audit.Target(manager.db, manager.get_sbc_by_name("pi-2")),
@@ -926,9 +927,34 @@ class TestSharedBootTestEchoes:
         )
         assert [r["entity_id"] for r in rows] == [pi2, pi1]
 
-    @pytest.mark.parametrize("failing", [(1,), (2,), (2, 3)])
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_a_board_put_on_the_outlet_during_the_cycle(self, manager, fails):
+        """pi-1 joins the outlet between off and on, and leaves it before
+        the test ends."""
+        from labctl.core.models import PlugType
+
+        pi1, _ = self._share_outlet(manager)
+        manager.remove_power_plug(pi1)
+
+        def cycle():
+            manager.assign_power_plug(pi1, PlugType.KASA, "10.0.0.5", 3)
+            if fails:
+                raise RuntimeError("no plug")
+
+        def after():
+            manager.remove_power_plug(pi1)
+
+        if fails:
+            with pytest.raises(RuntimeError):
+                self._run(manager, during=cycle)
+        else:
+            self._run(manager, during=cycle, after=after)
+        assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
+
+    @pytest.mark.parametrize("failing", [(1,), (4,), (4, 5)])
     def test_a_failed_lookup_loses_no_board(self, manager, failing):
-        """Of the two cycles' lookups and the one at the end: a failed one
+        """Of the two cycles' lookups, before and after each, and the one at
+        the end: a failed one
         is made again at the end, and drops no board already found."""
         from labctl.core.manager import ResourceManager
 
@@ -943,7 +969,7 @@ class TestSharedBootTestEchoes:
 
         with patch.object(ResourceManager, "_sbcs_on_hardware", sharing):
             self._run(manager, cycles=2)
-        assert len(calls) == 3
+        assert len(calls) == 5
         assert [name for name, _ in self._rows(manager)] == ["pi-2", "pi-1"]
 
     def test_a_board_renamed_during_the_lookup(self, manager):
@@ -966,7 +992,7 @@ class TestSharedBootTestEchoes:
 
         with patch.object(ResourceManager, "_sbcs_on_hardware", sharing):
             self._run(manager, after=lambda: manager.remove_power_plug(pi1))
-        assert calls == [{pi1, pi2}]
+        assert calls == [{pi1, pi2}] * 2
         assert [name for name, _ in self._rows(manager)] == ["pi-2", "new"]
 
     def test_not_recorded_on_an_sdwire_sharer_without_a_deploy(self, manager):

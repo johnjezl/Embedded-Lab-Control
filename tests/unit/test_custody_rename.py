@@ -301,6 +301,7 @@ class TestCardPositionAfterARename:
         _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
         assert self._position(manager, "pi-1") == "dut"
         last = manager.db.execute_one("SELECT MAX(id) FROM audit_log")[0]
+        clock.advance(0.1)
         manager.assign_sdwire(sbc.id, y.id)
         assert created() > old
         manager.db.execute_modify(
@@ -309,17 +310,29 @@ class TestCardPositionAfterARename:
         )
         assert self._position(manager, "pi-1") is None
 
-    def test_moved_in_the_second_of_the_assignment(self, manager, clock):  # noqa: F811
-        """The creation time is to the second: a move earlier in it, of
-        the old card, isn't taken for the new card's position."""
+    @pytest.mark.parametrize(
+        "moved, to_the_second, position",
+        [("before", False, None), ("after", False, "dut"), ("before", True, None)],
+    )
+    def test_moved_in_the_second_of_the_assignment(
+        self, manager, clock, moved, to_the_second, position  # noqa: F811
+    ):
+        """A move earlier in it, of the old card, isn't taken for the new
+        card's position; a later one is the new card's. A creation time from
+        before #96 is to the second, and can't tell: unknown."""
         clock.advance(1 - clock.now.microsecond / 1e6 + 0.1)  # hh:mm:ss.1
-        _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
-        clock.advance(0.6)
+        if moved == "before":
+            _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
+            clock.advance(0.6)
         sw = manager.create_sdwire_device(name="sw", serial_number="sn")
         manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
+        if moved == "after":
+            clock.advance(0.6)
+            _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
         manager.db.execute_modify("DELETE FROM audit_log WHERE entity_type = 'sdwire'")
-        manager.db.execute_modify(
-            "UPDATE sdwire_assignments SET created_at = ?",
-            (timeutil.to_db_s(timeutil.now()),),
-        )
-        assert self._position(manager, "pi-1") is None
+        if to_the_second:
+            manager.db.execute_modify(
+                "UPDATE sdwire_assignments SET created_at = ?",
+                (timeutil.to_db_s(timeutil.now()),),
+            )
+        assert self._position(manager, "pi-1") == position

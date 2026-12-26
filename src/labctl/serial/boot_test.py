@@ -457,8 +457,9 @@ def _touching(
     *kinds: str,
 ) -> Optional[Callable[..., Any]]:
     """``fn`` (None stays None), calling the boot test's ``touching()``
-    (the first item of ``touched`` once it runs) and ``note(*kinds)``, the
-    shared hardware ``fn`` touches, before each call."""
+    (the first item of ``touched`` once it runs) before each call, and
+    ``note(*kinds)``, the shared hardware ``fn`` touches, before and after:
+    a board may be put on the outlet during a power cycle's delay."""
     if fn is None:
         return None
 
@@ -466,7 +467,10 @@ def _touching(
         note(*kinds)
         if touched:
             touched[0]()
-        return fn(*args, **kwargs)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            note(*kinds)
 
     return wrapped
 
@@ -486,8 +490,8 @@ class _Affected:
         self._missed: set[str] = set()
 
     def note(self, *kinds: str) -> None:
-        """The test is about to touch this hardware. Never raises: a lookup
-        that fails is made again at the end."""
+        """The test is about to touch this hardware, or just did. Never
+        raises: a lookup that fails is made again at the end."""
         self.used.update(kinds)
         self._missed.update(self._look_up(kinds))
 

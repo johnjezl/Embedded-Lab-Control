@@ -1451,7 +1451,8 @@ class ResourceManager:
         the board had before (``previous_device_id``, None: none), so that
         only a real change starts the board's card history anew
         (:meth:`_sdwire_given_at`, #98). So does ``created_at``, in case
-        the row can't be recorded (#96).
+        the row can't be recorded (#96): to the millisecond, as the
+        activity it is compared with.
         """
         sbc = self.get_sbc(sbc_id)
         if not sbc:
@@ -1470,13 +1471,14 @@ class ResourceManager:
                 (sbc_id,),
             ).fetchone()
             conn.execute(
-                "INSERT INTO sdwire_assignments (sbc_id, sdwire_device_id)"
-                " VALUES (?, ?) ON CONFLICT (sbc_id)"
+                "INSERT INTO sdwire_assignments"
+                " (sbc_id, sdwire_device_id, created_at)"
+                " VALUES (?, ?, ?) ON CONFLICT (sbc_id)"
                 " DO UPDATE SET created_at = CASE"
                 " WHEN sdwire_device_id = excluded.sdwire_device_id"
-                " THEN created_at ELSE CURRENT_TIMESTAMP END,"
+                " THEN created_at ELSE excluded.created_at END,"
                 " sdwire_device_id = excluded.sdwire_device_id",
-                (sbc_id, sdwire_device_id),
+                (sbc_id, sdwire_device_id, timeutil.to_db_ms(timeutil.now())),
             )
         previous = row["sdwire_device_id"] if row else None
 
@@ -3784,7 +3786,7 @@ class ResourceManager:
         """The activity row recorded last before the board was given the
         SDWire it has (its ``sdwire_assignments`` row's ``created_at``; in
         a row last changed before #96, when it was first given one, which
-        is no later); 0 without one. The time is to the
+        is no later); 0 without one. Such an older time is only to the
         second, so rows in that second are taken as before it: a card moved
         then is at an unknown position, not at the old card's."""
         given = self.db.execute_one(
@@ -3793,10 +3795,12 @@ class ResourceManager:
         at = timeutil.from_db(given["created_at"]) if given else None
         if at is None:
             return 0
+        if "." not in str(given["created_at"]):
+            at += timedelta(seconds=1)
         rows = self.db.execute(
             "SELECT id, logged_at FROM audit_log WHERE logged_at < ?"
             " ORDER BY logged_at DESC, id DESC LIMIT 100",
-            (timeutil.to_db_ms(at + timedelta(seconds=1)),),
+            (timeutil.to_db_ms(at),),
         )
         # The first whose time can be read (#101).
         return next((r["id"] for r in rows if timeutil.from_db(r["logged_at"])), 0)
