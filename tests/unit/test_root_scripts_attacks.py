@@ -14,9 +14,11 @@ import shlex
 import stat
 import subprocess
 import sys
+import venv
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 UPDATE_SH = ROOT / "scripts" / "update.sh"
@@ -44,6 +46,8 @@ class Host:
         self.victim.write_text("root's secret\n")
         self.victim.chmod(0o600)
         self.hook = tmp / "hook"
+        self.python = sys.executable
+        self.umask = "022"
         self.home.mkdir()
 
     def installed(self):
@@ -83,11 +87,12 @@ class Host:
         python = self.tmp / "venv" / "bin" / "python"
         python.parent.mkdir(parents=True, exist_ok=True)
         self.hook.touch()
-        python.write_text(f'#!/bin/bash\n. {self.hook}\nexec {sys.executable} "$@"\n')
+        python.write_text(f'#!/bin/bash\n. {self.hook}\nexec {self.python} "$@"\n')
         python.chmod(0o755)
         setup = "\n".join(
             [
                 "set -e",
+                f"umask {self.umask}",
                 "cd /",
                 "chown() { :; }",
                 f"LABCTL_HOME={self.home}",
@@ -173,6 +178,35 @@ class TestNormalRuns:
         result = host.run(UPDATE_STEP_3)
         assert result.returncode == 0, result.stderr
         assert host.system.read_text() == CONFIG
+
+    @pytest.mark.parametrize("drift", [False, True])
+    def test_update_precheck_from_an_older_release(self, host, drift):
+        """The installed venv has PyYAML but none of this release's modules
+        (here no labctl at all): the precheck uses only the checkout's."""
+        host.installed()
+        if drift:
+            host.service.write_text("log_level: DEBUG\n")
+        old = host.tmp / "old-venv"
+        venv.create(old, with_pip=False)
+        site = next(old.glob("lib/python*/site-packages"))
+        (site / "yaml").symlink_to(Path(yaml.__file__).parent)
+        host.python = old / "bin" / "python"
+        probe = [host.python, "-I", "-c", "import yaml, labctl"]
+        failed = subprocess.run(probe, capture_output=True, text=True)
+        assert "No module named 'labctl'" in failed.stderr
+        result = host.run(UPDATE_PRECHECK)
+        assert result.stderr == ""
+        if drift:
+            assert f"{host.system} differs from {host.service}" in result.stdout
+        else:
+            assert result.stdout == "reached-the-end\n"
+
+    @pytest.mark.parametrize("umask,mode", [("077", 0o700), ("002", 0o775)])
+    def test_first_install_follows_the_umask(self, host, umask, mode):
+        host.umask = umask
+        assert host.run(INSTALL_STEP_3).returncode == 0
+        for path in (host.home / ".config", host.service.parent):
+            assert stat.S_IMODE(path.stat().st_mode) == mode
 
     def test_first_install(self, host):
         result = host.run(INSTALL_STEP_3)
