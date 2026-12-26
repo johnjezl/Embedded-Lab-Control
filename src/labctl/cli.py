@@ -4441,8 +4441,8 @@ EXIT_LEFT_OFF = 4
 
 
 def _exit_left_off(error, done: str = "") -> None:
-    """Exit for a board left off (PowerOutcome.left_off); ``done`` says what the command
-    had finished before the power cycle."""
+    """Exit for a board left off (PowerOutcome.left_off); ``done`` says what
+    the command had finished before the power cycle."""
     click.echo(f"Error: {done}{error}", err=True)
     sys.exit(EXIT_LEFT_OFF)
 
