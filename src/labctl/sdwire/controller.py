@@ -994,6 +994,7 @@ class SDWireController:
         algorithm: str = "sha256",
         offset: int = 0,
         length: Optional[int] = None,
+        check: Callable[[], None] = lambda: None,
     ) -> dict:
         """Hash a file, or ``length`` bytes from ``offset`` (to the end
         without ``length``), on a partition. Reads in chunks, so a file of
@@ -1004,6 +1005,8 @@ class SDWireController:
         The metadata is the file's after hashing; ``changed`` is true when
         its size or mtime moved while it was hashed. The arguments are
         trusted, as in :meth:`read_file` (:func:`validate_hash_args`).
+        ``check()`` is called before each chunk, and ends the hash by
+        raising.
         """
         import zlib
 
@@ -1018,6 +1021,7 @@ class SDWireController:
                 with open(target, "rb") as f:
                     f.seek(offset)
                     while hashed < span:
+                        check()
                         chunk = f.read(min(_HASH_CHUNK, span - hashed))
                         if not chunk:
                             break  # the file shrank since the stat

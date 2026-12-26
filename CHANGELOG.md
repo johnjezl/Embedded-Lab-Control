@@ -267,9 +267,7 @@ agents.
   can be compared without reading it through `sdwire_cat`. Same card
   handling and claim rules as the other read tools; the CLI and MCP both
   keep the caller's claim alive while it runs. `changed` in the result is
-  true when the file's size or mtime moved while it was hashed. Over MCP
-  it holds the server's hardware lock for the whole hash, as `flash_image`
-  does, so other tool calls wait for a large file.
+  true when the file's size or mtime moved while it was hashed.
 - `offset` / `length` on `sdwire_cat` (`--offset` / `--length` on `labctl
   sdwire cat`) read part of a file (#78). Results also carry `offset` and
   `bytes_read`; `truncated` is now true when the file goes on past what
@@ -322,6 +320,16 @@ agents.
 
 ### Changed
 
+- MCP `sdwire_hash` and `sdwire_cat` no longer keep other boards' calls
+  waiting while they read (#91, D035; no schema change): they hold the
+  server's hardware lock only for the power check and the card switches.
+  - **Changed**: meanwhile, other calls of that server on the board, or one
+    sharing its SDWire or plug, are refused with `board_busy` instead of
+    waiting, and so is `release_sbc`. That includes a second read of the
+    same card.
+  - A card whose board someone else claims during the read stays on the host
+    (`cleanup_failed`, with the result in `prior_response`).
+  - A server told to stop ends a hash and switches the card back first.
 - Every SD card command (`sdwire ls`/`cat`/`hash`/`info`/`flash`/`update`,
   `boot-test --image`, and their MCP tools) runs through one card session,
   `labctl.sdwire.session` (#80, part of #129, D034; no schema change):

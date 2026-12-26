@@ -140,7 +140,10 @@ class CardSession:
     the result's ``error``, which says what became of it. It is a context
     manager held around each write, to turn other signals into one. Without
     it an interrupt always goes on to the caller: it is meant for the
-    process (the MCP server), not for the operation."""
+    process (the MCP server), not for the operation.
+
+    ``before_hand_back`` is called before a read's card is switched back;
+    a RuntimeError from it leaves the card on the host."""
 
     def __init__(
         self,
@@ -149,11 +152,13 @@ class CardSession:
         *,
         keepalive: Optional[Callable[[], Any]] = None,
         interrupts: Optional[Callable[[], ContextManager]] = None,
+        before_hand_back: Callable[[], None] = lambda: None,
     ):
         self.ctrl = ctrl
         self.sbc = sbc
         self._start_keepalive = keepalive
         self._interrupts = interrupts
+        self._before_hand_back = before_hand_back
         self.keepalive: Any = None
         #: Whether a write that fails from now on gives the card back to the
         #: board. Never one that may still be written or mounted.
@@ -428,6 +433,7 @@ class CardSession:
         library (an OSError) is a failed restore like a RuntimeError, so
         the caller hears that the card is still on the host (#79 review 8)."""
         try:
+            self._before_hand_back()
             self.ctrl.switch_to_dut()
         except catching as e:
             result.fate, result.restore_error = CardFate.STUCK, e

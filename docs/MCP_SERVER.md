@@ -699,12 +699,23 @@ as structured content.
   after hashing). It takes the same `offset` and `length`, handles the
   card exactly as the other read tools do, and keeps the caller's claim
   alive from the switch to the host until the card is back (as
-  `sdwire_cat` does). Like every tool it runs under the server's
-  hardware lock, so other tool calls wait while it hashes: a multi-GB
-  file through a slow reader takes minutes, so hash a range when that
-  matters. md5 and sha1 are computed as non-security hashes,
+  `sdwire_cat` does). A multi-GB file through a slow reader takes
+  minutes; other boards' calls go on meanwhile (below). md5 and sha1 are computed as non-security hashes,
   so they work on FIPS-mode hosts whose Python allows that; where it
   doesn't, the error is `algorithm_unavailable`.
+
+**What else can run meanwhile** (#91). `sdwire_cat` and `sdwire_hash` hold
+the server's hardware lock for the power check and the card switches, not
+while they read. Until such a call returns, calls of the same server that
+would operate or reconfigure its board, or a board sharing its SDWire or
+plug outlet, are refused at once with `"error": "board_busy"`, as during a
+[boot test](#boot-testing); so is `release_sbc` of its board. That includes a
+second `sdwire_cat` or `sdwire_hash` of the same card: read its parts one
+after the other. If someone else claims the board during the read (you held
+no claim, or lost it), the card is not switched back, since they may have
+switched the board on: the result is `cleanup_failed`, with what was read in
+`prior_response`. A server that is told to stop ends a hash and switches the
+card back before it exits.
 
 ```yaml
 mcp:

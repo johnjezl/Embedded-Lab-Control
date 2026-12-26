@@ -542,3 +542,15 @@ _Template for new decisions:_
 - **Not decided**: how processes are kept off each other's cards. A lock per card (#129 option A) and a card service (option B) are both still open, and the session assumes neither: its caller brings the controller and the claim.
 - **Consequences**: the controller is still built by each command, because the check that every hardware change is attributed (`test_hardware_events.py`) looks for it there.
 - **Rejected**: handling the write paths' own OSErrors here (they still go to the caller; #89 is about reads).
+
+## D035: Long card reads hold the hardware lock only to switch the card
+
+- **Date**: 2026-12-26
+- **Context**: #91. MCP `sdwire_hash` and `sdwire_cat` held the server-wide hardware lock for the whole read, so a multi-GB hash kept every other board's call waiting for minutes, an urgent `power_off` included. D030 solved the same for boot tests.
+- **Decisions**:
+  1. **The lock is held for the claim and power checks and for each card switch, and let go while reading.** `sdwire_ls` and `sdwire_info` take seconds and keep it.
+  2. **The read has its boards to itself** (`labctl.sdwire.card_reads`): the board, and those sharing its SDWire or plug outlet, since those could move the card or power the board. `_check_claim` refuses with `board_busy`, as during a boot test, and `release_sbc` of the caller's own claim is refused too. Boards sharing only a console or relay aren't affected by a card read. The claim keepalive runs throughout.
+  3. **Claims are looked at again before the card goes back.** If someone else has claimed one of these boards meanwhile, the card stays on the host and the result says so: they may have switched the board on from another process, and a card must not move under a running board. A claim that merely lapsed doesn't stop it, and neither does a database error.
+  4. **At exit** the server ends a hash at its next 1 MiB chunk and waits for the card to be switched back, on every way out D030 lists. That switch waits at most 10 s for the lock, then goes ahead without it: the board is still reserved, and the lock may be held by another board's flash for minutes.
+- **Consequences**: calls on the same card that used to queue are refused, a second read included. Refusing beats queueing for the reason in D030.
+- **Rejected**: a lock per SDWire or board (#129 leaves that open); a cap on `length` (the caller can't combine sha256 parts); cancelling only (other callers would still wait).

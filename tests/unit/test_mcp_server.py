@@ -6435,6 +6435,7 @@ class TestSdwireLargeFiles:
             algorithm="md5",
             offset=0,
             length=None,
+            check=ANY,
         )
         assert result["digest"] == "d41d8cd98f00b204e9800998ecf8427e"
         assert result["sbc_name"] == "test-sbc-1"
