@@ -790,7 +790,7 @@ explains, and `error` is one of:
 | `claim_unchecked` | The claim or the port's assignment couldn't be read right before the send |
 | `cancelled` | The client cancelled the call or hung up, or the server is exiting |
 | `stopped` | The port was removed or reassigned during the wait |
-| `console_unavailable` | Another program has the port, or it wasn't connected |
+| `console_unavailable` | Another program has the port, it wasn't connected, or the connection was lost between the match and the send |
 | `send_failed` | The console went away during the write: some of the data may have gone out. `sent` is null |
 | `unknown_port`, `no_tcp_port`, `bad_arguments` | Nothing was tried |
 

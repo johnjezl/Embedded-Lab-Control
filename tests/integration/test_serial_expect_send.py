@@ -238,6 +238,48 @@ class TestExpectSend:
             stop_listening(listener)
         assert board.received == b""
 
+    def test_a_match_from_a_connection_since_replaced(self, board):  # noqa: F811
+        """The board may be in another state: the keys aren't for it."""
+        job = ExpectSend.build(expect="F11", keys=["F11"], expect_timeout=15)
+        listener = listen(HOST, board.port)
+
+        def run():
+            try:
+                return job.run(listener)
+            except console.ConsoleError as e:
+                return str(e)
+
+        try:
+            with listener.reader._write_lock:
+                result = _in_background(run)
+                board.say(b"F11")
+                _until(lambda: listener.arrived_at)
+                board.drop()
+                _until(lambda: board.accepted == 2 and listener.reader.connected)
+            assert "lost between the match and the send" in result()
+        finally:
+            stop_listening(listener)
+        assert board.received == b""
+
+    def test_output_while_the_write_is_set_up_is_no_response(self, board):  # noqa: F811
+        class Target:
+            def run_shared(self, action, fn, summary):
+                board.say(b"UEFI SD Device\r\n")
+                _until(lambda: listener.pending)
+                return fn(lambda: None)
+
+        job = ExpectSend.build(
+            expect="F11", keys=["F11"], capture_timeout=0.3, capture_until="UEFI"
+        )
+        listener = listen(HOST, board.port)
+        try:
+            board.say(b"F11\r\n")
+            result = job.run(listener, target=Target())
+        finally:
+            stop_listening(listener)
+        assert result.output_before_send == "UEFI SD Device"
+        assert not result.capture.pattern_matched
+
     def test_a_refusal_before_the_send(self, board):  # noqa: F811
         def refuse(sending):
             if sending:

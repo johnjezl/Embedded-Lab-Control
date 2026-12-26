@@ -105,34 +105,37 @@ class Listener(Subscription):
 
     def __init__(self) -> None:
         super().__init__(None)  # listen() gives it its reader
-        self.arrived_at = 0.0  # of the last next_chunk (time.monotonic())
-        self._times: deque[float] = deque()
+        # Of the last next_chunk: when it came (time.monotonic()), and
+        # after how many gaps
+        self.arrived_at = 0.0
+        self.arrived_gaps = 0
+        self._times: deque[tuple[float, int]] = deque()
         self._mid_line = False
 
     def feed(self, data: bytes) -> None:
         with self._ready:
-            self._times.append(time.monotonic())
+            self._times.append((time.monotonic(), self.gaps))
             self._mid_line = not data.endswith(b"\n")
             super().feed(data)
 
     def lost(self, at) -> None:
-        super().lost(at)
         if self._mid_line:
-            self.feed(b"\n")
+            self.feed(b"\n")  # still the old connection's
+        super().lost(at)
 
     def next_chunk(self, seconds: float) -> Optional[bytes]:
         """The oldest piece not read yet, waiting up to ``seconds``."""
         with self._ready:
             if not self._ready.wait_for(lambda: self._chunks, seconds):
                 return None
-            self.arrived_at = self._times.popleft()
+            self.arrived_at, self.arrived_gaps = self._times.popleft()
             return self._chunks.popleft()
 
     def take_until(self, at: float) -> bytes:
         """What came by ``at`` and wasn't read yet."""
         taken = []
         with self._ready:
-            while self._times and self._times[0] <= at:
+            while self._times and self._times[0][0] <= at:
                 self._times.popleft()
                 taken.append(self._chunks.popleft())
         return b"".join(taken)
@@ -257,22 +260,27 @@ class ExpectSend:
         start = time.monotonic()
         line, ended, rest = self._await_match(console, start, abandoned, refusal)
         matched_at = console.arrived_at
+        gaps_then = console.arrived_gaps
         sent_at = 0.0
 
         def send(sock) -> None:
             """Under the reader's write lock, which another call may have
             held for a while: so the last checks are made here."""
-            nonlocal sent_at
             refusal(True)
             reason = abandoned()
             if reason:
                 raise NotSentError("cancelled", reason)
-            if not console.reader.is_current(sock):  # lost during the checks
-                raise ConsoleError("The console connection was lost before the send")
-            sent_at = time.monotonic()
+            # A connection made since the match is no answer to it: the
+            # board may be in another state by now.
+            if console.gaps != gaps_then or not console.reader.is_current(sock):
+                raise ConsoleError(
+                    "The console connection was lost between the match and the send"
+                )
 
             def write(touching: Callable[[], None] = lambda: None) -> int:
+                nonlocal sent_at
                 touching()
+                sent_at = time.monotonic()
                 _write(sock, self.parts)
                 return sent
 
