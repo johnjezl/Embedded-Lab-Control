@@ -1091,7 +1091,9 @@ class TestDiscoverSDWireDevices:
                 side_effect=OSError("no USB access"),
             ):
                 found = require_connected_serial("a", "sd-wire_1", "fix", "--force")
-                with pytest.raises(SDWireSerialError, match="no USB access"):
+                with pytest.raises(
+                    SDWireSerialError, match=r"no USB access.*Connected: sd-wire_1\."
+                ):
                     require_connected_serial("a", "other", "fix", "--force")
                 with pytest.raises(
                     SDWireSerialError, match=r"swapped.*no USB access.*mean: fix"

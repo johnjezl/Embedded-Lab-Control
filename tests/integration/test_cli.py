@@ -2917,6 +2917,7 @@ class TestSdwireAdd:
         assert "swapped" in result.output
         command = f"labctl sdwire add {corrected} {self.SERIAL}"
         assert f"Did you mean: {command}\n" in result.output
+        assert f"Connected: {self.SERIAL}, sd-wire_1." in result.output
         assert devices == []
 
     def test_discovery_unavailable(self, add, discover):

@@ -1590,22 +1590,22 @@ def require_connected_serial(
     found = {d["serial_number"]: d for d in devices}
     if serial_number in found:
         return found[serial_number]
+    listing = (
+        f"Connected: {', '.join(found)}." if found else "No SDWire devices were found."
+    )
     if name in found:
         failed = f" (part of discovery failed: {'; '.join(errors)})" if errors else ""
         raise SDWireSerialError(
             f"The name and serial number look swapped: '{name}' is the serial "
             f"number of a connected SDWire device and '{serial_number}' was "
-            f"not found{failed}. Did you mean: {corrected}"
+            f"not found{failed}. {listing} Did you mean: {corrected}"
         )
     if errors:
         raise SDWireSerialError(
             f"Can't check serial number '{serial_number}': SDWire discovery "
-            f"failed ({'; '.join(errors)}). Use {force} to register it "
-            "unchecked."
+            f"failed ({'; '.join(errors)}). {listing} Use {force} to register "
+            "it unchecked."
         )
-    listing = (
-        f"Connected: {', '.join(found)}." if found else "No SDWire devices were found."
-    )
     raise SDWireSerialError(
         f"No connected SDWire device has serial number '{serial_number}'. "
         f"{listing} Use {force} to register a device that isn't plugged in."
