@@ -267,7 +267,8 @@ class TestWrite:
     def test_busy_card_is_refused_before_the_power_off(self, session, ctrl, steps):
         ctrl.refuse_if_busy.side_effect = writer.CardBusyError("dd is running")
         result = self._flash(session)
-        assert result.stage is Stage.CHECK and result.outcome.refused
+        assert result.stage is Stage.CHECK
+        assert str(result.error) == "dd is running; nothing changed"
         assert result.fate is CardFate.NOT_SWITCHED
         assert steps == ["claim start", "claim stop"]
 
