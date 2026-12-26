@@ -371,8 +371,7 @@ tools only: a read-only tool returns each resource's data (#103, D039).
 
 ### Resource Output Format
 
-All resources return JSON. Example for `lab://sbcs/{sbc_name}` (and
-`sbc_info`):
+All resources return JSON. Example for `lab://sbcs/{sbc_name}`:
 
 ```json
 {
@@ -389,8 +388,7 @@ All resources return JSON. Example for `lab://sbcs/{sbc_name}` (and
       "alias": "jetson-console",
       "tcp_port": 4000,
       "baud_rate": 115200,
-      "serial_device": "port-1",
-      "port_name": "jetson-console"
+      "serial_device": "port-1"
     }
   ],
   "network_addresses": [
@@ -398,23 +396,21 @@ All resources return JSON. Example for `lab://sbcs/{sbc_name}` (and
       "type": "ethernet",
       "ip": "192.168.4.101",
       "mac": "00:11:22:33:44:55",
-      "hostname": "jetson-nano-2",
-      "registered_at": "2026-10-02T09:14:00Z",
-      "last_set_at": "2026-12-20T16:05:31Z"
+      "hostname": "jetson-nano-2"
     }
   ],
   "power_plug": {
     "type": "kasa",
     "address": "192.168.4.140",
     "index": 1
-  },
-  "sdwire": null,
-  "custody_ack_required": false,
-  "bindings": [],
-  "claimed": false,
-  "claim": null
+  }
 }
 ```
+
+A section the board doesn't have (`power_plug`, `sdwire`, ...) is left out.
+The `sbc_info` tool returns the same data and more: `registered_at` and
+`last_set_at` on each address, `port_name` on each serial port, `bindings`,
+`claimed` and `claim`; what the board doesn't have is null or empty.
 
 - **Addresses are as registered** with `set_network_address`, not probed:
   labctl doesn't discover them or follow DHCP. `registered_at` is when an

@@ -28,7 +28,6 @@ agents.
     registered and last set), the `port_name` `serial_capture` and
     `serial_send` take for each serial port, the power outlet, SDWire,
     relay bindings and claim. Addresses are as registered, not probed.
-    `lab://sbcs/{sbc_name}` returns the same.
   - `sbc_list`, `power_state`, `lab_status`, `serial_device_list`,
     `sdwire_list`, `claim_history`, `claim_metrics` and `activity_list`
     return the other resources' data; `run_health_check` results now have

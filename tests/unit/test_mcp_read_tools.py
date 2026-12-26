@@ -142,7 +142,6 @@ def test_annotated_read_only(name):
     "uri",
     [
         "lab://sbcs",
-        "lab://sbcs/pi",
         "lab://power/pi",
         "lab://serial-devices",
         "lab://status",
@@ -174,6 +173,19 @@ def test_sbc_list_covers_the_ports_resource(manager):
     ]
     assert len(listed) == 2
     assert by_device(listed) == by_device(_resource("lab://ports"))
+
+
+def _contains(whole, part):
+    if isinstance(part, dict):
+        return all(k in whole and _contains(whole[k], v) for k, v in part.items())
+    if isinstance(part, list):
+        return len(whole) == len(part) and all(map(_contains, whole, part))
+    return whole == part
+
+
+@pytest.mark.parametrize("name", ["pi", "bare"])
+def test_sbc_info_has_all_the_resource_has(manager, name):
+    assert _contains(_call("sbc_info", sbc_name=name), _resource(f"lab://sbcs/{name}"))
 
 
 class TestSbcInfo:

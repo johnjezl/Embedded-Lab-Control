@@ -535,7 +535,7 @@ _Template for new decisions:_
 - **Date**: 2026-12-26
 - **Context**: #103. Board details were published only as MCP resources. Some clients support tools only, and an SLM-OS agent had to ask a human for a board's IP address.
 - **Decisions**:
-  1. **Each resource's data is returned by a tool**, and a test pins the mapping, so a new resource needs one. The new tools call the resource functions, so the two can't drift. No tool of its own for `lab://ports`: `sbc_list` has the same fields per board.
+  1. **Each resource's data is returned by a tool**, and a test pins the mapping, so a new resource needs one. The new tools call the resource functions, so the two can't drift; `sbc_info` returns the resource's data and more (the resource's output is unchanged: it omits what a board doesn't have, `sbc_info` says null or empty). No tool of its own for `lab://ports`: `sbc_list` has the same fields per board.
   2. **Addresses are reported as registered**, with what the database knows: when the address type was first registered (`network_addresses.created_at`, which setting it again keeps) and when it was last set (the activity stream's `set` event, kept 30 days, else null). No probing, no new column.
   3. **`port_name` is checked, not guessed**: it goes through the resolver the serial tools use, and is null when no name reaches the port.
   4. **The database-only ones skip the hardware lock** (D017's set), as their resources always have: an address lookup shouldn't wait minutes for another board's `flash_image`. The two that query plugs take it.

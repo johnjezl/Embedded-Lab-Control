@@ -627,10 +627,11 @@ def _sbc_to_dict(sbc) -> dict:
 
 
 def _sbc_details(manager, sbc) -> dict:
-    """_sbc_to_dict plus what a single board's details add (#103, D039):
+    """_sbc_to_dict plus what sbc_info adds (#103, D039):
     each port's ``port_name``, when each address was set, relay bindings
     and the claim. Every section is present, empty when nothing is
-    registered. Reads the database only."""
+    registered (lab://sbcs/{sbc_name} omits those). Reads the database
+    only."""
     data = _sbc_to_dict(sbc)
     data.setdefault("serial_ports", [])
     data.setdefault("network_addresses", [])
@@ -2302,7 +2303,7 @@ def get_sbc_details(sbc_name: str) -> str:
     sbc = manager.get_sbc_by_name(sbc_name)
     if not sbc:
         return json.dumps({"error": f"SBC '{sbc_name}' not found"})
-    return json.dumps(_sbc_details(manager, sbc), indent=2)
+    return json.dumps(_sbc_to_dict(sbc), indent=2)
 
 
 @mcp.resource("lab://power/{sbc_name}")
@@ -2470,9 +2471,9 @@ def get_status_overview() -> str:
 
 # The tools below give clients without resource support the data of the
 # resources no other tool returns (#103, D039). They return what the
-# resource returns. The two that query plugs hold the hardware lock already
-# (_with_mcp_activity), and it isn't reentrant, so they call the resource
-# function without its own locking (__wrapped__).
+# resource returns, and sbc_info more. The two that query plugs hold the
+# hardware lock already (_with_mcp_activity), and it isn't reentrant, so
+# they call the resource function without its own locking (__wrapped__).
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["sbc_list"])
