@@ -235,8 +235,12 @@ class CardSession:
             # the caller has to hear (#71).
             cut_short = getattr(e, "card_write_error", None)
             if cut_short is None or self._interrupts is None:
-                # Never a card that may still be mounted (below).
-                if moved and (cut_short is None or cut_short.outcome.refused):
+                # Never a card that may still be mounted (below). While it
+                # is waited for nothing is: a probe was cut short then.
+                mounted = result.stage is Stage.USE and not (
+                    cut_short is None or cut_short.outcome.refused
+                )
+                if moved and not mounted:
                     self._restore(result)
                 raise
             result.error = cut_short

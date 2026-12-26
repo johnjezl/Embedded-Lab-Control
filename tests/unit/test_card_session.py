@@ -187,6 +187,14 @@ class TestRead:
                 card.read(_failing(_interrupt()))
         assert "dut" not in steps
 
+    def test_interrupted_wait_hands_the_card_back(self, ctrl, steps):
+        """A media probe was cut short: nothing is mounted yet."""
+        ctrl.wait_for_host.side_effect = _interrupt()
+        with _access(), pytest.raises(KeyboardInterrupt):
+            with CardSession(ctrl, MagicMock()) as card:
+                card.read(lambda: steps.append("read"))
+        assert steps == ["host", "dut"]
+
     def test_keepalive_handed_over_is_not_stopped(self, session, steps):
         with _access(), session as card:
             card.read(lambda: "data")
