@@ -513,21 +513,10 @@ class _Affected:
         sdwire = getattr(sbc, "sdwire", None)
         if kind == "plug" and plug is not None:
             outlet = (plug.plug_type.value, plug.address, plug.plug_index)
-            return self._resolved(manager, plug=outlet)
+            return manager.sbcs_sharing(plug=outlet)
         if kind == "sdwire" and sdwire is not None:
-            return self._resolved(manager, sdwire_device_id=sdwire.id)
+            return manager.sbcs_sharing(sdwire_device_id=sdwire.id)
         return []
-
-    @staticmethod
-    def _resolved(manager: Any, **hardware: Any) -> list:
-        """Every board on ``hardware``: looked up again when one was renamed
-        or deleted between its name being read and the board."""
-        for _ in range(5):
-            names = manager.sbcs_sharing_hardware(**hardware)
-            boards = [manager.get_sbc_by_name(name) for name in names]
-            if None not in boards:
-                return boards
-        raise LookupError("the boards keep changing")
 
     def boards(self) -> list:
         self._look_up(self._missed)

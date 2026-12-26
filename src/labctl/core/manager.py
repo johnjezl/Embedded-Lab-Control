@@ -1121,20 +1121,40 @@ class ResourceManager:
         index), SDWire device or serial device path. Nothing in the schema
         stops two boards sharing one, so a claim check on a new assignment
         has to cover the boards that have it already (D013)."""
-        names: set[str] = set()
+        return sorted(
+            self._sbcs_on_hardware(
+                plug=plug,
+                sdwire_device_id=sdwire_device_id,
+                serial_device_path=serial_device_path,
+                serial_device_id=serial_device_id,
+                tcp_port=tcp_port,
+            ).values()
+        )
+
+    def _sbcs_on_hardware(
+        self,
+        *,
+        plug: Optional[tuple[str, str, int]] = None,
+        sdwire_device_id: Optional[int] = None,
+        serial_device_path: Optional[str] = None,
+        serial_device_id: Optional[int] = None,
+        tcp_port: Optional[int] = None,
+    ) -> dict[int, str]:
+        """:meth:`sbcs_sharing_hardware`'s boards: their names by id."""
+        boards: dict[int, str] = {}
         if plug is not None:
             wanted = outlet_key(*plug)
             # SQL narrows to the plug type only: SQLite's trim()/lower()
             # don't match str.strip()/lower() (tabs, newlines, non-ASCII),
             # so the address is compared through outlet_key in Python.
             rows = self.db.execute(
-                "SELECT s.name, p.plug_type, p.address, p.plug_index"
+                "SELECT s.id, s.name, p.plug_type, p.address, p.plug_index"
                 " FROM power_plugs p JOIN sbcs s ON s.id = p.sbc_id"
                 " WHERE p.plug_type = ?",
                 (wanted[0],),
             )
-            names.update(
-                r["name"]
+            boards.update(
+                (r["id"], r["name"])
                 for r in rows
                 if outlets_overlap(
                     wanted, outlet_key(r["plug_type"], r["address"], r["plug_index"])
@@ -1142,19 +1162,19 @@ class ResourceManager:
             )
         if sdwire_device_id is not None:
             rows = self.db.execute(
-                "SELECT s.name FROM sdwire_assignments a"
+                "SELECT s.id, s.name FROM sdwire_assignments a"
                 " JOIN sbcs s ON s.id = a.sbc_id WHERE a.sdwire_device_id = ?",
                 (sdwire_device_id,),
             )
-            names.update(r["name"] for r in rows)
+            boards.update((r["id"], r["name"]) for r in rows)
         if serial_device_path is not None or serial_device_id is not None:
             wanted = self._serial_identity(serial_device_path, serial_device_id)
             rows = self.db.execute(
-                "SELECT s.name, p.device_path, p.serial_device_id"
+                "SELECT s.id, s.name, p.device_path, p.serial_device_id"
                 " FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
             )
-            names.update(
-                r["name"]
+            boards.update(
+                (r["id"], r["name"])
                 for r in rows
                 if wanted
                 & self._serial_identity(r["device_path"], r["serial_device_id"])
@@ -1163,20 +1183,19 @@ class ResourceManager:
             # One ser2net TCP port is one console, whatever the device path
             # says (rows saved before assignment refused duplicates).
             rows = self.db.execute(
-                "SELECT s.name FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
+                "SELECT s.id, s.name FROM serial_ports p JOIN sbcs s ON s.id = p.sbc_id"
                 " WHERE p.tcp_port = ?",
                 (tcp_port,),
             )
-            names.update(r["name"] for r in rows)
-        return sorted(names)
+            boards.update((r["id"], r["name"]) for r in rows)
+        return boards
 
     def sbcs_sharing(self, **hardware: Any) -> list[SBC]:
-        """The SBCs :meth:`sbcs_sharing_hardware` names, by name."""
-        boards = (
-            self.get_sbc_by_name(n)
-            for n in sorted(self.sbcs_sharing_hardware(**hardware))
-        )
-        return [b for b in boards if b is not None]
+        """The SBCs :meth:`sbcs_sharing_hardware` names, by name. Loaded by
+        id: a board renamed meanwhile is still found, and one that took its
+        name isn't taken for it (#97)."""
+        found = (self.get_sbc(i) for i in self._sbcs_on_hardware(**hardware))
+        return sorted((b for b in found if b is not None), key=lambda b: b.name)
 
     def record_outlet_switch(
         self,

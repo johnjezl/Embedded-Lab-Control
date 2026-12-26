@@ -2750,6 +2750,7 @@ class TestEchoesOutliveSharing:
             SimpleNamespace(id=999, name=alias),
             "serial_port",
             sharers=lambda: manager.sbcs_sharing(serial_device_path="/dev/lab/shared"),
+            port=alias,
         )
         with audit.activity_context("cli:eve", "cli"):
             target.run_shared("serial_send", lambda touching: touching())
@@ -2761,17 +2762,22 @@ class TestEchoesOutliveSharing:
 
     def test_write_to_an_unshared_port_named_like_the_board(self, manager, clock):
         """A port on no board and on no device of pi-1's, with pi-1's name
-        as its alias: nothing was done to pi-1."""
+        as its alias: nothing was done to pi-1. A row from before port
+        rows said so (``port``) still counts: pi-1 may have been on the
+        device, and then got no echo."""
         self._released(manager, clock)
-        with audit.activity_context("cli:eve", "cli"):
-            audit.emit(
-                manager.db,
-                action="serial_send",
-                entity_type="serial_port",
-                entity_id=999,
-                entity_name="pi-1",
-            )
-        assert _custody(manager, "me")["activity_since_your_release"] is False
+        for details, activity in (({"port": "pi-1"}, False), (None, True)):
+            with audit.activity_context("cli:eve", "cli"):
+                audit.emit(
+                    manager.db,
+                    action="serial_send",
+                    entity_type="serial_port",
+                    entity_id=999,
+                    entity_name="pi-1",
+                    details=details,
+                )
+            block = _custody(manager, "me")
+            assert block["activity_since_your_release"] is activity
 
     # --- boot test -----------------------------------------------------
 

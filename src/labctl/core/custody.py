@@ -731,8 +731,11 @@ def row_boards(row: Mapping, board_map: BoardMap) -> set[str]:
             return {board_map.ids[sbc_id]} if sbc_id in board_map.ids else set()
     if kind == "serial_port":
         # A write to the port names the port, whose alias may be a board's
-        # name (#99); a configuration change names the board.
-        by_name = row["action"] != "serial_send" and entity_name in names
+        # name (#99); a configuration change names the board. A write from
+        # before rows said which (``port``) counts by name: it may be the
+        # only row, as such a board got no echo then.
+        is_port = "port" in (json_object(row["details"]) or {})
+        by_name = not is_port and entity_name in names
         found = {entity_name} if by_name else set()
         if entity_id in board_map.ports:
             found.add(board_map.ports[entity_id])

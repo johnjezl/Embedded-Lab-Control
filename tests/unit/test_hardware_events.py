@@ -518,6 +518,7 @@ class TestSerialAndBootTest:
         orphan = SimpleNamespace(sbc_id=0, id=7, alias="c", device_path="/d")
         t = port_target(manager, orphan)
         assert (t.entity_type, t.sbc_name) == ("serial_port", "c")
+        assert t.defaults == {"port": "c"}
 
     def test_boot_test_recorded_with_counts(self, manager, board):
         from labctl.serial.boot_test import BootRunResult, BootTestResult, run_boot_test
