@@ -3732,7 +3732,10 @@ class ResourceManager:
         Recording is best effort, so there may be no such row, though the
         board has the device. The cutoff is then the ``created_at`` of its
         ``sdwire_assignments`` row (#96): the board didn't have this
-        assignment before that.
+        assignment before that. One case isn't seen: the board had the
+        device, was given another and then this one again, and neither
+        change could be recorded. Checking the time always would show it,
+        but a clock set back would then hide real card events.
         """
         own = (
             "SELECT entity_name FROM audit_log WHERE entity_type = 'sbc'"
@@ -3786,9 +3789,9 @@ class ResourceManager:
         """The activity row recorded last before the board was given the
         SDWire it has (its ``sdwire_assignments`` row's ``created_at``; in
         a row last changed before #96, when it was first given one, which
-        is no later); 0 without one. Such an older time is only to the
-        second, so rows in that second are taken as before it: a card moved
-        then is at an unknown position, not at the old card's."""
+        is no later); 0 without one. A row in the same millisecond, or the
+        same second for such an older time, is taken as before it: a card
+        moved then is at an unknown position, not at the old card's."""
         given = self.db.execute_one(
             "SELECT created_at FROM sdwire_assignments WHERE sbc_id = ?", (sbc_id,)
         )
@@ -3796,9 +3799,9 @@ class ResourceManager:
         if at is None:
             return 0
         if "." not in str(given["created_at"]):
-            at += timedelta(seconds=1)
+            at += timedelta(milliseconds=999)
         rows = self.db.execute(
-            "SELECT id, logged_at FROM audit_log WHERE logged_at < ?"
+            "SELECT id, logged_at FROM audit_log WHERE logged_at <= ?"
             " ORDER BY logged_at DESC, id DESC LIMIT 100",
             (timeutil.to_db_ms(at),),
         )

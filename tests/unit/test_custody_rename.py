@@ -301,7 +301,6 @@ class TestCardPositionAfterARename:
         _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
         assert self._position(manager, "pi-1") == "dut"
         last = manager.db.execute_one("SELECT MAX(id) FROM audit_log")[0]
-        clock.advance(0.1)
         manager.assign_sdwire(sbc.id, y.id)
         assert created() > old
         manager.db.execute_modify(
@@ -312,7 +311,12 @@ class TestCardPositionAfterARename:
 
     @pytest.mark.parametrize(
         "moved, to_the_second, position",
-        [("before", False, None), ("after", False, "dut"), ("before", True, None)],
+        [
+            ("before", False, None),
+            ("just before", False, None),  # the same millisecond
+            ("after", False, "dut"),
+            ("before", True, None),
+        ],
     )
     def test_moved_in_the_second_of_the_assignment(
         self, manager, clock, moved, to_the_second, position  # noqa: F811
@@ -321,9 +325,9 @@ class TestCardPositionAfterARename:
         card's position; a later one is the new card's. A creation time from
         before #96 is to the second, and can't tell: unknown."""
         clock.advance(1 - clock.now.microsecond / 1e6 + 0.1)  # hh:mm:ss.1
-        if moved == "before":
+        if moved != "after":
             _act(manager, "pi-1", MCP_A, "sdwire_to_dut")
-            clock.advance(0.6)
+            clock.advance(0.6 if moved == "before" else 0)
         sw = manager.create_sdwire_device(name="sw", serial_number="sn")
         manager.assign_sdwire(manager.get_sbc_by_name("pi-1").id, sw.id)
         if moved == "after":
