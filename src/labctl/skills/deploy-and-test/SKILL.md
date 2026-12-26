@@ -4,7 +4,7 @@ description: Build, deploy to hardware via SDWire, boot, capture serial output, 
 argument-hint: "[sbc-name] [--runs N]"
 ---
 
-<!-- labctl-bundled-skill: deploy-and-test rev=4 sha256=c86ce3aa6a04f1df5d67063900c5b5ce7632fd7269b9a2b32c111f0d968ff65d. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
+<!-- labctl-bundled-skill: deploy-and-test rev=5 sha256=6b4f998ade9a7c9b7ad8327a0f1d51718c8589ed5a788408680bcaf5f4e7aaa7. Installed by `labctl skill install`, which may replace this file on an update. If you adapt it into your project's own skill, delete this line: labctl then never replaces or removes it. -->
 
 # Deploy and Test Skill
 
