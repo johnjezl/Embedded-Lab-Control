@@ -379,6 +379,19 @@ def test_release_during_a_read_by_callers_who_are_no_operators(lab, monkeypatch)
     assert "error" not in json.loads(mcp_server.release_sbc("pi"))
 
 
+def test_operators_force_release_goes_through_and_the_card_goes_back(lab):
+    """The emergency override doesn't wait; a new claim still does."""
+    mcp_server.claim_sbc(sbc_name="pi", reason="r")
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    assert "error" not in json.loads(mcp_server.force_release_sbc("pi", "stuck"))
+    again = json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    assert again["error"] == "board_busy"
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
+
+
 def test_boot_test_of_a_sharer_is_refused(lab):
     from labctl.core.models import PortType
 
@@ -512,15 +525,25 @@ def test_outlet_given_away_and_claimed_during_the_power_check(lab):
     assert lab.steps == []
 
 
-def test_claim_is_renewed_after_a_rename(lab, monkeypatch):
+@pytest.mark.parametrize("when", ["power check", "read"])
+def test_claim_is_renewed_after_a_rename(lab, monkeypatch, when):
     from labctl.core import claim_keepalive
 
     monkeypatch.setattr(claim_keepalive, "MIN_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(claim_keepalive, "MAX_INTERVAL_SECONDS", 0.01)
     mcp_server.claim_sbc(sbc_name="pi", reason="r")
+    pi = lab.manager.get_sbc_by_name("pi")
+
+    def rename():
+        lab.manager.update_sbc(pi.id, name="renamed")
+        return PowerState.OFF
+
+    if when == "power check":
+        lab.plug.get_state.side_effect = rename
     join = lab.start(*READS["hash"])
     assert lab.reading.wait(10)
-    lab.manager.update_sbc(lab.manager.get_sbc_by_name("pi").id, name="renamed")
+    if when == "read":
+        rename()
 
     def heartbeat():
         return lab.manager.get_active_claim("renamed").last_activity
