@@ -2057,8 +2057,7 @@ def sdwire_flash_cmd(
         if sbc.power_plug:
             click.echo("Powering off SBC...")
         try:
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-            off_at = timeutil.now()
+            off_at = power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)
@@ -2495,8 +2494,7 @@ def sdwire_update_cmd(
         if sbc.power_plug:
             click.echo(f"Powering off {sbc_name}...")
         try:
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-            off_at = timeutil.now()
+            off_at = power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             click.echo(f"Error: {e}.", err=True)
             sys.exit(1)
@@ -9102,19 +9100,27 @@ def boot_test_cmd(
             # the board is switched off first, and nothing is deployed if
             # that fails. The first run powers it back on.
             click.echo("Deploying image...")
-            deploy_to_card(
+            off_at = deploy_to_card(
                 manager,
                 sbc,
                 ctrl,
                 lambda: ctrl.update_files(partition, [(image, dest)]),
             )
             click.echo(f"Deployed {image} -> {dest}")
+            return off_at
 
         deploy_fn = _deploy
 
     # Build power cycle function
     off_time = OffTime()
-    from labctl.actuators.runtime import ActuationError, power_cycle_with_bindings
+    from labctl.actuators.runtime import (
+        ActuationError,
+        left_off_before_reboot,
+        power_cycle_with_bindings,
+    )
+
+    def left_off_fn(reason, off_at):
+        return left_off_before_reboot(manager, sbc, "power_cycle", reason, off_at)
 
     def power_cycle_fn():
         from labctl.power import PowerController
@@ -9183,6 +9189,7 @@ def boot_test_cmd(
                     output_dir=output_dir,
                     progress_fn=progress,
                     before_run_fn=keepalive.checkpoint,
+                    left_off_fn=left_off_fn,
                     stop_on_failure=stop_on_failure,
                     off_time=off_time,
                     target=Target(manager.db, sbc),
@@ -9196,7 +9203,7 @@ def boot_test_cmd(
 
         click.echo("")
         click.echo(result.format_summary())
-        if result.runs and result.runs[-1].left_off:
+        if result.left_off:
             sys.exit(EXIT_LEFT_OFF)
         if result.stopped_reason or (stop_on_failure and result.failed_count):
             sys.exit(1)

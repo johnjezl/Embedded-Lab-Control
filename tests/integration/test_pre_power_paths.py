@@ -1734,6 +1734,92 @@ class TestClaimLostMidCycle:
         assert "'board' was left powered off" in flashed["error"]
         self._stays_off(lab)
 
+    def test_view_message_outlasts_a_page_that_cant_be_shown(
+        self, lab, client, db_down, monkeypatch
+    ):
+        """The page after the cycle needs the database too: the message
+        waits for the first page that can be shown."""
+        client.application.config["PROPAGATE_EXCEPTIONS"] = False
+        with monkeypatch.context():
+            resp = client.post("/sbc/board/power/cycle", follow_redirects=True)
+            assert resp.status_code == 500
+        monkeypatch.undo()
+        with patch("labctl.power.base.PowerController.from_plug"):
+            resp = client.get("/sbc/board")
+        assert b"was left powered off" in resp.data
+
+    @pytest.mark.parametrize("switched_on", [False, True])
+    @pytest.mark.parametrize("surface", ["cli", "mcp"])
+    def test_boot_test_board_lost_during_the_deploy(
+        self, lab, mcp, console, card, surface, switched_on
+    ):
+        """No run follows: the board stays as it is, on record."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        done = card.update_files.return_value
+
+        def lose(*args, **kwargs):
+            lab.manager.claim_sbc("board", *OTHER)
+            if switched_on:
+                sbc = lab.manager.get_sbc_by_name("board")
+                power_on_with_bindings(
+                    lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+                )
+            return done
+
+        card.update_files.side_effect = lose
+        if surface == "cli":
+            result = lab.run(
+                "boot-test", "board", "-e", "login", "-r", "2",
+                "--image", str(card.image), "--dest", "kernel.img",
+            )  # fmt: skip
+            assert result.exit_code == 4, result.output
+            text = result.output
+        else:
+            text = mcp.boot_test(
+                sbc_name="board",
+                expect_pattern="login",
+                runs=2,
+                image=str(card.image),
+                dest="kernel.img",
+            )
+            assert text.startswith("Stopped: "), text
+        assert "STOPPED before the first run" in text
+        assert ("is left off" in text) is (not switched_on)
+        assert ("has been switched on by someone else" in text) is switched_on
+        assert len(lab.events) == 1 + switched_on
+        *_, (_, _, outcome, details, _) = self._events(lab, "power_cycle")
+        assert (outcome, details["left_off"]) == ("error", not switched_on)
+
+    @pytest.mark.parametrize("command", ["flash", "update"])
+    def test_switched_on_right_after_the_card_commands_power_off(
+        self, lab, card, monkeypatch, command
+    ):
+        """In the second the command waits after it."""
+        from labctl.actuators.runtime import power_on_with_bindings
+
+        pending = [1]
+
+        def sleep(seconds):
+            if pending and lab.events == ["off"]:
+                pending.pop()
+                lab.manager.claim_sbc("board", *OTHER)
+                sbc = lab.manager.get_sbc_by_name("board")
+                power_on_with_bindings(
+                    lab.manager, sbc, lab.controller, no_wait=True, reason="mine"
+                )
+
+        monkeypatch.setattr("time.sleep", sleep)
+        args = {
+            "flash": ["flash", "board", str(card.image)],
+            "update": ["update", "board", "-p", "1", "-d", "x", "--reboot"],
+        }[command]
+        result = lab.run("sdwire", *args, "--yes")
+        assert result.exit_code == 4, result.output
+        assert "someone else has switched it on since" in result.output
+        *_, (_, _, _, details, _) = self._events(lab, "power_cycle")
+        assert details["left_off"] is False
+
     @pytest.mark.parametrize("unreadable", ["everything", "claims"])
     @pytest.mark.parametrize("surface", ["cli", "mcp", "api"])
     def test_power_on_with_the_database_down_after_its_wait(
@@ -1838,6 +1924,7 @@ class TestClaimLostMidCycle:
         else:
             args, action = {"partition": 1, "deletes": ["x"]}, "power_cycle"
         result = getattr(mcp, tool)(sbc_name="board", reboot=True, **args)
+        assert result.startswith("Error: left_off: Not " if now_on else "Error: left_")
         *_, (_, _, outcome, details, _) = self._events(lab, action)
         assert (outcome, details["left_off"]) == ("error", not now_on)
         assert ("is left off" in result) is (not now_on)

@@ -3653,8 +3653,7 @@ def sdwire_update(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-            off_at = timeutil.now()
+            off_at = power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."
 
@@ -3683,7 +3682,7 @@ def sdwire_update(
         stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
             why = _left_off_text(manager, sbc, stop_reason, "power cycled", off_at)
-            summary = f"{summary}. {why}"
+            summary = f"Error: left_off: {why}. ({summary}, done.)"
         elif reboot and sbc.power_plug:
             from labctl.actuators.runtime import (
                 ActuationError,
@@ -4410,8 +4409,7 @@ def flash_image(
 
         try:
             refuse_busy_card(ctrl)  # before the board is powered off
-            power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
-            off_at = timeutil.now()
+            off_at = power_off_before_host_switch(manager, sbc, no_plug_ok=no_plug_ok)
         except RuntimeError as e:
             return f"Error: {e}."
 
@@ -4481,9 +4479,8 @@ def flash_image(
         # Reboot
         stop_reason = keepalive.confirm() if reboot and sbc.power_plug else None
         if stop_reason:
-            parts.append(
-                _left_off_text(manager, sbc, stop_reason, "powered on", off_at)
-            )
+            why = _left_off_text(manager, sbc, stop_reason, "powered on", off_at)
+            parts.insert(0, f"Error: left_off: {why}")
         elif reboot and sbc.power_plug:
             from labctl.actuators.runtime import (
                 ActuationError,
@@ -5327,7 +5324,7 @@ def _checked_boot_test(
             # The card must not leave a running board (bus contention):
             # the board is switched off first, and nothing is deployed if
             # that fails. The first run powers it back on.
-            deploy_to_card(
+            return deploy_to_card(
                 manager,
                 sbc,
                 ctrl,
@@ -5342,7 +5339,14 @@ def _checked_boot_test(
 
     # Build power cycle function
     off_time = OffTime()
-    from labctl.actuators.runtime import ActuationError, power_cycle_with_bindings
+    from labctl.actuators.runtime import (
+        ActuationError,
+        left_off_before_reboot,
+        power_cycle_with_bindings,
+    )
+
+    def left_off_fn(reason, off_at):
+        return left_off_before_reboot(manager, sbc, "power_cycle", reason, off_at)
 
     def power_cycle_fn():
         from labctl.power import PowerController
@@ -5414,9 +5418,10 @@ def _checked_boot_test(
         abandon(str(e))
         raise
 
-    def deploy() -> None:
-        deploy_fn()
+    def deploy():
+        off_at = deploy_fn()
         test.deployed()
+        return off_at
 
     def cycle() -> None:
         power_cycle_fn()  # if it fails, record_run says what is owed
@@ -5444,6 +5449,7 @@ def _checked_boot_test(
             progress_fn=progress,
             before_run_fn=lambda: test.may_not_go_on(keepalive.checkpoint),
             claim_check_fn=keepalive.checkpoint,
+            left_off_fn=left_off_fn,
             stop_on_failure=stop_on_failure,
             off_time=off_time,
             hardware=lambda: _hardware(

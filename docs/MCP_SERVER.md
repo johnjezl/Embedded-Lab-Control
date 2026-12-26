@@ -968,10 +968,12 @@ caller no longer holds:
   The result then starts with `Stopped: <reason>`, says
   `STOPPED after N of M runs`, and its result line is
   `Result: INCOMPLETE, ...` (or `Result: STOPPED before the first run`,
-  with the board left off if the deploy had powered it off).
+  with the board left off if the deploy had powered it off, which is
+  recorded as `left_off`, as below).
 - `sdwire_update` and `flash_image` with `reboot=true` check the same
   before the reboot. If the check fails, the card is written but the
-  board is **left off**, and the result says why: `Not power cycled:
+  board is **left off**, and the result starts with `Error: left_off: `
+  and says why: `Not power cycled:
   <reason>` (`Not powered on:` for `flash_image`) when the caller's own
   claim was lost, or `<board> is left off (not power cycled) because
   '<other board>' is now claimed by '<agent>'` when someone else claimed

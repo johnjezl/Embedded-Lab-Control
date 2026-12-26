@@ -408,7 +408,9 @@ agents.
   - The caller's own claim is renewed while a cycle has the board off.
   - `sdwire flash` and `sdwire update --reboot` don't reboot a board that
     was lost during the write; nor does the power-on of MCP `flash_image`
-    after its wait.
+    after its wait. A reboot left out this way is recorded and reported as
+    `left_off` too: MCP `sdwire_update` and `flash_image` now start with
+    `Error: left_off:` there, before the text they had.
 - MCP `serial_send` with `capture_until` names the pattern that matched;
   it said `pattern 'None' matched` (#137).
 - A serial capture that stops on a pattern no longer cuts off the line it

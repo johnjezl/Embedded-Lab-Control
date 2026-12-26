@@ -294,6 +294,16 @@ class BootTestResult:
     claim_problem: Optional[str] = None
     # The deploy ran (it leaves the board powered off until the first run).
     deployed: bool = False
+    # The runtime PowerLeftOffError of a test whose claim was lost during
+    # the deploy, so that no run switched the board on again (#143).
+    deploy_left_off: Optional[Exception] = None
+
+    @property
+    def left_off(self) -> bool:
+        """The test ended with the claim lost while it had the board off."""
+        return self.deploy_left_off is not None or bool(
+            self.runs and self.runs[-1].left_off
+        )
 
     @property
     def passed_count(self) -> int:
@@ -361,9 +371,10 @@ class BootTestResult:
             )
 
         if self.deployed and not self.runs:
-            lines.append(
-                f"{self.sbc_name} was powered off for the deploy and is left off."
-            )
+            now = "is left off"
+            if getattr(self.deploy_left_off, "state", "off") == "on":
+                now = "has been switched on by someone else since"
+            lines.append(f"{self.sbc_name} was powered off for the deploy and {now}.")
 
         if self.runs and self.runs[-1].left_off:
             pass  # stopped_reason says so
@@ -506,6 +517,7 @@ def run_boot_test(
     off_time: Optional[OffTime] = None,
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
+    left_off_fn=None,
     test_id: Optional[str] = None,
     target=None,
 ) -> BootTestResult:
@@ -542,6 +554,7 @@ def run_boot_test(
         off_time=off_time,
         hardware=hardware,
         claim_check_fn=claim_check_fn,
+        left_off_fn=left_off_fn,
         test_id=test_id,
     )
     if target is None:
@@ -614,6 +627,7 @@ def _run_boot_test(
     off_time: Optional[OffTime] = None,
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
+    left_off_fn=None,
     test_id: Optional[str] = None,
 ) -> BootTestResult:
     """Run automated boot reliability test.
@@ -650,6 +664,10 @@ def _run_boot_test(
             the off-time on. Without it, from the end of the cycle on.
         hardware: Makes the context manager to hold around the deploy and
             around each power cycle, not while a boot is awaited
+        left_off_fn: Called with the reason, and when ``deploy_fn`` says it
+            switched the board off, if ``before_run_fn`` stops the test
+            between the deploy and the first run: records that the board
+            was left off, and returns the PowerLeftOffError
         claim_check_fn: Why the caller's claim is no longer good, or None;
             asked after a run that stop_on_failure ends the test at
             (default: before_run_fn)
@@ -703,7 +721,7 @@ def _run_boot_test(
                 return result
             if must_stop():  # e.g. claimed while this waited for its turn
                 return result
-            deploy_fn()
+            off_at = deploy_fn()
             deploying = deploying.pop_all()
         result.deployed = board_off = True
 
@@ -717,6 +735,11 @@ def _run_boot_test(
                     break
                 carried = False
                 if must_stop():
+                    if result.deployed and i == 1 and left_off_fn:
+                        if not isinstance(off_at, datetime):
+                            off_at = None
+                        error = left_off_fn(result.stopped_reason, off_at)
+                        result.deploy_left_off = error
                     break
                 started_at = timeutil.now()
                 if output_dir:
