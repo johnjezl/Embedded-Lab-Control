@@ -923,7 +923,8 @@ be told; `state` says why:
 asserted and power on, but no recovery device; not within 10 s of labctl
 switching the board on with the strap asserted, when it may still appear), `apx_strap_released` (in
 recovery with the strap released) and `unregistered_apx` (a recovery device
-at a port no board has). `strap` is what labctl last set the relay to.
+at a port no board has). `strap` is what labctl last set the relay to
+(`strap_relay` is the contact, `open` or `closed`).
 With the default filter `0955:*` a device counts when its product string is
 `APX`; an exact `recovery_usb_vid_pid` needs no product string, and is
 required for other vendors.

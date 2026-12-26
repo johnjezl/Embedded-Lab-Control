@@ -289,21 +289,38 @@ class TestScanUsb:
         monkeypatch.setattr(recovery, "_attribute", unplug_after)
         assert set(recovery.scan_usb(usb.root)) == {"usb1", "1-6"}
 
+    @staticmethod
+    def _replace_mid_read(usb, monkeypatch, *devices):
+        """Each device takes the place of the one in 1-5 after its VID."""
+        read, left = recovery._attribute, list(devices)
+
+        def attribute(entry, name):
+            value = read(entry, name)
+            if entry.name == "1-5" and name == "idVendor" and left:
+                # Kept aside, so its inode isn't used again (sysfs doesn't).
+                (usb.root / "1-5").rename(usb.root / f"gone{len(left)}")
+                usb.add("1-5", **left.pop(0))
+            return value
+
+        monkeypatch.setattr(recovery, "_attribute", attribute)
+
     def test_a_device_replaced_mid_scan(self, usb, monkeypatch):
         """One device's VID with the next one's PID is neither."""
         usb.add("1-5", **L4T)
-        read = recovery._attribute
+        self._replace_mid_read(usb, monkeypatch, RELAY)
+        assert recovery.scan_usb(usb.root)["1-5"].vid_pid == "1a86:7523"
 
-        def replace_after_vid(entry, name):
-            value = read(entry, name)
-            if entry.name == "1-5" and name == "idVendor":
-                # Kept aside, so its inode isn't used again (sysfs doesn't).
-                (usb.root / "1-5").rename(usb.root / "gone")
-                usb.add("1-5", **RELAY)
-            return value
+    def test_the_board_enters_recovery_mid_scan(self, lab, usb, monkeypatch):
+        usb.add("1-5", **L4T)
+        self._replace_mid_read(usb, monkeypatch, APX)
+        assert _status(lab)["in_recovery"] is True
 
-        monkeypatch.setattr(recovery, "_attribute", replace_after_vid)
-        assert set(recovery.scan_usb(usb.root)) == {"usb1"}
+    def test_a_device_that_keeps_being_replaced(self, lab, usb, monkeypatch):
+        """Something is there: not an empty port."""
+        usb.add("1-5", **L4T)
+        self._replace_mid_read(usb, monkeypatch, RELAY, APX, L4T)
+        status = _status(lab)
+        assert (status["in_recovery"], status["state"]) == (None, "device_unreadable")
 
     def test_no_sysfs(self, tmp_path):
         with pytest.raises(OSError):
@@ -348,6 +365,7 @@ class TestRecoveryStatus:
             "pid": "7523",
             "product": "APX",
             "strap": "asserted",
+            "strap_relay": "closed",
             "power": "on",
             "warnings": [],
             "unregistered_devices": [],
@@ -502,6 +520,31 @@ class TestRecoveryStatus:
         monkeypatch.setattr(runtime, "binding_status", removed)
         status = _status(lab)
         assert (status["in_recovery"], status["strap"]) == (True, None)
+
+    def test_power_is_of_the_recorded_outlet(self, lab, usb, monkeypatch):
+        """Wired to another outlet and back while the plug answers."""
+        jetson = lab.get_sbc_by_name("jetson")
+        asked = []
+
+        class Plug:
+            def __init__(self, address):
+                self.address = address
+
+            def get_state(self):
+                asked.append(self.address)
+                if len(asked) == 1:
+                    lab.assign_power_plug(jetson.id, PlugType.TASMOTA, "10.0.0.2")
+                if len(asked) == 2:
+                    lab.assign_power_plug(jetson.id, PlugType.TASMOTA, "10.0.0.1")
+                on = self.address == "10.0.0.2"
+                return PowerState.ON if on else PowerState.OFF
+
+        monkeypatch.setattr(
+            "labctl.power.base.PowerController.from_plug",
+            lambda plug, **kw: Plug(plug.address),
+        )
+        assert _status(lab)["power"] == "off"
+        assert asked == ["10.0.0.1", "10.0.0.2", "10.0.0.1"]
 
     def test_half_way_through_enter_recovery(self, lab, usb, plug, monkeypatch):
         """The plug read "on" just before the power-off: not a board that
@@ -674,6 +717,17 @@ class TestWaitForRecovery:
             recovery.wait_for_recovery(lab, lab.get_sbc_by_name("jetson"))
         assert clock.now == 10
         assert "at 1-5 within 10 s" in str(e.value)
+        assert "strap asserted (relay closed), power on" in str(e.value)
+
+    def test_the_failure_reports_one_moment(self, lab, usb, clock, monkeypatch):
+        """Strap and power come from the same look at the board."""
+        status = {"strap": "asserted", "strap_relay": "closed", "power": "on"}
+        monkeypatch.setattr(
+            recovery, "recovery_status", lambda *a, **kw: {**status, "message": "m"}
+        )
+        _strap(lab, relay="open")
+        with pytest.raises(recovery.RecoveryVerifyError) as e:
+            recovery.wait_for_recovery(lab, lab.get_sbc_by_name("jetson"))
         assert "strap asserted (relay closed), power on" in str(e.value)
 
     @pytest.mark.parametrize("appears", [True, False])

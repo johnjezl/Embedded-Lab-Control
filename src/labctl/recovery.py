@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -100,8 +100,8 @@ class UsbDevice:
 
 def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
     """The USB devices in the sysfs directory ``root`` (default
-    :data:`SYSFS_USB_DEVICES`), by port path. A device unplugged (or replaced)
-    while it is read is left out. OSError when ``root`` itself can't be read."""
+    :data:`SYSFS_USB_DEVICES`), by port path. A device unplugged during the
+    scan is left out. OSError when ``root`` itself can't be read."""
     root = Path(root or SYSFS_USB_DEVICES)
     devices = {}
     for entry in root.iterdir():
@@ -109,23 +109,35 @@ def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
         # The rest are interfaces ("1-5:1.0").
         if not (_USB_PATH.fullmatch(name) or _ROOT_HUB.fullmatch(name)):
             continue
+        device = _read_device(entry)
+        if device is not None:
+            devices[name] = device
+    return devices
+
+
+def _read_device(entry: Path) -> Optional[UsbDevice]:
+    """The device in directory ``entry``, None if it has been unplugged. If
+    another one takes its place while it is read (then the directory is a
+    new one), that one is read; if that keeps happening, there is a device
+    but it isn't known which."""
+    for _ in range(3):
         directory = _inode(entry)
         vid = _attribute(entry, "idVendor")
         pid = _attribute(entry, "idProduct")
         product = _attribute(entry, "product")
         ports = _attribute(entry, "maxchild")
-        # Checked last: an unplug above leaves no directory, and another
-        # device in the same port since has a new one.
-        if directory is None or _inode(entry) != directory:
-            continue
-        devices[name] = UsbDevice(
-            path=name,
-            vid=vid.lower() if vid else None,
-            pid=pid.lower() if pid else None,
-            product=product,
-            ports=int(ports) if ports and ports.isdecimal() else None,
-        )
-    return devices
+        after = _inode(entry)
+        if after is None:
+            return None
+        if after == directory:
+            return UsbDevice(
+                path=entry.name,
+                vid=vid.lower() if vid else None,
+                pid=pid.lower() if pid else None,
+                product=product,
+                ports=int(ports) if ports and ports.isdecimal() else None,
+            )
+    return UsbDevice(path=entry.name)
 
 
 def _inode(entry: Path) -> Optional[int]:
@@ -214,14 +226,14 @@ def _strap(manager, sbc) -> _Strap:
     )
 
 
-def _power(sbc) -> tuple[Optional[str], Optional[str]]:
+def _power(plug) -> tuple[Optional[str], Optional[str]]:
     """The plug's state (None without a plug) and why it can't be read."""
     from labctl.power import PowerController
 
-    if not sbc.power_plug:
+    if not plug:
         return None, None
     try:
-        state = PowerController.from_plug(sbc.power_plug).get_state()
+        state = PowerController.from_plug(plug).get_state()
         return state.value, None
     except Exception as e:  # noqa: BLE001 - the USB side is still worth having
         return "unknown", str(e)
@@ -235,6 +247,7 @@ class _Recorded:
     usb_path: Optional[str]
     vid_pid: str
     outlet: Optional[tuple]
+    plug: object = field(compare=False)  # ``outlet``, to read its state
     strap: _Strap
     on_at: Optional[datetime]  # its outlet's last power-on
     off_at: Optional[datetime]  # its outlet's last power-off, if still off
@@ -250,6 +263,7 @@ class _Recorded:
             usb_path=sbc.recovery_usb_path,
             vid_pid=board_filter(sbc),
             outlet=plug_outlet_key(plug) if plug else None,
+            plug=plug,
             strap=_strap(manager, sbc),
             on_at=manager.outlet_last_on(plug) if plug else None,
             off_at=manager.outlet_off_pending(plug) if plug else None,
@@ -282,8 +296,7 @@ def _read_together(manager, sbc, sysfs_root):
     steady = False
     before = _Recorded.read(manager, sbc)
     for _ in range(3):
-        sbc = manager.get_sbc(sbc.id) or replace(sbc, power_plug=None)
-        power, power_error = _power(sbc)
+        power, power_error = _power(before.plug if before else None)
         devices, usb_error = {}, None
         try:
             devices = scan_usb(sysfs_root)
@@ -294,7 +307,9 @@ def _read_together(manager, sbc, sysfs_root):
             steady = True
             break
         before = after
-    recorded = before or _Recorded(None, DEFAULT_VID_PID, None, _Strap(), None, None)
+    recorded = before or _Recorded(
+        None, DEFAULT_VID_PID, None, None, _Strap(), None, None
+    )
     return recorded, power, power_error, devices, usb_error, steady
 
 
@@ -425,6 +440,7 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
         "pid": device.pid if device else None,
         "product": device.product if device else None,
         "strap": strap,
+        "strap_relay": recorded.strap.relay,
         "power": power,
         "warnings": warnings,
         "unregistered_devices": [d.to_dict() for d in unregistered],
@@ -489,12 +505,12 @@ def wait_for_recovery(
     _check_same_port(manager, sbc)
     # What the board is left in, read now: another call may have changed it.
     status = recovery_status(manager, sbc, sysfs_root=sysfs_root)
-    strap = _strap(manager, sbc)
-    contact = f" (relay {strap.relay})" if strap.relay else ""
+    relay = status["strap_relay"]
+    contact = f" (relay {relay})" if relay else ""
     raise RecoveryVerifyError(
         f"no recovery device ({wanted}) appeared at {sbc.recovery_usb_path} "
         f"within {timeout:g} s. {sbc.name} was power-cycled into recovery and "
-        f"is left as it is: strap {strap.state or 'unknown'}{contact}, power "
+        f"is left as it is: strap {status['strap'] or 'unknown'}{contact}, power "
         f"{status['power'] or 'unknown'}. Now: {status['message']}. "
         "exit_recovery releases the strap and boots it normally"
     )

@@ -7687,7 +7687,8 @@ def recovery_status(sbc_name: str) -> str:
     usb_unreadable),
     message, usb_path, vid_pid_filter, the vid, pid and product of the
     device at the port, strap (asserted or released, null without a
-    recovery_mode binding), power (on, off, unknown, null without a plug),
+    recovery_mode binding), strap_relay (its contact, open or closed),
+    power (on, off, unknown, null without a plug),
     warnings (code and message: strap_asserted_no_apx, apx_strap_released,
     unregistered_apx) and unregistered_devices: recovery devices at ports
     no board has, which is also how to find a new board's port.
