@@ -427,6 +427,52 @@ class TestRecoveryStatus:
         assert (status["in_recovery"], status["usb_path"]) == (False, "1-6")
         assert status["unregistered_devices"] == []
 
+    def _on_scan(self, monkeypatch, *events):
+        """Run each event right before the matching scan reads sysfs."""
+        scan, left = recovery.scan_usb, list(events)
+
+        def scan_after(root=None):
+            if left:
+                left.pop(0)()
+            return scan(root)
+
+        monkeypatch.setattr(recovery, "scan_usb", scan_after)
+
+    def test_a_port_moved_during_the_scan(self, lab, usb, monkeypatch):
+        jetson = lab.get_sbc_by_name("jetson")
+
+        def move():
+            lab.update_sbc(jetson.id, recovery_usb_path="1-6")
+            lab.update_sbc(lab.get_sbc_by_name("other").id, recovery_usb_path="1-5")
+            usb.add("1-5", **APX)
+
+        self._on_scan(monkeypatch, move)
+        status = recovery.recovery_status(lab, jetson)
+        assert (status["in_recovery"], status["usb_path"]) == (False, "1-6")
+
+    def test_a_port_that_keeps_moving_gets_no_answer(self, lab, usb, monkeypatch):
+        usb.add("1-5", **APX)
+        jetson = lab.get_sbc_by_name("jetson")
+        self._on_scan(
+            monkeypatch,
+            *(
+                lambda port=port: lab.update_sbc(jetson.id, recovery_usb_path=port)
+                for port in ("1-6", "1-5", "1-6")
+            ),
+        )
+        assert recovery.recovery_status(lab, jetson)["in_recovery"] is None
+
+    def test_a_board_removed_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
+        usb.add("1-5", **APX)
+        jetson = lab.get_sbc_by_name("jetson")
+
+        def slow():
+            lab.delete_sbc(jetson.id)
+            return PowerState.ON
+
+        monkeypatch.setattr(plug, "get_state", slow)
+        assert recovery.recovery_status(lab, jetson)["in_recovery"] is None
+
     def test_in_recovery_with_the_strap_released(self, lab, usb):
         usb.add("1-5", **APX)
         _strap(lab, relay="open")

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Optional
 
@@ -202,7 +202,12 @@ def _power(sbc) -> tuple[Optional[str], Optional[str]]:
 def _seconds_since_strapped_start(manager, sbc) -> Optional[float]:
     """Seconds since labctl switched the board on with its recovery strap
     asserted. None if it didn't, as far as it knows: a strap set after the
-    power-on wasn't there for the board to read."""
+    power-on wasn't there for the board to read.
+
+    The relay's time is of its last write, to the second, so a strap set in
+    the second of the power-on counts as in time (enter_recovery sets it
+    right before), and one written again since doesn't. It only decides how
+    soon a missing device is a warning."""
     from labctl.actuators.runtime import binding_status
 
     on_at = manager.outlet_last_on(sbc.power_plug) if sbc.power_plug else None
@@ -217,6 +222,29 @@ def _seconds_since_strapped_start(manager, sbc) -> Optional[float]:
     return (timeutil.now() - on_at).total_seconds()
 
 
+def _scan_for(manager, sbc, sysfs_root):
+    """``(sbc, devices, error)``: the board as it is stored now, and the USB
+    devices found while its port was the one it has. If the cable is moved
+    and the port given to another board meanwhile, what is there isn't this
+    board. A board removed meanwhile has no port."""
+    board, devices, error = sbc, {}, None
+    for _ in range(3):
+        board = manager.get_sbc(sbc.id) or _without_port(sbc)
+        try:
+            devices, error = scan_usb(sysfs_root), None
+        except OSError as e:
+            devices, error = {}, e
+        after = manager.get_sbc(sbc.id) or _without_port(sbc)
+        if after.recovery_usb_path == board.recovery_usb_path:
+            return after, devices, error
+    # Still changing: no answer rather than a wrong one.
+    return _without_port(board), devices, error
+
+
+def _without_port(sbc):
+    return replace(sbc, recovery_usb_path=None)
+
+
 def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     """Whether ``sbc`` is in USB recovery mode, and what doesn't add up.
 
@@ -226,9 +254,8 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     """
     strap, _relay = _strap(manager, sbc)
     power, power_error = _power(sbc)
-    # The plug can take seconds to answer. Read the port just before looking
-    # at it: if the cable was moved meanwhile, another board is there now.
-    sbc = manager.get_sbc(sbc.id) or sbc
+    # After the plug, which can take seconds to answer.
+    sbc, devices, error = _scan_for(manager, sbc, sysfs_root)
     path = sbc.recovery_usb_path
     wanted = board_filter(sbc)
     warnings: list[dict] = []
@@ -236,11 +263,6 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     def warn(code: str, message: str) -> None:
         warnings.append({"code": code, "message": message})
 
-    error = None
-    try:
-        devices = scan_usb(sysfs_root)
-    except OSError as e:
-        devices, error = {}, e
     device = devices.get(path) if path else None
 
     in_recovery: Optional[bool] = None
