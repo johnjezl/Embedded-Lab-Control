@@ -199,10 +199,22 @@ def _power(sbc) -> tuple[Optional[str], Optional[str]]:
         return "unknown", str(e)
 
 
-def _seconds_on(manager, sbc) -> Optional[float]:
-    """Seconds since labctl last switched the board on, None if unknown."""
+def _seconds_since_strapped_start(manager, sbc) -> Optional[float]:
+    """Seconds since labctl switched the board on with its recovery strap
+    asserted. None if it didn't, as far as it knows: a strap set after the
+    power-on wasn't there for the board to read."""
+    from labctl.actuators.runtime import binding_status
+
     on_at = manager.outlet_last_on(sbc.power_plug) if sbc.power_plug else None
-    return (timeutil.now() - on_at).total_seconds() if on_at else None
+    binding = manager.get_binding_by_target(sbc.id, "recovery_mode")
+    if on_at is None or binding is None:
+        return None
+    set_at = timeutil.from_db(
+        binding_status(manager, binding)["channel"]["last_changed_at"]
+    )
+    if set_at is None or set_at > on_at:
+        return None
+    return (timeutil.now() - on_at).total_seconds()
 
 
 def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
@@ -212,10 +224,13 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     (docs/MCP_SERVER.md lists the values), ``message`` in words.
     ``warnings`` are mismatches, each with a ``code`` and a ``message``.
     """
-    path = sbc.recovery_usb_path
-    wanted = board_filter(sbc)
     strap, _relay = _strap(manager, sbc)
     power, power_error = _power(sbc)
+    # The plug can take seconds to answer. Read the port just before looking
+    # at it: if the cable was moved meanwhile, another board is there now.
+    sbc = manager.get_sbc(sbc.id) or sbc
+    path = sbc.recovery_usb_path
+    wanted = board_filter(sbc)
     warnings: list[dict] = []
 
     def warn(code: str, message: str) -> None:
@@ -288,7 +303,7 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
         and strap == "asserted"
         and power == "on"
     ):
-        seconds_on = _seconds_on(manager, sbc)
+        seconds_on = _seconds_since_strapped_start(manager, sbc)
         # (Negative: the clock was set back.)
         if seconds_on is not None and 0 <= seconds_on < SETTLE_SECONDS:
             message += (

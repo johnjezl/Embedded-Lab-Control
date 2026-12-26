@@ -113,7 +113,7 @@ def lab(tmp_path, plug):
     return manager
 
 
-def _strap(manager, *, relay=None, desired=None) -> None:
+def _strap(manager, *, relay=None, desired=None, at=None) -> None:
     binding = manager.get_binding_by_target(
         manager.get_sbc_by_name("jetson").id, "recovery_mode"
     )
@@ -121,8 +121,13 @@ def _strap(manager, *, relay=None, desired=None) -> None:
         manager.update_binding_desired_state(binding.id, desired)
     if relay is not None:
         manager.db.execute_modify(
-            "UPDATE actuator_channels SET last_state = ? WHERE id = ?",
-            (relay, binding.actuator_channel_id),
+            "UPDATE actuator_channels SET last_state = ?, last_changed_at = ?"
+            " WHERE id = ?",
+            (
+                relay,
+                timeutil.to_db_s(at or timeutil.now()),
+                binding.actuator_channel_id,
+            ),
         )
 
 
@@ -388,14 +393,39 @@ class TestRecoveryStatus:
 
     @pytest.mark.parametrize("seconds, warned", [(3, False), (11, True), (-60, True)])
     def test_a_board_just_switched_on_may_still_appear(self, lab, usb, seconds, warned):
-        _strap(lab, relay="closed")
         on_at = timeutil.now() - timedelta(seconds=seconds)
+        _strap(lab, relay="closed", at=on_at - timedelta(seconds=1))
         plug = lab.get_sbc_by_name("jetson").power_plug
         lab.record_outlet_switch(plug, "on", at=on_at)
         status = _status(lab)
         assert _codes(status) == (["strap_asserted_no_apx"] if warned else [])
         assert ("may still appear" in status["message"]) is not warned
         assert status["in_recovery"] is False
+
+    def test_strapped_after_power_on_will_not_appear(self, lab, usb):
+        """The board read its strap, released then, at power-on."""
+        on_at = timeutil.now() - timedelta(seconds=5)
+        plug = lab.get_sbc_by_name("jetson").power_plug
+        lab.record_outlet_switch(plug, "on", at=on_at)
+        _strap(lab, relay="closed", at=on_at + timedelta(seconds=2))
+        status = _status(lab)
+        assert _codes(status) == ["strap_asserted_no_apx"]
+        assert "may still appear" not in status["message"]
+
+    def test_a_port_moved_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
+        """What is at the old port now is another board."""
+        jetson = lab.get_sbc_by_name("jetson")
+
+        def slow():
+            lab.update_sbc(jetson.id, recovery_usb_path="1-6")
+            lab.update_sbc(lab.get_sbc_by_name("other").id, recovery_usb_path="1-5")
+            usb.add("1-5", **APX)
+            return PowerState.ON
+
+        monkeypatch.setattr(plug, "get_state", slow)
+        status = recovery.recovery_status(lab, jetson)
+        assert (status["in_recovery"], status["usb_path"]) == (False, "1-6")
+        assert status["unregistered_devices"] == []
 
     def test_in_recovery_with_the_strap_released(self, lab, usb):
         usb.add("1-5", **APX)
