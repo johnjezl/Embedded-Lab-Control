@@ -205,7 +205,9 @@ mcp = _LabctlMCPServer(
     instructions=(
         "Lab Controller MCP server. Provides access to embedded development "
         "lab resources including SBC management, power control, serial ports, "
-        "and health monitoring. Use resources to read state, tools to perform actions. "
+        "and health monitoring. sbc_list and sbc_info(sbc_name) give the boards' "
+        "registered details (IP address, serial port_name, power outlet, SDWire, "
+        "relays, claim); everything the resources carry can be read with tools. "
         "Files for the SD card (images, kernels) can't go in tool arguments: "
         "over HTTP, upload them (list_images says how) and pass the bare "
         "name; over stdio, pass a host path inside mcp.allowed_read_paths "
@@ -252,11 +254,16 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "power_on": ("Power on SBC", False, False, True, True),
     "power_off": ("Power off SBC", False, True, True, True),
     "power_cycle": ("Power-cycle SBC", False, True, False, True),
+    "power_state": ("Read SBC power state", True, False, True, True),
+    "lab_status": ("Lab status overview", True, False, True, True),
     "power_read": ("Read SBC power draw", True, False, True, True),
     "power_samples": ("SBC power over a window", True, False, True, False),
     "power_watch": ("Sample SBC power faster", False, False, True, False),
     "run_health_check": ("Run health check", False, False, True, True),
     # SBC / port / device inventory (database only)
+    "sbc_list": ("List SBCs", True, False, True, False),
+    "sbc_info": ("SBC details", True, False, True, False),
+    "serial_device_list": ("List serial devices", True, False, True, False),
     "add_sbc": ("Add SBC", False, False, False, False),
     "remove_sbc": ("Remove SBC", False, True, True, False),
     "update_sbc": ("Update SBC", False, False, True, False),
@@ -269,6 +276,7 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "add_serial_device": ("Add serial device", False, False, False, False),
     "remove_serial_device": ("Remove serial device", False, True, True, False),
     # SDWire inventory
+    "sdwire_list": ("List SDWire devices", True, False, True, False),
     "sdwire_add": ("Add SDWire device", False, False, False, False),
     "sdwire_remove": ("Remove SDWire device", False, True, True, False),
     "sdwire_assign": ("Assign SDWire to SBC", False, False, True, False),
@@ -307,6 +315,9 @@ _TOOL_ANNOTATION_TABLE: dict[str, tuple[str, bool, bool, bool, bool]] = {
     "list_claims": ("List claims", True, False, True, False),
     "get_claim": ("Get claim", True, False, True, False),
     "get_custody": ("Get custody", True, False, True, False),
+    "claim_history": ("Claim history", True, False, True, False),
+    "claim_metrics": ("Claim statistics", True, False, True, False),
+    "activity_list": ("Recent activity", True, False, True, False),
     "request_sbc_release": ("Request claim release", False, False, False, False),
     "force_release_sbc": ("Force-release SBC claim", False, True, True, False),
     # Actuators. actuator_probe only records last_probe_* bookkeeping.
@@ -613,6 +624,49 @@ def _close_fds(pairs: list[tuple[int, str]]) -> None:
 def _sbc_to_dict(sbc) -> dict:
     """Convert an SBC model to a JSON-serializable dict."""
     return sbc.to_dict(include_ids=False)
+
+
+def _sbc_details(manager, sbc) -> dict:
+    """_sbc_to_dict plus what sbc_info adds (#103, D039):
+    each port's ``port_name``, when each address was set, relay bindings
+    and the claim. Every section is present, empty when nothing is
+    registered (lab://sbcs/{sbc_name} omits those). Reads the database
+    only."""
+    data = _sbc_to_dict(sbc)
+    data.setdefault("serial_ports", [])
+    data.setdefault("network_addresses", [])
+    data.setdefault("power_plug", None)
+    data.setdefault("sdwire", None)
+    # _sbc_to_dict lists both in the model's order.
+    for entry, port in zip(data["serial_ports"], sbc.serial_ports):
+        entry["port_name"] = _port_name(manager, sbc, port)
+    for entry, addr in zip(data["network_addresses"], sbc.network_addresses):
+        entry["source"] = "registered"  # labctl has no other: it never probes
+        entry["registered_at"] = timeutil.db_iso(addr.created_at)
+        entry["last_set_at"] = timeutil.db_iso(
+            manager.network_address_last_set(addr, sbc.name)
+        )
+    data["bindings"] = [
+        _binding_to_dict(b) for b in manager.list_bindings(sbc_id=sbc.id)
+    ]
+    claim = manager.get_active_claim(sbc.name)
+    data["claimed"] = claim is not None
+    data["claim"] = claim.to_dict() if claim else None
+    return data
+
+
+def _port_name(manager, sbc, port) -> str | None:
+    """The name serial_capture and serial_send take for ``port``: its
+    alias, or the board's name for a console without one. None when no
+    name reaches it (another port without an alias, or a board's name
+    that is some other port's alias)."""
+    from labctl.serial.capture import resolve_port
+
+    try:
+        found = resolve_port(manager, port.alias or sbc.name)
+    except ValueError:
+        return None
+    return (port.alias or sbc.name) if found.id == port.id else None
 
 
 # --- Session identity ---
@@ -1930,9 +1984,18 @@ def _sleep_unlocked(seconds: float) -> None:
 # Read-only tools whose hardware access has its own, narrower lock, so
 # they needn't queue behind every other MCP hardware call (D017). The
 # capture and boot test tools here only ask about, or end, something this
-# process is doing (D029, D030).
+# process is doing (D029, D030). The tools that return a database-only
+# resource's data don't take the lock either, as the resource doesn't
+# (D039): a board's address mustn't wait for another board's flash_image.
 _UNLOCKED_READ_TOOLS = frozenset(
     {
+        "sbc_list",
+        "sbc_info",
+        "serial_device_list",
+        "sdwire_list",
+        "claim_history",
+        "claim_metrics",
+        "activity_list",
         "power_read",
         "power_samples",
         "power_watch",
@@ -2407,6 +2470,108 @@ def get_status_overview() -> str:
 # ---------------------------------------------------------------------------
 
 
+# The tools below give clients without resource support the data of the
+# resources no other tool returns (#103, D039). They return what the
+# resource returns, and sbc_info more. The two that query plugs hold the
+# hardware lock already (_with_mcp_activity), and it isn't reentrant, so
+# they call the resource function without its own locking (__wrapped__).
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["sbc_list"])
+@_with_mcp_read_activity
+def sbc_list() -> str:
+    """List every SBC with its registered details (read-only).
+
+    Returns a JSON array: name, project, description, ssh_user, status,
+    primary_ip, and the serial ports, network addresses, power plug and
+    SDWire that are registered for each. IP addresses are as registered,
+    not probed. sbc_info gives one board's port_name values, address
+    dates, relay bindings and claim as well; lab_status gives live power
+    states.
+    """
+    return list_sbcs()
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["sbc_info"])
+@_with_mcp_read_activity
+def sbc_info(sbc_name: str) -> str:
+    """Get an SBC's details: addresses, serial ports, power outlet, SDWire,
+    relay bindings and claim (read-only; no board or plug is contacted).
+
+    Returns JSON:
+    - primary_ip, and network_addresses: each with type (ethernet, wifi),
+      ip, mac, hostname, source (always "registered"), registered_at (when
+      an address of this type was first registered) and last_set_at (when
+      it was last set; null when labctl no longer has a record, which it
+      keeps for 30 days).
+      Addresses are as registered with set_network_address, NOT probed:
+      labctl doesn't discover them or follow DHCP, so one may be stale,
+      and the hostname may resolve to another interface's address.
+      run_health_check pings primary_ip.
+    - serial_ports: port_name is the name serial_capture and serial_send
+      take (null: the port needs an alias first).
+    - power_plug (type, address, index: the outlet) and sdwire, null when
+      the board has none; bindings: its relays.
+    - claimed, and claim: who holds the board now, or null.
+    - name, project, description, ssh_user, custody_ack_required, and
+      status as last recorded, not checked now.
+
+    Args:
+        sbc_name: Name of the SBC (sbc_list lists them)
+    """
+    _note_claim_board(sbc_name)
+    manager = _get_manager()
+    sbc = manager.get_sbc_by_name(sbc_name)
+    if not sbc:
+        return _unknown_sbc(sbc_name)
+    return json.dumps(_sbc_details(manager, sbc), indent=2)
+
+
+def _unknown_sbc(sbc_name: str) -> str:
+    return json.dumps(
+        {"error": "unknown_sbc", "message": f"SBC '{sbc_name}' not found"}
+    )
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["power_state"])
+@_with_mcp_activity
+def power_state(sbc_name: str) -> str:
+    """Read whether an SBC's plug outlet is on or off now (read-only).
+
+    Works with every plug type; power_read gives watts, where the plug
+    meters. Returns JSON: sbc, state (on, off, unknown, or error with an
+    "error" message), plug_type, address.
+
+    Args:
+        sbc_name: Name of the SBC
+    """
+    # Read-only: never refused, but it keeps your own claim alive and
+    # carries its claim notices, as power_read does.
+    _check_claim(_get_manager(), sbc_name, mutating=False)
+    return get_power_state.__wrapped__(sbc_name)
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["lab_status"])
+@_with_mcp_activity
+def lab_status() -> str:
+    """Overview of every SBC with its live power state (read-only).
+
+    Returns a JSON array: name, project, status (as last recorded), ip (as
+    registered) and power (on, off, unknown, error, or "-" without a plug).
+    It asks each plug in turn; for the registered details alone use
+    sbc_list, which contacts nothing.
+    """
+    return get_status_overview.__wrapped__()
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["serial_device_list"])
+@_with_mcp_read_activity
+def serial_device_list() -> str:
+    """List registered USB-serial adapters, assigned to a board or not
+    (read-only). serial_discover scans for the connected ones."""
+    return list_serial_devices()
+
+
 @mcp.tool(annotations=TOOL_ANNOTATIONS["power_on"])
 @_with_mcp_activity
 def power_on(sbc_name: str, no_wait: StrictBool = False, reason: str = "") -> str:
@@ -2785,6 +2950,19 @@ def run_health_check(sbc_name: str = "") -> str:
             entry["power"] = summary.power_state.value
         if summary.recommended_status:
             entry["status"] = summary.recommended_status.value
+        # The rest of what lab://health gives: whether the plug could be
+        # read, and why each check passed or failed.
+        if summary.power_result:
+            entry["power_success"] = summary.power_result.success
+        entry["messages"] = {
+            check: result.message
+            for check, result in (
+                ("ping", summary.ping_result),
+                ("serial", summary.serial_result),
+                ("power", summary.power_result),
+            )
+            if result
+        }
         output.append(entry)
 
     return json.dumps(output, indent=2)
@@ -3403,6 +3581,14 @@ def list_sdwire_devices() -> str:
         ],
         indent=2,
     )
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_list"])
+@_with_mcp_read_activity
+def sdwire_list() -> str:
+    """List registered SDWire devices and the SBC each is assigned to
+    (read-only). sdwire_discover scans for the connected ones."""
+    return list_sdwire_devices()
 
 
 @mcp.tool(annotations=TOOL_ANNOTATIONS["sdwire_to_dut"])
@@ -6873,6 +7059,53 @@ def get_custody(
     return json.dumps({"sbc_name": sbc_name, **block})
 
 
+@mcp.tool(annotations=TOOL_ANNOTATIONS["claim_history"])
+@_with_mcp_read_activity
+def claim_history(sbc_name: str) -> str:
+    """List an SBC's last 20 ended claims, newest first, yours included,
+    with how each ended and its release statement (read-only).
+
+    For what happened since your own last claim, use get_custody.
+
+    Args:
+        sbc_name: Name of the SBC
+    """
+    from labctl.core.models import UnknownSBCError
+
+    _note_claim_board(sbc_name)
+    try:
+        return get_claim_history_resource(sbc_name)
+    except UnknownSBCError:
+        return _unknown_sbc(sbc_name)
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["claim_metrics"])
+@_with_mcp_read_activity
+def claim_metrics() -> str:
+    """Claim statistics for the whole lab: totals by how claims ended, and
+    their average duration (read-only)."""
+    return get_claim_metrics_resource()
+
+
+@mcp.tool(annotations=TOOL_ANNOTATIONS["activity_list"])
+@_with_mcp_read_activity
+def activity_list(sbc_name: str = "") -> str:
+    """List the last 50 activity events (who did what, when), newest
+    first, across the lab or for one SBC (read-only).
+
+    Args:
+        sbc_name: Only events recorded for this SBC, or omit for all.
+    """
+    if not sbc_name:
+        return get_recent_activity_resource()
+    _note_claim_board(sbc_name)
+    events = get_activity_for_sbc_resource(sbc_name)
+    # A removed board's events stay readable by its name.
+    if not json.loads(events) and not _get_manager().get_sbc_by_name(sbc_name):
+        return _unknown_sbc(sbc_name)
+    return events
+
+
 @mcp.tool(annotations=TOOL_ANNOTATIONS["request_sbc_release"])
 @_with_mcp_activity
 def request_sbc_release(sbc_name: str, reason: str) -> str:
@@ -7622,8 +7855,8 @@ def debug_sbc(sbc_name: str) -> str:
     """
     return f"""Debug SBC '{sbc_name}' by following these steps:
 
-1. Check the SBC's current state by reading the lab://sbcs/{sbc_name} resource.
-2. Check power state by reading the lab://power/{sbc_name} resource.
+1. Check the SBC's current state with the sbc_info tool, sbc_name="{sbc_name}".
+2. Check power state with the power_state tool, sbc_name="{sbc_name}".
 3. Run a health check using the run_health_check tool with sbc_name="{sbc_name}".
 
 Based on findings:
@@ -7640,9 +7873,9 @@ def lab_report() -> str:
     """Generate a comprehensive lab status report."""
     return """Generate a lab status report by:
 
-1. Read the lab://status resource for an overview of all SBCs.
-2. Read the lab://serial-devices resource for registered USB adapters.
-3. Read the lab://ports resource for serial port assignments.
+1. Call lab_status for an overview of all SBCs.
+2. Call serial_device_list for registered USB adapters.
+3. Call sbc_list for serial port assignments.
 
 Compile a report with:
 - Summary: total SBCs, how many online/offline/unknown

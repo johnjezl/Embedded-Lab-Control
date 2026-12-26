@@ -778,6 +778,11 @@ pip install -e ".[mcp]"
 `lab://status`, `lab://claims`, `lab://claims/{name}`, `lab://claims/history/{name}`,
 `lab://claims/metrics`, `lab://activity/recent`, `lab://activity/{name}`
 
+**Read-only tools** (the same data, for clients without resource support): `sbc_list`,
+`sbc_info` (a board's IP addresses, serial `port_name`, power outlet, SDWire, relays, claim),
+`power_state`, `lab_status`, `serial_device_list`, `sdwire_list`, `list_claims`, `get_claim`,
+`claim_history`, `claim_metrics`, `activity_list`
+
 **Tools** (actions): `power_on`, `power_off`, `power_cycle`, `power_read`,
 `power_samples`, `power_watch`, `run_health_check`,
 `add_sbc`, `remove_sbc`, `update_sbc`, `assign_serial_port`, `assign_power_plug`,

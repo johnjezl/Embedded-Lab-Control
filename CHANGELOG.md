@@ -21,6 +21,19 @@ agents.
 
 ### Added
 
+- Everything MCP resources carry is reachable through read-only tools too,
+  for clients without resource support (#103, D039; no schema change):
+  - `sbc_info(sbc_name)` gives a board's details without contacting it:
+    network addresses (type, IP, MAC, hostname, and when each was
+    registered and last set), the `port_name` `serial_capture` and
+    `serial_send` take for each serial port, the power outlet, SDWire,
+    relay bindings and claim. Addresses are as registered, not probed.
+  - `sbc_list`, `power_state`, `lab_status`, `serial_device_list`,
+    `sdwire_list`, `claim_history`, `claim_metrics` and `activity_list`
+    return the other resources' data; `run_health_check` results now have
+    each check's `messages`, and `power_success`.
+  - The `debug_sbc` and `lab_report` prompts name tools instead of
+    resources.
 - Boot tests in the background, polled run by run (#137 item 4, D030; no
   schema change):
   - MCP `boot_test(background=true)` returns a `test_id` at once;

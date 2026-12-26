@@ -950,6 +950,26 @@ class ResourceManager:
         )
         return NetworkAddress.from_row(row)
 
+    def network_address_last_set(
+        self, address: NetworkAddress, sbc_name: str
+    ) -> Optional[str]:
+        """When ``address`` was last set, as stored, from the activity
+        stream: the row itself keeps only when its type was first
+        registered (created_at). None when no event is left (they are
+        pruned after audit.ACTIVITY_RETENTION_DAYS) or the board has been
+        renamed since. ``sbc_name`` is matched too because older events
+        could carry another board's address id."""
+        row = self.db.execute_one(
+            """
+            SELECT logged_at FROM audit_log
+            WHERE entity_type = 'network_address' AND entity_id = ?
+              AND entity_name = ? AND action = 'set' AND result = 'ok'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (address.id, sbc_name),
+        )
+        return row["logged_at"] if row else None
+
     def remove_network_address(self, sbc_id: int, address_type: AddressType) -> bool:
         """Remove network address from an SBC."""
         count = self.db.execute_modify(
