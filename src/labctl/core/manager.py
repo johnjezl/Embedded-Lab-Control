@@ -435,10 +435,10 @@ class ResourceManager:
         """
         from labctl.recovery import validate_usb_path, validate_vid_pid
 
-        if recovery_usb_path:
+        if recovery_usb_path not in (None, ""):
             validate_usb_path(recovery_usb_path)
             self._check_recovery_port_free(sbc_id, recovery_usb_path)
-        if recovery_usb_vid_pid:
+        if recovery_usb_vid_pid not in (None, ""):
             recovery_usb_vid_pid = validate_vid_pid(recovery_usb_vid_pid)
         if custody_ack_required is not None and not isinstance(
             custody_ack_required, bool

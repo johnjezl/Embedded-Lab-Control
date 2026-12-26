@@ -10,6 +10,7 @@ Read-only: this module reads sysfs, the database and the plug's state.
 
 from __future__ import annotations
 
+import errno
 import re
 import time
 from dataclasses import dataclass, field
@@ -141,10 +142,11 @@ def _read_device(entry: Path) -> Optional[UsbDevice]:
 
 
 def _inode(entry: Path) -> Optional[int]:
+    """None when there is no such directory, -1 when it can't be read."""
     try:
         return entry.stat().st_ino
-    except OSError:
-        return None
+    except OSError as e:
+        return None if e.errno in (errno.ENOENT, errno.ENODEV) else -1
 
 
 def _attribute(entry: Path, name: str) -> Optional[str]:
@@ -334,7 +336,8 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
     in_recovery: Optional[bool] = None
     if not steady:
         state, device = "changing", None
-        power = "unknown"  # what was read may be of another outlet
+        # What was read may be of another outlet.
+        power, power_error = "unknown", None
         message = (
             f"unknown: {sbc.name}'s port, strap or power kept changing while "
             "it was looked at (another labctl call is switching it). Ask again"

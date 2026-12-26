@@ -1,5 +1,6 @@
 """USB recovery status (#72, D038): sysfs read from a fake tree."""
 
+import errno
 import inspect
 import json
 import threading
@@ -201,13 +202,20 @@ class TestUpdateSbc:
         assert cleared.recovery_usb_vid_pid is None
 
     @pytest.mark.parametrize(
-        "bad", [{"recovery_usb_path": "usb1"}, {"recovery_usb_vid_pid": "x"}]
+        "bad",
+        [
+            {"recovery_usb_path": "usb1"},
+            {"recovery_usb_path": False},
+            {"recovery_usb_vid_pid": "x"},
+            {"recovery_usb_vid_pid": 0},
+        ],
     )
     def test_a_bad_value_changes_nothing(self, lab, bad):
         board = lab.get_sbc_by_name("jetson")
         with pytest.raises(ValueError):
             lab.update_sbc(board.id, description="new", **bad)
-        assert lab.get_sbc_by_name("jetson").description is None
+        after = lab.get_sbc_by_name("jetson")
+        assert (after.description, after.recovery_usb_path) == (None, "1-5")
 
     def test_another_boards_port_is_refused(self, lab):
         other = lab.get_sbc_by_name("other")
@@ -593,7 +601,8 @@ class TestRecoveryStatus:
         status = recovery.recovery_status(lab, jetson)
         assert (status["in_recovery"], status["usb_path"]) == (False, "1-6")
 
-    def test_a_port_that_keeps_moving_gets_no_answer(self, lab, usb, monkeypatch):
+    def test_a_port_that_keeps_moving_gets_no_answer(self, lab, usb, plug, monkeypatch):
+        plug.state = RuntimeError("timed out")
         usb.add("1-5", **APX)
         jetson = lab.get_sbc_by_name("jetson")
         self._on_scan(
@@ -606,6 +615,7 @@ class TestRecoveryStatus:
         status = recovery.recovery_status(lab, jetson)
         assert (status["in_recovery"], status["state"]) == (None, "changing")
         assert (status["vid"], status["power"]) == (None, "unknown")
+        assert "power_error" not in status  # of the outlet it had
         assert "strap_asserted_no_apx" not in _codes(status)
 
     def test_a_board_removed_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
@@ -646,6 +656,21 @@ class TestRecoveryStatus:
         else:
             assert status["in_recovery"] is None
             assert status["state"] == "device_unreadable"
+
+    def test_a_device_that_cannot_be_looked_at(self, lab, usb, monkeypatch):
+        """Not an empty port."""
+        usb.add("1-5", **APX)
+        stat = Path.stat
+
+        def refused(path, **kwargs):
+            if path.name == "1-5":
+                raise PermissionError(errno.EACCES, "Permission denied")
+            return stat(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", refused)
+        monkeypatch.setattr(recovery, "_attribute", lambda entry, name: None)
+        status = _status(lab)
+        assert (status["in_recovery"], status["state"]) == (None, "device_unreadable")
 
     def test_an_exact_filter_needs_no_product(self, lab, usb):
         usb.add("1-5", idVendor="0955", idProduct="7523")
