@@ -23,6 +23,15 @@
 
 ## Last Session
 
+- **Date**: 2026-12-25
+- **Branch**: `fix/web-tls-handshake`, PR for review
+- **Completed**: a client that stalls its TLS handshake no longer blocks
+  the web server, and one that sends no request is dropped (D031). Found on the lab host, where a port scanner had
+  hung the dashboard
+- **Next**: review and merge (the user merges), then deploy
+
+## Previous Session (long hardware runs)
+
 - **Date**: 2026-12-22
 - **Branch**: `feat/128-stop-on-failure` (#128), PR for review
 - **Completed**:
@@ -360,7 +369,8 @@
 - Schema migration is automatic and preserves existing data
 - Two config files may need to be kept in sync (user + labctl system user)
   - Recommendation: use /etc/labctl/config.yaml as single source of truth
-- HTTPS uses Flask's built-in ssl_context (suitable for lab use)
+- HTTPS uses Flask's built-in server (suitable for lab use, not for the
+  internet), with the TLS handshake off its accept loop (D031)
 - Monitor service needs AmbientCapabilities=CAP_NET_RAW for ping to work
 - MCP server available via `labctl mcp` (stdio) or `labctl mcp --http <port> [--host <addr>]`
 
