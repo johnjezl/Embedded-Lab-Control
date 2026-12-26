@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -1651,16 +1652,47 @@ def sdwire_discover_cmd(ctx: click.Context) -> None:
     default=None,
     help="Device type (auto-detected if not specified)",
 )
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Register the serial number without finding it on a connected device",
+)
 @click.pass_context
 def sdwire_add_cmd(
-    ctx: click.Context, name: str, serial_number: str, device_type: str | None
+    ctx: click.Context,
+    name: str,
+    serial_number: str,
+    device_type: str | None,
+    force: bool,
 ) -> None:
     """Register an SDWire device.
 
     NAME is a short identifier (e.g., sdwire-1).
     SERIAL_NUMBER is the USB serial (from 'labctl sdwire discover').
+
+    A serial number no connected device has is refused; --force registers a
+    device that isn't plugged in. An SDWireC's serial number includes its
+    USB port, so it changes when the device is moved to another port.
     """
     manager = _get_manager(ctx)
+
+    if not force:
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        corrected = ["labctl", "sdwire", "add", serial_number, name]
+        if device_type:
+            corrected += ["--type", device_type]
+        try:
+            found = require_connected_serial(
+                name, serial_number, corrected=shlex.join(corrected), force="--force"
+            )
+        except SDWireSerialError as e:
+            click.echo(f"Error: {e}", err=True)
+            sys.exit(1)
+        device_type = device_type or found["device_type"]
 
     # Auto-detect type from connected devices if not specified
     if device_type is None:
@@ -2702,9 +2734,9 @@ def sdwire_ls_cmd(
 @click.option(
     "--max-bytes",
     type=int,
-    default=1024 * 1024,
-    show_default=True,
-    help="Refuse to print more than this many bytes",
+    default=None,
+    help="Refuse to print more than this many bytes (default: 1 MiB, or "
+    "--length when that is larger)",
 )
 @click.option(
     "--encoding",
@@ -2724,7 +2756,7 @@ def sdwire_ls_cmd(
     "--length",
     type=int,
     default=None,
-    help="Bytes to read from --offset (default: to the end; at most " "--max-bytes)",
+    help="Bytes to read from --offset (default: to the end)",
 )
 @click.option(
     "--force",
@@ -2738,7 +2770,7 @@ def sdwire_cat_cmd(
     sbc_name: str,
     partition: int,
     target_path: str,
-    max_bytes: int,
+    max_bytes: int | None,
     encoding: str,
     offset: int,
     length: int | None,
@@ -2759,6 +2791,8 @@ def sdwire_cat_cmd(
         validate_read_args,
     )
 
+    if max_bytes is None:
+        max_bytes = max(length or 0, 1024 * 1024)  # --length is the request (#81)
     # Arguments are checked before the card is touched.
     try:
         validate_read_args(max_bytes, encoding, offset, length)

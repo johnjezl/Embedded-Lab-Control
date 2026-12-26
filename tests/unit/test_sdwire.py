@@ -1059,6 +1059,53 @@ class TestDiscoverSDWireDevices:
 
         assert result == []
 
+    def test_failed_scan_is_reported(self):
+        """A failed scan is skipped, and named when the caller asks."""
+        from labctl.sdwire.controller import discover_sdwire_devices
+
+        dev = MagicMock()
+        dev.serial_string = "sd-wire_1"
+        errors = []
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[dev]):
+            with patch(
+                "sdwire.backend.detect.get_sdwire_devices",
+                side_effect=OSError("no USB access"),
+            ):
+                assert len(discover_sdwire_devices()) == 1
+                assert len(discover_sdwire_devices(errors)) == 1
+
+        assert errors == ["no USB access"]
+
+    def test_require_connected_serial_names_a_failed_scan(self):
+        """A miss after a failed scan isn't reported as "not connected"."""
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        dev = MagicMock()
+        dev.serial_string = "sd-wire_1"
+        with patch("sdwire.backend.detect.get_sdwirec_devices", return_value=[dev]):
+            with patch(
+                "sdwire.backend.detect.get_sdwire_devices",
+                side_effect=OSError("no USB access"),
+            ):
+                found = require_connected_serial("a", "sd-wire_1", "fix", "--force")
+                with pytest.raises(SDWireSerialError, match="no USB access"):
+                    require_connected_serial("a", "other", "fix", "--force")
+
+        assert found["device_type"] == "sdwire"
+
+    def test_require_connected_serial_without_package(self, absent_packages):
+        from labctl.sdwire.controller import (
+            SDWireSerialError,
+            require_connected_serial,
+        )
+
+        absent_packages("sdwire")
+        with pytest.raises(SDWireSerialError, match=r"\[sdwire\] extra.*--force"):
+            require_connected_serial("a", "sd-wire_1", "fix", "--force")
+
     def test_discover_import_error(self, absent_packages):
         """discover_sdwire_devices raises a helpful error without sdwire."""
         from labctl.sdwire.controller import discover_sdwire_devices

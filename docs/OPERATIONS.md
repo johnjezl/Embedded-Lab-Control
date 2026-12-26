@@ -86,7 +86,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `renew_sbc_claim` | db-write |  |  |
 | `request_sbc_release` | db-write |  |  |
 | `run_health_check` | shared-resource |  | Pings, briefly opens the ser2net port, queries the plug; writes nothing |
-| `sdwire_add` | db-write |  |  |
+| `sdwire_add` | db-write |  | Refuses a serial number no connected device has, or that discovery can't check, unless `force` |
 | `sdwire_assign` | db-write |  |  |
 | `sdwire_cat` | read |  | As sdwire_ls |
 | `sdwire_discover` | read |  |  |
@@ -304,7 +304,7 @@ exactly like the commands they stand for.
 | `remove` | destructive | yes | Deletes the SBC and its data |
 | `renew` | db-write |  |  |
 | `request-release` | db-write |  |  |
-| `sdwire add` | db-write |  |  |
+| `sdwire add` | db-write |  | Refuses a serial number no connected device has, or that discovery can't check, unless `--force` |
 | `sdwire assign` | db-write |  |  |
 | `sdwire cat` | hardware |  | Switches the SD card to the host, then to the board; only when the plug reports the board off (see note below) |
 | `sdwire discover` | read |  |  |

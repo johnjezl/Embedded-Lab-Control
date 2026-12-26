@@ -142,6 +142,7 @@ class TestTheRule:
             ("flash_image", "reboot"),
             ("power_on", "no_wait"),
             ("power_samples", "include_samples"),
+            ("sdwire_add", "force"),
             ("sdwire_ls", "recursive"),
             ("sdwire_to_host", "force"),
             ("sdwire_update", "no_plug_ok"),

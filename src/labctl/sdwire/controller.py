@@ -1482,11 +1482,14 @@ def _block_device_has_media(block_dev: str) -> bool:
         return False
 
 
-def discover_sdwire_devices() -> list[dict]:
+def discover_sdwire_devices(errors: Optional[list[str]] = None) -> list[dict]:
     """Discover all connected SDWire devices.
 
     Returns a list of dicts with serial_number, device_type, and block_dev.
     Detects both SDWireC (Realtek) and legacy SDWire (FTDI) devices.
+
+    A scan that fails is skipped; its error is added to ``errors`` when
+    given, so a caller can tell "not connected" from "couldn't look".
     """
     try:
         from sdwire.backend.detect import (
@@ -1516,8 +1519,9 @@ def discover_sdwire_devices() -> list[dict]:
                         "block_dev": getattr(dev, "block_dev", None),
                     }
                 )
-    except Exception:
-        pass
+    except Exception as e:
+        if errors is not None:
+            errors.append(str(e) or type(e).__name__)
 
     # SDWireC (Realtek-based, VID 0BDA:0316)
     # get_sdwire_devices() also returns legacy devices, so deduplicate
@@ -1535,7 +1539,63 @@ def discover_sdwire_devices() -> list[dict]:
                         "block_dev": getattr(dev, "block_dev", None),
                     }
                 )
-    except Exception:
-        pass
+    except Exception as e:
+        if errors is not None:
+            errors.append(str(e) or type(e).__name__)
 
     return results
+
+
+class SDWireSerialError(ValueError):
+    """A serial number to register that no connected SDWire device has, or
+    that couldn't be checked."""
+
+
+def require_connected_serial(
+    name: str, serial_number: str, corrected: str, force: str
+) -> dict:
+    """Check a device to register against the connected ones (#82).
+
+    Args:
+        name: Name it is to be registered under
+        serial_number: Serial number it is to be registered with
+        corrected: The front end's call with the two the other way round,
+            shown when they look swapped
+        force: How the front end's caller skips this check
+
+    Returns:
+        The connected device's entry from ``discover_sdwire_devices``
+
+    Raises:
+        SDWireSerialError: No connected device has the serial number, or
+            discovery isn't available to tell
+    """
+    errors: list[str] = []
+    try:
+        devices = discover_sdwire_devices(errors)
+    except Exception as e:
+        devices = []
+        errors.append(str(e) or type(e).__name__)
+
+    found = {d["serial_number"]: d for d in devices}
+    if serial_number in found:
+        return found[serial_number]
+    if name in found:
+        raise SDWireSerialError(
+            f"The name and serial number look swapped: '{name}' is the serial "
+            f"number of a connected SDWire device and '{serial_number}' is "
+            f"not. Did you mean: {corrected}"
+        )
+    if errors:
+        raise SDWireSerialError(
+            f"Can't check serial number '{serial_number}': SDWire discovery "
+            f"failed ({'; '.join(errors)}). Use {force} to register it "
+            "unchecked."
+        )
+    listing = (
+        f"Connected: {', '.join(found)}." if found else "No SDWire devices were found."
+    )
+    raise SDWireSerialError(
+        f"No connected SDWire device has serial number '{serial_number}'. "
+        f"{listing} Use {force} to register a device that isn't plugged in."
+    )
