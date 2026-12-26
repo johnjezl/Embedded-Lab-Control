@@ -3,6 +3,7 @@ Shared pytest fixtures for labctl tests.
 """
 
 import errno
+import gc
 import ipaddress
 import os
 import re
@@ -74,6 +75,26 @@ def _no_real_config(_isolated_home, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("XDG_DATA_HOME", str(_isolated_home / ".local" / "share"))
     # Child Pythons would look for user site-packages under the new HOME.
     monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
+
+
+#: Collect garbage once this many descriptors are open. select() can't take
+#: one from 1024 on.
+_MANY_DESCRIPTORS = 400
+
+
+@pytest.fixture(autouse=True)
+def _close_leftover_databases():
+    """Close the SQLite connections that earlier tests left in reference
+    cycles (a CliRunner result's traceback, say). They stay open until
+    Python happens to collect them; on 3.13 a worker got past 1024
+    descriptors that way, and tests that use select() failed."""
+    yield
+    try:
+        count = len(os.listdir("/proc/self/fd"))
+    except OSError:  # not Linux
+        return
+    if count > _MANY_DESCRIPTORS:
+        gc.collect()
 
 
 _LOCAL_NAMES = {"localhost", "ip6-localhost", "ip6-loopback", "localhost.localdomain"}
