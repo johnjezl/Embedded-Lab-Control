@@ -10,18 +10,25 @@ from typing import Any, Iterable
 
 
 class CardRead:
-    """One read by the tool ``tool``. ``boards`` are the IDs of the boards
-    sharing the read one's SDWire or plug when it begins (names can change
-    meanwhile)."""
+    """One read by the tool ``tool``. ``hardware`` is the SDWire and plug
+    outlet it uses, as ``ResourceManager.sbcs_sharing`` takes them: the
+    board can be given others meanwhile. ``boards`` are the IDs of the
+    boards on them when it begins (names can change too)."""
 
     def __init__(
-        self, *, tool: str, sbc_name: str, sbc_id: int, boards: Iterable[int], owner
+        self,
+        *,
+        tool: str,
+        sbc_name: str,
+        sbc_id: int,
+        boards: Iterable[int],
+        hardware: dict[str, Any],
     ):
         self.tool = tool
         self.sbc_name = sbc_name
         self.sbc_id = sbc_id
         self.boards = frozenset(boards) | {sbc_id}
-        self.owner: Any = owner
+        self.hardware = hardware
         #: Set once the card is back, or stays on the host for good.
         self.over = threading.Event()
 

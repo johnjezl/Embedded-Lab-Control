@@ -1089,20 +1089,10 @@ def _board_user(manager, sbc_name: str):
 
 
 def _card_read_boards(manager, read) -> set[int]:
-    """The boards a card read keeps to itself: those that shared its
-    board's SDWire or plug when it began, and those that do now (another
-    process may have wired one to them since)."""
-    return read.boards | _card_sharers(manager, read.sbc_id)
-
-
-def _card_sharers(manager, sbc_id: int) -> set[int]:
-    """The other boards on this one's SDWire or plug outlet."""
-    sbc = manager.get_sbc(sbc_id)
-    if sbc is None:
-        return set()
-    shared = manager.hardware_sharers(sbc.name)
-    boards = [manager.get_sbc_by_name(n) for n in shared["sdwire"] | shared["plug"]]
-    return {b.id for b in boards if b is not None}
+    """The boards a card read keeps to itself: those on its SDWire or plug
+    outlet when it began, and those on them now (another process may have
+    wired one to them since)."""
+    return read.boards | {b.id for b in manager.sbcs_sharing(**read.hardware)}
 
 
 # The boot tests of this process (#137, D030).
@@ -2309,12 +2299,17 @@ def _sdwire_mcp_read(
 
     from labctl.sdwire.session import Stage
 
+    plug = sbc.power_plug
+    hardware = {
+        "sdwire_device_id": sbc.sdwire.id,
+        "plug": plug and (plug.plug_type.value, plug.address, plug.plug_index),
+    }
     read = CardRead(
         tool=_CURRENT_TOOL.get() or "A read tool",
         sbc_name=sbc_name,
         sbc_id=sbc.id,
-        boards=_card_sharers(manager, sbc.id),
-        owner=_caller_actor(),
+        boards=[b.id for b in manager.sbcs_sharing(**hardware)],
+        hardware=hardware,
     )
 
     def use_unlocked() -> str:
@@ -6301,12 +6296,11 @@ def claim_sbc(
         )
         if claim is not None:
             return _claimed_error(sbc_name, claim)
-        # A read by someone without a claim: the new one would keep the
-        # card from going back to the board (D035).
+        # Not during a card read (D035): someone else's claim would keep
+        # the card from going back to the board, and nothing would renew
+        # the reader's own.
         user = _board_user(manager, sbc_name)
-        if isinstance(user, CardRead) and _caller_actor().keys().isdisjoint(
-            user.owner.keys()
-        ):
+        if isinstance(user, CardRead):
             return _board_busy(user, sbc_name)
         return None
 

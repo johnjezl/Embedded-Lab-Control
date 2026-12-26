@@ -711,11 +711,12 @@ would operate or reconfigure its board, or a board sharing its SDWire or
 plug outlet, are refused at once with `"error": "board_busy"`, as during a
 [boot test](#boot-testing); so is `release_sbc` of its board. That includes a
 second `sdwire_cat` or `sdwire_hash` of the same card: read its parts one
-after the other. While someone without a claim reads, `claim_sbc` by others
-is refused in the same way. If someone else claims the board from another
-process during the read (you held no claim, or lost it), the card is not switched back, since they may have
-switched the board on: the result is `cleanup_failed`, with what was read in
-`prior_response`. A server that is told to stop ends a hash and switches the
+after the other. A new claim on one of these boards is refused in the same
+way, your own included, so claim before you read; renewing one you hold
+works. If someone else claims the board from another process during the read
+(you held no claim, or lost it), the card is not switched back, since they
+may have switched the board on: the result is `cleanup_failed`, with what was
+read in `prior_response`. A server that is told to stop ends a hash and switches the
 card back before it exits.
 
 ```yaml

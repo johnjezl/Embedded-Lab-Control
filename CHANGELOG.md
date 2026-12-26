@@ -325,8 +325,8 @@ agents.
   server's hardware lock only for the power check and the card switches.
   - **Changed**: meanwhile, other calls of that server on the board, or one
     sharing its SDWire or plug, are refused with `board_busy` instead of
-    waiting, and so are `release_sbc` and someone else's `claim_sbc`. That
-    includes a second read of the same card.
+    waiting, and so are `release_sbc` and a new claim (renewing one you
+    hold works). That includes a second read of the same card.
   - A card whose board someone else claims during the read stays on the host
     (`cleanup_failed`, with the result in `prior_response`).
   - A server told to stop ends a hash and switches the card back first.

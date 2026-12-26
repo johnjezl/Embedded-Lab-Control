@@ -271,11 +271,46 @@ def test_someone_elses_claim_waits_for_an_unclaimed_read(
         )
 
 
-def test_the_reader_may_claim_the_board_meanwhile(lab, reading):
-    assert "error" not in json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+def test_the_readers_own_new_claim_waits_too(lab, reading):
+    """Nothing would renew it while the read goes on."""
+    refused = json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    assert refused["error"] == "board_busy"
     lab.finish.set()
     assert "error" not in reading()
-    assert lab.steps == ["host", "dut"]
+    assert "error" not in json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+
+
+def test_a_held_claim_can_be_renewed_meanwhile(lab):
+    mcp_server.claim_sbc(sbc_name="pi", reason="r")
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    again = json.loads(mcp_server.claim_sbc(sbc_name="pi", reason="r"))
+    assert "error" not in again, again
+    assert "error" not in json.loads(mcp_server.renew_sbc_claim(sbc_name="pi"))
+    lab.finish.set()
+    assert "error" not in join()
+
+
+def test_claim_of_a_board_two_reads_cover_is_refused_to_either_reader(lab, monkeypatch):
+    """``mid`` shares pi's outlet and other's SDWire."""
+    mid = lab.manager.create_sbc(name="mid", project="t")
+    lab.manager.assign_power_plug(mid.id, PlugType.TASMOTA, "10.0.0.9", 1)
+    device = lab.manager.create_sdwire_device(name="sdw2", serial_number="sn2")
+    for name in ("mid", "other"):
+        lab.manager.assign_sdwire(lab.manager.get_sbc_by_name(name).id, device.id)
+    first = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    with monkeypatch.context() as m:
+        m.setattr(mcp_server, "_SESSION_ID", "bob-session")
+        second = lab.start(mcp_server.sdwire_hash, "other", 1, "/f")
+        _until(lambda: lab.steps == ["host", "host"])
+        for session in ("bob-session", "ann-session"):
+            m.setattr(mcp_server, "_SESSION_ID", session)
+            refused = json.loads(mcp_server.claim_sbc(sbc_name="mid", reason="r"))
+            assert refused["error"] == "board_busy"
+    lab.finish.set()
+    assert "error" not in first() and "error" not in second()
+    assert lab.steps == ["host", "host", "dut", "dut"]
 
 
 @pytest.mark.parametrize("board", ["pi", "twin-plug", "twin-card"])
@@ -381,6 +416,29 @@ def test_board_wired_to_the_same_hardware_meanwhile_is_refused(lab, wired):
         lab.manager.assign_sdwire(other.id, device.id)
     for call in (mcp_server.power_on, mcp_server.sdwire_to_dut):
         assert json.loads(call(sbc_name="other"))["error"] == "board_busy"
+    lab.plug.power_on.assert_not_called()
+    lab.finish.set()
+    assert "error" not in join()
+    assert lab.steps == ["host", "dut"]
+
+
+@pytest.mark.parametrize("moved", ["plug", "sdwire"])
+def test_hardware_of_the_read_given_to_another_board_stays_reserved(lab, moved):
+    """By another process: pi gets other hardware mid-read, and ``other``
+    the one the read goes on using."""
+    join = lab.start(*READS["hash"])
+    assert lab.reading.wait(10)
+    pi, other = (lab.manager.get_sbc_by_name(n) for n in ("pi", "other"))
+    if moved == "plug":
+        lab.manager.assign_power_plug(pi.id, PlugType.TASMOTA, "10.0.0.9", 8)
+        lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.9", 1)
+    else:
+        new = lab.manager.create_sdwire_device(name="sdw2", serial_number="sn2")
+        lab.manager.assign_sdwire(pi.id, new.id)
+        lab.manager.assign_sdwire(other.id, pi.sdwire.id)
+    for board in ("pi", "other"):
+        for call in (mcp_server.power_on, mcp_server.sdwire_to_dut):
+            assert json.loads(call(sbc_name=board))["error"] == "board_busy"
     lab.plug.power_on.assert_not_called()
     lab.finish.set()
     assert "error" not in join()
