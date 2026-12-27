@@ -3,7 +3,10 @@ check that it is off before the card is taken from it."""
 
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Optional
+
+from labctl.core import timeutil
 
 # Why a board isn't confirmed off (BoardOffCheck.problem).
 NO_PLUG = "no_plug"
@@ -135,8 +138,11 @@ def refuse_busy_card(ctrl) -> None:
         raise RuntimeError(f"{e}; nothing changed") from e
 
 
-def power_off_before_host_switch(manager, sbc, *, no_plug_ok: bool = False) -> None:
-    """Switch ``sbc`` off before its SD card goes to the host.
+def power_off_before_host_switch(
+    manager, sbc, *, no_plug_ok: bool = False
+) -> Optional[datetime]:
+    """Switch ``sbc`` off before its SD card goes to the host. Returns when
+    that was sent (None: there is no plug to switch).
 
     Raises RuntimeError, before the card is touched, when the board can't
     be switched off: moving the card away from a running board risks bus
@@ -147,12 +153,16 @@ def power_off_before_host_switch(manager, sbc, *, no_plug_ok: bool = False) -> N
     """
     if not sbc.power_plug:
         if no_plug_ok:
-            return
+            return None
         raise NoPlugError(no_plug_refusal(sbc))
     from labctl.actuators.runtime import power_off_board
     from labctl.power import PowerController, PowerOutcomeUnknownError
 
     failed = "could not power off"
+    # Before the switch: recording it takes time, in which someone else may
+    # switch the board on. Compare it with recorded switches only, which
+    # have this power-off itself too.
+    off_at = timeutil.now()
     try:
         ok = power_off_board(manager, sbc, PowerController.from_plug(sbc.power_plug))
     except Exception as e:
@@ -167,11 +177,13 @@ def power_off_before_host_switch(manager, sbc, *, no_plug_ok: bool = False) -> N
             f"to the host{why}; nothing was written to the card"
         )
     time.sleep(1)
+    return off_at
 
 
-def deploy_to_card(manager, sbc, ctrl, write) -> None:
+def deploy_to_card(manager, sbc, ctrl, write) -> Optional[datetime]:
     """Power ``sbc`` off, switch its card to the host, run ``write()``, and
-    hand the card back to the board.
+    hand the card back to the board. Returns when the power-off was
+    sent.
 
     Raises RuntimeError for any failure. Once the board is off, the error
     says it was left off, and whether the card is still on the host.
@@ -184,7 +196,7 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
     except Exception as e:
         raise RuntimeError(f"{e}; nothing changed") from e
     refuse_busy_card(ctrl)
-    power_off_before_host_switch(manager, sbc)
+    off_at = power_off_before_host_switch(manager, sbc)
     try:
         ctrl.switch_to_host()
         time.sleep(2)
@@ -222,3 +234,4 @@ def deploy_to_card(manager, sbc, ctrl, write) -> None:
             f"back to the board: {e}; the card is still on the host and "
             f"{_left_off(sbc, boards_on_plug(manager, sbc))}"
         ) from e
+    return off_at

@@ -2,6 +2,7 @@
 
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -706,17 +707,15 @@ class TestMigrationV11:
         # the column is already there.
         path = tmp_path / "labctl.db"
         self._at_v10(path, pre_release=False)
-        before = (
-            sqlite3.connect(path)
-            .execute("SELECT sql FROM sqlite_master WHERE name = 'images'")
-            .fetchone()
-        )
+        with closing(sqlite3.connect(path)) as conn:
+            before = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'images'"
+            ).fetchone()
         columns, rows, version = self._upgrade(path)
-        after = (
-            sqlite3.connect(path)
-            .execute("SELECT sql FROM sqlite_master WHERE name = 'images'")
-            .fetchone()
-        )
+        with closing(sqlite3.connect(path)) as conn:
+            after = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'images'"
+            ).fetchone()
         assert before == after
         assert columns.count("file_id") == 1
         assert rows == [("old.img", "bot", None)]

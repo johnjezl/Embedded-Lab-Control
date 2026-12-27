@@ -3,6 +3,7 @@ power-off, on every surface, unless the caller skips the wait (#141, D027)."""
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -30,7 +31,7 @@ def lab(tmp_path, monkeypatch):
     manager = get_manager(db_path)
     sbc = manager.create_sbc(name="board", project="test")
     manager.assign_power_plug(sbc.id, PlugType.TASMOTA, "10.0.0.5", 1)
-    with sqlite3.connect(db_path) as db:
+    with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 45")
 
     now = [START]
@@ -73,7 +74,7 @@ def lab(tmp_path, monkeypatch):
         return manager.get_sbc_by_name(name)
 
     def power_on_events():
-        with sqlite3.connect(db_path) as db:
+        with closing(sqlite3.connect(db_path)) as db, db:
             rows = db.execute(
                 "SELECT entity_name, result, details FROM audit_log"
                 " WHERE action = 'power_on' ORDER BY id"
@@ -157,7 +158,7 @@ class TestCli:
         assert lab.slept == [40.0]
 
     def test_default_delay_without_a_stored_one(self, lab):
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = NULL")
         _switch_off(lab)
         lab.advance(1)
@@ -253,7 +254,7 @@ class TestCli:
         assert fresh.outlet_off_pending(fresh.get_sbc_by_name("board").power_plug) == (
             START
         )
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             (row,) = db.execute(
                 "SELECT plug_type, address, plug_index, off_at, on_at"
                 " FROM outlet_switches"
@@ -376,7 +377,7 @@ class TestCli:
         power-all and flash_image's power-on have no no_wait to get past
         it. The wait uses the delays it can read and says why."""
         _switch_off(lab)
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
         result = lab.run("power", "on", "board")
         assert result.exit_code == 0, result.output
@@ -391,7 +392,7 @@ class TestCli:
     def test_bad_stored_delay_of_a_sharer_is_left_out(self, lab):
         other = lab.manager.create_sbc(name="other", project="test")
         lab.manager.assign_power_plug(other.id, PlugType.TASMOTA, "10.0.0.5", 1)
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute(
                 "UPDATE sbcs SET power_cycle_delay_seconds = -5 WHERE name = 'other'"
             )
@@ -403,7 +404,7 @@ class TestCli:
 
     def test_power_all_on_gets_past_a_bad_stored_delay(self, lab):
         _switch_off(lab)
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
         result = lab.run("power-all", "on", "--yes")
         assert result.exit_code == 0, result.output
@@ -411,7 +412,7 @@ class TestCli:
         assert len(_ons(lab)) == 1
 
     def test_bad_stored_delay_doesnt_stop_a_power_on_with_nothing_pending(self, lab):
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
         assert lab.run("power", "on", "board").exit_code == 0
 

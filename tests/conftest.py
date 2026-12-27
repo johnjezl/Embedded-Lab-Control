@@ -9,6 +9,7 @@ import re
 import shutil
 import site
 import socket
+import sqlite3
 import subprocess
 import sys
 import types
@@ -74,6 +75,19 @@ def _no_real_config(_isolated_home, monkeypatch, tmp_path_factory):
     monkeypatch.setenv("XDG_DATA_HOME", str(_isolated_home / ".local" / "share"))
     # Child Pythons would look for user site-packages under the new HOME.
     monkeypatch.setenv("PYTHONUSERBASE", _USER_BASE)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_warning_recorded(warning_message):
+    """Let go of the SQLite connection that a stored "unclosed database"
+    warning would keep alive: pytest keeps every warning to the end of the
+    run. Whether this was the cause of the test workers running out of
+    descriptors on Python 3.13 was not established. Other warnings keep
+    their source (tracemalloc's traceback of an unclosed socket needs it)."""
+    if issubclass(warning_message.category, ResourceWarning) and isinstance(
+        warning_message.source, sqlite3.Connection
+    ):
+        warning_message.source = None
 
 
 _LOCAL_NAMES = {"localhost", "ip6-localhost", "ip6-loopback", "localhost.localdomain"}

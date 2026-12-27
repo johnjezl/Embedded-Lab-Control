@@ -479,6 +479,7 @@ of the outlet's cycle delay since its last power-off) with `"reason"`
 | `409` / `403` | Claim refusals as above (`sbc_claimed`, `claim_required`, `not_operator`) |
 | `429` | A `cycle` while another REST or web-UI cycle of the same plug outlet (this board or one sharing it) is running in this server, or within 5 s of the outlet's last successful one |
 | `409` | `{"error": ..., "switched": false}`: `on`/`off` while a REST or web-UI cycle of the board's outlet is running; or a pre_power relay (on this board or one sharing its outlet) couldn't be checked, or, for `on`, couldn't be set; power was not switched |
+| `423` | `cycle` only: the caller lost the board during the delay (its claim lapsed or was released, or someone else claimed the board or one sharing its hardware), so it was left off and nothing more was switched: `{"error": "left_off", "sbc_name", "boards_left_off", "switched": true, "state": "off", "reason", "message"}` (#143, D033) |
 | `500` | The plug failed, or for `cycle` a strap couldn't be set after power-off (the board was left off). With `"outcome": "unknown"` and `"state"` (what the outlet read afterwards: `on`, `off`, `unknown`), a Kasa switch command was sent but not confirmed: it may still take effect, so check the state before switching again |
 | `200` | `{"name", "action", "success": true, "state"}`, plus `"delay_seconds"` (the delay used) and `"delay_source"` (e.g. `"SBC minimum"`, `"minimum of 'b' (on the same outlet)"`, `"requested"`) for `cycle`; for `on`, `"wait_seconds"` (0 when nothing was pending), with `"delay_seconds"` and `"delay_source"` when a delay was pending, and `"wait_skipped_seconds"` with `no_wait` |
 
@@ -511,6 +512,19 @@ MCP) and the recovery commands. A stored delay outside 0-86400 s (stored
 before `edit --cycle-delay` checked the range) is refused on every path
 before anything is switched or written; clear it with `labctl edit <name>
 --cycle-delay -1`.
+
+**A board lost during a cycle's delay is left off (#143, D033).** Every
+power cycle (the ones named above, REST and the web button included)
+renews the caller's claim while the board is off, and checks it again
+after the delay, before any relay is set or power comes back. If the
+claim is gone (released, force-released, expired), or someone else has
+claimed the board or one sharing its hardware, the board stays off and
+nothing more is switched. The CLI then exits with 4, MCP returns
+`"error": "left_off"`, REST `423`; the activity event has
+`left_off: true` and `left_off_reason`, and custody counts it as
+`left_off`. If the new holder has already switched the board on, the
+result's `state` is `on` instead of `off`. Claims overridden to start the cycle don't stop it. Whoever
+holds the board now decides when it is powered on.
 
 **Between a separate power-off and power-on (#141, D027).** The same
 delay holds when the off and the on are separate calls, on every

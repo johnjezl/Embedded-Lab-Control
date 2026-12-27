@@ -184,6 +184,9 @@ class BootRunResult:
     # The next run is to switch the board on again, whatever else is asked
     # for meanwhile: not after FAILED_CYCLES in a row that left it off.
     owes_power_on: bool = False
+    # The caller lost the board during the power cycle's off-time, so the
+    # cycle left it off (#143): nothing more is switched.
+    left_off: bool = False
     # Times the console connection was lost during the run (and made
     # again): output may be missing.
     console_gaps: int = 0
@@ -203,6 +206,7 @@ class BootRunResult:
             "error": self.error,
             "cycle_failed": self.cycle_failed,
             "board_may_be_off": self.board_may_be_off,
+            "left_off": self.left_off,
             "console_gaps": self.console_gaps,
         }
 
@@ -290,6 +294,16 @@ class BootTestResult:
     claim_problem: Optional[str] = None
     # The deploy ran (it leaves the board powered off until the first run).
     deployed: bool = False
+    # The runtime PowerLeftOffError of a test whose claim was lost during
+    # the deploy, so that no run switched the board on again (#143).
+    deploy_left_off: Optional[Exception] = None
+
+    @property
+    def left_off(self) -> bool:
+        """The test ended with the claim lost while it had the board off."""
+        return self.deploy_left_off is not None or bool(
+            self.runs and self.runs[-1].left_off
+        )
 
     @property
     def passed_count(self) -> int:
@@ -357,11 +371,14 @@ class BootTestResult:
             )
 
         if self.deployed and not self.runs:
-            lines.append(
-                f"{self.sbc_name} was powered off for the deploy and is left off."
-            )
+            now = "is left off"
+            if getattr(self.deploy_left_off, "state", "off") == "on":
+                now = "has been switched on by someone else since"
+            lines.append(f"{self.sbc_name} was powered off for the deploy and {now}.")
 
-        if self.stop_on_failure and self.runs and not self.runs[-1].passed:
+        if self.runs and self.runs[-1].left_off:
+            pass  # stopped_reason says so
+        elif self.stop_on_failure and self.runs and not self.runs[-1].passed:
             lines.extend(self._failed_run_lines())
         elif self.runs and self.runs[-1].board_may_be_off:
             lines.append(
@@ -500,6 +517,8 @@ def run_boot_test(
     off_time: Optional[OffTime] = None,
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
+    left_off_fn=None,
+    confirm_fn=None,
     test_id: Optional[str] = None,
     target=None,
 ) -> BootTestResult:
@@ -536,6 +555,8 @@ def run_boot_test(
         off_time=off_time,
         hardware=hardware,
         claim_check_fn=claim_check_fn,
+        left_off_fn=left_off_fn,
+        confirm_fn=confirm_fn,
         test_id=test_id,
     )
     if target is None:
@@ -608,6 +629,8 @@ def _run_boot_test(
     off_time: Optional[OffTime] = None,
     hardware: Callable[[], ContextManager] = nullcontext,
     claim_check_fn=None,
+    left_off_fn=None,
+    confirm_fn=None,
     test_id: Optional[str] = None,
 ) -> BootTestResult:
     """Run automated boot reliability test.
@@ -644,6 +667,13 @@ def _run_boot_test(
             the off-time on. Without it, from the end of the cycle on.
         hardware: Makes the context manager to hold around the deploy and
             around each power cycle, not while a boot is awaited
+        left_off_fn: Called with the reason, and when ``deploy_fn`` says it
+            switched the board off, if ``before_run_fn`` stops the test
+            between the deploy and the first run: records that the board
+            was left off, and returns the PowerLeftOffError
+        confirm_fn: As ``claim_check_fn``, but a check that can't be made
+            is a reason too. Asked before the first run after a deploy: the
+            board is off, and a new holder may have switched it on
         claim_check_fn: Why the caller's claim is no longer good, or None;
             asked after a run that stop_on_failure ends the test at
             (default: before_run_fn)
@@ -667,8 +697,10 @@ def _run_boot_test(
         os.makedirs(output_dir, exist_ok=True)
 
     # Deploy if requested
-    def must_stop() -> bool:
+    def must_stop(after_deploy: bool = False) -> bool:
         reason = before_run_fn() if before_run_fn else None
+        if not reason and after_deploy and confirm_fn:
+            reason = confirm_fn()
         if reason:
             logger.warning("Boot test of %s stopped: %s", sbc_name, reason)
             result.stopped_reason = reason
@@ -697,7 +729,7 @@ def _run_boot_test(
                 return result
             if must_stop():  # e.g. claimed while this waited for its turn
                 return result
-            deploy_fn()
+            off_at = deploy_fn()
             deploying = deploying.pop_all()
         result.deployed = board_off = True
 
@@ -710,7 +742,13 @@ def _run_boot_test(
                 if not carried and not take_hardware(held):
                     break
                 carried = False
-                if must_stop():
+                after_deploy = result.deployed and i == 1
+                if must_stop(after_deploy):
+                    if after_deploy and left_off_fn:
+                        if not isinstance(off_at, datetime):
+                            off_at = None
+                        error = left_off_fn(result.stopped_reason, off_at)
+                        result.deploy_left_off = error
                     break
                 started_at = timeutil.now()
                 if output_dir:
@@ -739,7 +777,11 @@ def _run_boot_test(
                         live.close()
                 board_off = run_result.board_may_be_off
                 failed_cycles = failed_cycles + 1 if board_off else 0
-                run_result.owes_power_on = board_off and failed_cycles < FAILED_CYCLES
+                run_result.owes_power_on = (
+                    board_off
+                    and failed_cycles < FAILED_CYCLES
+                    and not run_result.left_off
+                )
                 if run_result.owes_power_on and i < runs and not stop_on_failure:
                     deploying, carried = held.pop_all(), True
             run_result.started_at, run_result.ended_at = started_at, timeutil.now()
@@ -776,6 +818,13 @@ def _run_boot_test(
 
             if progress_fn:
                 progress_fn(i, runs, run_result)
+
+            if run_result.left_off:
+                logger.warning(
+                    "Boot test of %s stopped: %s", sbc_name, run_result.error
+                )
+                result.stopped_reason = run_result.error
+                break
 
             if stop_on_failure and not run_result.passed:
                 logger.warning("Boot test of %s stopped: run %d failed", sbc_name, i)
@@ -820,6 +869,8 @@ def _run_single_boot(
     all the same.
 
     ``cycle_done`` is called once the board has been switched on."""
+    from labctl.actuators.runtime import PowerLeftOffError
+
     cycling = cycled = booting = False
     off_time = off_time or OffTime()
     reader = open_console(tcp_host, tcp_port, must_connect=False)
@@ -898,6 +949,7 @@ def _run_single_boot(
             board_may_be_off=(
                 cycling and not cycled and (board_off or off_time.may_be_off(e))
             ),
+            left_off=isinstance(e.__cause__, PowerLeftOffError),
             console_gaps=console.gaps if booting else 0,
         )
     finally:

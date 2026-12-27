@@ -78,6 +78,10 @@ _HARDWARE_ACTIONS = {
     ("actuator_set", "sbc"): "actuator_set",
     ("pre_power_apply", "sbc"): "pre_power_apply",
 }
+#: What a power action that switched the board off and then left it so,
+#: its caller having lost the claim meanwhile (``details.left_off``, #143),
+#: counts as instead of its own label.
+LEFT_OFF = "left_off"
 _CONFIG_ACTIONS = {
     ("update", "sbc"): "update_sbc",
     ("assign", "serial_port"): "assign_serial_port",
@@ -116,6 +120,7 @@ HARDWARE_USED: dict[str, frozenset[str]] = {
     "power_on": _PLUG,
     "power_off": _PLUG,
     "power_cycle": _PLUG,
+    LEFT_OFF: _PLUG,
     "enter_recovery": _PLUG,
     "exit_recovery": _PLUG,
     "sdwire_to_host": _SDWIRE,
@@ -725,7 +730,8 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
 
     ``rows`` are CUSTODY_ACTIONS rows, not refused.
 
-    - A row on the board counts.
+    - A row on the board counts. A power action with ``left_off`` counts
+      as LEFT_OFF: the board is off, not cycled.
     - A configuration change counts on the board itself only
       (CUSTODY_CONFIG_ACTIONS).
     - Echoes: an action on shared hardware (plug outlet, SDWire, serial
@@ -772,6 +778,8 @@ def counted_rows(rows: Iterable[Mapping], board_map: BoardMap) -> list[Row]:
             if not boards:
                 continue
         details = json_object(row["details"]) or {}
+        if details.get("left_off") is True and uses == _PLUG:
+            label = LEFT_OFF
         via = details.get("via")
         via = via if isinstance(via, str) else None
         channel_id = details.get("channel_id")

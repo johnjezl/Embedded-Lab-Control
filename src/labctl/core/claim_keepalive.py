@@ -49,6 +49,11 @@ MIN_INTERVAL_SECONDS = 5.0
 #: the operation stops rather than run on unchecked.
 UNCHECKED_LIMIT_SECONDS = 60.0
 
+#: :meth:`ClaimKeepalive.confirm` asks this often before it gives up, this
+#: far apart (each try has already waited out a busy database).
+CONFIRM_TRIES = 3
+CONFIRM_RETRY_SECONDS = 0.5
+
 # StopReason.kind values.
 LOST = "lost"  # the caller's own claim is gone
 CLAIMED = "claimed"  # someone else holds a claim on the board or a sharer
@@ -123,6 +128,11 @@ class ClaimKeepalive:
         self._deadline = 0.0
         # Monotonic time of the last recheck that succeeded (or the start).
         self._last_checked = time.monotonic()
+        # The last checkpoint got no answer to a check (under _checking).
+        self._missed = False
+        # Whether the actor held a claim at the start couldn't be read, or
+        # not at once, and by then it held none.
+        self._start_unread = False
         self._lock = threading.Lock()
         # One checkpoint at a time: two threads may ask, and one that adopts
         # a claim must not look like a lost claim to the other.
@@ -135,14 +145,24 @@ class ClaimKeepalive:
     def start(self) -> "ClaimKeepalive":
         if self.enabled:
             self._last_checked = time.monotonic()
-            self._look_for_claim()
+            for attempt in range(CONFIRM_TRIES):
+                if attempt:
+                    self._stop.wait(CONFIRM_RETRY_SECONDS)
+                if self._look_for_claim():
+                    # None found, but only after a failed read: one that the
+                    # caller was let in with may have been released since.
+                    self._start_unread = attempt > 0 and not self.held
+                    break
+                self._start_unread = True
         return self
 
-    def _look_for_claim(self) -> None:
+    def _look_for_claim(self) -> bool:
+        """Keep the actor's claim, if it holds one. Whether that could be
+        read."""
         try:
             claim = self.manager.get_open_claim(self.sbc_name)
         except UnknownSBCError:
-            return
+            return True
         except Exception:
             # Never fail the call over this: it just runs unprotected.
             logger.warning(
@@ -150,9 +170,10 @@ class ClaimKeepalive:
                 self.sbc_name,
                 exc_info=True,
             )
-            return
+            return False
         if claim is not None and claim.is_active and self.actor.holds(claim):
             self._keep(claim)
+        return True
 
     def _keep(self, claim) -> None:
         """Heartbeat ``claim``, the actor's, from now on."""
@@ -231,6 +252,10 @@ class ClaimKeepalive:
         and when the database couldn't be reached this time but the
         claim's deadline hasn't passed (the next beat tries again).
         """
+        return self._beat() is not False
+
+    def _beat(self) -> Optional[bool]:
+        """:meth:`beat`, with None for the last case: no answer."""
         if not self.held:
             return True
         with self._lock:
@@ -243,7 +268,7 @@ class ClaimKeepalive:
                 )
             except UnknownSBCError:
                 if self._follow_rename():  # renamed just now: next beat
-                    return True
+                    return None
                 self.lost_reason = StopReason(
                     f"SBC '{self.sbc_name}' no longer exists", GONE
                 )
@@ -261,7 +286,7 @@ class ClaimKeepalive:
                         LOST,
                     )
                     return False
-                return True
+                return None
             if not still_held:
                 self.lost_reason = StopReason(self._lost_text(), LOST)
                 return False
@@ -299,7 +324,34 @@ class ClaimKeepalive:
         with self._checking:
             return self._checkpoint()
 
+    def confirm(self) -> Optional[StopReason]:
+        """:meth:`checkpoint` for the moment before a board is switched on
+        again (#143): a check that couldn't be made is tried again, and then
+        is a reason to stop (UNCHECKED), not a missed one, since someone
+        else may have claimed the board since the last. So is a claim that
+        couldn't be read at the start: it may be gone since."""
+        if not self.enabled:
+            return None
+        if self._start_unread:
+            return StopReason(
+                f"the claim on '{self.sbc_name}' couldn't be read at the start "
+                "(database error), so whether it still holds is unknown",
+                UNCHECKED,
+            )
+        with self._checking:
+            for attempt in range(CONFIRM_TRIES):
+                if attempt:
+                    self._stop.wait(CONFIRM_RETRY_SECONDS)
+                reason = self._checkpoint()
+                if reason or not self._missed:
+                    return reason
+            return StopReason(
+                f"claims on '{self.sbc_name}' couldn't be checked (database error)",
+                UNCHECKED,
+            )
+
     def _checkpoint(self) -> Optional[StopReason]:
+        self._missed = False
         self._follow_rename()
         if self.adopt and not self.held:
             try:
@@ -313,8 +365,9 @@ class ClaimKeepalive:
                 reason = self._recheck()
                 self._last_checked = time.monotonic()
             except Exception:
+                self._missed = True
                 logger.warning(
-                    "Claim check for %s failed; going on",
+                    "Claim check for %s failed",
                     self.sbc_name,
                     exc_info=True,
                 )
@@ -337,8 +390,12 @@ class ClaimKeepalive:
                     )
             if reason:
                 return reason
-        if self.held and not self.beat():
-            return self.lost_reason
+        if self.held:
+            held = self._beat()
+            if held is None:
+                self._missed = True
+            elif not held:
+                return self.lost_reason
         return None
 
     def _recheck(self) -> Optional[StopReason]:
@@ -349,6 +406,7 @@ class ClaimKeepalive:
             boards += list(self.manager.sbcs_sharing_hardware_with(self.sbc_name))
         except UnknownSBCError:
             if self._follow_rename():  # renamed just now: next time
+                self._missed = True
                 return None
             return StopReason(f"SBC '{self.sbc_name}' no longer exists", GONE)
         for i, board in enumerate(boards):
@@ -371,6 +429,7 @@ class ClaimKeepalive:
             except UnknownSBCError:
                 if i == 0:
                     if self._follow_rename():
+                        self._missed = True
                         return None
                     return StopReason(f"SBC '{self.sbc_name}' no longer exists", GONE)
                 continue

@@ -9,6 +9,7 @@ records (the acknowledged claim's activity row, the refusal's audit)."""
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from unittest.mock import patch
 
 import pytest
@@ -160,13 +161,13 @@ class TestSetting:
 
     def test_from_row_without_the_column(self):
         """A pre-v18 row (no column) reads as off."""
-        conn = sqlite3.connect(":memory:")
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT 1 AS id, 'x' AS name, NULL AS project, NULL AS description,"
-            " 'root' AS ssh_user, 'unknown' AS status, NULL AS created_at,"
-            " NULL AS updated_at"
-        ).fetchone()
+        with closing(sqlite3.connect(":memory:")) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                "SELECT 1 AS id, 'x' AS name, NULL AS project, NULL AS description,"
+                " 'root' AS ssh_user, 'unknown' AS status, NULL AS created_at,"
+                " NULL AS updated_at"
+            ).fetchone()
         assert SBC.from_row(row).custody_ack_required is False
 
     def test_check_constraint_holds(self, manager):
