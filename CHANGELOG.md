@@ -416,6 +416,14 @@ agents.
 
 ### Fixed
 
+- The HTTPS web server no longer hangs for everyone when one client
+  connects and doesn't complete its TLS handshake, as port scanners do
+  (D031). The handshake now runs in the connection's own thread and is
+  dropped after 10 s. Plain HTTP was not affected.
+- The web server drops a client that connects and sends no request, or
+  stops partway through the headers, after 30 s of silence (D031), over
+  HTTP and HTTPS. It kept a thread and a socket for as long as the client
+  stayed.
 - A power cycle whose claim is lost during its delay (lapsed, released,
   force-released, or someone else claimed the board) leaves the board off
   and says so, instead of switching it on under the next holder's claim
