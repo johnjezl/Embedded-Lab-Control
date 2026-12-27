@@ -119,8 +119,8 @@ def scan_usb(root: Optional[Path] = None) -> dict[str, UsbDevice]:
 def _read_device(entry: Path) -> Optional[UsbDevice]:
     """The device in directory ``entry``, None if it has been unplugged. If
     another one takes its place while it is read (then the directory is a
-    new one), that one is read; if that keeps happening, there is a device
-    but it isn't known which."""
+    new one), that one is read; if that keeps happening, or the directory
+    can't be looked at to tell, there is a device but it isn't known which."""
     for _ in range(3):
         directory = _inode(entry)
         vid = _attribute(entry, "idVendor")
@@ -130,7 +130,7 @@ def _read_device(entry: Path) -> Optional[UsbDevice]:
         after = _inode(entry)
         if after is None:
             return None
-        if after == directory:
+        if after == directory and after != -1:
             return UsbDevice(
                 path=entry.name,
                 vid=vid.lower() if vid else None,
@@ -424,7 +424,8 @@ def recovery_status(manager, sbc, *, sysfs_root: Optional[Path] = None) -> dict:
             "stays there until its next power cycle (exit_recovery), or "
             "something else put it there",
         )
-    unregistered = _unregistered(manager, devices, wanted)
+    # Not from a scan older than the ports it would be compared with.
+    unregistered = _unregistered(manager, devices, wanted) if steady else []
     for found in unregistered:
         warn(
             "unregistered_apx",
@@ -485,10 +486,10 @@ def wait_for_recovery(
 ) -> UsbDevice:
     """Wait for ``sbc``'s recovery device after enter_recovery and return
     it. RecoveryVerifyError, with the state the board is left in, when it
-    hasn't appeared after ``timeout`` seconds, or when the board's port was
-    changed meanwhile (what is at the old one may be another board). Only
-    reads: the caller must not hold the MCP server's hardware lock
-    meanwhile (D030)."""
+    hasn't been identified after ``timeout`` seconds, or when the board's
+    port was changed meanwhile (what is at the old one may be another
+    board). Only reads: the caller must not hold the MCP server's hardware
+    lock meanwhile (D030)."""
     require_usb_path(sbc)
     wanted = board_filter(sbc)
     deadline = time.monotonic() + timeout
@@ -510,10 +511,17 @@ def wait_for_recovery(
     status = recovery_status(manager, sbc, sysfs_root=sysfs_root)
     relay = status["strap_relay"]
     contact = f" (relay {relay})" if relay else ""
+    if status["state"] == "device_unreadable":
+        failure = (
+            f"the device at {sbc.recovery_usb_path} could not be identified as "
+            f"a recovery device ({wanted})"
+        )
+    else:
+        failure = f"no recovery device ({wanted}) appeared at {sbc.recovery_usb_path}"
     raise RecoveryVerifyError(
-        f"no recovery device ({wanted}) appeared at {sbc.recovery_usb_path} "
-        f"within {timeout:g} s. {sbc.name} was power-cycled into recovery and "
-        f"is left as it is: strap {status['strap'] or 'unknown'}{contact}, power "
+        f"{failure} within {timeout:g} s. {sbc.name} was power-cycled into "
+        f"recovery and is left as it is: strap "
+        f"{status['strap'] or 'unknown'}{contact}, power "
         f"{status['power'] or 'unknown'}. Now: {status['message']}. "
         "exit_recovery releases the strap and boots it normally"
     )

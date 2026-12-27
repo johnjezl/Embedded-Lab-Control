@@ -330,6 +330,26 @@ class TestScanUsb:
         status = _status(lab)
         assert (status["in_recovery"], status["state"]) == (None, "device_unreadable")
 
+    def test_a_swap_that_cannot_be_ruled_out(self, lab, usb, monkeypatch):
+        """The attributes read, the directory doesn't: the VID of one device
+        with the PID of the next isn't the board in recovery."""
+        lab.update_sbc(
+            lab.get_sbc_by_name("jetson").id, recovery_usb_vid_pid="0955:7523"
+        )
+        usb.add("1-5", **L4T)
+        self._replace_mid_read(usb, monkeypatch, RELAY)
+        stat = Path.stat
+
+        def failing(path, **kwargs):
+            if path.name == "1-5":
+                raise OSError(errno.EIO, "Input/output error")
+            return stat(path, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", failing)
+        status = _status(lab)
+        assert (status["in_recovery"], status["state"]) == (None, "device_unreadable")
+        assert recovery.scan_usb(usb.root)["1-5"] == recovery.UsbDevice("1-5")
+
     def test_no_sysfs(self, tmp_path):
         with pytest.raises(OSError):
             recovery.scan_usb(tmp_path / "missing")
@@ -616,7 +636,8 @@ class TestRecoveryStatus:
         assert (status["in_recovery"], status["state"]) == (None, "changing")
         assert (status["vid"], status["power"]) == (None, "unknown")
         assert "power_error" not in status  # of the outlet it had
-        assert "strap_asserted_no_apx" not in _codes(status)
+        # The scan is older than the ports: 1-5 was jetson's own.
+        assert (status["warnings"], status["unregistered_devices"]) == ([], [])
 
     def test_a_board_removed_while_the_plug_answers(self, lab, usb, plug, monkeypatch):
         usb.add("1-5", **APX)
@@ -746,7 +767,12 @@ class TestWaitForRecovery:
 
     def test_the_failure_reports_one_moment(self, lab, usb, clock, monkeypatch):
         """Strap and power come from the same look at the board."""
-        status = {"strap": "asserted", "strap_relay": "closed", "power": "on"}
+        status = {
+            "state": "no_device",
+            "strap": "asserted",
+            "strap_relay": "closed",
+            "power": "on",
+        }
         monkeypatch.setattr(
             recovery, "recovery_status", lambda *a, **kw: {**status, "message": "m"}
         )
@@ -908,6 +934,20 @@ class TestMcp:
         assert "strap asserted (relay closed), power on" in result
         assert plug.calls == ["off", "on"]
 
+    def test_verify_of_a_device_it_cannot_identify(self, mcp_lab, usb, monkeypatch):
+        from labctl.mcp_server import enter_recovery
+
+        _no_wait(monkeypatch)
+        usb.add("1-5", **APX)
+        usb.make_unreadable("1-5", "product")
+        result = enter_recovery(sbc_name="jetson", verify=True)
+        assert result.startswith(
+            "Error: enter_recovery verify failed: the device at 1-5 could not be "
+            "identified as a recovery device (0955:*) within"
+        )
+        assert "Now: unknown: the device at 1-5, 0955:7523" in result
+        assert "no recovery device" not in result
+
     def test_verify_without_a_port_switches_nothing(self, mcp_lab, plug):
         from labctl.mcp_server import enter_recovery
 
@@ -986,6 +1026,16 @@ class TestCli:
         result = run("enter-recovery", "jetson", "--verify")
         assert result.exit_code == 0, result.output
         assert "Entered recovery: jetson (0955:7523 at USB port 1-5)" in result.output
+
+    def test_verify_of_a_device_it_cannot_identify(self, run, usb, monkeypatch):
+        _no_wait(monkeypatch)
+        usb.add("1-5", **APX)
+        usb.make_unreadable("1-5", "product")
+        result = run("enter-recovery", "jetson", "--verify")
+        assert result.exit_code == 1
+        assert "the device at 1-5 could not be identified" in result.output
+        assert "no recovery device" not in result.output
+        assert "Entered recovery" not in result.output
 
     def test_verify_without_a_port_switches_nothing(self, run, plug):
         run("edit", "jetson", "--recovery-usb-path", "")
