@@ -79,10 +79,16 @@ combination, anyone who can reach port 5000 can use the web UI and REST
 API, including power control. Without auth there is also no CSRF check,
 so a web page opened by someone on the lab network can submit the web
 UI's forms. Unlike the MCP server, `labctl web` does **not** refuse an
-unauthenticated bind beyond loopback. Before exposing it, enable
-`auth.enabled` (and TLS, `web.cert_file`/`key_file`), or change the unit
-to `--host 127.0.0.1` and reach it through an SSH tunnel or a
-TLS-terminating proxy.
+unauthenticated bind beyond loopback. Before other machines on your
+network can reach it, enable `auth.enabled` (and TLS,
+`web.cert_file`/`key_file`), or change the unit to `--host 127.0.0.1` and
+reach it through an SSH tunnel or a TLS-terminating proxy.
+
+Don't expose port 5000 to the internet, even with auth and TLS on: the
+built-in server is meant for a trusted network and can be tied up by
+hostile clients (D031 in `docs/DECISIONS.md`). For access from outside,
+use a VPN, an SSH tunnel or a reverse proxy, and don't forward the port on
+your router.
 
 ## Scope
 
