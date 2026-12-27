@@ -879,8 +879,8 @@ class TestEnterExitRecovery:
                 return True
 
         monkeypatch.setattr(
-            "labctl.cli._get_power_controller",
-            lambda manager, sbc_name: (FakeController(), lab.sbc),
+            "labctl.power.base.PowerController.from_plug",
+            lambda plug: FakeController(),
         )
         # Skip real sleeps.
         monkeypatch.setattr("labctl.actuators.runtime.time.sleep", lambda s: None)
@@ -944,8 +944,8 @@ class TestEnterExitRecovery:
         lab.manager.assign_power_plug(lab.sbc.id, PlugType.TASMOTA, address="10.0.0.1")
         # No bind invocation — composite must refuse.
         monkeypatch.setattr(
-            "labctl.cli._get_power_controller",
-            lambda manager, sbc_name: (object(), lab.sbc),
+            "labctl.power.base.PowerController.from_plug",
+            lambda plug: object(),
         )
 
         result = runner.invoke(

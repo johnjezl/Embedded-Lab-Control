@@ -155,23 +155,24 @@ def power_off_before_host_switch(
         if no_plug_ok:
             return None
         raise NoPlugError(no_plug_refusal(sbc))
-    from labctl.actuators.runtime import power_off_board
-    from labctl.power import PowerController, PowerOutcomeUnknownError
+    from labctl.power.board import NOT_DONE, UNCONFIRMED, BoardPower
 
     failed = "could not power off"
     # Before the switch: recording it takes time, in which someone else may
     # switch the board on. Compare it with recorded switches only, which
     # have this power-off itself too.
     off_at = timeutil.now()
+    why = None
     try:
-        ok = power_off_board(manager, sbc, PowerController.from_plug(sbc.power_plug))
-    except Exception as e:
-        ok, why = False, f": {e}"
-        if isinstance(e, PowerOutcomeUnknownError):
-            failed = "could not confirm the power-off of"
+        outcome = BoardPower(manager, sbc).off()
+    except Exception as e:  # noqa: BLE001 - e.g. the database
+        why = f": {e}"
     else:
-        why = ""
-    if not ok:
+        if outcome.code == UNCONFIRMED:
+            failed = "could not confirm the power-off of"
+        if not outcome.ok:
+            why = "" if outcome.code == NOT_DONE else f": {outcome.error}"
+    if why is not None:
         raise RuntimeError(
             f"{failed} {sbc.name!r} before switching its SD card "
             f"to the host{why}; nothing was written to the card"

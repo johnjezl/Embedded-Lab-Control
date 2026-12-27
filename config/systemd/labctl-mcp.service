@@ -34,6 +34,8 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/labctl
+# The locks of power cycles (config/tmpfiles.d/labctl.conf)
+ReadWritePaths=-/run/labctl
 AmbientCapabilities=CAP_NET_RAW
 
 [Install]

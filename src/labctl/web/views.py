@@ -16,16 +16,11 @@ from flask import (
     url_for,
 )
 
-from labctl.actuators.runtime import (
-    ClaimLostDuringWait,
-    power_cycle_with_bindings,
-    power_off_board,
-    power_on_with_bindings,
-)
 from labctl.core import custody as custody_rules
 from labctl.core import timeutil
 from labctl.core.models import AddressType, PlugType, PortType, Status
 from labctl.power import PowerController, PowerState
+from labctl.power import board as board_power
 from labctl.web import claims
 from labctl.web.api import (
     begin_power_cycle,
@@ -545,36 +540,35 @@ def sbc_power_action(name: str, action: str):
         )
         return redirect(url_for("views.sbc_detail", name=name))
 
-    success = False
+    power = board_power.BoardPower(g.manager, sbc)
     try:
-        controller = PowerController.from_plug(sbc.power_plug)
-
         if action == "on":
-            success = power_on_with_bindings(
-                g.manager, sbc, controller, after_wait=claim_still_free(name)
-            )
-            msg = "Power ON" if success else "Failed to power on"
+            outcome = power.on(after_wait=claim_still_free(name))
+            done, what = "Power ON", "power on"
         elif action == "off":
-            success = power_off_board(g.manager, sbc, controller)
-            msg = "Power OFF" if success else "Failed to power off"
+            outcome = power.off()
+            done, what = "Power OFF", "power off"
         else:
             # A claim lost while the board is off leaves it off, and the
             # error below says so (#143).
             with claims.keepalive(name) as keepalive:
-                success = power_cycle_with_bindings(
-                    g.manager, sbc, controller, claim_check=keepalive.confirm
-                )
-            msg = "Power cycled" if success else "Failed to power cycle"
+                outcome = power.cycle(claim_check=keepalive.confirm)
+            done, what = "Power cycled", "power cycle"
 
-        flash(msg, "success" if success else "error")
-    except ClaimLostDuringWait as e:
-        # Claimed by someone else while the power-on waited (#143).
-        return claims.refusal_page(e.refusal, name)
+        if outcome.ok:
+            flash(done, "success")
+        elif outcome.code == board_power.CLAIM_LOST:
+            # Claimed by someone else while the power-on waited (#143).
+            return claims.refusal_page(outcome.refusal, name)
+        elif outcome.code == board_power.NOT_DONE:
+            flash(f"Failed to {what}", "error")
+        else:
+            flash(f"Error: {outcome.error}", "error")
     except Exception as e:
         flash(f"Error: {e}", "error")
     finally:
         if action == "cycle":
-            end_power_cycle(sbc, success)
+            end_power_cycle(sbc, power.trace.switched)
 
     return redirect(url_for("views.sbc_detail", name=name))
 

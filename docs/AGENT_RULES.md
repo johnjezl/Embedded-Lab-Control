@@ -109,7 +109,7 @@ s="$(scripts/dev-scratch.sh "$DIR")" && eval "$s" && labctl mcp --http "$LABCTL_
 | `LABCTL_SYSTEM_CONFIG=DIR/no-system-config.yaml` | A file that doesn't exist, in place of `/etc/labctl/config.yaml`, for code that skips `LABCTL_CONFIG` (as `tests/conftest.py` does) |
 | `LABCTL_DATABASE_PATH=DIR/labctl.db` | Overrides a database path inherited from your environment |
 | `LABCTL_ALLOW_DEV_MIGRATION=DIR` | Lets this checkout's labctl upgrade the schema of a database in DIR, and only there (replaces an inherited value; #112) |
-| `LABCTL_RUNTIME_DIR=DIR/run` | Where scratch MCP servers record their build for `labctl mcp ps`, instead of `/run` (#138) |
+| `LABCTL_RUNTIME_DIR=DIR/run` | Where scratch MCP servers record their build for `labctl mcp ps` (#138), and the locks of power cycles are (#38), instead of `/run` |
 | `LABCTL_SCRATCH_DIR`, `LABCTL_SCRATCH_WEB_PORT`, `LABCTL_SCRATCH_MCP_PORT` | The directory, and ports for `labctl web --port` and `labctl mcp --http` (they take ports as options, not from the config) |
 
 - `labctl web` without `--port` binds 5000, the production port: always

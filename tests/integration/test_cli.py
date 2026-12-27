@@ -410,8 +410,8 @@ class TestPowerCycleCommand:
 
         with patch("labctl.cli._get_manager", return_value=manager):
             with patch(
-                "labctl.cli._get_power_controller",
-                return_value=(controller, sbc),
+                "labctl.power.base.PowerController.from_plug",
+                return_value=controller,
             ):
                 with patch("labctl.cli.time.sleep") as mock_sleep:
                     result = runner.invoke(main, ["power", "cycle", "cycle-sbc"])
@@ -430,8 +430,8 @@ class TestPowerCycleCommand:
 
         with patch("labctl.cli._get_manager", return_value=manager):
             with patch(
-                "labctl.cli._get_power_controller",
-                return_value=(controller, sbc),
+                "labctl.power.base.PowerController.from_plug",
+                return_value=controller,
             ):
                 with patch("labctl.cli.time.sleep") as mock_sleep:
                     result = runner.invoke(main, ["power", "cycle", "cycle-sbc"])
@@ -519,8 +519,8 @@ class TestPowerCycleCommand:
 
         with patch("labctl.cli._get_manager", return_value=manager):
             with patch(
-                "labctl.cli._get_power_controller",
-                return_value=(controller, sbc),
+                "labctl.power.base.PowerController.from_plug",
+                return_value=controller,
             ):
                 with patch("labctl.cli.time.sleep") as mock_sleep:
                     result = runner.invoke(

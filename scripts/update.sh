@@ -264,6 +264,12 @@ fi
 VERSION=$("$LABCTL_VENV/bin/labctl" --version 2>&1 || true)
 echo "[ok] $VERSION"
 
+# /run/labctl: the lock files of power cycles, shared by the services and the
+# labctl group. Before the restart: the units need it to exist by then.
+{ install -D -m 644 "$PROJECT_DIR/config/tmpfiles.d/labctl.conf" /etc/tmpfiles.d/labctl.conf &&
+    systemd-tmpfiles --create /etc/tmpfiles.d/labctl.conf; } ||
+    echo "[!!] /run/labctl was not created: cycles of one outlet by two processes can overlap"
+
 # 4b. Refresh the installed service definitions. labctl-mcp is stopped first,
 # under the unit it was started with: an older server doesn't end its calls
 # in time by itself, and under the new unit systemd would give it 10 minutes

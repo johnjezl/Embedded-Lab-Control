@@ -198,6 +198,12 @@ echo "[ok] Added passwordless sudo for udevadm and ser2net restart (labctl group
 # Report who can't run them, with the rule that would allow it.
 "$SCRIPT_DIR/check-sdwire-sudo.sh" labctl "${SUDO_USER:-}" || true
 
+# /run/labctl: the lock files of power cycles, shared by the services and the
+# labctl group. Created now, and at every boot.
+{ install -D -m 644 "$PROJECT_DIR/config/tmpfiles.d/labctl.conf" /etc/tmpfiles.d/labctl.conf &&
+    systemd-tmpfiles --create /etc/tmpfiles.d/labctl.conf; } ||
+    echo "[!!] /run/labctl was not created: cycles of one outlet by two processes can overlap"
+
 # 5. Install systemd service files
 echo "[+] Installing systemd service files..."
 cp "$CONFIG_DIR/labctl-monitor.service" /etc/systemd/system/
