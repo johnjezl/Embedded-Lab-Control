@@ -3,6 +3,7 @@
 opened."""
 
 import json
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -170,7 +171,7 @@ class TestCli:
         """A delay stored before `edit --cycle-delay` checked the range."""
         import sqlite3
 
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = 1e9")
         result = lab.run("power", "cycle", "board", "-y")
         assert result.exit_code == 1
@@ -592,7 +593,7 @@ class TestStoredCycleDelay:
     def _store(lab, value):
         import sqlite3
 
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = ?", (value,))
 
     @pytest.fixture
@@ -886,7 +887,7 @@ class TestOutletRules:
     def _store(lab, name, value):
         import sqlite3
 
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute(
                 "UPDATE sbcs SET power_cycle_delay_seconds = ? WHERE name = ?",
                 (value, name),
@@ -1013,7 +1014,7 @@ class TestOutletFloorPerBoard:
     ):
         import sqlite3
 
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute(
                 "UPDATE sbcs SET power_cycle_delay_seconds = 0.5 WHERE name = 'board-b'"
             )
@@ -1161,7 +1162,7 @@ OTHER = ("other-agent", "other-session", "mcp", 600, "taking over")
 def _expire(lab):
     import sqlite3
 
-    with sqlite3.connect(lab.db_path) as db:
+    with closing(sqlite3.connect(lab.db_path)) as db, db:
         db.execute("UPDATE claims SET expires_at = '2020-01-01 00:00:00.000000'")
 
 
@@ -1189,7 +1190,7 @@ class TestClaimLostMidCycle:
     def _stored_delay(self, lab):
         import sqlite3
 
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             db.execute("UPDATE sbcs SET power_cycle_delay_seconds = ?", (DELAY,))
 
     @pytest.fixture
@@ -1278,7 +1279,7 @@ class TestClaimLostMidCycle:
         import sqlite3
 
         marks = ", ".join("?" * len(actions))
-        with sqlite3.connect(lab.db_path) as db:
+        with closing(sqlite3.connect(lab.db_path)) as db, db:
             rows = db.execute(
                 "SELECT action, entity_name, result, details, actor FROM audit_log"
                 f" WHERE action IN ({marks}) ORDER BY id",
@@ -1616,7 +1617,7 @@ class TestClaimLostMidCycle:
 
         def seen_on(lab):
             lab.manager.claim_sbc("board", *OTHER)
-            with sqlite3.connect(lab.db_path) as db:
+            with closing(sqlite3.connect(lab.db_path)) as db, db:
                 off_at = db.execute("SELECT off_at FROM outlet_switches").fetchone()[0]
                 at = timeutil.from_db(off_at) + timedelta(seconds=seconds)
                 db.execute(
