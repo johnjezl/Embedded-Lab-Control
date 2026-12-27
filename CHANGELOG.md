@@ -21,6 +21,11 @@ agents.
 
 ### Added
 
+- CI fails when test coverage falls below a floor (#48): 85% in total, 75%
+  for `src/labctl/cli.py`, on every Python version tested.
+  `scripts/check-coverage.py` holds the floors and prints each measured
+  number next to its floor. New CLI tests (`list`, `port list`, `export`,
+  `import`, `log`, `user`) take `cli.py` from 74.6% to 79.4%.
 - Boot tests in the background, polled run by run (#137 item 4, D030; no
   schema change):
   - MCP `boot_test(background=true)` returns a `test_id` at once;

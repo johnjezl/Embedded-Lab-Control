@@ -238,9 +238,16 @@ When practical, write tests BEFORE implementation:
 # Run full test suite (in parallel, one worker per CPU)
 pytest tests/ -n auto
 
-# Check coverage (aim for >80%)
-pytest tests/ -n auto --cov=labctl --cov-report=term-missing
+# Check coverage against CI's floors
+pytest tests/ -n auto --cov=labctl --cov-report=term-missing --cov-report=xml:coverage.xml
+python scripts/check-coverage.py
 ```
+
+**Coverage gate (#48):** CI fails, on every Python version it tests, when
+total coverage is under 85% or `src/labctl/cli.py` is under 75%, compared
+unrounded (74.6% fails, though coverage's table shows 75%). The floors are
+set at the top of `scripts/check-coverage.py`: raise them as coverage
+rises, and add tests rather than lower them.
 
 `tests/conftest.py` keeps every test, and every process a test starts,
 away from the machine's real config and database. Anything run outside
