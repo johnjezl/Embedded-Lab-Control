@@ -530,6 +530,14 @@ _Template for new decisions:_
 - **Consequences**: configuration calls (`update_sbc` too) are refused on a board under test. Other processes aren't: the claim keeps them out, as before.
 - **Rejected**: MCP tasks (not every client has them, and they don't give results run by run; they can be added over the same handle); storing tests in the database (a schema change for what `results.jsonl` keeps).
 
+## D031: The web server's TLS handshake runs in the connection's thread, with a limit
+
+- **Date**: 2026-12-25
+- **Context**: the dashboard on the lab host stopped answering while a port scanner held a connection open. Given a certificate (D005), Werkzeug wraps the listening socket, so `accept()` also does the client's handshake: in the only thread that accepts, without a timeout. One silent client stops the server for everyone.
+- **Decision**: `labctl.web.server`: accepted sockets don't do the handshake by themselves; the request handler does it in the connection's thread, with 10 s for the whole handshake. A failed handshake is logged at debug level only. After it, and over plain HTTP, a client may be silent for 30 s until its request line and headers are in; then it is dropped, which frees its thread and socket. The limit is lifted once the headers are in, so event streams, uploads and slow requests aren't cut off.
+- **Not covered**: a client that keeps sending header bytes slowly, stalls in a request's body, doesn't read its response, or sends extra bytes after its request and stays connected (Werkzeug reads leftover input after responding, by then without a limit) still holds a thread, and nothing caps the number of connections. This remains Werkzeug's development server: don't expose it to the internet. Use a VPN, or a reverse proxy (D005).
+- **Rejected**: a timeout on the listening socket (the handshake would still run in the accept loop, so each silent client would stop the server for that long); another WSGI server (a new dependency, for a fix this small).
+
 ## D038: A board's recovery USB port is on the board; recovery is what the port shows
 
 - **Date**: 2026-12-26
