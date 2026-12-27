@@ -62,7 +62,8 @@ class TestMigrationV19:
         keep = {
             sql: _dump(path, sql)
             for sql in (
-                "SELECT * FROM sbcs",
+                "SELECT id, name, power_cycle_delay_seconds, custody_ack_required,"
+                " created_at, updated_at FROM sbcs",
                 "SELECT * FROM power_plugs",
                 "SELECT * FROM claims",
                 "SELECT * FROM custody_changes",
@@ -76,7 +77,7 @@ class TestMigrationV19:
         assert _dump(path, "SELECT MAX(version) FROM schema_version") == [
             (SCHEMA_VERSION,)
         ]
-        assert SCHEMA_VERSION == 19
+        assert SCHEMA_VERSION == 20
 
     def test_upgraded_matches_a_fresh_database(self, tmp_path):
         upgraded = _at_v18(tmp_path / "upgraded.db")
@@ -124,4 +125,4 @@ class TestMigrationV19:
         conn.commit()
         conn.close()
         Database(path).initialize()
-        assert _dump(path, "SELECT MAX(version) FROM schema_version") == [(19,)]
+        assert _dump(path, "SELECT MAX(version) FROM schema_version") == [(20,)]

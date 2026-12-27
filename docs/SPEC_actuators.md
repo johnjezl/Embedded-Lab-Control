@@ -500,7 +500,7 @@ The narrowest set that delivers the Jetson case end-to-end:
 | CLI: `actuator add/list/probe/remove/set` | Web UI for actuator state |
 | CLI: `bind/unbind/bindings list` | `reflash_secure` |
 | CLI: `bindings actuate/release/press/status` | `post_power` sample_phase (refused for new bindings) |
-| `enter-recovery` / `exit-recovery` composites | Hardware fault detection (APX-not-seen heuristics) |
+| `enter-recovery` / `exit-recovery` composites | Hardware fault detection beyond `recovery-status` and `enter-recovery --verify` (#72) |
 | `pre_power` sample_phase | `bind test` validation harness |
 | SBC claim snapshot-checks linked channels (non-blocking) | Multi-channel coordinated bindings |
 | Daemon-start default-safe drive gated by `desired_state` | Per-channel cycle-count thresholds |

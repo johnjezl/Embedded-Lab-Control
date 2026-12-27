@@ -1031,6 +1031,12 @@ class SBC:
     # release statement need an acknowledgement. Off by default.
     custody_ack_required: bool = False
 
+    # USB recovery (#72, schema v20): the sysfs port path the board's
+    # recovery cable is in ("1-5"), and the VID:PID it has there (None:
+    # labctl.recovery.DEFAULT_VID_PID). None: not configured.
+    recovery_usb_path: Optional[str] = None
+    recovery_usb_vid_pid: Optional[str] = None
+
     # Related objects (populated by manager)
     serial_ports: list[SerialPort] = field(default_factory=list)
     network_addresses: list[NetworkAddress] = field(default_factory=list)
@@ -1059,6 +1065,12 @@ class SBC:
             custody_ack_required = bool(row["custody_ack_required"])
         except (IndexError, KeyError):
             custody_ack_required = False
+        # Pre-v20 rows lack the recovery USB port.
+        try:
+            recovery_usb_path = row["recovery_usb_path"]
+            recovery_usb_vid_pid = row["recovery_usb_vid_pid"]
+        except (IndexError, KeyError):
+            recovery_usb_path = recovery_usb_vid_pid = None
         return cls(
             id=row["id"],
             name=row["name"],
@@ -1072,6 +1084,8 @@ class SBC:
             last_power_at=last_power_at,
             power_cycle_delay_seconds=power_cycle_delay_seconds,
             custody_ack_required=custody_ack_required,
+            recovery_usb_path=recovery_usb_path,
+            recovery_usb_vid_pid=recovery_usb_vid_pid,
         )
 
     @property
@@ -1106,6 +1120,8 @@ class SBC:
             "status": self.status.value,
             "primary_ip": self.primary_ip,
             "custody_ack_required": self.custody_ack_required,
+            "recovery_usb_path": self.recovery_usb_path,
+            "recovery_usb_vid_pid": self.recovery_usb_vid_pid,
         }
         if include_ids:
             data["id"] = self.id

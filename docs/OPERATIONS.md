@@ -60,7 +60,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `boot_test_stop` | shared-resource |  | Starts no further run of the caller's own test (operators: any); skips the MCP hardware lock |
 | `claim_sbc` | db-write |  |  |
 | `delete_image` | destructive | yes | Deletes a file in `mcp.upload_dir`; only its uploader or an operator |
-| `enter_recovery` | destructive | yes |  |
+| `enter_recovery` | destructive | yes | `verify=true` then waits up to 10 s for the board on USB, without the MCP hardware lock |
 | `exit_recovery` | destructive | yes |  |
 | `flash_image` | destructive | yes |  |
 | `force_release_sbc` | destructive | yes |  |
@@ -78,6 +78,7 @@ the tool and its exact arguments. Configure with `mcp.confirm_destructive`
 | `release` | destructive | yes |  |
 | `release_sbc` | db-write |  |  |
 | `record_change` | db-write |  | Declare a change to a board you hold (#86) |
+| `recovery_status` | read |  | Reads the host's USB devices (sysfs) and the plug's state; never claim-gated, records no activity; skips the MCP hardware lock (#72) |
 | `remove_network_address` | destructive | yes |  |
 | `remove_power_plug` | destructive | yes |  |
 | `remove_sbc` | destructive | yes |  |
@@ -268,7 +269,7 @@ exactly like the commands they stand for.
 | `console` | shared-resource |  | As `connect` |
 | `custody` | read |  | What labctl recorded about a board since your last claim on it ended (#84) |
 | `edit` | db-write |  | `--cycle-delay` also claim-checks boards sharing its hardware |
-| `enter-recovery` | destructive | yes | Power off, assert strap, power on |
+| `enter-recovery` | destructive | yes | Power off, assert strap, power on; `--verify` then waits up to 10 s for the board on USB |
 | `exit-recovery` | destructive | yes | Power cycle with the strap released |
 | `export` | read |  | Writes a file only with `-o` |
 | `force-release` | destructive | yes | Overrides another user's claim |
@@ -298,6 +299,7 @@ exactly like the commands they stand for.
 | `power watch` | db-write |  | A `power_watches` row (`--stop` ends the caller's own); recorded, not counted by custody (#94) |
 | `power-all` | destructive | yes | Every SBC (or a project) at once; `on` sets pre_power relays as `power on` |
 | `proxy list` | read |  |  |
+| `recovery-status` | read |  | The board's recovery device on the host's USB, its strap and power (#72) |
 | `proxy start` | shared-resource |  | Holds the console session; writes proxy state/logs; `--allow-write` lets clients type |
 | `record-change` | db-write |  | Declare a change to a board you hold (#86) |
 | `release` | db-write |  |  |

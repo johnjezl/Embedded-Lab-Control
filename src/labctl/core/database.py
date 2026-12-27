@@ -37,7 +37,7 @@ from typing import Generator, Optional
 logger = logging.getLogger(__name__)
 
 # Current schema version
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 
 class DatabaseRefusedError(RuntimeError):
@@ -221,6 +221,16 @@ OUTLET_SWITCHES_DDL = (
 )""",
 )
 
+# The USB port a board's recovery cable is in (v20, #72, D038), and the
+# VID:PID its recovery device has (NULL: any NVIDIA one). Both NULL on
+# every existing board. A port is one board's: two with the same one
+# couldn't be told apart (NULLs don't collide).
+RECOVERY_USB_COLUMNS = ("recovery_usb_path TEXT", "recovery_usb_vid_pid TEXT")
+RECOVERY_USB_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sbcs_recovery_usb_path"
+    " ON sbcs(recovery_usb_path)"
+)
+
 # SQL statements for schema creation
 SCHEMA_SQL = """
 -- Schema version tracking
@@ -250,7 +260,11 @@ CREATE TABLE IF NOT EXISTS sbcs (
     -- Custody (v18, #84 §7): refuse a claim after a "functional: no"
     -- release unless the caller acknowledges it. Off by default.
     custody_ack_required INTEGER NOT NULL DEFAULT 0
-        CHECK(custody_ack_required IN (0, 1))
+        CHECK(custody_ack_required IN (0, 1)),
+    -- USB recovery (v20, #72): the sysfs port path of the recovery cable
+    -- ('1-5'), and a VID:PID filter (NULL: 0955:*).
+    recovery_usb_path TEXT,
+    recovery_usb_vid_pid TEXT
 );
 
 -- Registered USB-serial adapters
@@ -467,6 +481,8 @@ CREATE TABLE IF NOT EXISTS images (
 -- Indexes for common queries
 CREATE INDEX IF NOT EXISTS idx_sbcs_project ON sbcs(project);
 CREATE INDEX IF NOT EXISTS idx_sbcs_status ON sbcs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_sbcs_recovery_usb_path
+    ON sbcs(recovery_usb_path);
 CREATE INDEX IF NOT EXISTS idx_serial_devices_usb_path ON serial_devices(usb_path);
 CREATE INDEX IF NOT EXISTS idx_serial_ports_sbc ON serial_ports(sbc_id);
 CREATE INDEX IF NOT EXISTS idx_serial_ports_device ON serial_ports(device_path);
@@ -1098,6 +1114,9 @@ class Database:
             for statement in OUTLET_SWITCHES_DDL:
                 conn.execute(statement)
 
+        if from_version < 20:
+            _migrate_v20_recovery_usb(conn)
+
         # OR IGNORE: tolerate a concurrent process that has already
         # bumped schema_version to the current value during a race.
         conn.execute(
@@ -1533,6 +1552,24 @@ def _migrate_v18_custody(conn: sqlite3.Connection) -> None:
                 raise
     for statement in CUSTODY_CHANGES_DDL:
         conn.execute(statement)
+
+
+def _migrate_v20_recovery_usb(conn: sqlite3.Connection) -> None:
+    """v20 (#72): sbcs.recovery_usb_path and recovery_usb_vid_pid. Tolerates
+    columns already there (another process may have just migrated), and a
+    database without an sbcs table."""
+    has_sbcs = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sbcs'"
+    ).fetchone()
+    if not has_sbcs:
+        return
+    for column in RECOVERY_USB_COLUMNS:
+        try:
+            conn.execute(f"ALTER TABLE sbcs ADD COLUMN {column}")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise
+    conn.execute(RECOVERY_USB_INDEX)
 
 
 def _executescript_atomic(conn: sqlite3.Connection, sql: str) -> None:
